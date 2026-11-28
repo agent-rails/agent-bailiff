@@ -468,6 +468,7 @@ class Terminated(SystemExit):
 
 
 def end_on_sigterm(signum: int, frame: Any) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise Terminated(128 + signum)
 
 
@@ -537,19 +538,22 @@ def launch() -> None:
             run_tags.remove(held_tag)
         process: subprocess.Popen[bytes] | None = None
         try:
-            process = subprocess.Popen(container_command(spec, image), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            stdout = read_output(process, stdin_bundle(token, kubeconfig), STDOUT_BYTES, RUN_SECONDS)
+            try:
+                process = subprocess.Popen(
+                    container_command(spec, image), stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                )
+                stdout = read_output(process, stdin_bundle(token, kubeconfig), STDOUT_BYTES, RUN_SECONDS)
+            except (subprocess.TimeoutExpired, OutputLimitExceeded) as error:
+                limit = (
+                    f"passed {RUN_SECONDS} s"
+                    if isinstance(error, subprocess.TimeoutExpired)
+                    else f"wrote more than {STDOUT_BYTES} bytes to stdout"
+                )
+                outcome = stop_outcome(stop_container(spec.docker_context, spec.run_id, process))
+                raise SystemExit(f"run {spec.run_id} {limit} and {outcome}") from None
         except Terminated:
             stop_container(spec.docker_context, spec.run_id, process)
             raise
-        except subprocess.TimeoutExpired:
-            outcome = stop_outcome(stop_container(spec.docker_context, spec.run_id, process))
-            raise SystemExit(f"run {spec.run_id} passed {RUN_SECONDS} s and {outcome}") from None
-        except OutputLimitExceeded:
-            outcome = stop_outcome(stop_container(spec.docker_context, spec.run_id, process))
-            raise SystemExit(
-                f"run {spec.run_id} wrote more than {STDOUT_BYTES} bytes to stdout and {outcome}"
-            ) from None
         if process.returncode != 0:
             if kubernetes:
                 print(report_lock(args.context, args.docker_context), file=sys.stderr)

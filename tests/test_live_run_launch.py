@@ -980,6 +980,37 @@ def test_sigterm_inside_popen_reports_a_container_that_never_stops(monkeypatch, 
     assert "container bl-r1 may still be running: docker stop exited 1" in capsys.readouterr().err
 
 
+def sigterm_at_the_first_stop(monkeypatch):
+    stop_container = launch.stop_container
+    calls = []
+
+    def stop(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return stop_container(*args)
+
+    monkeypatch.setattr(launch, "stop_container", stop)
+    return calls
+
+
+def raise_output_limit(*args):
+    raise launch.OutputLimitExceeded("the container wrote more than 1 bytes to stdout")
+
+
+@pytest.mark.parametrize("failure", [raise_timeout, raise_output_limit, sigterm_self])
+def test_sigterm_at_the_head_of_a_failure_handler_still_stops_the_container(monkeypatch, tmp_path, capsys, failure):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = failure
+    sigterm_at_the_first_stop(monkeypatch)
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert fake.where("stop") == [STOP]
+    assert fake.commands.index(STOP) < fake.commands.index(fake.where("rmi")[0])
+    assert capsys.readouterr().err == ""
+
+
 def test_a_second_sigterm_while_the_container_stops_does_not_abort_the_stop(monkeypatch, tmp_path):
     fake = FakeLaunch(monkeypatch, tmp_path, "run")
     fake.read_output = sigterm_self
