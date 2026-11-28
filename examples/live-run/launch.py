@@ -49,6 +49,7 @@ TOKEN_VARIABLE = "CLAUDE_CODE_OAUTH_TOKEN"
 LOCK = "agent-bailiff-lock"
 RUN_SECONDS = 3600
 STOP_SECONDS = 300
+BUILT_LABEL = "agent-bailiff/built"
 STDOUT_BYTES = 1 << 20
 READ_BYTES = 1 << 16
 RESULT_KEYS = frozenset({"run_id", "status", "failures", "model", "outcomes", "final"})
@@ -78,11 +79,12 @@ def build_image(
 ) -> str:
     target = ["--platform", platform] if platform else []
     tags = ["-t", tag, *(["-t", run_tag] if run_tag else [])]
+    built = ["--label", f"{BUILT_LABEL}={int(time.time())}"]
     with tempfile.TemporaryDirectory() as scratch:
         iidfile = Path(scratch) / "iid"
         subprocess.run(
             ["docker", "--context", docker_context, "build", *target, "--iidfile", str(iidfile), "-f", dockerfile,
-             *tags, "."],
+             *built, *tags, "."],
             cwd=REPO,
             check=True,
             timeout=1800,
