@@ -1095,12 +1095,13 @@ def test_a_sigterm_before_the_check_starts_still_writes_the_refused_mark(tmp_pat
 
 @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
 @pytest.mark.parametrize("stored", [False, True])
-def test_a_stop_after_the_checked_mark_keeps_the_handed_off_token(tmp_path, name, stored):
+def test_a_stop_after_the_checked_mark_keeps_the_handed_off_token_and_writes_no_refused_mark(tmp_path, name, stored):
     stops = [f"checked:{name}"] + (["store:-"] if stored else [])
     returncode, err, events = stop_bootstrap(tmp_path, *stops)
     assert returncode == 1
     assert f"bootstrap gitea refused: stopped by {name}" in err
     assert "bootstrap gitea: token 9 was handed off and stays in gitea until a later run keeps or deletes it" in err
+    assert not (tmp_path / "handoff" / "refused").exists()
     assert events == [("minted", 9)]
 
 

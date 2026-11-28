@@ -1340,11 +1340,11 @@ def bootstrap_gitea() -> str:
                 STOP.hold()
                 raise
         except BaseException as error:
-            try:
-                write_handoff("refused", "")
-            except BaseException as failure:
-                error.add_note(f"the refused mark may not be written: {type(failure).__name__}: {failure}")
             if not pending.handed_off:
+                try:
+                    write_handoff("refused", "")
+                except BaseException as failure:
+                    error.add_note(f"the refused mark may not be written: {type(failure).__name__}: {failure}")
                 pending.clean_up(error)
             elif pending.token_id is not None:
                 error.add_note(
