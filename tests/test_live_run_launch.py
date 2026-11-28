@@ -47,6 +47,13 @@ def nested(depth):
     return result_line(final=[]).replace(b'"final":[]', b'"final":' + b"[" * depth + b"]" * depth)
 
 
+def printing_nested(depth):
+    head, tail = result_line(final=[]).split(b'"final":[]')
+    head += b'"final":'
+    write = f"{head!r} + b'[' * {depth} + b']' * {depth} + {tail!r}"
+    return f"import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write({write})"
+
+
 def host_text(error):
     return "".join(traceback.format_exception(error))
 
@@ -1031,7 +1038,7 @@ def test_a_line_that_is_not_the_harness_result_shape_is_refused(monkeypatch, tmp
 @pytest.mark.parametrize("depth", [launch.RESULT_DEPTH, 100000])
 def test_a_line_nested_past_the_depth_limit_is_refused_and_writes_nothing(monkeypatch, tmp_path, depth):
     fake = FakeLaunch(monkeypatch, tmp_path, "run")
-    container_child(monkeypatch, fake, printing(nested(depth)))
+    container_child(monkeypatch, fake, printing_nested(depth))
     with pytest.raises(RuntimeError, match="not compact result JSON"):
         launch.main()
     assert list(tmp_path.iterdir()) == []
