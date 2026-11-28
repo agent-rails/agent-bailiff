@@ -1,3 +1,4 @@
+# owner review required for scan exceptions, workflows and this file
 /.trivyignore.yaml @voltagebots
 /.github/workflows/ @voltagebots
 /.github/CODEOWNERS @voltagebots
