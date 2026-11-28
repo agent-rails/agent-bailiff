@@ -50,6 +50,7 @@ STOP_SECONDS = 300
 STDOUT_BYTES = 1 << 20
 READ_BYTES = 1 << 16
 RESULT_KEYS = frozenset({"run_id", "status", "failures", "model", "outcomes", "final"})
+RESULT_DEPTH = 128
 
 
 class OutputLimitExceeded(RuntimeError):
@@ -334,6 +335,21 @@ def read_finite(text: str) -> float:
     return number
 
 
+def reject_deep_nesting(document: Any) -> None:
+    pending = [(document, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if isinstance(value, dict):
+            children = list(value.values())
+        elif isinstance(value, list):
+            children = value
+        else:
+            continue
+        if depth > RESULT_DEPTH:
+            raise ValueError("nesting too deep")
+        pending.extend((child, depth + 1) for child in children)
+
+
 def read_result(stdout: bytes, run_id: str) -> dict[str, Any]:
     lines = stdout.strip().splitlines()
     if not lines:
@@ -345,6 +361,7 @@ def read_result(stdout: bytes, run_id: str) -> dict[str, Any]:
             parse_constant=reject_constant,
             parse_float=read_finite,
         )
+        reject_deep_nesting(result)
     except (ValueError, RecursionError):
         raise RuntimeError("the last stdout line is not compact result JSON") from None
     if not isinstance(result, dict) or set(result) != RESULT_KEYS or result["run_id"] != run_id:

@@ -476,9 +476,10 @@ def test_a_result_other_than_a_result_line_for_this_run_is_refused(stdout, messa
         result_line(final={"x": float("inf")}),
         result_line(final={"x": float("-inf")}),
         result_line(final={"x": 1.0}).replace(b"1.0", b"1e400"),
+        nested(launch.RESULT_DEPTH),
         nested(100000),
     ],
-    ids=["duplicate-key", "nested-duplicate-key", "nan", "infinity", "minus-infinity", "overflow", "deep"],
+    ids=["duplicate-key", "nested-duplicate-key", "nan", "infinity", "minus-infinity", "overflow", "deep", "very-deep"],
 )
 def test_a_line_json_would_read_ambiguously_or_not_at_all_is_refused(stdout):
     with pytest.raises(RuntimeError, match="not compact result JSON") as refused:
@@ -1027,18 +1028,18 @@ def test_a_line_that_is_not_the_harness_result_shape_is_refused(monkeypatch, tmp
     assert not fake.out.exists()
 
 
-def test_a_line_nested_past_the_parser_is_refused_and_writes_nothing(monkeypatch, tmp_path):
+@pytest.mark.parametrize("depth", [launch.RESULT_DEPTH, 100000])
+def test_a_line_nested_past_the_depth_limit_is_refused_and_writes_nothing(monkeypatch, tmp_path, depth):
     fake = FakeLaunch(monkeypatch, tmp_path, "run")
-    container_child(monkeypatch, fake, printing(nested(100000)))
+    container_child(monkeypatch, fake, printing(nested(depth)))
     with pytest.raises(RuntimeError, match="not compact result JSON"):
         launch.main()
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("depth", [900, 5000])
-def test_a_nested_result_is_written_as_the_compact_line_it_came_in(monkeypatch, tmp_path, depth):
+def test_a_result_nested_to_the_depth_limit_is_written_as_the_compact_line_it_came_in(monkeypatch, tmp_path):
     fake = FakeLaunch(monkeypatch, tmp_path, "run")
-    line = nested(depth)
+    line = nested(launch.RESULT_DEPTH - 1)
     container_child(monkeypatch, fake, printing(line))
     launch.main()
     assert fake.out.read_bytes() == line.rstrip(b"\n")
