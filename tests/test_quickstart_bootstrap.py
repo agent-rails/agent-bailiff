@@ -995,10 +995,10 @@ def test_an_interrupt_during_cleanup_keeps_the_refusal_and_notes_it(pair, gitea,
 
 TESTS = Path(__file__).resolve().parent
 STOP_SCRIPT = """
-import json, os, signal, sys, time
+import inspect, json, os, signal, sys, time
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from test_quickstart_bootstrap import GITEA_UPSTREAM, FakeCli, TokenGitea, b
+from test_quickstart_bootstrap import GITEA_UPSTREAM, MINTED, FakeCli, TokenGitea, b
 work, stops, barrier = Path(sys.argv[2]), dict(stop.split(":") for stop in sys.argv[3].split(",")), int(sys.argv[4])
 class Logged(list):
     def append(self, event):
@@ -1028,6 +1028,10 @@ def written(name, text):
 def deleted(*arguments):
     stop("delete")
     return delete(*arguments)
+def at_hold(frame, event, _):
+    if event == "line" and frame.f_lineno == hold:
+        stop("hold")
+    return at_hold
 b.HANDOFF, b.HANDOFF_POLL_SECONDS, b.HANDOFF_SECONDS = work / "handoff", 0.01, 100
 b.UPSTREAM_FILE, b.ADMIN_PASSWORD = GITEA_UPSTREAM, work / "password"
 b.Gitea = lambda base, budget=None: gitea
@@ -1035,6 +1039,12 @@ b.seed = lambda gitea, admin: []
 b.token_reach = lambda gitea, credential: {}
 b.stored_credential = lambda upstream: None
 b.wait_for_handoff, b.write_handoff, b.delete_token, b.subprocess.run = waited, written, deleted, checked
+if "refuse" in stops:
+    cli.refused[MINTED] = "broader_scopes"
+if "hold" in stops:
+    source, first = inspect.getsourcelines(b.bootstrap_gitea)
+    hold = first + [line.strip() for line in source].index("STOP.hold()")
+    sys.settrace(lambda frame, *_: at_hold if frame.f_code is b.bootstrap_gitea.__code__ else None)
 sys.exit(b.main(["gitea"]))
 """
 
@@ -1092,6 +1102,15 @@ def test_a_stop_after_the_checked_mark_keeps_the_handed_off_token(tmp_path, name
     assert f"bootstrap gitea refused: stopped by {name}" in err
     assert "bootstrap gitea: token 9 was handed off and stays in gitea until a later run keeps or deletes it" in err
     assert events == [("minted", 9)]
+
+
+def test_a_sigterm_as_another_refusal_starts_still_refuses_and_deletes_the_token(tmp_path):
+    returncode, err, events = stop_bootstrap(tmp_path, "refuse:-", "hold:SIGTERM")
+    assert returncode == 1
+    assert "bootstrap gitea refused: stopped by SIGTERM" in err
+    assert "may still be live" not in err and "may not be written" not in err
+    assert (tmp_path / "handoff" / "refused").exists()
+    assert events == [("minted", 9), ("deleted", 9)]
 
 
 @pytest.mark.parametrize("second", ["refused", "delete"])

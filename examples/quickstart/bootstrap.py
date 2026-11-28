@@ -1323,20 +1323,23 @@ def bootstrap_gitea() -> str:
         provider_check(upstream)
         pending = PendingMint()
         try:
-            missing = (
-                f"credential-put exported no stored credential within {READY_SECONDS}s; "
-                "run bootstrap together with credential-put: docker compose --profile gitea up bootstrap"
-            )
-            wait_for_handoff(("ready",), READY_SECONDS, missing)
-            if os.path.lexists(HANDOFF / "checked"):
-                raise BootstrapError(
-                    "a checked mark from another bootstrap run is in the hand-off; restart credential-put"
+            try:
+                missing = (
+                    f"credential-put exported no stored credential within {READY_SECONDS}s; "
+                    "run bootstrap together with credential-put: docker compose --profile gitea up bootstrap"
                 )
-            budget = Budget(HANDOFF_SECONDS - HANDOFF_RESERVE_SECONDS)
-            write_handoff("started", "")
-            checked = check_and_hand_off(upstream, take_handoff("stored"), budget, pending)
+                wait_for_handoff(("ready",), READY_SECONDS, missing)
+                if os.path.lexists(HANDOFF / "checked"):
+                    raise BootstrapError(
+                        "a checked mark from another bootstrap run is in the hand-off; restart credential-put"
+                    )
+                budget = Budget(HANDOFF_SECONDS - HANDOFF_RESERVE_SECONDS)
+                write_handoff("started", "")
+                checked = check_and_hand_off(upstream, take_handoff("stored"), budget, pending)
+            except BaseException:
+                STOP.hold()
+                raise
         except BaseException as error:
-            STOP.hold()
             try:
                 write_handoff("refused", "")
             except BaseException as failure:
