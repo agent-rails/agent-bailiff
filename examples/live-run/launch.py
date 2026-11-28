@@ -50,6 +50,11 @@ LOCK = "agent-bailiff-lock"
 RUN_SECONDS = 3600
 STOP_SECONDS = 300
 BUILT_LABEL = "agent-bailiff/built"
+RECLAIM_FLOOR_SECONDS = 7200
+LOOKUP_SECONDS = 30
+RECLAIM_DESCRIPTION = "Print, or with --apply remove, per-run image tags no run can still need."
+RUN_TAG = re.compile(rf"(?P<repository>{IMAGE_REPO}|{WEBHOOK_REPO}):(?P<run_id>[0-9a-f]{{16}})")
+BUILT_TIME = re.compile(r"[0-9]{1,12}")
 STDOUT_BYTES = 1 << 20
 READ_BYTES = 1 << 16
 RESULT_KEYS = frozenset({"run_id", "status", "failures", "model", "outcomes", "final"})
@@ -114,7 +119,8 @@ def resolve_digest(docker_context: str, image_id: str, repository: str) -> str:
     return str(matching[0])
 
 
-def remove_tags(docker_context: str, tags: list[str]) -> None:
+def remove_tags(docker_context: str, tags: list[str]) -> list[str]:
+    failed: list[str] = []
     for tag in tags:
         try:
             removal = subprocess.run(
@@ -126,9 +132,12 @@ def remove_tags(docker_context: str, tags: list[str]) -> None:
             )
         except (subprocess.TimeoutExpired, OSError) as error:
             print(f"could not remove image tag {tag}: {error}", file=sys.stderr)
+            failed.append(tag)
             continue
         if removal.returncode != 0:
             print(f"could not remove image tag {tag}: {removal.stderr.strip()}", file=sys.stderr)
+            failed.append(tag)
+    return failed
 
 
 def platform_of(context: str) -> str:
@@ -401,12 +410,19 @@ def read_result(stdout: bytes, run_id: str) -> dict[str, Any]:
     return result
 
 
+def lock_command(context: str) -> list[str]:
+    return ["kubectl", "--context", context, "get", "namespace", LOCK, "--ignore-not-found", "-o",
+            "jsonpath={.metadata.annotations.agent-bailiff/owner}"]  # fmt: skip
+
+
+def lock_owner(context: str) -> str:
+    return subprocess.run(
+        lock_command(context), capture_output=True, text=True, check=True, timeout=LOOKUP_SECONDS
+    ).stdout.strip()
+
+
 def report_lock(context: str, docker_context: str) -> str:
-    owner = subprocess.run(
-        ["kubectl", "--context", context, "get", "namespace", LOCK, "--ignore-not-found", "-o",
-         "jsonpath={.metadata.annotations.agent-bailiff/owner}"],
-        capture_output=True, text=True, check=True, timeout=30,
-    ).stdout.strip()  # fmt: skip
+    owner = lock_owner(context)
     if not owner:
         return f"namespace {LOCK} is absent or has no owner"
     running = subprocess.run(
@@ -422,6 +438,71 @@ def report_lock(context: str, docker_context: str) -> str:
         f"namespace {LOCK} is held by run {owner}, and container bl-{owner} is not running; delete the namespaces "
         f"labelled agent-bailiff/run={owner}, then namespace {LOCK}"
     )
+
+
+def lookup(command: list[str]) -> str:
+    try:
+        return subprocess.run(command, capture_output=True, text=True, check=True, timeout=LOOKUP_SECONDS).stdout
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f"{command[0]} lookup failed with exit {error.returncode}; nothing was removed") from None
+    except (subprocess.TimeoutExpired, OSError) as error:
+        raise SystemExit(f"{command[0]} lookup failed: {error}; nothing was removed") from None
+
+
+def built_seconds(docker_context: str, tag: str) -> int | None:
+    text = lookup(
+        ["docker", "--context", docker_context, "image", "inspect", tag, "--format",
+         f'{{{{index .Config.Labels "{BUILT_LABEL}"}}}}'],
+    ).strip()  # fmt: skip
+    return int(text) if BUILT_TIME.fullmatch(text) else None
+
+
+def run_tags(docker_context: str) -> dict[str, tuple[str, str]]:
+    listing = lookup(
+        ["docker", "--context", docker_context, "image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
+         "--filter", f"reference={IMAGE_REPO}", "--filter", f"reference={WEBHOOK_REPO}"],
+    )  # fmt: skip
+    found = {}
+    for line in sorted(set(listing.splitlines())):
+        match = RUN_TAG.fullmatch(line)
+        if match is not None:
+            found[line] = (match["repository"], match["run_id"])
+    return found
+
+
+def container_run_ids(docker_context: str) -> set[str]:
+    names = lookup(
+        ["docker", "--context", docker_context, "ps", "-a", "--filter", "name=^bl-", "--format", "{{.Names}}"]
+    ).split()
+    return {name.removeprefix("bl-") for name in names if name.startswith("bl-")}
+
+
+def reclaim(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="launch.py reclaim", description=RECLAIM_DESCRIPTION)
+    parser.add_argument("--context", required=True, help="kube context whose lock namespace protects a webhook tag")
+    parser.add_argument("--docker-context", default="orbstack")
+    parser.add_argument("--apply", action="store_true", help="remove the listed tags instead of printing them")
+    args = parser.parse_args(argv)
+    tags = run_tags(args.docker_context)
+    containers = container_run_ids(args.docker_context)
+    owner = lookup(lock_command(args.context)).strip()
+    now = time.time()
+    removable: list[str] = []
+    for tag, (repository, run_id) in tags.items():
+        if run_id in containers:
+            print(f"keep {tag}: container bl-{run_id} exists")
+        elif repository == WEBHOOK_REPO and run_id == owner:
+            print(f"keep {tag}: run {run_id} owns the lock in {args.context}")
+        elif (built := built_seconds(args.docker_context, tag)) is None:
+            print(f"keep {tag}: no valid {BUILT_LABEL} label, so its age is unknown")
+        elif now - built < RECLAIM_FLOOR_SECONDS:
+            print(f"keep {tag}: built {int(now - built)} s ago, under {RECLAIM_FLOOR_SECONDS} s")
+        else:
+            removable.append(tag)
+            print(f"{'remove' if args.apply else 'would remove'} {tag}")
+    if not args.apply:
+        return 0
+    return 1 if remove_tags(args.docker_context, removable) else 0
 
 
 def write_result(path: Path, result: dict[str, Any]) -> None:
@@ -451,6 +532,8 @@ def end_on_sigterm(signum: int, frame: Any) -> None:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["reclaim"]:
+        raise SystemExit(reclaim(sys.argv[2:]))
     previous = signal.signal(signal.SIGTERM, end_on_sigterm)
     try:
         launch()
