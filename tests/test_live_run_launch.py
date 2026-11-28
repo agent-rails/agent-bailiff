@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import json
 import os
@@ -1024,14 +1025,15 @@ def test_a_second_sigterm_while_the_container_stops_does_not_abort_the_stop(monk
     assert len(fake.where("rmi")) == 1
 
 
-def test_the_sigterm_handler_is_back_after_a_stop(monkeypatch, tmp_path):
-    fake = FakeLaunch(monkeypatch, tmp_path, "run")
-    fake.read_output = sigterm_self
+@pytest.mark.parametrize("failure", [None, RuntimeError("stop")], ids=["returns", "raises"])
+def test_sigterm_is_ignored_inside_the_block_and_the_handler_is_back_after_it(failure):
     sentinel = lambda signum, frame: None  # noqa: E731
     original = signal.signal(signal.SIGTERM, sentinel)
     try:
-        with pytest.raises(SystemExit):
-            launch.main()
+        with pytest.raises(RuntimeError) if failure else contextlib.nullcontext(), launch.sigterm_ignored():
+            assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+            if failure:
+                raise failure
         assert signal.getsignal(signal.SIGTERM) == sentinel
     finally:
         signal.signal(signal.SIGTERM, original)
