@@ -49,6 +49,8 @@ TOKEN_VARIABLE = "CLAUDE_CODE_OAUTH_TOKEN"
 LOCK = "agent-bailiff-lock"
 RUN_SECONDS = 3600
 STOP_SECONDS = 300
+STOP_RETRY_SECONDS = 30
+STOP_POLL_SECONDS = 1
 BUILT_LABEL = "agent-bailiff/built"
 RECLAIM_FLOOR_SECONDS = 7200
 LOOKUP_SECONDS = 30
@@ -334,20 +336,48 @@ def stop_outcome(stopped: bool) -> str:
     return "was stopped" if stopped else "may still be running"
 
 
+def container_running(docker_context: str, name: str) -> bool:
+    names = subprocess.run(
+        ["docker", "--context", docker_context, "ps", "--filter", f"name=^{name}$", "--format", "{{.Names}}"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout.split()
+    return bool(names)
+
+
 def stop_container(docker_context: str, run_id: str, process: subprocess.Popen[bytes] | None) -> bool:
+    name = f"bl-{run_id}"
     with sigterm_ignored():
         try:
-            subprocess.run(
-                ["docker", "--context", docker_context, "stop", "--time", str(STOP_SECONDS), f"bl-{run_id}"],
-                timeout=STOP_SECONDS + 30,
-                check=False,
-            )
-            if process is not None:
-                process.wait(30)
-        except (subprocess.TimeoutExpired, OSError) as error:
-            print(f"container bl-{run_id} may still be running: {error}", file=sys.stderr)
+            deadline = time.monotonic() + STOP_RETRY_SECONDS
+            while True:
+                stop = subprocess.run(
+                    ["docker", "--context", docker_context, "stop", "--time", str(STOP_SECONDS), name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=STOP_SECONDS + 30,
+                )
+                if stop.returncode == 0:
+                    if process is not None:
+                        process.wait(30)
+                    return True
+                exited = process is not None and process.poll() is not None
+                if exited and not container_running(docker_context, name):
+                    return True
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(STOP_POLL_SECONDS)
+        except (subprocess.SubprocessError, OSError) as error:
+            print(f"container {name} may still be running: {error}", file=sys.stderr)
             return False
-    return True
+    print(
+        f"container {name} may still be running: docker stop exited {stop.returncode}: {stop.stderr.strip()}",
+        file=sys.stderr,
+    )
+    return False
 
 
 def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -425,14 +455,7 @@ def report_lock(context: str, docker_context: str) -> str:
     owner = lock_owner(context)
     if not owner:
         return f"namespace {LOCK} is absent or has no owner"
-    running = subprocess.run(
-        ["docker", "--context", docker_context, "ps", "--filter", f"name=^bl-{owner}$", "--format", "{{.Names}}"],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    ).stdout.split()
-    if running:
+    if container_running(docker_context, f"bl-{owner}"):
         return f"namespace {LOCK} is held by run {owner}, and container bl-{owner} is running; wait for it"
     return (
         f"namespace {LOCK} is held by run {owner}, and container bl-{owner} is not running; delete the namespaces "
@@ -470,7 +493,7 @@ def run_tags(docker_context: str) -> dict[str, tuple[str, str]]:
     return found
 
 
-def container_run_ids(docker_context: str) -> set[str]:
+def container_run_ids_in_any_state(docker_context: str) -> set[str]:
     names = lookup(
         ["docker", "--context", docker_context, "ps", "-a", "--filter", "name=^bl-", "--format", "{{.Names}}"]
     ).split()
@@ -484,7 +507,7 @@ def reclaim(argv: list[str]) -> int:
     parser.add_argument("--apply", action="store_true", help="remove the listed tags instead of printing them")
     args = parser.parse_args(argv)
     tags = run_tags(args.docker_context)
-    containers = container_run_ids(args.docker_context)
+    containers = container_run_ids_in_any_state(args.docker_context)
     owner = lookup(lock_command(args.context)).strip()
     now = time.time()
     removable: list[str] = []
@@ -528,6 +551,7 @@ class Terminated(SystemExit):
 
 
 def end_on_sigterm(signum: int, frame: Any) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise Terminated(128 + signum)
 
 
@@ -599,19 +623,22 @@ def launch() -> None:
             run_tags.remove(held_tag)
         process: subprocess.Popen[bytes] | None = None
         try:
-            process = subprocess.Popen(container_command(spec, image), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            stdout = read_output(process, stdin_bundle(token, kubeconfig), STDOUT_BYTES, RUN_SECONDS)
+            try:
+                process = subprocess.Popen(
+                    container_command(spec, image), stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                )
+                stdout = read_output(process, stdin_bundle(token, kubeconfig), STDOUT_BYTES, RUN_SECONDS)
+            except (subprocess.TimeoutExpired, OutputLimitExceeded) as error:
+                limit = (
+                    f"passed {RUN_SECONDS} s"
+                    if isinstance(error, subprocess.TimeoutExpired)
+                    else f"wrote more than {STDOUT_BYTES} bytes to stdout"
+                )
+                outcome = stop_outcome(stop_container(spec.docker_context, spec.run_id, process))
+                raise SystemExit(f"run {spec.run_id} {limit} and {outcome}") from None
         except Terminated:
             stop_container(spec.docker_context, spec.run_id, process)
             raise
-        except subprocess.TimeoutExpired:
-            outcome = stop_outcome(stop_container(spec.docker_context, spec.run_id, process))
-            raise SystemExit(f"run {spec.run_id} passed {RUN_SECONDS} s and {outcome}") from None
-        except OutputLimitExceeded:
-            outcome = stop_outcome(stop_container(spec.docker_context, spec.run_id, process))
-            raise SystemExit(
-                f"run {spec.run_id} wrote more than {STDOUT_BYTES} bytes to stdout and {outcome}"
-            ) from None
         if process.returncode != 0:
             if kubernetes:
                 print(report_lock(args.context, args.docker_context), file=sys.stderr)

@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import json
 import os
@@ -597,6 +598,9 @@ class FakeLaunch:
         self.read_output = None
         self.wait = lambda timeout: 0
         self.stop_raises = None
+        self.stop_codes = []
+        self.alive = False
+        self.running = ""
         self.lock_raises = None
         self.fail = None
         self.on_rmi = None
@@ -629,7 +633,7 @@ class FakeLaunch:
                 self.on_stop()
             if self.stop_raises:
                 raise self.stop_raises
-            return self.finish(command, 0, "", options)
+            return self.finish(command, self.stop_codes.pop(0) if self.stop_codes else 0, "", options)
         if command[:3] == ["kubectl", "--context", "orbstack"]:
             if self.lock_raises:
                 raise self.lock_raises
@@ -637,7 +641,7 @@ class FakeLaunch:
         if command[0] == "kubectl":
             return self.finish(command, 0, json.dumps(view()), options)
         if "ps" in command:
-            return self.finish(command, 0, "", options)
+            return self.finish(command, 0, self.running, options)
         if "build" in command:
             if self.on_build:
                 self.on_build()
@@ -660,6 +664,7 @@ class FakeLaunch:
         process = type("Process", (), {})()
         process.returncode = self.returncode
         process.wait = self.wait
+        process.poll = lambda: None if self.alive else self.returncode
         return process
 
     def output(self, process, data, limit, seconds):
@@ -872,6 +877,154 @@ def test_a_sigterm_stop_that_fails_is_reported_and_keeps_143_and_the_removals(mo
     assert "keeping image tag agent-bailiff-webhook:r1" in err
 
 
+STOP = ["docker", "--context", "orbstack", "stop", "--time", "300", "bl-r1"]
+LISTING = ["docker", "--context", "orbstack", "ps", "--filter", "name=^bl-r1$", "--format", "{{.Names}}"]
+
+
+@pytest.fixture
+def short_stop_retry(monkeypatch):
+    monkeypatch.setattr(launch, "STOP_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr(launch, "STOP_POLL_SECONDS", 0.01)
+
+
+@pytest.mark.parametrize(
+    ("alive", "running"), [(True, ""), (False, "bl-r1\n")], ids=["child-alive", "child-exited-container-listed"]
+)
+def test_a_stop_that_exits_non_zero_while_the_container_is_up_is_reported_and_keeps_143(
+    monkeypatch, tmp_path, capsys, short_stop_retry, alive, running
+):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = sigterm_self
+    fake.stop_codes = [1] * 1000
+    fake.alive = alive
+    fake.running = running
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert 1 < len(fake.where("stop")) < 1000
+    assert len(fake.where("rmi")) == 1
+    assert "container bl-r1 may still be running: docker stop exited 1" in capsys.readouterr().err
+
+
+def test_a_timed_out_run_whose_stop_exits_non_zero_does_not_say_it_was_stopped(
+    monkeypatch, tmp_path, capsys, short_stop_retry
+):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = raise_timeout
+    fake.stop_codes = [1] * 1000
+    fake.alive = True
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == f"run r1 passed {launch.RUN_SECONDS} s and may still be running"
+    assert "container bl-r1 may still be running: docker stop exited 1" in capsys.readouterr().err
+
+
+def test_a_failed_stop_of_a_container_that_is_gone_is_checked_by_name_and_not_reported(monkeypatch, tmp_path, capsys):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = raise_timeout
+    fake.stop_codes = [1]
+    with pytest.raises(SystemExit, match="was stopped"):
+        launch.main()
+    assert fake.where("stop") == [STOP]
+    assert fake.where("ps") == [LISTING]
+    assert "may still be running" not in capsys.readouterr().err
+
+
+def test_a_failing_container_listing_after_a_failed_stop_is_reported_not_raised(monkeypatch, tmp_path, capsys):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = sigterm_self
+    fake.stop_codes = [1]
+    fake.fail = "ps"
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert len(fake.where("rmi")) == 1
+    assert "container bl-r1 may still be running" in capsys.readouterr().err
+
+
+def test_a_stop_is_retried_until_a_container_created_after_the_sigterm_exists(
+    monkeypatch, tmp_path, capsys, short_stop_retry
+):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = sigterm_self
+    fake.stop_codes = [1, 1, 0]
+    fake.alive = True
+    monkeypatch.setattr(launch, "STOP_RETRY_SECONDS", 30)
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert fake.where("stop") == [STOP] * 3
+    assert fake.where("ps") == []
+    assert "may still be running" not in capsys.readouterr().err
+
+
+def sigterm_inside_popen(fake):
+    def popen(command, **options):
+        fake.commands.append(command)
+        fake.popen_calls.append(command)
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("the handler did not raise inside Popen")
+
+    return popen
+
+
+def test_sigterm_inside_popen_retries_the_stop_until_the_container_exists(
+    monkeypatch, tmp_path, capsys, short_stop_retry
+):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    monkeypatch.setattr(launch.subprocess, "Popen", sigterm_inside_popen(fake))
+    fake.stop_codes = [1, 1, 0]
+    monkeypatch.setattr(launch, "STOP_RETRY_SECONDS", 30)
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert fake.where("stop") == [STOP] * 3
+    assert "may still be running" not in capsys.readouterr().err
+
+
+def test_sigterm_inside_popen_reports_a_container_that_never_stops(monkeypatch, tmp_path, capsys, short_stop_retry):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    monkeypatch.setattr(launch.subprocess, "Popen", sigterm_inside_popen(fake))
+    fake.stop_codes = [1] * 1000
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert 1 < len(fake.where("stop")) < 1000
+    assert fake.where("ps") == []
+    assert "container bl-r1 may still be running: docker stop exited 1" in capsys.readouterr().err
+
+
+def sigterm_at_the_first_stop(monkeypatch):
+    stop_container = launch.stop_container
+    calls = []
+
+    def stop(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return stop_container(*args)
+
+    monkeypatch.setattr(launch, "stop_container", stop)
+    return calls
+
+
+def raise_output_limit(*args):
+    raise launch.OutputLimitExceeded("the container wrote more than 1 bytes to stdout")
+
+
+@pytest.mark.parametrize("failure", [raise_timeout, raise_output_limit, sigterm_self])
+def test_sigterm_at_the_head_of_a_failure_handler_still_stops_the_container(monkeypatch, tmp_path, capsys, failure):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = failure
+    sigterm_at_the_first_stop(monkeypatch)
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert fake.where("stop") == [STOP]
+    assert fake.commands.index(STOP) < fake.commands.index(fake.where("rmi")[0])
+    assert capsys.readouterr().err == ""
+
+
 def test_a_second_sigterm_while_the_container_stops_does_not_abort_the_stop(monkeypatch, tmp_path):
     fake = FakeLaunch(monkeypatch, tmp_path, "run")
     fake.read_output = sigterm_self
@@ -885,14 +1038,15 @@ def test_a_second_sigterm_while_the_container_stops_does_not_abort_the_stop(monk
     assert len(fake.where("rmi")) == 1
 
 
-def test_the_sigterm_handler_is_back_after_a_stop(monkeypatch, tmp_path):
-    fake = FakeLaunch(monkeypatch, tmp_path, "run")
-    fake.read_output = sigterm_self
+@pytest.mark.parametrize("failure", [None, RuntimeError("stop")], ids=["returns", "raises"])
+def test_sigterm_is_ignored_inside_the_block_and_the_handler_is_back_after_it(failure):
     sentinel = lambda signum, frame: None  # noqa: E731
     original = signal.signal(signal.SIGTERM, sentinel)
     try:
-        with pytest.raises(SystemExit):
-            launch.main()
+        with pytest.raises(RuntimeError) if failure else contextlib.nullcontext(), launch.sigterm_ignored():
+            assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+            if failure:
+                raise failure
         assert signal.getsignal(signal.SIGTERM) == sentinel
     finally:
         signal.signal(signal.SIGTERM, original)
