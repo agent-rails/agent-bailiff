@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import contextlib
 import json
 import math
 import os
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -308,13 +310,33 @@ def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, secon
     return bytes(output)
 
 
-def stop_container(docker_context: str, run_id: str, process: subprocess.Popen[bytes]) -> None:
-    subprocess.run(
-        ["docker", "--context", docker_context, "stop", "--time", str(STOP_SECONDS), f"bl-{run_id}"],
-        timeout=STOP_SECONDS + 30,
-        check=False,
-    )
-    process.wait(30)
+@contextlib.contextmanager
+def sigterm_ignored() -> Iterator[None]:
+    handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, handler)
+
+
+def stop_outcome(stopped: bool) -> str:
+    return "was stopped" if stopped else "may still be running"
+
+
+def stop_container(docker_context: str, run_id: str, process: subprocess.Popen[bytes] | None) -> bool:
+    with sigterm_ignored():
+        try:
+            subprocess.run(
+                ["docker", "--context", docker_context, "stop", "--time", str(STOP_SECONDS), f"bl-{run_id}"],
+                timeout=STOP_SECONDS + 30,
+                check=False,
+            )
+            if process is not None:
+                process.wait(30)
+        except (subprocess.TimeoutExpired, OSError) as error:
+            print(f"container bl-{run_id} may still be running: {error}", file=sys.stderr)
+            return False
+    return True
 
 
 def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -418,8 +440,12 @@ def write_result(path: Path, result: dict[str, Any]) -> None:
         os.close(directory)
 
 
+class Terminated(SystemExit):
+    pass
+
+
 def end_on_sigterm(signum: int, frame: Any) -> None:
-    raise SystemExit(128 + signum)
+    raise Terminated(128 + signum)
 
 
 def main() -> None:
@@ -486,16 +512,20 @@ def launch() -> None:
         )
         if held_tag is not None:
             run_tags.remove(held_tag)
-        process = subprocess.Popen(container_command(spec, image), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        process: subprocess.Popen[bytes] | None = None
         try:
+            process = subprocess.Popen(container_command(spec, image), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             stdout = read_output(process, stdin_bundle(token, kubeconfig), STDOUT_BYTES, RUN_SECONDS)
+        except Terminated:
+            stop_container(spec.docker_context, spec.run_id, process)
+            raise
         except subprocess.TimeoutExpired:
-            stop_container(spec.docker_context, spec.run_id, process)
-            raise SystemExit(f"run {spec.run_id} passed {RUN_SECONDS} s and was stopped") from None
+            outcome = stop_outcome(stop_container(spec.docker_context, spec.run_id, process))
+            raise SystemExit(f"run {spec.run_id} passed {RUN_SECONDS} s and {outcome}") from None
         except OutputLimitExceeded:
-            stop_container(spec.docker_context, spec.run_id, process)
+            outcome = stop_outcome(stop_container(spec.docker_context, spec.run_id, process))
             raise SystemExit(
-                f"run {spec.run_id} wrote more than {STDOUT_BYTES} bytes to stdout and was stopped"
+                f"run {spec.run_id} wrote more than {STDOUT_BYTES} bytes to stdout and {outcome}"
             ) from None
         if process.returncode != 0:
             if kubernetes:
@@ -513,16 +543,13 @@ def launch() -> None:
             )
 
     finally:
-        handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        try:
+        with sigterm_ignored():
             if held_tag is not None and held_tag not in run_tags:
                 print(
                     f"keeping image tag {held_tag}: the run did not complete with exit 0, so its cluster may use it",
                     file=sys.stderr,
                 )
             remove_tags(args.docker_context, run_tags)
-        finally:
-            signal.signal(signal.SIGTERM, handler)
 
 
 if __name__ == "__main__":

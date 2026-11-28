@@ -587,6 +587,8 @@ class FakeLaunch:
         self.lock_raises = None
         self.fail = None
         self.on_rmi = None
+        self.on_stop = None
+        self.on_build = None
         self.out = tmp_path / "result.json"
         monkeypatch.setattr(launch.subprocess, "run", self.run)
         monkeypatch.setattr(launch.subprocess, "Popen", self.popen)
@@ -610,6 +612,8 @@ class FakeLaunch:
         if self.fail and self.fail in command:
             return self.finish(command, 1, "", options)
         if "stop" in command:
+            if self.on_stop:
+                self.on_stop()
             if self.stop_raises:
                 raise self.stop_raises
             return self.finish(command, 0, "", options)
@@ -622,6 +626,8 @@ class FakeLaunch:
         if "ps" in command:
             return self.finish(command, 0, "", options)
         if "build" in command:
+            if self.on_build:
+                self.on_build()
             built = WEBHOOK_ID if "deploy/kubernetes/Dockerfile.webhook" in command else IMAGE_ID
             Path(command[command.index("--iidfile") + 1]).write_text(built + "\n")
             return self.finish(command, 0, "", options)
@@ -776,10 +782,12 @@ def test_a_failing_docker_stop_keeps_the_webhook_tag(monkeypatch, tmp_path, caps
     fake = FakeLaunch(monkeypatch, tmp_path, "kubernetes")
     fake.read_output = raise_timeout
     fake.stop_raises = subprocess.TimeoutExpired("docker", 330)
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(SystemExit) as stop:
         launch.main()
+    assert "may still be running" in str(stop.value.code)
+    assert "was stopped" not in str(stop.value.code)
     assert len(fake.where("rmi")) == 1
-    assert stderr_keeps_webhook_tag(capsys)
+    assert "container bl-r1 may still be running" in capsys.readouterr().err
 
 
 def test_a_failing_wait_after_stop_keeps_the_webhook_tag(monkeypatch, tmp_path, capsys):
@@ -790,10 +798,22 @@ def test_a_failing_wait_after_stop_keeps_the_webhook_tag(monkeypatch, tmp_path, 
         raise subprocess.TimeoutExpired("docker", timeout)
 
     fake.wait = wait
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(SystemExit) as stop:
         launch.main()
+    assert "may still be running" in str(stop.value.code)
     assert len(fake.where("rmi")) == 1
-    assert stderr_keeps_webhook_tag(capsys)
+    err = capsys.readouterr().err
+    assert "container bl-r1 may still be running" in err
+    assert "keeping image tag agent-bailiff-webhook:r1" in err
+
+
+def test_a_docker_that_cannot_start_to_stop_the_container_is_reported_not_raised(monkeypatch, tmp_path, capsys):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = raise_timeout
+    fake.stop_raises = FileNotFoundError("docker")
+    with pytest.raises(SystemExit):
+        launch.main()
+    assert "container bl-r1 may still be running" in capsys.readouterr().err
 
 
 def test_a_failing_lock_report_keeps_the_webhook_tag(monkeypatch, tmp_path, capsys):
@@ -803,6 +823,66 @@ def test_a_failing_lock_report_keeps_the_webhook_tag(monkeypatch, tmp_path, caps
         launch.main()
     assert len(fake.where("rmi")) == 1
     assert stderr_keeps_webhook_tag(capsys)
+
+
+def test_sigterm_after_the_container_starts_stops_it_before_removing_tags_and_keeps_143(monkeypatch, tmp_path):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = sigterm_self
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    stop_command = ["docker", "--context", "orbstack", "stop", "--time", "300", "bl-r1"]
+    assert fake.where("stop") == [stop_command]
+    assert fake.commands.index(stop_command) < fake.commands.index(fake.where("rmi")[0])
+
+
+def test_sigterm_during_the_build_stops_no_container(monkeypatch, tmp_path):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.on_build = lambda: os.kill(os.getpid(), signal.SIGTERM)
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert fake.where("stop") == []
+    assert fake.popen_calls == []
+
+
+def test_a_sigterm_stop_that_fails_is_reported_and_keeps_143_and_the_removals(monkeypatch, tmp_path, capsys):
+    fake = FakeLaunch(monkeypatch, tmp_path, "kubernetes")
+    fake.read_output = sigterm_self
+    fake.stop_raises = subprocess.TimeoutExpired("docker", 330)
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert len(fake.where("rmi")) == 1
+    err = capsys.readouterr().err
+    assert "container bl-r1 may still be running" in err
+    assert "keeping image tag agent-bailiff-webhook:r1" in err
+
+
+def test_a_second_sigterm_while_the_container_stops_does_not_abort_the_stop(monkeypatch, tmp_path):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = sigterm_self
+    fake.on_stop = lambda: os.kill(os.getpid(), signal.SIGTERM)
+    waited = []
+    fake.wait = lambda timeout: waited.append(timeout) or 0
+    with pytest.raises(SystemExit) as stop:
+        launch.main()
+    assert stop.value.code == 143
+    assert waited == [30]
+    assert len(fake.where("rmi")) == 1
+
+
+def test_the_sigterm_handler_is_back_after_a_stop(monkeypatch, tmp_path):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    fake.read_output = sigterm_self
+    sentinel = lambda signum, frame: None  # noqa: E731
+    original = signal.signal(signal.SIGTERM, sentinel)
+    try:
+        with pytest.raises(SystemExit):
+            launch.main()
+        assert signal.getsignal(signal.SIGTERM) == sentinel
+    finally:
+        signal.signal(signal.SIGTERM, original)
 
 
 def test_a_second_sigterm_during_cleanup_does_not_abort_the_removals(monkeypatch, tmp_path):
