@@ -49,6 +49,8 @@ TOKEN_VARIABLE = "CLAUDE_CODE_OAUTH_TOKEN"
 LOCK = "agent-bailiff-lock"
 RUN_SECONDS = 3600
 STOP_SECONDS = 300
+STOP_RETRY_SECONDS = 30
+STOP_POLL_SECONDS = 1
 STDOUT_BYTES = 1 << 20
 READ_BYTES = 1 << 16
 RESULT_KEYS = frozenset({"run_id", "status", "failures", "model", "outcomes", "final"})
@@ -323,20 +325,48 @@ def stop_outcome(stopped: bool) -> str:
     return "was stopped" if stopped else "may still be running"
 
 
+def container_running(docker_context: str, name: str) -> bool:
+    names = subprocess.run(
+        ["docker", "--context", docker_context, "ps", "--filter", f"name=^{name}$", "--format", "{{.Names}}"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout.split()
+    return bool(names)
+
+
 def stop_container(docker_context: str, run_id: str, process: subprocess.Popen[bytes] | None) -> bool:
+    name = f"bl-{run_id}"
     with sigterm_ignored():
         try:
-            subprocess.run(
-                ["docker", "--context", docker_context, "stop", "--time", str(STOP_SECONDS), f"bl-{run_id}"],
-                timeout=STOP_SECONDS + 30,
-                check=False,
-            )
-            if process is not None:
-                process.wait(30)
-        except (subprocess.TimeoutExpired, OSError) as error:
-            print(f"container bl-{run_id} may still be running: {error}", file=sys.stderr)
+            deadline = time.monotonic() + STOP_RETRY_SECONDS
+            while True:
+                stop = subprocess.run(
+                    ["docker", "--context", docker_context, "stop", "--time", str(STOP_SECONDS), name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=STOP_SECONDS + 30,
+                )
+                if stop.returncode == 0:
+                    if process is not None:
+                        process.wait(30)
+                    return True
+                exited = process is not None and process.poll() is not None
+                if exited and not container_running(docker_context, name):
+                    return True
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(STOP_POLL_SECONDS)
+        except (subprocess.SubprocessError, OSError) as error:
+            print(f"container {name} may still be running: {error}", file=sys.stderr)
             return False
-    return True
+    print(
+        f"container {name} may still be running: docker stop exited {stop.returncode}: {stop.stderr.strip()}",
+        file=sys.stderr,
+    )
+    return False
 
 
 def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -407,14 +437,7 @@ def report_lock(context: str, docker_context: str) -> str:
     ).stdout.strip()  # fmt: skip
     if not owner:
         return f"namespace {LOCK} is absent or has no owner"
-    running = subprocess.run(
-        ["docker", "--context", docker_context, "ps", "--filter", f"name=^bl-{owner}$", "--format", "{{.Names}}"],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    ).stdout.split()
-    if running:
+    if container_running(docker_context, f"bl-{owner}"):
         return f"namespace {LOCK} is held by run {owner}, and container bl-{owner} is running; wait for it"
     return (
         f"namespace {LOCK} is held by run {owner}, and container bl-{owner} is not running; delete the namespaces "
