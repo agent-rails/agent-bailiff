@@ -208,17 +208,53 @@ class Stopped(BaseException):
     pass
 
 
-def raise_stopped(signum: int, _frame: object) -> None:
-    raise Stopped(f"stopped by {signal.Signals(signum).name}")
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
-@contextlib.contextmanager
-def stop_on_sigterm() -> Iterator[None]:
-    previous = signal.signal(signal.SIGTERM, raise_stopped)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+def stopped_by(signum: int) -> Stopped:
+    return Stopped(f"stopped by {signal.Signals(signum).name}")
+
+
+class StopSignal:
+    def __init__(self) -> None:
+        self.signum: int | None = None
+        self.holding = False
+
+    def receive(self, signum: int, _frame: object) -> None:
+        if self.signum is not None:
+            return
+        self.signum = signum
+        if not self.holding:
+            self.holding = True
+            raise stopped_by(signum)
+
+    def hold(self) -> None:
+        self.holding = True
+
+    @contextlib.contextmanager
+    def held(self) -> Iterator[None]:
+        self.holding = True
+        try:
+            yield
+        finally:
+            self.holding = False
+        if self.signum is not None:
+            self.holding = True
+            raise stopped_by(self.signum)
+
+    @contextlib.contextmanager
+    def installed(self) -> Iterator[None]:
+        self.signum, self.holding = None, False
+        previous = {number: signal.signal(number, self.receive) for number in STOP_SIGNALS}
+        try:
+            yield
+        finally:
+            self.holding = True
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+
+STOP = StopSignal()
 
 
 class CliFailed(BootstrapError):
@@ -957,6 +993,7 @@ class PendingMint:
     owner: str = field(default="", repr=False)
     name: str = ""
     token_id: int | None = None
+    handed_off: bool = False
 
     def record_name(self, gitea: Gitea, owner: str, name: str) -> None:
         self.gitea, self.owner, self.name = gitea, owner, name
@@ -1176,12 +1213,14 @@ def wait_for_handoff(
         sleep(HANDOFF_POLL_SECONDS)
 
 
-def hand_off(upstream: Upstream, outcome: str, credential: str, fingerprint: str) -> None:
+def hand_off(upstream: Upstream, outcome: str, credential: str, fingerprint: str, pending: PendingMint) -> None:
     if outcome == "created":
         write_handoff("token", credential)
     write_handoff("fingerprint", fingerprint)
     write_handoff("policy", policy_of(upstream))
-    write_handoff("checked", outcome)
+    with STOP.held():
+        write_handoff("checked", outcome)
+        pending.handed_off = True
 
 
 def export_credential(stored: str | None) -> None:
@@ -1279,27 +1318,30 @@ def token_reach(gitea: Gitea, credential: str) -> dict[str, Any]:
 
 
 def bootstrap_gitea() -> str:
-    with stop_on_sigterm(), hold_handoff_lock("bootstrap"):
+    with hold_handoff_lock("bootstrap"), STOP.installed():
         upstream = load_upstream(UPSTREAM_FILE)
         provider_check(upstream)
-        missing = (
-            f"credential-put exported no stored credential within {READY_SECONDS}s; "
-            "run bootstrap together with credential-put: docker compose --profile gitea up bootstrap"
-        )
-        wait_for_handoff(("ready",), READY_SECONDS, missing)
-        if os.path.lexists(HANDOFF / "checked"):
-            raise BootstrapError("a checked mark from another bootstrap run is in the hand-off; restart credential-put")
         pending = PendingMint()
         try:
+            missing = (
+                f"credential-put exported no stored credential within {READY_SECONDS}s; "
+                "run bootstrap together with credential-put: docker compose --profile gitea up bootstrap"
+            )
+            wait_for_handoff(("ready",), READY_SECONDS, missing)
+            if os.path.lexists(HANDOFF / "checked"):
+                raise BootstrapError(
+                    "a checked mark from another bootstrap run is in the hand-off; restart credential-put"
+                )
             budget = Budget(HANDOFF_SECONDS - HANDOFF_RESERVE_SECONDS)
             write_handoff("started", "")
             checked = check_and_hand_off(upstream, take_handoff("stored"), budget, pending)
         except BaseException as error:
+            STOP.hold()
             try:
                 write_handoff("refused", "")
             except BaseException as failure:
                 error.add_note(f"the refused mark may not be written: {type(failure).__name__}: {failure}")
-            if not os.path.lexists(HANDOFF / "checked"):
+            if not pending.handed_off:
                 pending.clean_up(error)
             elif pending.token_id is not None:
                 error.add_note(
@@ -1337,7 +1379,7 @@ def check_and_hand_off(upstream: Upstream, stored: str | None, budget: Budget, p
     print(json.dumps({"what this token can reach": token_reach(gitea, credential)}, indent=2))
     print(f"credential check: passed with {check['private_repositories']} private repositories")
     budget.require(HANDOFF_WRITE_SECONDS, "the hand-off")
-    hand_off(upstream, "kept" if minted is None else "created", credential, check["fingerprint"])
+    hand_off(upstream, "kept" if minted is None else "created", credential, check["fingerprint"], pending)
     return Checked(gitea.without_budget(), admin, credential, minted, bool(created))
 
 
