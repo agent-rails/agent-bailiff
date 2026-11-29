@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -21,11 +22,13 @@ from agent_bailiff.custodian import (
     credential_context,
     files,
 )
+from agent_bailiff.custodian import store as credential_store
 from agent_bailiff.custodian.files import create_owned
 from agent_bailiff.custodian.store import (
     ADD_EXCEPTION,
     CredentialCheck,
     CredentialProblem,
+    CredentialStoreBusy,
     StoredCredential,
     UnredactableCredential,
     _add_exception_column,
@@ -771,3 +774,106 @@ def test_check_reports_a_required_binding_with_no_stored_credential(store):
     assert store.check({BINDING, missing}) == CredentialCheck(
         1, (CredentialProblem(*missing, "no credential is stored for this binding"),)
     )
+
+
+@pytest.fixture
+def locked_out(state, store, backend, monkeypatch):
+    opened = []
+
+    def open_then_lock(timeout):
+        store.put(*BINDING, SECRET)
+        monkeypatch.setattr(credential_store, "READ_WAIT_SECONDS", timeout)
+        reader = CredentialStore.open(state / "credentials.db", backend)
+        opened.append(reader)
+        holder = sqlite3.connect(state / "credentials.db", isolation_level=None)
+        opened.append(holder)
+        holder.execute("BEGIN EXCLUSIVE")
+        return reader
+
+    yield open_then_lock
+    for item in reversed(opened):
+        item.close()
+
+
+def test_get_refuses_a_locked_store_as_busy(locked_out):
+    reader = locked_out(0)
+    with pytest.raises(CredentialStoreBusy) as raised:
+        reader.get(*BINDING)
+    assert str(raised.value) == "credential store is busy; retry"
+
+
+def test_check_refuses_a_locked_store_as_busy(locked_out):
+    reader = locked_out(0)
+    with pytest.raises(CredentialStoreBusy) as raised:
+        reader.check()
+    assert str(raised.value) == "credential store is busy; retry"
+
+
+def test_concurrent_reads_are_each_refused_within_the_bound(locked_out):
+    reader = locked_out(0.3)
+    barrier = threading.Barrier(6)
+
+    def read():
+        barrier.wait()
+        started = time.monotonic()
+        with pytest.raises(CredentialStoreBusy):
+            reader.get(*BINDING)
+        return time.monotonic() - started
+
+    with ThreadPoolExecutor(6) as pool:
+        waits = [future.result() for future in [pool.submit(read) for _ in range(6)]]
+    assert max(waits) < 1.2
+
+
+def busy_timeout(store):
+    return store._connection.execute("PRAGMA busy_timeout").fetchone()[0]
+
+
+def test_a_read_of_a_locked_store_gives_up_within_the_default_bound(locked_out):
+    reader = locked_out(credential_store.READ_WAIT_SECONDS)
+    started = time.monotonic()
+    with pytest.raises(CredentialStoreBusy):
+        reader.get(*BINDING)
+    waited = time.monotonic() - started
+    assert credential_store.READ_WAIT_SECONDS == 1
+    assert 0.9 < waited < 5
+
+
+def test_a_read_leaves_the_connection_waiting_thirty_seconds_for_writes(locked_out):
+    assert files.BUSY_TIMEOUT_SECONDS == 30
+    reader = locked_out(0)
+    assert busy_timeout(reader) == 30000
+    with pytest.raises(CredentialStoreBusy):
+        reader.get(*BINDING)
+    with pytest.raises(CredentialStoreBusy):
+        reader.check()
+    assert busy_timeout(reader) == 30000
+
+
+def test_a_read_waits_for_the_file_for_the_read_bound_only(store, monkeypatch):
+    store.put(*BINDING, SECRET)
+    seen = []
+    real = store._wait_for_the_file
+    monkeypatch.setattr(store, "_wait_for_the_file", lambda seconds: (seen.append(seconds), real(seconds))[1])
+    store.get(*BINDING)
+    store.check()
+    assert seen == [1, 30, 1, 30]
+
+
+def test_a_replaced_store_is_unreadable_not_busy(state, store, backend):
+    store.put(*BINDING, SECRET)
+    replace_with_another_store(state / "credentials.db", backend)
+    with pytest.raises(CredentialUnavailable, match="unreadable") as raised:
+        store.get(*BINDING)
+    assert not isinstance(raised.value, CredentialStoreBusy)
+
+
+def test_a_store_without_its_table_is_unreadable_not_busy(state, store):
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("DROP TABLE credentials")
+    connection.commit()
+    connection.close()
+    for read in (lambda: store.get(*BINDING), store.check):
+        with pytest.raises(CredentialUnavailable, match="unreadable") as raised:
+            read()
+        assert not isinstance(raised.value, CredentialStoreBusy)

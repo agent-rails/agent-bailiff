@@ -11,6 +11,7 @@ from agent_bailiff.custodian.files import (
     commit_at,
     connect_owned,
     create_owned,
+    database_is_busy,
     raise_database_error,
     replace_at,
     stage_at,
@@ -275,6 +276,25 @@ def test_a_database_error_is_refused_by_its_primary_code(code, name, problem):
     with pytest.raises(OwnedFileError) as raised:
         raise_database_error("cannot write the store", sqlite_error(code, name))
     assert str(raised.value) == f"cannot write the store: {problem} ({name})"
+
+
+@pytest.mark.parametrize(
+    ("code", "busy"),
+    [
+        (sqlite3.SQLITE_BUSY, True),
+        (sqlite3.SQLITE_BUSY_SNAPSHOT, True),
+        (sqlite3.SQLITE_LOCKED, True),
+        (sqlite3.SQLITE_IOERR_WRITE, False),
+        (sqlite3.SQLITE_NOTADB, False),
+        (sqlite3.SQLITE_ERROR, False),
+    ],
+)
+def test_only_a_busy_or_locked_primary_code_is_busy(code, busy):
+    assert database_is_busy(sqlite_error(code, "unused")) is busy
+
+
+def test_an_error_without_a_code_is_not_busy():
+    assert database_is_busy(sqlite3.OperationalError("database is locked")) is False
 
 
 def test_a_connection_that_cannot_open_names_the_path_without_the_sqlite_message(directory, monkeypatch):
