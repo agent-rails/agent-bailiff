@@ -221,7 +221,7 @@ class Custodian:
             self._record_unmatched(clearance_token, now)
             return ResponseRefused("response_unmatched")
         if result_size > MAX_RESULT_BYTES:
-            logger.warning("call result for op %s is over the size cap", release.entry.op_id)
+            logger.warning("call result for op %s is over the input size cap", release.entry.op_id)
             return self._refuse_response(release, "response_oversize", now)
         return release
 
@@ -230,7 +230,7 @@ class Custodian:
             raise ValueError("now must be a non-negative integer")
         op_id = release.entry.op_id
         if len(result) > MAX_RESULT_BYTES:
-            logger.warning("call result for op %s is over the size cap", op_id)
+            logger.warning("call result for op %s is over the input size cap", op_id)
             return self._refuse_response(release, "response_oversize", now)
         try:
             redaction = redact(result, needles(release.header_value))
