@@ -28,7 +28,7 @@ CI runs the proxy as a second Linux user that cannot open the Docker socket or t
 
 ### The startup check
 
-`agent-bailiff proxy run` detects this when it starts. It tries to connect to the Docker daemon at:
+`agent-bailiff proxy run` detects whether the agent user can reach the Docker daemon when it starts. It tries to connect to the Docker daemon at:
 
 - `DOCKER_HOST` when that is a `unix://` URL;
 - `/var/run/docker.sock`;
@@ -227,12 +227,14 @@ See [DOCKET.md](DOCKET.md), Grants from task issue.
 ```mermaid
 flowchart TD
     K["Agent user runs proxy keygen"] -->|"public half of the key"| I["Operator runs task issue"]
-    I -->|"records a grant with the issuer's docket-writer key"| D{"Docket"}
+    I -->|"asks the docket to record a grant, with the issuer's docket-writer key"| D{"Docket"}
     D -->|"refuses the grant"| N["No task is written"]
     D -->|"does not acknowledge"| P["Error names the grant_id that may be recorded, task.json.pending kept"]
     P -->|"rerun the same command, same root and grant_id"| I
     P -->|"give it up"| R["Revoke it from its grant, step 7"]
     D -->|"records the grant"| W["task.json written, mode 0644"]
+    D -->|"records the grant, then writing task.json fails"| E["Error names the recorded grant_id, task.json.pending kept"]
+    E -->|"rerun the same command"| I
     W -->|"read again before each call"| X["agent-bailiff proxy"]
 ```
 
@@ -336,12 +338,13 @@ flowchart TD
     G --> D{"Decide checks the call against the task"}
     D -->|"refused"| F["Tool error with the reason, not forwarded"]
     D -->|"allowed"| C{"Custodian releases the credential"}
-    C -->|"refused, such as a full in-flight bound"| RR["release_refused, before the upstream acts"]
+    C -->|"release refused, such as a full in-flight bound"| RR["release_refused, before the upstream acts"]
     C -->|"released"| U["Gateway sends the call to the upstream with the credential"]
-    U -->|"sent, outcome not known"| O["outcome_unknown, may have taken effect"]
+    G -->|"transport failure, or a reply that is not a result"| O["outcome_unknown, may have taken effect"]
+    U -->|"sent, outcome not known"| O
     U -->|"result"| X{"Custodian replaces a credential echoed in the result"}
-    X -->|"over either size cap"| OS["response_oversize, after the upstream acted"]
-    X -->|"within the caps"| A["Result to the agent"]
+    X -->|"result refused, such as over a size cap, after the upstream acted"| O
+    X -->|"result checked"| A["Result to the agent"]
 ```
 
 A call to a tool the proxy has no route for is rejected as a JSON-RPC error. Any other call that does not return a result comes back as a tool error, which starts with a reason and tells the model what to do next:
@@ -431,7 +434,7 @@ A stack from before echo redaction needs both the custodian's response socket an
 
 ### Upgrade order
 
-Elsewhere:
+Outside `docker compose up --build`:
 
 1. Upgrade the custodian first, so its response socket is listening.
 2. Then upgrade the gateway config.
@@ -480,4 +483,4 @@ The redacted result is re-encoded with ASCII escapes, so a result under the inpu
 
 ## See also
 
-See [THREAT_MODEL.md](THREAT_MODEL.md) for the full list. The quickstart's [README](../examples/quickstart/README.md) runs the same stack against Gitea (`UPSTREAM=gitea COMPOSE_PROFILES=gitea`).
+See [THREAT_MODEL.md](THREAT_MODEL.md) for the full list of limits. The quickstart's [README](../examples/quickstart/README.md) runs the same stack against Gitea (`UPSTREAM=gitea COMPOSE_PROFILES=gitea`).
