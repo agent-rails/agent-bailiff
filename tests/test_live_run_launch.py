@@ -584,6 +584,15 @@ def test_each_build_labels_its_image_with_its_own_build_time(monkeypatch):
     assert labels == [f"{launch.BUILT_LABEL}=1000", f"{launch.BUILT_LABEL}=2000"]
 
 
+def test_a_build_given_a_kube_context_labels_its_image_with_it(monkeypatch):
+    calls = fake_docker(monkeypatch, IMAGE_ID)
+    launch.build_image("orbstack", "Dockerfile", "t:1", run_tag="t:r1", context="gke_p_l_bailiff-probe")
+    launch.build_image("orbstack", "Dockerfile", "t:1", run_tag="t:r2")
+    labels = [[command[i + 1] for i, word in enumerate(command) if word == "--label"] for command in calls]
+    assert labels[0][1:] == [f"{launch.CONTEXT_LABEL}=gke_p_l_bailiff-probe"]
+    assert labels[1][1:] == []
+
+
 WEBHOOK_ID = "sha256:" + "e" * 64
 
 
@@ -686,6 +695,15 @@ def test_a_launch_runs_the_image_id_its_build_wrote_and_removes_its_run_tag(monk
     assert launch.IMAGE_TAG not in run
     assert fake.where("rmi") == [["docker", "--context", "orbstack", "rmi", "agent-bailiff-live-run:r1"]]
     assert fake.commands.index(fake.where("rmi")[0]) > fake.commands.index(run)
+
+
+def test_a_kubernetes_launch_labels_only_its_webhook_build_with_the_kube_context(monkeypatch, tmp_path):
+    fake = FakeLaunch(monkeypatch, tmp_path, "kubernetes")
+    launch.main()
+    webhook, live = fake.where("build")
+    assert "deploy/kubernetes/Dockerfile.webhook" in webhook
+    assert f"{launch.CONTEXT_LABEL}=orbstack" in webhook
+    assert not any(word.startswith(launch.CONTEXT_LABEL) for word in live)
 
 
 def test_the_webhook_digest_is_resolved_from_the_webhook_build_id(monkeypatch, tmp_path):

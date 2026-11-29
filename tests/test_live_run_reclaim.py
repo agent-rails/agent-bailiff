@@ -87,8 +87,9 @@ class World:
         monkeypatch.setenv("FAKE_LOG", str(self.log_path))
         monkeypatch.setattr(launch.time, "time", lambda: NOW)
 
-    def image(self, tag, built=FRESH, labels=None):
-        self.images[tag] = labels if labels is not None else json.dumps({launch.BUILT_LABEL: str(built)})
+    def image(self, tag, built=FRESH, labels=None, context="orbstack"):
+        made = {launch.BUILT_LABEL: str(built), launch.CONTEXT_LABEL: context}
+        self.images[tag] = labels if labels is not None else json.dumps(made)
         self.listing.append(tag)
 
     def own(self, run_id):
@@ -207,8 +208,8 @@ def test_a_tag_whose_container_exists_is_kept_whatever_its_state(world, capsys):
 
 
 def test_the_webhook_tag_of_the_lock_owner_is_kept(world, capsys):
-    world.image(f"{HOOK}:{A}", built=OLD)
-    world.image(f"{HOOK}:{B}", built=OLD)
+    world.image(f"{HOOK}:{A}", built=OLD, context="gke-x")
+    world.image(f"{HOOK}:{B}", built=OLD, context="gke-x")
     world.own(A)
     world.run("--context", "gke-x", "--apply")
     assert world.removed() == [f"{HOOK}:{B}"]
@@ -222,6 +223,25 @@ def test_the_live_run_tag_of_the_lock_owner_is_not_held_by_the_lock(world):
     world.own(A)
     world.run("--context", "orbstack", "--apply")
     assert world.removed() == [f"{LIVE}:{A}"]
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        json.dumps({launch.BUILT_LABEL: str(OLD)}),
+        json.dumps({launch.BUILT_LABEL: str(OLD), launch.CONTEXT_LABEL: "gke-x"}),
+        json.dumps({launch.BUILT_LABEL: str(OLD), launch.CONTEXT_LABEL: "orbstack2"}),
+        json.dumps({launch.BUILT_LABEL: str(OLD), launch.CONTEXT_LABEL: ""}),
+        json.dumps({launch.BUILT_LABEL: str(OLD), launch.CONTEXT_LABEL: ["orbstack"]}),
+    ],
+)
+def test_a_webhook_tag_built_for_another_or_no_context_is_kept(world, capsys, labels):
+    world.image(f"{HOOK}:{A}", labels=labels)
+    world.image(f"{LIVE}:{A}", labels=labels)
+    world.image(f"{HOOK}:{B}", built=OLD)
+    world.run("--context", "orbstack", "--apply")
+    assert world.removed() == [f"{LIVE}:{A}", f"{HOOK}:{B}"]
+    assert f"keep {HOOK}:{A}: its {launch.CONTEXT_LABEL} label does not name orbstack" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

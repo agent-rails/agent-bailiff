@@ -52,6 +52,7 @@ STOP_SECONDS = 300
 STOP_RETRY_SECONDS = 30
 STOP_POLL_SECONDS = 1
 BUILT_LABEL = "agent-bailiff/built"
+CONTEXT_LABEL = "agent-bailiff/context"
 RECLAIM_FLOOR_SECONDS = 7200
 LOOKUP_SECONDS = 30
 INSPECT_BATCH = 200
@@ -85,16 +86,22 @@ class RunSpec:
 
 
 def build_image(
-    docker_context: str, dockerfile: str, tag: str, platform: str | None = None, run_tag: str | None = None
+    docker_context: str,
+    dockerfile: str,
+    tag: str,
+    platform: str | None = None,
+    run_tag: str | None = None,
+    context: str | None = None,
 ) -> str:
     target = ["--platform", platform] if platform else []
     tags = ["-t", tag, *(["-t", run_tag] if run_tag else [])]
     built = ["--label", f"{BUILT_LABEL}={int(time.time())}"]
+    cluster = ["--label", f"{CONTEXT_LABEL}={context}"] if context else []
     with tempfile.TemporaryDirectory() as scratch:
         iidfile = Path(scratch) / "iid"
         subprocess.run(
             ["docker", "--context", docker_context, "build", *target, "--iidfile", str(iidfile), "-f", dockerfile,
-             *built, *tags, "."],
+             *built, *cluster, *tags, "."],
             cwd=REPO,
             check=True,
             timeout=1800,
@@ -475,21 +482,20 @@ def lookup(command: list[str]) -> str:
         raise SystemExit(f"{command[0]} lookup failed: {error}; nothing was removed") from None
 
 
-def read_built(line: str) -> int | None:
+def read_labels(line: str) -> dict[str, Any]:
     try:
         labels = json.loads(line)
     except ValueError:
         raise SystemExit("docker image inspect printed labels that are not JSON; nothing was removed") from None
     if labels is None:
-        return None
+        return {}
     if not isinstance(labels, dict):
         raise SystemExit("docker image inspect printed labels that are not an object; nothing was removed")
-    built = labels.get(BUILT_LABEL)
-    return int(built) if isinstance(built, str) and BUILT_TIME.fullmatch(built) else None
+    return labels
 
 
-def built_seconds(docker_context: str, tags: list[str]) -> dict[str, int | None]:
-    built: dict[str, int | None] = {}
+def labels_of(docker_context: str, tags: list[str]) -> dict[str, dict[str, Any]]:
+    labels: dict[str, dict[str, Any]] = {}
     for start in range(0, len(tags), INSPECT_BATCH):
         batch = tags[start : start + INSPECT_BATCH]
         lines = lookup(
@@ -500,8 +506,13 @@ def built_seconds(docker_context: str, tags: list[str]) -> dict[str, int | None]
                 f"docker image inspect printed {len(lines)} lines for {len(batch)} tags; nothing was removed"
             )
         for tag, line in zip(batch, lines, strict=True):
-            built[tag] = read_built(line)
-    return built
+            labels[tag] = read_labels(line)
+    return labels
+
+
+def built_seconds(labels: dict[str, Any]) -> int | None:
+    built = labels.get(BUILT_LABEL)
+    return int(built) if isinstance(built, str) and BUILT_TIME.fullmatch(built) else None
 
 
 def lock_owner_in(context: str) -> str | None:
@@ -559,7 +570,7 @@ def reclaim(argv: list[str]) -> int:
         for tag, (repository, run_id) in tags.items()
         if run_id in containers or (repository == WEBHOOK_REPO and run_id == owner)
     }
-    built_at = built_seconds(args.docker_context, [tag for tag in tags if tag not in held])
+    labels = labels_of(args.docker_context, [tag for tag in tags if tag not in held])
     now = time.time()
     removable: list[str] = []
     for tag, (repository, run_id) in tags.items():
@@ -567,7 +578,9 @@ def reclaim(argv: list[str]) -> int:
             print(f"keep {tag}: container bl-{run_id} exists")
         elif repository == WEBHOOK_REPO and run_id == owner:
             print(f"keep {tag}: run {run_id} owns the lock in {args.context}")
-        elif (built := built_at[tag]) is None:
+        elif repository == WEBHOOK_REPO and labels[tag].get(CONTEXT_LABEL) != args.context:
+            print(f"keep {tag}: its {CONTEXT_LABEL} label does not name {args.context}")
+        elif (built := built_seconds(labels[tag])) is None:
             print(f"keep {tag}: no valid {BUILT_LABEL} label, so its age is unknown")
         elif now - built < RECLAIM_FLOOR_SECONDS:
             print(f"keep {tag}: built {int(now - built)} s ago, under {RECLAIM_FLOOR_SECONDS} s")
@@ -648,7 +661,11 @@ def launch() -> None:
         if kubernetes and args.catalog != READ_CATALOG:
             webhook_tag = f"{WEBHOOK_REPO}:{run_id}"
             webhook_id = build_image(
-                args.docker_context, "deploy/kubernetes/Dockerfile.webhook", WEBHOOK_TAG, run_tag=webhook_tag
+                args.docker_context,
+                "deploy/kubernetes/Dockerfile.webhook",
+                WEBHOOK_TAG,
+                run_tag=webhook_tag,
+                context=args.context,
             )
             run_tags.append(webhook_tag)
             held_tag = webhook_tag
