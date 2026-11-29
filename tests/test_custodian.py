@@ -52,6 +52,7 @@ from agent_bailiff.custodian import (
     Refused,
     Released,
     credential_context,
+    files,
 )
 from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian.bindings import EffectorBinding
@@ -980,6 +981,28 @@ def test_credential_failure_before_the_claim_leaves_the_op_id_releasable(make_cu
     result = custodian.release(token, request, NOW + 2)
     assert isinstance(result, Released)
     assert result.header_value == DEPLOY_SECRET.decode()
+
+
+def test_a_busy_store_is_refused_as_store_busy_and_leaves_the_op_id_releasable(
+    make_custodian, issue, state, workdir, monkeypatch
+):
+    request, token = issue()
+    monkeypatch.setattr(files, "BUSY_TIMEOUT_SECONDS", 0)
+    custodian = make_custodian()
+    holder = sqlite3.connect(state / "credentials.db", isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        assert custodian.release(token, request, NOW + 1) == Refused("store_busy")
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    result = custodian.release(token, request, NOW + 2)
+    assert isinstance(result, Released)
+    assert result.header_value == DEPLOY_SECRET.decode()
+    assert [(entry.decision, entry.reason) for entry in custodian_entries(workdir)] == [
+        ("refuse", "store_busy"),
+        ("release", "ok"),
+    ]
 
 
 def test_refused_attempts_do_not_spend_the_task_rate_budget(make_custodian, issue):
