@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
 from agent_bailiff.client.client import OutcomeUnknown, Refused
 
 LIVE_RUN = Path(__file__).resolve().parent.parent / "examples" / "live-run"
@@ -121,6 +122,24 @@ def test_a_symlinked_work_dir_is_refused(tmp_path):
 def test_the_archiver_uid_must_differ_from_the_harness_uid(tmp_path):
     with pytest.raises(RuntimeError, match="harness's own uid"):
         run.Deployment(tmp_path, receipt_dir=tmp_path, archiver_uid=os.geteuid())
+
+
+def test_the_gateway_document_passes_check_config_with_the_body_limit(tmp_path):
+    deployment = run.Deployment(tmp_path, receipt_dir=tmp_path, archiver_uid=os.geteuid() + 1)
+    deployment.upstream_port, deployment.gateway_port = 1, 2
+    document = deployment.gateway_document()
+    assert document["frontendPolicies"] == {
+        "accessLog": {"remove": ["mcp.error.message"]},
+        "http": {"maxBufferSize": 2 * 1024 * 1024},
+    }
+    expected = GatewayExpectations(
+        decide_socket=deployment.sockets["decide"],
+        custodian_socket=deployment.sockets["custodian"],
+        redactor_socket=deployment.sockets["redactor"],
+        services=frozenset({"ops"}),
+        credential_headers=frozenset({run.CREDENTIAL_HEADER}),
+    )
+    assert validate_gateway_config(document, expected) == ()
 
 
 def test_the_archiver_uid_is_keyword_only(tmp_path):
