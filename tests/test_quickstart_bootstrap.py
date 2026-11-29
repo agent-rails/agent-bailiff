@@ -8,10 +8,13 @@ import json
 import math
 import os
 import re
+import select
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -978,24 +981,6 @@ def test_bootstrap_refuses_to_start_beside_a_checked_mark_from_another_run(pair,
     assert not (pair.handoff / "started").exists()
 
 
-def test_an_interrupt_after_the_checked_mark_deletes_nothing(pair, gitea, monkeypatch):
-    pair.stored = None
-    write = b.write_handoff
-
-    def interrupted(name, text):
-        write(name, text)
-        if name == "checked":
-            raise KeyboardInterrupt
-
-    monkeypatch.setattr(b, "write_handoff", interrupted)
-    (pair.handoff / "ready").write_text("")
-    with pytest.raises(KeyboardInterrupt) as raised:
-        b.main(["gitea"])
-    assert (pair.handoff / "checked").exists() and (pair.handoff / "refused").exists()
-    assert gitea.deleted == []
-    assert raised.value.__notes__ == ["token 9 was handed off and stays in gitea until a later run keeps or deletes it"]
-
-
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
 def test_an_interrupt_during_cleanup_keeps_the_refusal_and_notes_it(pair, gitea, monkeypatch, capsys, interrupt):
     pair.cli.refused[MINTED] = "broader_scopes"
@@ -1006,6 +991,137 @@ def test_an_interrupt_during_cleanup_keeps_the_refusal_and_notes_it(pair, gitea,
     assert "bootstrap gitea refused: agent-bailiff credential-check --provider failed" in err
     assert f"bootstrap gitea: token 9 may still be live in gitea: cleanup interrupted by {interrupt.__name__}" in err
     assert gitea.deleted == []
+
+
+TESTS = Path(__file__).resolve().parent
+STOP_SCRIPT = """
+import inspect, json, os, signal, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_quickstart_bootstrap import GITEA_UPSTREAM, MINTED, FakeCli, TokenGitea, b
+work, stops, barrier = Path(sys.argv[2]), dict(stop.split(":") for stop in sys.argv[3].split(",")), int(sys.argv[4])
+class Logged(list):
+    def append(self, event):
+        super().append(event)
+        with (work / "events").open("a") as log:
+            log.write(json.dumps(event) + "\\n")
+def stop(point):
+    if point in stops:
+        os.kill(os.getpid(), signal.Signals[stops[point]])
+events = Logged()
+gitea = TokenGitea(events)
+cli, wait, write, delete = FakeCli(events), b.wait_for_handoff, b.write_handoff, b.delete_token
+def waited(names, *arguments):
+    stop(names[0])
+    return wait(names, *arguments)
+def checked(command, **options):
+    stop("check")
+    if "barrier" in stops:
+        os.write(barrier, b"x")
+        time.sleep(60)
+    return cli(command, **options)
+def written(name, text):
+    write(name, text)
+    if name == "checked" and "store" in stops:
+        (b.HANDOFF / "checked").unlink()
+    stop(name)
+def deleted(*arguments):
+    stop("delete")
+    return delete(*arguments)
+def at_hold(frame, event, _):
+    if event == "line" and frame.f_lineno == hold:
+        stop("hold")
+    return at_hold
+b.HANDOFF, b.HANDOFF_POLL_SECONDS, b.HANDOFF_SECONDS = work / "handoff", 0.01, 100
+b.UPSTREAM_FILE, b.ADMIN_PASSWORD = GITEA_UPSTREAM, work / "password"
+b.Gitea = lambda base, budget=None: gitea
+b.seed = lambda gitea, admin: []
+b.token_reach = lambda gitea, credential: {}
+b.stored_credential = lambda upstream: None
+b.wait_for_handoff, b.write_handoff, b.delete_token, b.subprocess.run = waited, written, deleted, checked
+if "refuse" in stops:
+    cli.refused[MINTED] = "broader_scopes"
+if "hold" in stops:
+    source, first = inspect.getsourcelines(b.bootstrap_gitea)
+    hold = first + [line.strip() for line in source].index("STOP.hold()")
+    sys.settrace(lambda frame, *_: at_hold if frame.f_code is b.bootstrap_gitea.__code__ else None)
+sys.exit(b.main(["gitea"]))
+"""
+
+
+def stop_bootstrap(tmp_path, *stops):
+    (tmp_path / "handoff").mkdir(mode=0o700)
+    (tmp_path / "handoff" / "ready").write_text("")
+    (tmp_path / "password").write_text("admin password")
+    reached, barrier = os.pipe()
+    process = subprocess.Popen(
+        [sys.executable, "-c", STOP_SCRIPT, str(TESTS), str(tmp_path), ",".join(stops), str(barrier)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        pass_fds=(barrier,),
+    )
+    os.close(barrier)
+    try:
+        if "barrier:-" in stops:
+            assert select.select([reached], [], [], 30)[0], "bootstrap never reached the credential check"
+            assert os.read(reached, 1) == b"x", process.communicate(timeout=30)
+            process.send_signal(signal.SIGTERM)
+        _, err = process.communicate(timeout=30)
+    finally:
+        os.close(reached)
+        process.kill()
+        process.wait()
+    log = tmp_path / "events"
+    events = [tuple(json.loads(line)) for line in log.read_text().splitlines()] if log.exists() else []
+    return process.returncode, err, events
+
+
+def test_a_sigterm_while_a_minted_token_is_pending_refuses_and_deletes_it(tmp_path):
+    returncode, err, events = stop_bootstrap(tmp_path, "barrier:-")
+    assert returncode == 1
+    assert "bootstrap gitea refused: stopped by SIGTERM" in err
+    assert (tmp_path / "handoff" / "refused").exists()
+    assert events == [("minted", 9), ("deleted", 9)]
+
+
+def test_a_sigterm_before_the_check_starts_still_writes_the_refused_mark(tmp_path):
+    returncode, err, events = stop_bootstrap(tmp_path, "ready:SIGTERM")
+    assert returncode == 1
+    assert "bootstrap gitea refused: stopped by SIGTERM" in err
+    assert (tmp_path / "handoff" / "refused").exists()
+    assert events == []
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_stop_after_the_checked_mark_keeps_the_handed_off_token_and_writes_no_refused_mark(tmp_path, name, stored):
+    stops = [f"checked:{name}"] + (["store:-"] if stored else [])
+    returncode, err, events = stop_bootstrap(tmp_path, *stops)
+    assert returncode == 1
+    assert f"bootstrap gitea refused: stopped by {name}" in err
+    assert "bootstrap gitea: token 9 was handed off and stays in gitea until a later run keeps or deletes it" in err
+    assert not (tmp_path / "handoff" / "refused").exists()
+    assert events == [("minted", 9)]
+
+
+def test_a_sigterm_as_another_refusal_starts_still_refuses_and_deletes_the_token(tmp_path):
+    returncode, err, events = stop_bootstrap(tmp_path, "refuse:-", "hold:SIGTERM")
+    assert returncode == 1
+    assert "bootstrap gitea refused: stopped by SIGTERM" in err
+    assert "may still be live" not in err and "may not be written" not in err
+    assert (tmp_path / "handoff" / "refused").exists()
+    assert events == [("minted", 9), ("deleted", 9)]
+
+
+@pytest.mark.parametrize("second", ["refused", "delete"])
+def test_a_second_sigterm_does_not_cut_the_cleanup_short(tmp_path, second):
+    returncode, err, events = stop_bootstrap(tmp_path, "check:SIGTERM", f"{second}:SIGTERM")
+    assert returncode == 1
+    assert "bootstrap gitea refused: stopped by SIGTERM" in err
+    assert "may still be live" not in err and "may not be written" not in err
+    assert (tmp_path / "handoff" / "refused").exists()
+    assert events == [("minted", 9), ("deleted", 9)]
 
 
 def test_a_minted_credential_that_cannot_read_the_repository_is_deleted_from_gitea(pair, gitea, capsys):
@@ -1198,7 +1314,7 @@ def test_a_remint_a_later_bootstrap_step_fails_deletes_only_the_new_token(pair, 
 def test_a_kept_fingerprint_other_than_the_stored_credential_stores_nothing(pair):
     b.export_credential(STORED)
     b.write_handoff("started", "")
-    b.hand_off(b.load_upstream(GITEA_UPSTREAM), "kept", STORED, fingerprint(MINTED))
+    b.hand_off(b.load_upstream(GITEA_UPSTREAM), "kept", STORED, fingerprint(MINTED), b.PendingMint())
     with pytest.raises(b.BootstrapError, match="kept a credential other than the stored one"):
         b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
     assert pair.cli.calls == []
@@ -1208,7 +1324,7 @@ def test_a_kept_fingerprint_other_than_the_stored_credential_stores_nothing(pair
 def test_every_handoff_file_is_owner_read_only(pair):
     b.export_credential(STORED)
     b.write_handoff("started", "")
-    b.hand_off(b.load_upstream(GITEA_UPSTREAM), "created", MINTED, fingerprint(MINTED))
+    b.hand_off(b.load_upstream(GITEA_UPSTREAM), "created", MINTED, fingerprint(MINTED), b.PendingMint())
     modes = {entry.name: entry.stat().st_mode & 0o777 for entry in pair.handoff.iterdir()}
     assert modes == dict.fromkeys(("stored", "ready", "started", "token", "fingerprint", "policy", "checked"), 0o400)
 
@@ -1714,7 +1830,13 @@ def test_a_symlinked_handoff_lock_refuses_the_run(pair, tmp_path, capsys, step, 
 def test_credential_put_refuses_a_check_made_under_another_upstream(pair, tmp_path):
     b.export_credential(STORED)
     b.write_handoff("started", "")
-    b.hand_off(b.load_upstream(write_upstream(tmp_path, target="elsewhere")), "created", MINTED, fingerprint(MINTED))
+    b.hand_off(
+        b.load_upstream(write_upstream(tmp_path, target="elsewhere")),
+        "created",
+        MINTED,
+        fingerprint(MINTED),
+        b.PendingMint(),
+    )
     with pytest.raises(b.BootstrapError, match="under another upstream policy, so nothing is stored"):
         b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
     assert pair.cli.calls == []
@@ -1724,7 +1846,13 @@ def test_credential_put_refuses_a_check_made_under_another_upstream(pair, tmp_pa
 def test_credential_put_reports_a_kept_check_under_another_upstream_unsaved(pair, tmp_path):
     b.export_credential(STORED)
     b.write_handoff("started", "")
-    b.hand_off(b.load_upstream(write_upstream(tmp_path, target="elsewhere")), "kept", STORED, fingerprint(STORED))
+    b.hand_off(
+        b.load_upstream(write_upstream(tmp_path, target="elsewhere")),
+        "kept",
+        STORED,
+        fingerprint(STORED),
+        b.PendingMint(),
+    )
     with pytest.raises(b.BootstrapError, match="under another upstream policy, so nothing is stored"):
         b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
     assert pair.cli.calls == []
@@ -1821,7 +1949,7 @@ def test_bootstrap_retires_nothing_when_credential_put_reports_no_kept_store(pai
 def test_credential_put_reports_a_kept_credential_saved(pair):
     b.export_credential(STORED)
     b.write_handoff("started", "")
-    b.hand_off(b.load_upstream(GITEA_UPSTREAM), "kept", STORED, fingerprint(STORED))
+    b.hand_off(b.load_upstream(GITEA_UPSTREAM), "kept", STORED, fingerprint(STORED), b.PendingMint())
     assert b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED) == "kept"
     assert (pair.handoff / "saved").read_text() == fingerprint(STORED) and pair.cli.calls == []
 
@@ -1831,7 +1959,7 @@ def test_the_store_result_names_the_stored_fingerprint(pair, put_fails, result):
     pair.cli.put_fails = put_fails
     b.export_credential(STORED)
     b.write_handoff("started", "")
-    b.hand_off(b.load_upstream(GITEA_UPSTREAM), "created", MINTED, fingerprint(MINTED))
+    b.hand_off(b.load_upstream(GITEA_UPSTREAM), "created", MINTED, fingerprint(MINTED), b.PendingMint())
     with contextlib.suppress(b.BootstrapError, b.InitError):
         b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
     assert (pair.handoff / result).read_text() == fingerprint(MINTED)
@@ -1840,7 +1968,9 @@ def test_the_store_result_names_the_stored_fingerprint(pair, put_fails, result):
 def test_a_malformed_fingerprint_under_another_policy_is_never_copied_into_a_report(pair, tmp_path):
     b.export_credential(STORED)
     b.write_handoff("started", "")
-    b.hand_off(b.load_upstream(write_upstream(tmp_path, target="elsewhere")), "created", MINTED, MINTED)
+    b.hand_off(
+        b.load_upstream(write_upstream(tmp_path, target="elsewhere")), "created", MINTED, MINTED, b.PendingMint()
+    )
     with pytest.raises(b.BootstrapError, match="under another upstream policy, so nothing is stored"):
         b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
     assert pair.cli.calls == [] and not {"saved", "unsaved"} & set(handoff_files(pair))
