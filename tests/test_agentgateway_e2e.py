@@ -28,6 +28,7 @@ from test_custodian_echo import Clock
 from test_decide import make_request
 from test_quickstart_bootstrap import issue_certificate, pem, private_pem
 
+from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
 from agent_bailiff.adapters.agentgateway.processors import (
     CustodianProcessor,
@@ -389,6 +390,8 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
     )
     context = serve_over_tls(config, workdir) if stack_options.get("tls") else None
     assert validate_gateway_config(config, expected) == ()
+    if "max_buffer_size" in stack_options:
+        config["frontendPolicies"]["http"] = {"maxBufferSize": stack_options["max_buffer_size"]}
     gateway = Gateway(binary, config, workdir)
     try:
         yield {
@@ -556,6 +559,103 @@ def test_an_echo_in_a_json_rpc_error_reaches_a_direct_client_but_not_the_access_
     line = call_access_line(stack["gateway"])
     assert "mcp.error.message" not in line and DEPLOY_SECRET.decode() not in line, line
     assert alerts(workdir) == []
+
+
+MIB = 1024 * 1024
+DEFAULT_BODY_LIMIT = 2 * MIB
+BODY_LIMITS = {"absent": {}, "1MiB": {"max_buffer_size": MIB}, "2MiB": {"max_buffer_size": 2 * MIB}}
+BODY_LIMITS["3MiB"] = {"max_buffer_size": 3 * MIB}
+PROCESSOR_TIMEOUT_SECONDS = 10
+
+
+def text_result(text):
+    return {"content": [{"type": "text", "text": text}]}
+
+
+def body_of_size(size):
+    def reply(call_id, credential):
+        empty = len(json.dumps({"jsonrpc": "2.0", "id": call_id, "result": text_result("")}))
+        body = json.dumps({"jsonrpc": "2.0", "id": call_id, "result": text_result("a" * (size - empty))}).encode()
+        assert len(body) == size
+        return "application/json", body
+
+    return reply
+
+
+def call_once(stack, nonce="n-1"):
+    request = make_request(nonce=nonce)
+    call = {"method": "tools/call", "params": {"name": "deploy_service", "arguments": request.args}}
+    status, text = stack["agent"].exchange({"jsonrpc": "2.0", "id": 7, **call}, agent_headers(request))
+    return status, _json_rpc(text)
+
+
+@pytest.mark.parametrize("delay", [0, 3])
+def test_the_gateway_sends_check_response_once_per_result(stack, monkeypatch, delay):
+    seen = []
+    check_response = RedactorProcessor.check_response
+
+    def slow(processor, message):
+        seen.append(message.method)
+        time.sleep(delay)
+        return check_response(processor, message)
+
+    monkeypatch.setattr(RedactorProcessor, "check_response", slow)
+    status, body = call_once(stack)
+    assert status == 200 and body["result"] == text_result("deployed"), body
+    assert seen == ["tools/call"]
+
+
+def test_the_gateway_does_not_repeat_a_check_response_that_times_out(stack, monkeypatch):
+    seen = []
+    check_response = RedactorProcessor.check_response
+
+    def late(processor, message):
+        seen.append(message.method)
+        time.sleep(PROCESSOR_TIMEOUT_SECONDS + 1)
+        return check_response(processor, message)
+
+    monkeypatch.setattr(RedactorProcessor, "check_response", late)
+    started = time.monotonic()
+    status, body = call_once(stack)
+    assert body.get("error") == {"code": -32603, "message": "guardrail check failed"}, body
+    assert PROCESSOR_TIMEOUT_SECONDS - 1 <= time.monotonic() - started < PROCESSOR_TIMEOUT_SECONDS + 1
+    time.sleep(3)
+    assert seen == ["tools/call"]
+    assert len(stack["upstream"].calls()) == 1
+
+
+@pytest.mark.parametrize("stack_options", list(BODY_LIMITS.values()), ids=list(BODY_LIMITS))
+def test_max_buffer_size_bounds_an_mcp_result_body(stack, stack_options, monkeypatch):
+    limit = stack_options.get("max_buffer_size", DEFAULT_BODY_LIMIT)
+    seen = []
+    check_response = RedactorProcessor.check_response
+
+    def measuring(processor, message):
+        seen.append(len(message.mcp_response))
+        return check_response(processor, message)
+
+    monkeypatch.setattr(RedactorProcessor, "check_response", measuring)
+    stack["upstream"].call_reply = body_of_size(limit)
+    status, body = call_once(stack, "n-1")
+    assert status == 200 and len(body["result"]["content"][0]["text"]) > limit - 128, status
+    [size] = seen
+    assert limit - 128 < size <= limit
+    stack["upstream"].call_reply = body_of_size(limit + 1)
+    status, body = call_once(stack, "n-2")
+    assert (status, body.get("error")) == (500, {"code": -32603, "message": "failed to send message"}), body
+    assert seen == [size]
+    assert len(stack["upstream"].calls()) == 2
+
+
+def test_the_gateway_returns_a_redacted_result_larger_than_its_body_limit(stack, monkeypatch):
+    mutated = json.dumps(text_result("b" * (2 * DEFAULT_BODY_LIMIT))).encode()
+    monkeypatch.setattr(
+        RedactorProcessor,
+        "check_response",
+        lambda processor, message: ext_mcp_pb2.McpResponseResult(mutated=mutated),
+    )
+    status, body = call_once(stack)
+    assert status == 200 and body["result"] == json.loads(mutated), status
 
 
 def gateway_log_after_error_echo(stack, binary, directory, config):
