@@ -212,6 +212,8 @@ class Custodian:
     def _claim_response(self, clearance_token: object, result_size: int, now: int) -> ResponseClaim:
         if isinstance(now, bool) or not isinstance(now, int) or now < 0:
             raise ValueError("now must be a non-negative integer")
+        if isinstance(result_size, bool) or not isinstance(result_size, int) or result_size < 0:
+            raise ValueError("result_size must be a non-negative integer")
         if not isinstance(clearance_token, str) or not clearance_token:
             return ResponseRefused("response_clearance_missing")
         release = self._inflight.take(token_hash(clearance_token)) if clearance_token.isascii() else None
@@ -227,6 +229,9 @@ class Custodian:
         if isinstance(now, bool) or not isinstance(now, int) or now < 0:
             raise ValueError("now must be a non-negative integer")
         op_id = release.entry.op_id
+        if len(result) > MAX_RESULT_BYTES:
+            logger.warning("call result for op %s is over the size cap", op_id)
+            return self._refuse_response(release, "response_oversize", now)
         try:
             redaction = redact(result, needles(release.header_value))
         except UnreadableResult:
