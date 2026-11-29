@@ -498,9 +498,10 @@ def labels_of(docker_context: str, tags: list[str]) -> dict[str, dict[str, Any]]
     labels: dict[str, dict[str, Any]] = {}
     for start in range(0, len(tags), INSPECT_BATCH):
         batch = tags[start : start + INSPECT_BATCH]
-        lines = lookup(
+        printed = lookup(
             ["docker", "--context", docker_context, "image", "inspect", *batch, "--format", "{{json .Config.Labels}}"]
-        ).splitlines()
+        )
+        lines = printed.removesuffix("\n").split("\n")
         if len(lines) != len(batch):
             raise SystemExit(
                 f"docker image inspect printed {len(lines)} lines for {len(batch)} tags; nothing was removed"
@@ -562,6 +563,8 @@ def reclaim(argv: list[str]) -> int:
     parser.add_argument("--docker-context", default="orbstack")
     parser.add_argument("--apply", action="store_true", help="remove the listed tags instead of printing them")
     args = parser.parse_args(argv)
+    if not args.context:
+        parser.error("--context must name a kube context")
     tags = run_tags(args.docker_context)
     containers = container_run_ids_in_any_state(args.docker_context)
     owner = lock_owner_in(args.context)

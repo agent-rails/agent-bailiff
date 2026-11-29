@@ -23,6 +23,8 @@ with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps([tool, *args]) + "\\n")
 if state["fail"] == tool:
     sys.exit(3)
+if args[:2] != ["--context", state[tool]]:
+    sys.exit(97)
 if tool == "kubectl":
     if args[2:] != ["get", "namespace", "agent-bailiff-lock", "--ignore-not-found", "-o", "json"]:
         sys.exit(98)
@@ -95,10 +97,12 @@ class World:
     def own(self, run_id):
         self.lock = json.dumps({"metadata": {"name": "agent-bailiff-lock", "annotations": {OWNER: run_id}}})
 
-    def run(self, *arguments):
+    def run(self, *arguments, docker="orbstack", kubectl="orbstack"):
         self.state_path.write_text(
             json.dumps(
                 {
+                    "docker": docker,
+                    "kubectl": kubectl,
                     "images": self.images,
                     "listing": self.listing,
                     "containers": self.containers,
@@ -149,9 +153,37 @@ def test_apply_removes_only_the_old_unowned_tags(world, capsys):
 
 def test_removals_use_the_docker_context_given(world):
     world.image(f"{LIVE}:{A}", built=OLD)
-    world.run("--context", "orbstack", "--docker-context", "other", "--apply")
+    world.run("--context", "orbstack", "--docker-context", "other", "--apply", docker="other")
     [rmi] = world.calls("rmi")
     assert rmi == ["docker", "--context", "other", "rmi", f"{LIVE}:{A}"]
+    assert {call[2] for call in world.calls("docker")} == {"other"}
+    assert {call[2] for call in world.calls("kubectl")} == {"orbstack"}
+
+
+def test_a_tag_held_by_a_container_or_the_lock_is_not_inspected(world):
+    world.image(f"{LIVE}:{A}", built=OLD)
+    world.image(f"{HOOK}:{B}", built=OLD)
+    world.image(f"{LIVE}:{C}", built=OLD)
+    world.containers = [f"bl-{A}"]
+    world.own(B)
+    world.run("--context", "orbstack", "--apply")
+    [inspect] = world.calls("inspect")
+    assert inspect[5:-2] == [f"{LIVE}:{C}"]
+    assert world.removed() == [f"{LIVE}:{C}"]
+
+
+def test_a_label_holding_a_unicode_line_break_does_not_split_the_inspect_output(world):
+    world.image(f"{LIVE}:{A}", labels=json.dumps({launch.BUILT_LABEL: str(OLD), "note": "a\x85b"}, ensure_ascii=False))
+    world.run("--context", "orbstack", "--apply")
+    assert world.removed() == [f"{LIVE}:{A}"]
+
+
+def test_an_empty_context_is_refused_before_any_command(world):
+    world.image(f"{LIVE}:{A}", built=OLD)
+    with pytest.raises(SystemExit) as refused:
+        world.run("--context", "", "--apply")
+    assert refused.value.code == 2
+    assert world.log_path.read_text() == ""
 
 
 def test_a_tag_built_under_two_hours_ago_is_kept(world, capsys):
@@ -211,7 +243,7 @@ def test_the_webhook_tag_of_the_lock_owner_is_kept(world, capsys):
     world.image(f"{HOOK}:{A}", built=OLD, context="gke-x")
     world.image(f"{HOOK}:{B}", built=OLD, context="gke-x")
     world.own(A)
-    world.run("--context", "gke-x", "--apply")
+    world.run("--context", "gke-x", "--apply", kubectl="gke-x")
     assert world.removed() == [f"{HOOK}:{B}"]
     assert f"keep {HOOK}:{A}: run {A} owns the lock in gke-x" in capsys.readouterr().out
     [kubectl] = world.calls("kubectl")
