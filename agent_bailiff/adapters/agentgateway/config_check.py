@@ -17,6 +17,8 @@ from agent_bailiff.custodian.release import RELEASE_HEADER
 from agent_bailiff.plain_http import LOOPBACK_HOSTS, PLAIN_HTTP_HOSTS, allows_plain_http, parse_transport_url
 
 TOP_LEVEL_KEYS = frozenset({"config", "mcp", "frontendPolicies", "gateways"})
+FRONTEND_KEYS = frozenset({"accessLog", "http"})
+MAX_BUFFER_SIZE = 2 * 1024 * 1024
 GATEWAY_LISTENER_KEYS = frozenset({"port", "tls"})
 GATEWAY_TLS_KEYS = frozenset({"cert", "key"})
 CONFIG_KEYS = frozenset({"adminAddr", "statsAddr", "readinessAddr", "logging", "tracing", "metrics", "workerThreads"})
@@ -117,6 +119,7 @@ def validate_gateway_config(document: object, expected: GatewayExpectations) -> 
     _check_targets(problems, mcp.get("targets"), expected)
     _check_policies(problems, mcp.get("policies"), expected)
     _check_access_log(problems, document.get("frontendPolicies"))
+    _check_body_limit(problems, document.get("frontendPolicies"))
     _check_credential_headers(problems, document, expected.credential_headers)
     return tuple(problems)
 
@@ -165,7 +168,7 @@ def _check_access_log(problems: list[str], frontend: object) -> None:
     remove = access_log.get("remove") if isinstance(access_log, dict) else None
     if (
         not isinstance(frontend, dict)
-        or set(frontend) != {"accessLog"}
+        or not {"accessLog"} <= set(frontend) <= FRONTEND_KEYS
         or not isinstance(access_log, dict)
         or set(access_log) != {"remove"}
         or not isinstance(remove, list)
@@ -173,7 +176,8 @@ def _check_access_log(problems: list[str], frontend: object) -> None:
         or len(set(remove)) != len(remove)
     ):
         problems.append(
-            'frontendPolicies must be exactly {"accessLog": {"remove": [unique field names]}}; '
+            'frontendPolicies must be exactly {"accessLog": {"remove": [unique field names]}}, '
+            'with or without "http"; '
             "the access log keeps upstream error text, which can echo a released credential"
         )
         return
@@ -182,6 +186,18 @@ def _check_access_log(problems: list[str], frontend: object) -> None:
         problems.append(
             f"frontendPolicies.accessLog.remove is missing {', '.join(missing)}; "
             "upstream error text can echo a released credential"
+        )
+
+
+def _check_body_limit(problems: list[str], frontend: object) -> None:
+    if not isinstance(frontend, dict) or "http" not in frontend:
+        return
+    http = frontend["http"]
+    size = http.get("maxBufferSize") if isinstance(http, dict) else None
+    if not isinstance(http, dict) or set(http) != {"maxBufferSize"} or type(size) is not int or size != MAX_BUFFER_SIZE:
+        problems.append(
+            f'frontendPolicies.http must be absent or exactly {{"maxBufferSize": {MAX_BUFFER_SIZE}}}; '
+            "the redactor is sized for a result body of at most that many bytes"
         )
 
 
