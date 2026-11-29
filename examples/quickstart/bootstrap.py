@@ -40,7 +40,7 @@ from agent_bailiff.cli import CREDENTIAL_CHECK_GRACE_SECONDS
 from agent_bailiff.custodian.backend import BackendError, LocalBackend
 from agent_bailiff.custodian.bindings import HEADER_NAME
 from agent_bailiff.custodian.files import OwnedFileError
-from agent_bailiff.custodian.store import CredentialStore, CredentialUnavailable
+from agent_bailiff.custodian.store import CredentialStore, CredentialStoreBusy, CredentialUnavailable
 from agent_bailiff.docket.client import DocketClient, DocketError
 from agent_bailiff.docket.grant import Grant
 from agent_bailiff.docket.socket_dir import open_lock_file, try_lock
@@ -967,6 +967,8 @@ def stored_credential(upstream: Upstream) -> str | None:
     store = CredentialStore.open(settings.credentials, LocalBackend.load(settings.kek))
     try:
         return store.get(TENANT, upstream.credential_id, upstream.target).secret.decode()
+    except CredentialStoreBusy as error:
+        raise BootstrapError(f"{error}; whether a credential is stored is unknown") from None
     except CredentialUnavailable:
         return None
     finally:

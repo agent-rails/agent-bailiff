@@ -13,6 +13,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,7 @@ from test_quickstart_stack import b
 from agent_bailiff import cli
 from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
 from agent_bailiff.adapters.gitea.token_check import DEFAULT_MAX_REPOS, DEFAULT_TIMEOUT_SECONDS
+from agent_bailiff.custodian import store as credential_store
 from agent_bailiff.custodian.backend import LocalBackend
 from agent_bailiff.custodian.store import CredentialStore
 from agent_bailiff.docket.client import DocketError
@@ -617,6 +619,31 @@ def test_stored_credential_returns_the_stored_secret_as_text(tmp_path, monkeypat
     monkeypatch.setattr(b, "load_custodian", lambda path: settings)
     upstream = SimpleNamespace(credential_id="gitea", target="https://gitea.example")
     assert b.stored_credential(upstream) == "token " + "a" * 40
+    assert b.stored_credential(SimpleNamespace(credential_id="other", target="https://gitea.example")) is None
+
+
+def test_stored_credential_fails_bootstrap_when_the_store_is_busy(tmp_path, monkeypatch):
+    state = tmp_path / "custodian"
+    state.mkdir(mode=0o700)
+    os.chmod(state, 0o700)
+    backend = LocalBackend.generate(state / "kek")
+    CredentialStore.create(state / "credentials.db", backend).close()
+    settings = SimpleNamespace(credentials=state / "credentials.db", kek=state / "kek")
+    monkeypatch.setattr(b, "load_custodian", lambda path: settings)
+    opened = CredentialStore.open
+
+    def open_then_lock(path, backend):
+        store = opened(path, backend)
+        holder = sqlite3.connect(path, isolation_level=None)
+        holder.execute("BEGIN EXCLUSIVE")
+        monkeypatch.setattr(store, "held_by", holder, raising=False)
+        return store
+
+    monkeypatch.setattr(CredentialStore, "open", open_then_lock)
+    monkeypatch.setattr(credential_store, "READ_WAIT_SECONDS", 0)
+    upstream = SimpleNamespace(credential_id="gitea", target="https://gitea.example")
+    with pytest.raises(b.BootstrapError, match="credential store is busy; retry; whether a credential is stored"):
+        b.stored_credential(upstream)
 
 
 class GiteaHandler(http.server.BaseHTTPRequestHandler):
@@ -1963,6 +1990,21 @@ def test_the_store_result_names_the_stored_fingerprint(pair, put_fails, result):
     with contextlib.suppress(b.BootstrapError, b.InitError):
         b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
     assert (pair.handoff / result).read_text() == fingerprint(MINTED)
+
+
+def test_a_failed_put_with_a_busy_store_reports_no_store_result(pair, monkeypatch):
+    pair.cli.put_fails = True
+    b.export_credential(STORED)
+    b.write_handoff("started", "")
+    b.hand_off(b.load_upstream(GITEA_UPSTREAM), "created", MINTED, fingerprint(MINTED), b.PendingMint())
+
+    def busy(upstream):
+        raise b.BootstrapError("credential store is busy; retry; whether a credential is stored is unknown")
+
+    monkeypatch.setattr(b, "stored_credential", busy)
+    with pytest.raises(b.BootstrapError, match="whether a credential is stored is unknown"):
+        b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
+    assert not {"saved", "unsaved"} & set(handoff_files(pair))
 
 
 def test_a_malformed_fingerprint_under_another_policy_is_never_copied_into_a_report(pair, tmp_path):
