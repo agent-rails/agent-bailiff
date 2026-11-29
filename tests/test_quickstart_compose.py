@@ -11,13 +11,21 @@ from test_quickstart_stack import b
 
 COMPOSE_FILE = Path(__file__).resolve().parents[1] / "examples" / "quickstart" / "compose.yaml"
 SIDECAR_CONFIG = COMPOSE_FILE.parent / "gitea-mcp-tls.json"
-EGRESS = {"jaeger": {"trace-ui"}, "gitea-mcp-spike": {"spike"}, "gateway": {"egress"}}
+GITHUB_SIDECAR_CONFIG = COMPOSE_FILE.parent / "github-mcp-tls.json"
+GITHUB_TOOLS = {"issue_read", "list_issues", "list_pull_requests", "pull_request_read"}
+EGRESS = {
+    "jaeger": {"trace-ui"},
+    "gitea-mcp-spike": {"spike"},
+    "gateway": {"egress"},
+    "github-mcp-tls": {"egress"},
+}
 PUBLISHED = {"jaeger", "gitea-mcp-spike", "gateway"}
 GITEA_MCP = ("gitea-mcp", "gitea-mcp-spike")
 GITEA_ONLY = (
     "gitea", "gitea-mcp-tls", "gitea-mcp", "gitea-secret", "gitea-admin", "bootstrap", "credential-put", "agent-key",
     "gitea-task",
 )  # fmt: skip
+GITHUB_ONLY = ("github-mcp-tls", "github-mcp")
 DOCKET_READERS = ("reader", "archiver", "exporter")
 ISSUERS = ("task-issuer", "gitea-task")
 CERTS = "/var/lib/bailiff/certs"
@@ -33,9 +41,10 @@ CERT_MOUNTS = {
     "agent": {("certs-public", True)},
     "stub-upstream": {("certs-stub-upstream", True)},
     "gitea-mcp-tls": {("certs-gitea-mcp-tls", True)},
+    "github-mcp-tls": {("certs-github-mcp-tls", True)},
     "baseline": {("certs-public", True)},
 }
-OWN_UIDS = ("certs", "cert-watch", "gitea-mcp-tls", "gitea-mcp")
+OWN_UIDS = ("certs", "cert-watch", "gitea-mcp-tls", "gitea-mcp", "github-mcp-tls", "github-mcp")
 KEY_GIDS = {f"certs-{leaf}": str(settings.gid) for leaf, settings in certs_module.SERVICES.items()}
 STUB_LEAF = f"{CERTS}/stub-upstream/current/stub-upstream"
 SIDECAR_LEAF = f"{CERTS}/gitea-mcp-tls/current/gitea-mcp-tls"
@@ -55,7 +64,7 @@ def config():
     return json.loads(result.stdout)
 
 
-def test_only_jaeger_the_spike_and_the_gateway_reach_a_routable_network(config):
+def test_only_jaeger_the_spike_the_gateway_and_the_github_sidecar_reach_a_routable_network(config):
     internal = {name for name, network in config["networks"].items() if network.get("internal")}
     routable = {
         name: set(service.get("networks", {})) - internal
@@ -87,6 +96,11 @@ def test_gitea_runs_only_under_its_profile(config, name):
     assert config["services"][name]["profiles"] == ["gitea"]
 
 
+@pytest.mark.parametrize("name", GITHUB_ONLY)
+def test_github_runs_only_under_its_profile(config, name):
+    assert config["services"][name]["profiles"] == ["github"]
+
+
 def test_the_stub_upstream_is_the_default(config):
     assert "profiles" not in config["services"]["stub-upstream"]
     assert config["services"]["stub-upstream"]["networks"].keys() == {"upstream"}
@@ -94,12 +108,14 @@ def test_the_stub_upstream_is_the_default(config):
     assert upstream == "/etc/bailiff/upstreams/stub.json"
 
 
-def test_the_gateway_depends_on_gitea_only_when_its_profile_runs(config):
+def test_the_gateway_depends_on_a_profile_upstream_only_when_its_profile_runs(config):
     depends = config["services"]["gateway"]["depends_on"]
     assert {name for name, condition in depends.items() if not condition.get("required", True)} == {
         "gitea-mcp-tls",
         "gitea-mcp",
         "gitea-task",
+        "github-mcp-tls",
+        "github-mcp",
     }
     custodian = config["services"]["custodian"]["depends_on"]
     assert {name: custodian[name] for name in ("bootstrap", "credential-put")} == {
@@ -474,6 +490,62 @@ def test_gitea_mcp_listens_on_loopback_inside_the_sidecars_network_namespace(con
 def test_the_gitea_upstream_names_the_sidecar_on_its_bound_port():
     url = b.load_upstream(b.QUICKSTART_UPSTREAMS / "gitea.json").url
     assert url == f"https://gitea-mcp-tls:{json.loads(SIDECAR_CONFIG.read_text())['binds'][0]['port']}/mcp"
+
+
+def test_the_github_sidecar_config_is_the_gitea_one_with_its_own_leaf_and_backend():
+    gitea = SIDECAR_CONFIG.read_text()
+    assert GITHUB_SIDECAR_CONFIG.read_text() == gitea.replace("gitea-mcp-tls", "github-mcp-tls").replace(
+        "127.0.0.1:8080", "127.0.0.1:8082"
+    )
+    assert certs_module.SERVICES["github-mcp-tls"].names == ("github-mcp-tls",)
+
+
+def test_the_github_sidecar_runs_the_pinned_gateway_image_with_its_config_and_key_read_only(config):
+    sidecar = config["services"]["github-mcp-tls"]
+    assert sidecar["image"] == config["services"]["gateway"]["image"]
+    assert sidecar["command"] == ["-f", "/etc/agentgateway/github-mcp-tls.json"]
+    mounts = {volume["target"]: volume for volume in sidecar["volumes"]}
+    assert mounts.keys() == {"/etc/agentgateway/github-mcp-tls.json", f"{CERTS}/github-mcp-tls"}
+    assert mounts["/etc/agentgateway/github-mcp-tls.json"]["source"] == str(GITHUB_SIDECAR_CONFIG)
+    assert all(volume["read_only"] for volume in mounts.values())
+    assert sidecar["group_add"] == [str(certs_module.SERVICES["github-mcp-tls"].gid)]
+    assert sidecar["networks"].keys() == {"upstream", "egress"}
+    assert "ports" not in sidecar
+
+
+@pytest.mark.parametrize("name", GITHUB_ONLY)
+def test_github_services_are_read_only_without_capabilities_or_environment(config, name):
+    service = config["services"][name]
+    assert service["read_only"] is True
+    assert service["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in service["security_opt"]
+    assert not service.get("environment")
+    assert "ports" not in service
+
+
+def test_github_mcp_serves_only_the_four_read_tools_on_loopback_in_the_sidecars_namespace(config):
+    github_mcp = config["services"]["github-mcp"]
+    arguments = arguments_of(github_mcp)
+    route = json.loads(GITHUB_SIDECAR_CONFIG.read_text())["binds"][0]["listeners"][0]["routes"][0]
+    backend = route["backends"][0]
+    assert "@sha256:" in github_mcp["image"]
+    assert github_mcp["network_mode"] == "service:github-mcp-tls"
+    assert "networks" not in github_mcp
+    assert "volumes" not in github_mcp
+    assert arguments[0] == "http" and "--read-only" in arguments
+    assert (
+        f"{flag_values(arguments, '--listen-host').pop()}:{flag_values(arguments, '--port').pop()}" == backend["host"]
+    )
+    assert route["policies"]["urlRewrite"]["authority"]["full"] == backend["host"]
+    assert set(flag_values(arguments, "--tools").pop().split(",")) == GITHUB_TOOLS
+    assert github_mcp["depends_on"]["github-mcp-tls"]["restart"] is True
+
+
+def test_the_github_upstream_names_the_sidecar_and_routes_exactly_the_tools_the_server_serves():
+    upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / "github.json")
+    port = json.loads(GITHUB_SIDECAR_CONFIG.read_text())["binds"][0]["port"]
+    assert upstream.url == f"https://github-mcp-tls:{port}/mcp"
+    assert {route["name"] for route in upstream.routes} == GITHUB_TOOLS
 
 
 def test_the_spike_stays_off_the_upstream_network(config):

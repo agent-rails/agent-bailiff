@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "service": "github",
+  "url": "https://github-mcp-tls:8443/mcp",
+  "credential_id": "github-token",
+  "credential_header": "Authorization",
+  "target": "github",
+  "binding_resource": "github/repos/agent-rails/agent-bailiff/*",
+  "routes_file": "github-routes.json",
+  "ca_file": "install"
+}

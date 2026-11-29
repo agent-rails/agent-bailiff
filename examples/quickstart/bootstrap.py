@@ -144,9 +144,10 @@ STACK_HOSTS = frozenset(
         "gitea-admin",
         "docket", "decide", "custodian", "gateway-check", "gateway", "agent", "reader", "archiver", "control",
         "jaeger", "exporter", "rule", "certs", "cert-watch", "gitea", "gitea-mcp", "gitea-mcp-spike", "baseline",
+        "github-mcp",
     }
 )  # fmt: skip
-UPSTREAM_HOSTS = frozenset({"stub-upstream", "gitea-mcp-tls"})
+UPSTREAM_HOSTS = frozenset({"stub-upstream", "gitea-mcp-tls", "github-mcp-tls"})
 UPSTREAM_OPTIONAL_FIELDS = frozenset({"ca_file"})
 INSTALL = "install"
 PROVIDER_FIELDS = frozenset({"provider", "provider_api_url", "required_permissions"})

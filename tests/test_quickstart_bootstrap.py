@@ -219,7 +219,23 @@ def test_the_gitea_upstream_loads_with_one_unit_of_cost_per_routed_tool():
     assert upstream.costs == {"version": 1, "tools": {route["tool"]: 1 for route in routes}}
 
 
-@pytest.mark.parametrize("name", ["gitea.json", "stub.json"])
+def test_the_github_upstream_routes_only_the_four_read_tools_bound_to_owner_and_repo():
+    upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / "github.json")
+    binding = [{"name": "owner", "kind": "identifier"}, {"name": "repo", "kind": "identifier"}]
+    assert (upstream.service, upstream.credential_id, upstream.target) == ("github", "github-token", "github")
+    assert upstream.url == "https://github-mcp-tls:8443/mcp"
+    assert upstream.ca_file == b.INSTALL_CA
+    assert {route["name"]: route["tool"] for route in upstream.routes} == {
+        "list_issues": "github.issues.list",
+        "issue_read": "github.issues.read",
+        "list_pull_requests": "github.pulls.list",
+        "pull_request_read": "github.pulls.read",
+    }
+    assert all(route["schema"] == binding for route in upstream.routes)
+    assert all(route["resource"].startswith("github/repos/{owner}/{repo}/") for route in upstream.routes)
+
+
+@pytest.mark.parametrize("name", ["gitea.json", "github.json", "stub.json"])
 def test_the_gateway_config_targets_only_the_upstream_url(name):
     upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / name)
     template = json.loads(b.GATEWAY_TEMPLATE.read_text())
@@ -241,7 +257,7 @@ def test_gitea_mcp_is_reached_through_its_tls_sidecar_with_the_install_ca():
     assert upstream.ca_file == b.INSTALL_CA
 
 
-@pytest.mark.parametrize("name", ["gitea.json", "stub.json"])
+@pytest.mark.parametrize("name", ["gitea.json", "github.json", "stub.json"])
 def test_the_quickstart_gateway_config_passes_check_config(name):
     upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / name)
     expected = GatewayExpectations(
@@ -602,7 +618,7 @@ def test_an_https_url_to_an_in_stack_upstream_without_ca_file_install_fails_boot
 @pytest.mark.parametrize(
     "url, message",
     [
-        (HTTPS_URL, "ca_file install is the install CA, which signs only gitea-mcp-tls, stub-upstream"),
+        (HTTPS_URL, "ca_file install is the install CA, which signs only gitea-mcp-tls, github-mcp-tls, stub-upstream"),
         ("https://203.0.113.7/mcp", "ca_file install is the install CA"),
         ("http://stub-upstream:8443/mcp", "url must be https://<host>"),
     ],

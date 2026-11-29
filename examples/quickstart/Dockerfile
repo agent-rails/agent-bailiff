@@ -35,6 +35,7 @@ RUN install -d -m 0755 /pins /var/lib/bailiff /run/bailiff \
     && install -d -o 10012 -g 20005 -m 0750 /var/lib/bailiff/certs/gateway \
     && install -d -o 10012 -g 20006 -m 0750 /var/lib/bailiff/certs/stub-upstream \
     && install -d -o 10012 -g 20007 -m 0750 /var/lib/bailiff/certs/gitea-mcp-tls \
+    && install -d -o 10012 -g 20008 -m 0750 /var/lib/bailiff/certs/github-mcp-tls \
     && install -d -o 10001 -g 20000 -m 0750 /run/bailiff/docket \
     && install -d -o 10002 -g 20002 -m 0750 /run/bailiff/decide \
     && install -d -o 10003 -g 20002 -m 0750 /run/bailiff/custodian \

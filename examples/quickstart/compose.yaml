@@ -60,7 +60,7 @@ services:
   certs:
     <<: [*bailiff, *once, *offline]
     user: "10012:10012"
-    group_add: ["20005", "20006", "20007"]
+    group_add: ["20005", "20006", "20007", "20008"]
     entrypoint: ["python", "/app/quickstart/issue_certs.py"]
     command: ["issue"]
     volumes:
@@ -68,6 +68,7 @@ services:
       - certs-gateway:/var/lib/bailiff/certs/gateway
       - certs-stub-upstream:/var/lib/bailiff/certs/stub-upstream
       - certs-gitea-mcp-tls:/var/lib/bailiff/certs/gitea-mcp-tls
+      - certs-github-mcp-tls:/var/lib/bailiff/certs/github-mcp-tls
 
   cert-watch:
     <<: *bailiff
@@ -94,6 +95,9 @@ services:
       gateway:
         condition: service_started
       gitea-mcp-tls:
+        condition: service_started
+        required: false
+      github-mcp-tls:
         condition: service_started
         required: false
 
@@ -173,6 +177,44 @@ services:
     ports:
       - "127.0.0.1:${GITEA_MCP_PORT:-18080}:8080"
     networks: [spike]
+
+  github-mcp-tls:
+    profiles: [github]
+    image: ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b
+    user: "10016:10016"
+    group_add: ["20008"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 64
+    command: ["-f", "/etc/agentgateway/github-mcp-tls.json"]
+    volumes:
+      - ./github-mcp-tls.json:/etc/agentgateway/github-mcp-tls.json:ro
+      - certs-github-mcp-tls:/var/lib/bailiff/certs/github-mcp-tls:ro
+    networks: [upstream, egress]
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+
+  github-mcp:
+    profiles: [github]
+    image: ghcr.io/github/github-mcp-server:v2.3.0@sha256:f8ee4dedc7d5c8cb32854ab91cc92a31c55a8a5510708cf8742e9f9427588ca6
+    user: "10017:10017"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 128
+    command: ["http", "--listen-host", "127.0.0.1", "--port", "8082", "--read-only",
+              "--tools", "issue_read,list_issues,list_pull_requests,pull_request_read"]
+    network_mode: service:github-mcp-tls
+    depends_on:
+      github-mcp-tls:
+        condition: service_started
+        restart: true
 
   gitea-secret:
     <<: [*bailiff, *once, *offline]
@@ -494,6 +536,8 @@ services:
       - stub-upstream
       - --stack-host
       - gitea-mcp-tls
+      - --stack-host
+      - github-mcp-tls
     volumes:
       - custodian-data:/var/lib/bailiff/custodian:ro
       - gateway-config:/var/lib/bailiff/gateway:ro
@@ -537,6 +581,12 @@ services:
         condition: service_started
         required: false
       gitea-mcp:
+        condition: service_started
+        required: false
+      github-mcp-tls:
+        condition: service_started
+        required: false
+      github-mcp:
         condition: service_started
         required: false
       gitea-task:
@@ -715,3 +765,4 @@ volumes:
   certs-gateway: {}
   certs-stub-upstream: {}
   certs-gitea-mcp-tls: {}
+  certs-github-mcp-tls: {}

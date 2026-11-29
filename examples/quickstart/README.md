@@ -56,7 +56,7 @@ $ export UPSTREAM=gitea COMPOSE_PROFILES=gitea
 
 | Service | uid | Role |
 | --- | --- | --- |
-| `certs` | 10012 | One-shot, offline: issues the install CA and one leaf each for `gateway`, `stub-upstream` and `gitea-mcp-tls`, or keeps a complete set; see [Certificates](#certificates) |
+| `certs` | 10012 | One-shot, offline: issues the install CA and one leaf each for `gateway`, `stub-upstream`, `gitea-mcp-tls` and `github-mcp-tls`, or keeps a complete set; see [Certificates](#certificates) |
 | `cert-watch` | 10015 | Mounts the public certificates only; its healthcheck fails when the set is incomplete, a certificate expires within 30 days, or a TLS service (the gateway, the stub, and the configured upstream when it is `gitea-mcp-tls`) serves a certificate other than the current one |
 | `stub-upstream` | 10011 | Default upstream: Streamable HTTP MCP server over TLS on port 8443 with its install leaf, refuses a `tools/call` without an `Authorization` header; its `echo_auth` tool returns the credential it received, raw and in base64, so the custodian's redaction can be seen |
 | `gitea` | image default | `gitea` profile: upstream Git service, with no network and HTTP only on a Unix socket |
@@ -402,8 +402,9 @@ Each service's key has its own volume: the key is mode 0440 in that service's gr
 | `certs-gateway` | 20005 |
 | `certs-stub-upstream` | 20006 |
 | `certs-gitea-mcp-tls` | 20007 |
+| `certs-github-mcp-tls` | 20008 |
 
-The CA and the leaf certificates are in `certs-public`, readable by every uid. `certs` runs offline as its own uid, with no capabilities, in the three key groups. Leaves last 365 days (`--days`) and the CA twice as long.
+The CA and the leaf certificates are in `certs-public`, readable by every uid. `certs` runs offline as its own uid, with no capabilities, in the four key groups. Leaves last 365 days (`--days`) and the CA twice as long.
 
 ### Trust the install CA
 
@@ -449,7 +450,7 @@ A reissue runs in three steps:
 2. It then switches each volume's `current` link.
 3. It then deletes every other generation and syncs each volume's directory, so no earlier key stays on disk once the reissue returns.
 
-A reissue is not atomic across the volumes: each switch is atomic, the set of four is not, since each service mounts only its own key volume. Instead it fails closed. A crash after the new generation is written leaves a volume with two generations, or volumes on different generations; the next `up` refuses either with the runbook, and `certs issue --reissue` recovers.
+A reissue is not atomic across the volumes: each switch is atomic, the set of five is not, since each service mounts only its own key volume. Instead it fails closed. A crash after the new generation is written leaves a volume with two generations, or volumes on different generations; the next `up` refuses either with the runbook, and `certs issue --reissue` recovers.
 
 There is no live reissue: a service reads its certificate only at start.
 
