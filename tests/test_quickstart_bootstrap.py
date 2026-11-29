@@ -1992,7 +1992,8 @@ def test_the_store_result_names_the_stored_fingerprint(pair, put_fails, result):
     assert (pair.handoff / result).read_text() == fingerprint(MINTED)
 
 
-def test_a_failed_put_with_a_busy_store_reports_no_store_result(pair, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_a_failed_put_with_a_busy_store_reports_no_store_result(pair, monkeypatch, interrupted):
     pair.cli.put_fails = True
     b.export_credential(STORED)
     b.write_handoff("started", "")
@@ -2001,9 +2002,20 @@ def test_a_failed_put_with_a_busy_store_reports_no_store_result(pair, monkeypatc
     def busy(upstream):
         raise b.BootstrapError("credential store is busy; retry; whether a credential is stored is unknown")
 
+    def interrupt(*arguments, **options):
+        raise KeyboardInterrupt
+
     monkeypatch.setattr(b, "stored_credential", busy)
-    with pytest.raises(b.BootstrapError, match="whether a credential is stored is unknown"):
-        b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
+    if interrupted:
+        monkeypatch.setattr(b, "cli", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
+    else:
+        with pytest.raises(b.BootstrapError) as raised:
+            b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
+        message = str(raised.value)
+        assert message.endswith("; credential store is busy; retry; whether a credential is stored is unknown")
+        assert not message.startswith("credential store is busy")
     assert not {"saved", "unsaved"} & set(handoff_files(pair))
 
 

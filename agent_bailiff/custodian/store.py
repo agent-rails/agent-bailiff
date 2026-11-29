@@ -245,8 +245,8 @@ class CredentialStore:
         if not self._lock.acquire(timeout=READ_WAIT_SECONDS):
             raise CredentialStoreBusy(STORE_BUSY)
         try:
-            self._wait_for_the_file(READ_WAIT_SECONDS)
             try:
+                self._wait_for_the_file(READ_WAIT_SECONDS)
                 yield
             finally:
                 self._wait_for_the_file(BUSY_TIMEOUT_SECONDS)

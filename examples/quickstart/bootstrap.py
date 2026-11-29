@@ -1267,7 +1267,12 @@ def store_handed_off(upstream: Upstream, stored: str | None) -> str:
             "--expect-fingerprint", fingerprint, stdin=read_handoff("token"),
         )  # fmt: skip
     except BaseException as error:
-        held = stored_credential(upstream)
+        try:
+            held = stored_credential(upstream)
+        except BootstrapError as unknown:
+            if isinstance(error, Exception):
+                raise BootstrapError(f"{error}; {unknown}") from None
+            raise error from None
         if held is None or not hmac.compare_digest(fingerprint_of(held), fingerprint):
             write_handoff("unsaved", fingerprint)
             raise
