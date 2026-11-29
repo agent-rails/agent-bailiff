@@ -13,10 +13,10 @@ from agent_warrant.canonical import canonicalize
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from agent_bailiff.custodian import files
 from agent_bailiff.custodian.backend import BackendError, KeyBackend
 from agent_bailiff.custodian.echo import redaction_problem
 from agent_bailiff.custodian.files import (
+    BUSY_TIMEOUT_SECONDS,
     OwnedFileError,
     PinnedFile,
     connect_owned,
@@ -29,6 +29,7 @@ DEK_BYTES = 32
 NONCE_BYTES = 12
 STORE_LABEL = "credential store"
 STORE_BUSY = "credential store is busy; retry"
+READ_WAIT_SECONDS = 1
 UNREDACTABLE = "unredactable"
 BROADER = "broader"
 EXCEPTIONS = frozenset({UNREDACTABLE, BROADER})
@@ -241,12 +242,19 @@ class CredentialStore:
 
     @contextmanager
     def _read_lock(self) -> Iterator[None]:
-        if not self._lock.acquire(timeout=files.BUSY_TIMEOUT_SECONDS):
+        if not self._lock.acquire(timeout=READ_WAIT_SECONDS):
             raise CredentialStoreBusy(STORE_BUSY)
         try:
-            yield
+            self._wait_for_the_file(READ_WAIT_SECONDS)
+            try:
+                yield
+            finally:
+                self._wait_for_the_file(BUSY_TIMEOUT_SECONDS)
         finally:
             self._lock.release()
+
+    def _wait_for_the_file(self, seconds: float) -> None:
+        self._connection.execute(f"PRAGMA busy_timeout = {int(seconds * 1000)}")
 
     def _row_problem(
         self,

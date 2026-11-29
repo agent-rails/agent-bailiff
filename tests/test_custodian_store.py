@@ -22,6 +22,7 @@ from agent_bailiff.custodian import (
     credential_context,
     files,
 )
+from agent_bailiff.custodian import store as credential_store
 from agent_bailiff.custodian.files import create_owned
 from agent_bailiff.custodian.store import (
     ADD_EXCEPTION,
@@ -781,7 +782,7 @@ def locked_out(state, store, backend, monkeypatch):
 
     def open_then_lock(timeout):
         store.put(*BINDING, SECRET)
-        monkeypatch.setattr(files, "BUSY_TIMEOUT_SECONDS", timeout)
+        monkeypatch.setattr(credential_store, "READ_WAIT_SECONDS", timeout)
         reader = CredentialStore.open(state / "credentials.db", backend)
         opened.append(reader)
         holder = sqlite3.connect(state / "credentials.db", isolation_level=None)
@@ -824,49 +825,39 @@ def test_concurrent_reads_are_each_refused_within_the_bound(locked_out):
     assert max(waits) < 1.2
 
 
-def wait_for_a_pending_writer(path):
-    probe = sqlite3.connect(path, timeout=0)
-    try:
-        for _ in range(400):
-            try:
-                probe.execute("SELECT count(*) FROM credentials").fetchall()
-            except sqlite3.OperationalError:
-                return
-            time.sleep(0.0025)
-    finally:
-        probe.close()
-    pytest.fail("no writer took the pending lock")
+def busy_timeout(store):
+    return store._connection.execute("PRAGMA busy_timeout").fetchone()[0]
 
 
-def test_a_writer_behind_a_reader_gives_up_within_the_default_bound(state, store, backend):
+def test_a_read_of_a_locked_store_gives_up_within_the_default_bound(locked_out):
+    reader = locked_out(credential_store.READ_WAIT_SECONDS)
+    started = time.monotonic()
+    with pytest.raises(CredentialStoreBusy):
+        reader.get(*BINDING)
+    waited = time.monotonic() - started
+    assert credential_store.READ_WAIT_SECONDS == 1
+    assert 0.9 < waited < 5
+
+
+def test_a_read_leaves_the_connection_waiting_thirty_seconds_for_writes(locked_out):
+    assert files.BUSY_TIMEOUT_SECONDS == 30
+    reader = locked_out(0)
+    assert busy_timeout(reader) == 30000
+    with pytest.raises(CredentialStoreBusy):
+        reader.get(*BINDING)
+    with pytest.raises(CredentialStoreBusy):
+        reader.check()
+    assert busy_timeout(reader) == 30000
+
+
+def test_a_read_waits_for_the_file_for_the_read_bound_only(store, monkeypatch):
     store.put(*BINDING, SECRET)
-    path = state / "credentials.db"
-    reader = sqlite3.connect(path, isolation_level=None)
-    reader.execute("BEGIN")
-    reader.execute("SELECT count(*) FROM credentials").fetchall()
-    writer = CredentialStore.open(path, backend)
-
-    def put():
-        started = time.monotonic()
-        with pytest.raises(OwnedFileError) as raised:
-            writer.put(*BINDING, b"Bearer rotated-secret")
-        return str(raised.value), time.monotonic() - started
-
-    try:
-        with ThreadPoolExecutor(1) as pool:
-            refused = pool.submit(put)
-            wait_for_a_pending_writer(path)
-            time.sleep(0.25)
-            started = time.monotonic()
-            assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
-            read_seconds = time.monotonic() - started
-            message, write_seconds = refused.result()
-    finally:
-        writer.close()
-        reader.close()
-    assert message == f"cannot write the credential store at {path}: it is busy (SQLITE_BUSY)"
-    assert read_seconds < 3
-    assert write_seconds < 3
+    seen = []
+    real = store._wait_for_the_file
+    monkeypatch.setattr(store, "_wait_for_the_file", lambda seconds: (seen.append(seconds), real(seconds))[1])
+    store.get(*BINDING)
+    store.check()
+    assert seen == [1, 30, 1, 30]
 
 
 def test_a_replaced_store_is_unreadable_not_busy(state, store, backend):

@@ -9,17 +9,16 @@
 
 ## Store lock wait
 
-The custodian, `put-credential` and `check-credentials` now wait at most 1 second for a lock another process holds on `credentials.db`; they waited up to 30 (D26 in [DECISIONS.md](DECISIONS.md)). The bound is fixed, with no config key. It also applies to `claims.db`, which the custodian opens the same way.
+A read of the credential store now waits at most 1 second for the store's in-process lock and then at most 1 second for a lock another process holds on `credentials.db`; it waited up to 30 for the file lock and without limit for the in-process lock (D26 in [DECISIONS.md](DECISIONS.md)). The bound is fixed, with no config key. It applies to the read behind a release and to the read `check-credentials` makes. Opening a store, `put-credential` and every use of `claims.db` still wait up to 30 seconds.
 
 - A release that finds the credential store locked for longer than the bound is refused, and the custodian's docket entry carries the new reason `store_busy`. The earlier release recorded `credential_unavailable`, after up to 30 seconds. The agent sees `release_refused` in both, and the custodian logs `custodian processor refused a release: store_busy`. The refusal comes before the operation is claimed, so the same call is released once the store is free. A query or alert that counts `credential_unavailable` no longer counts these; add `store_busy` to it.
-- A `put-credential` that cannot take the write lock within the bound exits 1 with `agent-bailiff put-credential refused: cannot write the credential store at <path>: it is busy (SQLITE_BUSY)`. Run it again once the other process is done. A script that stored a credential while a backup or another reader held the store, and relied on the 30 second wait, now needs to retry.
+- Each refused release writes one docket entry. A client that retries against a store that stays locked writes one entry per attempt, each after 1 to 2 seconds where it took about 30.
 - A `check-credentials` whose read finds the store locked exits 1 with `agent-bailiff check-credentials refused: credential store is busy; retry`.
-- Either command exits 1 with `cannot open the credential store at <path>: it is busy (SQLITE_BUSY)` when another process holds the store exclusively as the command opens it.
-- A release that finds `claims.db` locked for longer than the bound is refused as `claims_unavailable`, as before, after 1 second where it took 30.
+- The quickstart `bootstrap.py` stops with `credential store is busy; retry; whether a credential is stored is unknown` when its read of the store is refused as busy. It read that as "no credential stored" before, and could go on to mint a new token.
 
 ### Rollback
 
-Nothing on disk changes, so an earlier release opens the same `credentials.db` and `claims.db`. It waits up to 30 seconds again and records a busy store as `credential_unavailable`. Entries with the reason `store_busy` stay in the docket; the reason is a free string, which an earlier reader reads.
+Nothing on disk changes, so an earlier release opens the same `credentials.db` and `claims.db`. It waits up to 30 seconds on reads again and records a busy store as `credential_unavailable`. Entries with the reason `store_busy` stay in the docket; the reason is a free string, which an earlier reader reads.
 
 ## Channel authentication
 

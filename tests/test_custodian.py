@@ -52,9 +52,9 @@ from agent_bailiff.custodian import (
     Refused,
     Released,
     credential_context,
-    files,
 )
 from agent_bailiff.custodian import custodian as custodian_module
+from agent_bailiff.custodian import store as credential_store
 from agent_bailiff.custodian.bindings import EffectorBinding
 from agent_bailiff.custodian.release import ReleaseSigner
 from agent_bailiff.decide import (
@@ -987,7 +987,7 @@ def test_a_busy_store_is_refused_as_store_busy_and_leaves_the_op_id_releasable(
     make_custodian, issue, state, workdir, monkeypatch
 ):
     request, token = issue()
-    monkeypatch.setattr(files, "BUSY_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(credential_store, "READ_WAIT_SECONDS", 0)
     custodian = make_custodian()
     holder = sqlite3.connect(state / "credentials.db", isolation_level=None)
     holder.execute("BEGIN EXCLUSIVE")
