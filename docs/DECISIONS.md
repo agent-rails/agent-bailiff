@@ -201,9 +201,9 @@ The `certs` init service makes the CA in memory, signs one leaf per TLS service,
 
 ## D28. Echoes outside the result, and streams past the in-flight window
 
-**Decision:** agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and it sets no deadline on a whole call. With agentgateway v1.7.0 it narrows both gaps instead:
+**Decision:** agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and nothing in the gateway or the custodian sets a deadline on a whole call; the client's read deadline (30 s by default, counted from the response headers) ends only its own wait. With agentgateway v1.7.0 it narrows both gaps instead:
 
-- check-config requires `frontendPolicies.accessLog.remove` to include `mcp.error.message`, refuses `config.logging` keys other than `level` and `format`, and refuses `fields` under `config.tracing` and `config.metrics`, so the access log does not keep upstream error text.
+- check-config requires `frontendPolicies.accessLog.remove` to include `mcp.error.message`, refuses `config.logging` keys other than `level` and `format`, and refuses `fields` under `config.tracing` and `config.metrics`, so the measured access line does not keep the upstream error message.
 - The client and the proxy report a JSON-RPC error as `OutcomeUnknown` without its text and skip stream messages for other ids.
 - A result that arrives after `inflight_ttl` is refused as `response_unmatched` and, within the limit in D27, recorded under decide's entry when the clearance verifies.
 
@@ -213,15 +213,15 @@ A client that reaches the gateway directly, the agent's own uid included, can st
 
 - A gateway listener binds an IP address (`gateways.*.bindAddress` in the v1.7.0 config schema), so a listener the agent uid cannot open is not available.
 - Client certificates on the agent listener (`tls.root`) would bind the gateway to a client key, but the agent user runs the proxy ([ADOPT.md](ADOPT.md)), so the agent could read that key and nothing would be kept out. check-config allows only `cert` and `key` there (D24).
-- The schema's timeout policy has three fields. `requestTimeout` and `backendRequestTimeout` stop applying once the response headers arrive, and `responseIdleTimeout` bounds the gap between body frames, so a stream that keeps sending is not cut (`tests/test_agentgateway_e2e.py`).
-- A deadline in the custodian would not stop an upstream that has already acted. The `response_unmatched` entry tells the operator which call to reconcile.
-- The response hook does not run on errors or side messages. The upstream change is agentgateway#4245, proposed in agentgateway#4345, which was open and unmerged on 2026-11-29.
+- The schema's MCP timeout policy has three fields. `requestTimeout` and `backendRequestTimeout` stop applying once the response headers arrive, and `responseIdleTimeout` bounds the gap between body frames, so a stream that keeps sending is not cut (`tests/test_agentgateway_e2e.py`). The schema's other timeout fields do not bound a whole response either, read from the v1.7.0 schema and source and not run: `mcp.targets[].policies.http.requestTimeout` sets the same backend request timeout, and check-config refuses it; both `maxConnectionDuration` fields let an in-flight request finish.
+- A deadline in the custodian would not stop an upstream that has already acted. The `response_unmatched` entry, when it is recorded (D27), tells the operator which call to reconcile.
+- The response hook does not run on errors or side messages. The upstream issue is agentgateway#4245; agentgateway#4345, which would close it, was open and unmerged on 2026-11-29.
 
-The control against an upstream that echoes its credential stays a short-lived, target-bound credential (D20).
+The control against an upstream that echoes its credential stays a short-lived, target-bound credential where the target supports one (D20); target-bound minting is deferred.
 
 **Revisit when:** agentgateway ships response processing for errors and side messages (#177); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
 
-**Rejected:** client certificates on the agent listener today (the agent holds the key); a custodian-side call deadline (cannot undo an upstream action, and adds a refusal on calls that would have completed); our own patch to agentgateway (the maintainer's review of agentgateway#4345 already asks for what the redactor needs).
+**Rejected:** client certificates on the agent listener today (the agent holds the key); a custodian-side call deadline (cannot undo an upstream action, and adds a refusal on calls that would have completed); our own patch to agentgateway (a collaborator's review of agentgateway#4345 on 2026-11-20 asks for an explicit error slot and per-method opt-in for notifications and server requests, the shape the redactor needs; no commit had followed it by 2026-11-29).
 
 ## Deferred
 
