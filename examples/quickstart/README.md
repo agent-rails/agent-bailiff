@@ -1,10 +1,44 @@
 # Governed tool access quickstart
 
-A Docker Compose stack in which a scripted agent calls Gitea through agentgateway and gitea-mcp. The agent holds a task chain and its own signing key, never the Gitea token. Decide checks each `tools/call` against the task's scope, budget and replay ledger; the custodian injects the Gitea token only for an allowed call; allows, releases, revokes and most refusals go to a signed docket that an operator verifies.
+A Docker Compose stack in which a scripted agent calls Gitea through agentgateway and gitea-mcp. The agent holds a task chain and its own signing key, never the Gitea token.
 
-Requirements: Docker Engine 28.3.3 or later with Compose v2.20 or later, and `jq`. Older engines let other hosts on the network reach ports published on `127.0.0.1` (moby/moby#49325, CVE-2025-54388). Run every command from this directory.
+- Decide checks each `tools/call` against the task's scope, budget and replay ledger.
+- The custodian injects the Gitea token only for an allowed call.
+- Allows, releases, revokes and most refusals go to a signed docket that an operator verifies.
 
-The upstream is chosen by `UPSTREAM`, which names a config in `upstreams/`, or in the directory `BAILIFF_UPSTREAMS` names (see [`upstreams/schema.md`](upstreams/schema.md)). Plain `docker compose up` runs `stub`: `stub-upstream`, an in-repo Streamable HTTP MCP server with in-memory notes, and no Gitea. The stub stack stores no credential, so every call fails until the operator stores one; the stub accepts any value:
+One allowed call:
+
+```mermaid
+sequenceDiagram
+    participant A as agent
+    participant G as gateway
+    participant D as decide
+    participant C as custodian
+    participant U as upstream MCP server
+    A->>G: tools/call with the task chain
+    G->>D: check scope, budget and replay ledger
+    D-->>G: allow
+    G->>C: allowed call
+    C-->>G: Gitea token injected for this call
+    G->>U: call with the token
+    U-->>G: result
+    G->>C: result, on the custodian response socket
+    C-->>G: result with the token redacted
+    G-->>A: result
+```
+
+## Requirements
+
+- Docker Engine 28.3.3 or later with Compose v2.20 or later. Older engines let other hosts on the network reach ports published on `127.0.0.1` (moby/moby#49325, CVE-2025-54388).
+- `jq`.
+
+Run every command from this directory.
+
+## Choose the upstream
+
+`UPSTREAM` chooses the upstream. It names a config in `upstreams/`, or in the directory `BAILIFF_UPSTREAMS` names (see [`upstreams/schema.md`](upstreams/schema.md)).
+
+Plain `docker compose up` runs `stub`: `stub-upstream`, an in-repo Streamable HTTP MCP server with in-memory notes, and no Gitea. The stub stack stores no credential, so every call fails until the operator stores one; the stub accepts any value:
 
 ```console
 $ head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' \
@@ -45,13 +79,203 @@ $ export UPSTREAM=gitea COMPOSE_PROFILES=gitea
 | `gitea-secret`, `gitea-admin`, `bootstrap`, `credential-put`, `agent-key`, `gitea-task` | per component | `gitea` profile: seed Gitea, check and store its token, issue the walkthrough task |
 | `task-issuer` | 10007 | `operator` profile: `agent-bailiff task issue` into the bind-mounted `BAILIFF_TASK_DIR` (default `./tasks`), which must exist, owned by uid 10007 and not group or other writable |
 
-Every bailiff container and gitea-mcp is read-only, drops all capabilities and sets `no-new-privileges`. Processes talk over Unix sockets on named volumes; each server checks the peer uid. The upstream MCP servers, `cert-watch`, `baseline` and `gateway` have a network beyond `edge`: `upstream`, which is internal too. gitea-mcp has no network of its own: it joins `gitea-mcp-tls`'s network namespace and binds `127.0.0.1`, so the other containers on `upstream` reach it only through the sidecar's TLS port. If the sidecar restarts, gitea-mcp is left in the old namespace; recover with `docker compose restart gitea-mcp-tls`, which restarts gitea-mcp after it. Gitea has no network at all: it serves HTTP only on `/run/gitea/gitea.sock`, on the `gitea-run` tmpfs volume, which only `gitea`, `gitea-mcp`, `gitea-mcp-spike` and `bootstrap` mount, so its SSH server and port 3000 are closed, and `bootstrap` runs offline and seeds Gitea over that socket. Gitea's `ROOT_URL` is `http://gitea/`, the host gitea-mcp names with `-gitea-unix-socket`. Only the gateway also joins `egress`, a routable network with no destination filter: Docker publishes a port only for a container on a routable network, and an `https://` upstream needs it. `bootstrap` reaches Gitea only over that socket and holds no credential store; `credential-put` holds the store and is offline too. The two run as a pair over `credential-handoff`, an in-memory volume of at most 1 MiB and 64 inodes (63 files) that only those two services mount: `credential-put` exports any stored token, `bootstrap` checks it or mints a new one with `agent-bailiff credential-check --unix-socket /run/gitea/gitea.sock`, and `credential-put` stores a passing token with `put-credential --expect-fingerprint`. A refused token is never stored, and either service run alone fails at its deadline naming the other. Bootstrap does its checks within one budget that ends 5 seconds before `credential-put` stops waiting, and refuses rather than run past it or start the hand-off with less than 1 second left. Every Gitea request, connect and send included, ends at its deadline. After a refusal bootstrap writes `refused` first, so `credential-put` stops waiting, then deletes a token it minted within at most 30 more seconds; a delete that fails or is interrupted is printed as a note under the refusal. Once `checked` is on disk the token is handed off: bootstrap no longer deletes it and writes no `refused`, which `credential-put`, looking for the two names in turn, could find after missing `checked` and then store nothing; a bootstrap that finds a `checked` from another run refuses before it touches Gitea. Stopping bootstrap (`docker compose stop`, `down`, or Ctrl-C under `up`) sends it SIGTERM; bootstrap takes the first SIGTERM or SIGINT as a refusal and only records later ones. From the wait for `ready` until the hand-off, it exits 1 with `stopped by SIGTERM` after the same `refused` mark and delete. Whether the token was handed off is decided inside bootstrap, which records it as it writes `checked`, with stop signals held, and never by reading `checked` back, since `credential-put` removes it after storing the token: a stop at any point once `checked` is written deletes nothing. Its `stop_grace_period` is 45 seconds, past the 30 second delete. A later successful run retires the minted token when a stop leaves it live: a `--timeout` (`-t`) under 45 seconds or a `docker kill` cuts the delete short; a stop while bootstrap waits for `credential-put`'s report or retires older tokens, with `credential-put` stopped too before it stores the token, leaves it in Gitea unstored; and a SIGTERM that lands before bootstrap installs its handler, which it does only once the interpreter has started, imported its modules, parsed its arguments and taken the hand-off lock, is dropped by PID 1, so bootstrap runs on until it finishes or the SIGKILL. A stop after the handler is installed and before the wait for `ready` exits 1 with no `refused`; no token is minted by then. The order in which `docker compose down` stops bootstrap and Gitea is not verified; if Gitea stops first, the delete fails and is printed as a `may still be live` note. The boundary is that mount, not a key: both services already hold stronger secrets (`bootstrap` the Gitea admin password, `credential-put` the `kek` and the store), so the hand-off carries no key of its own. The only other writer is the operator, meaning any process that can use the Docker socket, the stack tests' `docker compose run` helpers included. `docker compose run credential-put` or `run bootstrap` starts a second instance on the same volume, and a re-run of `up` can leave an earlier one-shot container still running. Each side holds a kernel lock (`flock`) on its own file in the volume, `.credential-put.lock` or `.bootstrap.lock`, for its whole run, so a second instance of that side exits 1 with `another credential-put is running on /run/bailiff/credential-handoff` (or `bootstrap`) before it reads the store or any hand-off file; this was tested on OrbStack 2.2.5 (Docker 29.8.2) only. The lock is an accident control, not a defence: uid 10003 can ignore it. A side run with `--user 0` leaves a root-owned lock file that uid 10003 cannot open, so that side refuses until every container using the volume has stopped and the tmpfs is gone. The lock is advisory, so an image built before it takes none: after upgrading, rebuild and recreate both (`docker compose --profile gitea build`, then `up --force-recreate`). A bootstrap left running from an earlier run can still complete a new `credential-put`'s run, but only under the same upstream config: bootstrap writes a digest of the upstream it loaded (credential id, target, binding resource, check bounds and the rest) and `credential-put` refuses to store a check made under another, reporting the token not stored, so bootstrap deletes a newly minted one and, for a stored one it kept, retires no other token. `credential-put` names the fingerprint it stored, or failed to store, in its report, and bootstrap refuses a report for any other token, deleting and retiring nothing on it. The project name is fixed (`bailiff-quickstart`), so one pair runs per Docker daemon unless `-p` sets another. Bootstrap mints a new token only when the check refuses the stored one for broader scopes or as rejected; any other refusal keeps the stored token. Each new token gets a name unique to the run, `bailiff-quickstart-` and a random suffix; if Gitea's answer to the mint is lost or malformed, bootstrap deletes the token of that exact name, stopping at the first page that lists it, and fails. A token that Gitea lists or mints without a positive integer id fails bootstrap; it is never deleted, and its id is never printed. No token is deleted before the new one is stored: once `credential-put` reports it stored, bootstrap deletes by id every other token named `bailiff-quickstart`, or `bailiff-quickstart-` and 16 hex characters; other names are left alone. If the check refuses the new token or a later bootstrap step fails, bootstrap deletes only the new token, by id, and the stored token stays live. If `put-credential` fails or does not finish, `credential-put` reads the store back: if it holds the new token, `credential-put` reports it stored and exits non-zero, and bootstrap keeps it; otherwise it reports it not stored and bootstrap deletes it. If no report reaches bootstrap within its deadline, bootstrap exits non-zero and leaves the new token in Gitea for the next run. A run that keeps the stored token waits for `credential-put` to report it kept, then deletes the other tokens of those names too, sparing the one whose `token_last_eight` matches the stored token, so a token left in doubt is deleted then unless the store holds it. If listing or deleting tokens fails, bootstrap exits non-zero and the older tokens may still be live. To list or mint tokens, every run that mints a token or keeps the stored one first sets the `agent` user's Gitea password to a new random value using the admin password, so a password set on `agent` by hand does not survive a run. After a refusal the store holds the last token that passed, if any, which the custodian keeps releasing even if the check now refuses it. The custodian still starts: its dependency on the pair is optional so that the stub upstream runs without it. `docker compose up --wait` exits non-zero when the pair fails; act on that exit code. Bootstrap refuses an upstream URL that names a stack service, `localhost`, or a loopback, link-local, unspecified or multicast address. The gateway publishes its MCP port on `127.0.0.1` only (`GATEWAY_PORT`, default 18090), over TLS: its leaf names `gateway`, `localhost` and `127.0.0.1`, and it answers no plain HTTP. Any local user can connect to that port; the task chain and the agent's key gate calls, not the port. The `spike` profile adds `gitea-mcp-spike`, which publishes port 18080 on `127.0.0.1` (`GITEA_MCP_PORT`) for `tests/test_quickstart_spike.py`; a call there bypasses the gateway and carries no token.
+### Hardening
 
-Every service has a memory and process limit (`mem_limit`, `pids_limit`), with swap capped at the memory limit (`memswap_limit`), set at about three times the peak measured during the 32-client load run (`gitea` and `gitea-admin` 768 MiB and 256 processes, gitea-mcp 128 MiB and 64, every other service 256 MiB and 128). A runaway or forking process stops at its own container's limit instead of starving the host. There are no CPU limits, so one busy service can still slow the others.
+Every bailiff container and gitea-mcp is read-only, drops all capabilities and sets `no-new-privileges`.
 
-The task scope is `gitea.issues.list` and `gitea.issues.read` on `gitea/repos/quickstart/demo/*`, budget 20, one hour. Three routes exist (`upstreams/gitea-routes.json`, named by the upstream config `upstreams/gitea.json`, see [`upstreams/schema.md`](upstreams/schema.md)): `list_issues`, `issue_read`, and `get_file_contents`, which the task scope does not include. Each route builds its resource from the call's `owner` and `repo` arguments, for example `gitea/repos/quickstart/demo/issues`, so the scope names one repository. The custodian bindings cover `gitea/repos/quickstart/*`.
+### Networks and sockets
+
+Processes talk over Unix sockets on named volumes; each server checks the peer uid.
+
+```mermaid
+flowchart LR
+    agent["agent"] --- net_edge(("edge, internal"))
+    net_edge --- gateway["gateway"]
+    gateway --- net_upstream(("upstream, internal"))
+    gateway --- net_egress(("egress, routable"))
+    net_upstream --- stub["stub-upstream"]
+    net_upstream --- tls["gitea-mcp-tls"]
+    net_upstream --- certwatch["cert-watch"]
+    net_upstream --- baseline["baseline"]
+    tls -.-|"shared network namespace"| mcp["gitea-mcp"]
+    mcp -.-|"gitea-run socket"| gitea["gitea, no network"]
+    spike["gitea-mcp-spike"] -.-|"gitea-run socket"| gitea
+    bootstrap["bootstrap, offline"] -.-|"gitea-run socket"| gitea
+    bootstrap -.-|"credential-handoff volume"| credput["credential-put, offline"]
+    gateway -.-|"decide-run socket"| decide["decide"]
+    gateway -.-|"custodian-run socket"| custodian["custodian"]
+    decide -.-|"docket-run socket"| docket["docket"]
+    custodian -.-|"docket-run socket"| docket
+    exporter["exporter"] --- net_trace(("trace, internal"))
+    net_trace --- jaeger["jaeger"]
+```
+
+Solid lines are networks; dotted lines are a shared namespace, a Unix socket or a shared volume. The diagram leaves out the one-shot and operator services and draws the `gitea`, `spike` and `trace` profile services next to the default ones.
+
+- The upstream MCP servers, `cert-watch`, `baseline` and `gateway` have a network beyond `edge`: `upstream`, which is internal too.
+- Only the gateway also joins `egress`, a routable network with no destination filter: Docker publishes a port only for a container on a routable network, and an `https://` upstream needs it.
+
+gitea-mcp has no network of its own: it joins `gitea-mcp-tls`'s network namespace and binds `127.0.0.1`, so the other containers on `upstream` reach it only through the sidecar's TLS port. If the sidecar restarts, gitea-mcp is left in the old namespace; recover with `docker compose restart gitea-mcp-tls`, which restarts gitea-mcp after it.
+
+Gitea has no network at all: it serves HTTP only on `/run/gitea/gitea.sock`, so its SSH server and port 3000 are closed, and `bootstrap` runs offline and seeds Gitea over that socket. The socket is on the `gitea-run` tmpfs volume, which only `gitea`, `gitea-mcp`, `gitea-mcp-spike` and `bootstrap` mount.
+
+Gitea's `ROOT_URL` is `http://gitea/`, the host gitea-mcp names with `-gitea-unix-socket`.
+
+### Gitea credential hand-off
+
+`bootstrap` reaches Gitea only over that socket and holds no credential store. `credential-put` holds the store and is offline too.
+
+The two run as a pair over `credential-handoff`, an in-memory volume of at most 1 MiB and 64 inodes (63 files) that only those two services mount:
+
+1. `credential-put` exports any stored token.
+2. `bootstrap` checks it or mints a new one with `agent-bailiff credential-check --unix-socket /run/gitea/gitea.sock`.
+3. `credential-put` stores a passing token with `put-credential --expect-fingerprint`.
+
+A refused token is never stored, and either service run alone fails at its deadline naming the other.
+
+```mermaid
+sequenceDiagram
+    participant P as credential-put
+    participant H as credential-handoff volume
+    participant B as bootstrap
+    participant G as gitea
+    P->>H: export any stored token, ready
+    B->>H: wait for ready
+    B->>G: check the stored token or mint a new one
+    alt check passes
+        B->>H: checked
+        Note over B: token handed off, bootstrap no longer deletes it
+        P->>H: store a passing token, report stored, not stored or kept
+        B->>H: wait for the report
+        B->>G: on stored or kept, retire the other bailiff-quickstart tokens
+    else check refuses, or a stop from the wait for ready on
+        B->>H: refused
+        Note over P: stops waiting, stores nothing
+        B->>G: delete a token it minted, within 30 more seconds
+    end
+```
+
+#### Deadlines
+
+Bootstrap does its checks within one budget that ends 5 seconds before `credential-put` stops waiting, and refuses rather than run past it or start the hand-off with less than 1 second left.
+
+Every Gitea request, connect and send included, ends at its deadline.
+
+#### Refusals and the hand-off point
+
+After a refusal bootstrap writes `refused` first, so `credential-put` stops waiting, then deletes a token it minted within at most 30 more seconds. A delete that fails or is interrupted is printed as a note under the refusal.
+
+Once `checked` is on disk the token is handed off: bootstrap no longer deletes it and writes no `refused`, which `credential-put`, looking for the two names in turn, could find after missing `checked` and then store nothing.
+
+A bootstrap that finds a `checked` from another run refuses before it touches Gitea.
+
+#### Stop signals
+
+- Stopping bootstrap (`docker compose stop`, `down`, or Ctrl-C under `up`) sends it SIGTERM.
+- Bootstrap takes the first SIGTERM or SIGINT as a refusal and only records later ones.
+- A stop after the handler is installed and before the wait for `ready` exits 1 with no `refused`; no token is minted by then.
+- From the wait for `ready` until the hand-off, it exits 1 with `stopped by SIGTERM` after the same `refused` mark and delete.
+- Whether the token was handed off is decided inside bootstrap, which records it as it writes `checked`, with stop signals held, and never by reading `checked` back, since `credential-put` removes it after storing the token. A stop at any point once `checked` is written deletes nothing.
+- Bootstrap's `stop_grace_period` is 45 seconds, past the 30 second delete.
+
+A later successful run retires the minted token when a stop leaves it live:
+
+- A `--timeout` (`-t`) under 45 seconds or a `docker kill` cuts the delete short.
+- A stop while bootstrap waits for `credential-put`'s report or retires older tokens, with `credential-put` stopped too before it stores the token, leaves it in Gitea unstored.
+- A SIGTERM that lands before bootstrap installs its handler is dropped by PID 1, so bootstrap runs on until it finishes or the SIGKILL. Bootstrap installs the handler only once the interpreter has started, imported its modules, parsed its arguments and taken the hand-off lock.
+
+The order in which `docker compose down` stops bootstrap and Gitea is not verified; if Gitea stops first, the delete fails and is printed as a `may still be live` note.
+
+#### Who can write the hand-off
+
+The boundary is that mount, not a key: both services already hold stronger secrets (`bootstrap` the Gitea admin password, `credential-put` the `kek` and the store), so the hand-off carries no key of its own.
+
+The only other writer is the operator, meaning any process that can use the Docker socket, the stack tests' `docker compose run` helpers included.
+
+#### One instance per side
+
+`docker compose run credential-put` or `run bootstrap` starts a second instance on the same volume, and a re-run of `up` can leave an earlier one-shot container still running.
+
+Each side holds a kernel lock (`flock`) on its own file in the volume, `.credential-put.lock` or `.bootstrap.lock`, for its whole run, so a second instance of that side exits 1 with `another credential-put is running on /run/bailiff/credential-handoff` (or `bootstrap`) before it reads the store or any hand-off file. This was tested on OrbStack 2.2.5 (Docker 29.8.2) only.
+
+- The lock is an accident control, not a defence: uid 10003 can ignore it.
+- A side run with `--user 0` leaves a root-owned lock file that uid 10003 cannot open, so that side refuses until every container using the volume has stopped and the tmpfs is gone.
+- The lock is advisory, so an image built before it takes none: after upgrading, rebuild and recreate both (`docker compose --profile gitea build`, then `up --force-recreate`).
+
+The project name is fixed (`bailiff-quickstart`), so one pair runs per Docker daemon unless `-p` sets another.
+
+#### Reports bound to one run
+
+A bootstrap left running from an earlier run can still complete a new `credential-put`'s run, but only under the same upstream config:
+
+- Bootstrap writes a digest of the upstream it loaded (credential id, target, binding resource, check bounds and the rest).
+- `credential-put` refuses to store a check made under another, reporting the token not stored.
+- As a result, bootstrap deletes a newly minted one and, for a stored one it kept, retires no other token.
+
+`credential-put` names the fingerprint it stored, or failed to store, in its report, and bootstrap refuses a report for any other token, deleting and retiring nothing on it.
+
+#### Minting tokens
+
+- Bootstrap mints a new token only when the check refuses the stored one for broader scopes or as rejected; any other refusal keeps the stored token.
+- Each new token gets a name unique to the run, `bailiff-quickstart-` and a random suffix.
+- If Gitea's answer to the mint is lost or malformed, bootstrap deletes the token of that exact name, stopping at the first page that lists it, and fails.
+- A token that Gitea lists or mints without a positive integer id fails bootstrap; it is never deleted, and its id is never printed.
+- To list or mint tokens, every run that mints a token or keeps the stored one first sets the `agent` user's Gitea password to a new random value using the admin password, so a password set on `agent` by hand does not survive a run.
+
+#### Retiring tokens
+
+No token is deleted before the new one is stored.
+
+| When | What happens |
+| --- | --- |
+| `credential-put` reports the new token stored | Bootstrap deletes by id every other token named `bailiff-quickstart`, or `bailiff-quickstart-` and 16 hex characters; other names are left alone |
+| The check refuses the new token or a later bootstrap step fails | Bootstrap deletes only the new token, by id, and the stored token stays live |
+| `put-credential` fails or does not finish | `credential-put` reads the store back: if it holds the new token, `credential-put` reports it stored and exits non-zero, and bootstrap keeps it; otherwise it reports it not stored and bootstrap deletes it |
+| No report reaches bootstrap within its deadline | Bootstrap exits non-zero and leaves the new token in Gitea for the next run |
+| A run keeps the stored token | Bootstrap waits for `credential-put` to report it kept, then deletes the other tokens of those names too, sparing the one whose `token_last_eight` matches the stored token, so a token left in doubt is deleted then unless the store holds it |
+| Listing or deleting tokens fails | Bootstrap exits non-zero and the older tokens may still be live |
+
+#### After a refusal
+
+After a refusal the store holds the last token that passed, if any, which the custodian keeps releasing even if the check now refuses it.
+
+The custodian still starts: its dependency on the pair is optional so that the stub upstream runs without it. `docker compose up --wait` exits non-zero when the pair fails; act on that exit code.
+
+### Ports and upstream URLs
+
+Bootstrap refuses an upstream URL that names a stack service, `localhost`, or a loopback, link-local, unspecified or multicast address.
+
+The gateway publishes its MCP port on `127.0.0.1` only (`GATEWAY_PORT`, default 18090), over TLS: its leaf names `gateway`, `localhost` and `127.0.0.1`, and it answers no plain HTTP. Any local user can connect to that port; the task chain and the agent's key gate calls, not the port.
+
+The `spike` profile adds `gitea-mcp-spike`, which publishes port 18080 on `127.0.0.1` (`GITEA_MCP_PORT`) for `tests/test_quickstart_spike.py`; a call there bypasses the gateway and carries no token.
+
+### Resource limits
+
+Every service has a memory and process limit (`mem_limit`, `pids_limit`), with swap capped at the memory limit (`memswap_limit`), set at about three times the peak measured during the 32-client load run:
+
+| Services | Memory | Processes |
+| --- | --- | --- |
+| `gitea` and `gitea-admin` | 768 MiB | 256 |
+| gitea-mcp | 128 MiB | 64 |
+| every other service | 256 MiB | 128 |
+
+A runaway or forking process stops at its own container's limit instead of starving the host. There are no CPU limits, so one busy service can still slow the others.
+
+### Task scope and routes
+
+The task scope is `gitea.issues.list` and `gitea.issues.read` on `gitea/repos/quickstart/demo/*`, budget 20, one hour.
+
+Three routes exist (`upstreams/gitea-routes.json`, named by the upstream config `upstreams/gitea.json`, see [`upstreams/schema.md`](upstreams/schema.md)):
+
+- `list_issues`
+- `issue_read`
+- `get_file_contents`, which the task scope does not include
+
+Each route builds its resource from the call's `owner` and `repo` arguments, for example `gitea/repos/quickstart/demo/issues`, so the scope names one repository. The custodian bindings cover `gitea/repos/quickstart/*`.
 
 ## Run it
+
+### Start the stack
 
 ```console
 $ docker compose up --build --detach --wait
@@ -90,7 +314,13 @@ $ docker compose logs --no-log-prefix credential-put
 credential: created
 ```
 
-The probes are real calls made with the token before it is stored, so this is the token's measured reach, not its intended reach. The repository list is a sample of the first 50 the token can see; `credential-check` pages through all of them, and refuses past `--max-repos` (default 1000, or the upstream config's `max_repos`). Gitea repository-scoped fine-grained tokens are Enterprise-only, so the token reads both repositories, including `salaries.csv`. The check passes because both private repositories match the binding `gitea/repos/quickstart/*` and the scopes are exactly the upstream config's `required_permissions`; a token with broader scopes or private reach outside the binding is refused and not stored; a token stored by an earlier run stays in the store.
+The probes are real calls made with the token before it is stored, so this is the token's measured reach, not its intended reach.
+
+The repository list is a sample of the first 50 the token can see; `credential-check` pages through all of them, and refuses past `--max-repos` (default 1000, or the upstream config's `max_repos`).
+
+Gitea repository-scoped fine-grained tokens are Enterprise-only, so the token reads both repositories, including `salaries.csv`. The check passes because both private repositories match the binding `gitea/repos/quickstart/*` and the scopes are exactly the upstream config's `required_permissions`. A token with broader scopes or private reach outside the binding is refused and not stored; a token stored by an earlier run stays in the store.
+
+### Run the agent
 
 ```console
 $ docker compose run --rm -T agent run | tee run.json
@@ -111,6 +341,8 @@ $ docker compose run --rm -T agent run | tee run.json
 - Replayed: the exact headers and body of an allowed call are resent and refused.
 - Other repository: `list_issues` on `quickstart/payroll` is refused. Its resource is `gitea/repos/quickstart/payroll/issues`, outside the scope.
 - Disclosed: `issue_write` has no route and is refused before any scope check.
+
+### Read the docket and revoke
 
 The operator reads the docket, then revokes the task from a verified record:
 
@@ -145,13 +377,31 @@ $ docker compose run --rm -T reader
 agent-bailiff docket verify: 9 records verified, 9 printed
 ```
 
-The `revoke` record is the operator's; the agent container mounts neither the control key nor the ledger. The refusal after the revoke is not in the docket: decide could not verify the chain, so it logs the refusal instead of recording it.
+The `revoke` record is the operator's; the agent container mounts neither the control key nor the ledger.
+
+The refusal after the revoke is not in the docket: decide could not verify the chain, so it logs the refusal instead of recording it.
 
 ## Certificates
 
-`certs` runs first on every `up`. On a fresh install it makes a CA in memory, signs one leaf per TLS service, writes them and discards the CA key, so no file holds it. A later run keeps a complete set that chains to that CA and prints `kept gen-0001`. A partial or mixed set is refused with the reissue runbook, and `up` stops there.
+`certs` runs first on every `up`:
 
-Each service's key has its own volume (`certs-gateway`, `certs-stub-upstream`, `certs-gitea-mcp-tls`): the key is mode 0440 in that service's group (20005, 20006, 20007), and the volume's directory is mode 0750 in the same group. The CA and the leaf certificates are in `certs-public`, readable by every uid. `certs` runs offline as its own uid, with no capabilities, in the three key groups. Leaves last 365 days (`--days`) and the CA twice as long.
+- On a fresh install it makes a CA in memory, signs one leaf per TLS service, writes them and discards the CA key, so no file holds it.
+- A later run keeps a complete set that chains to that CA and prints `kept gen-0001`.
+- A partial or mixed set is refused with the reissue runbook, and `up` stops there.
+
+### Where the keys live
+
+Each service's key has its own volume: the key is mode 0440 in that service's group, and the volume's directory is mode 0750 in the same group.
+
+| Volume | Group |
+| --- | --- |
+| `certs-gateway` | 20005 |
+| `certs-stub-upstream` | 20006 |
+| `certs-gitea-mcp-tls` | 20007 |
+
+The CA and the leaf certificates are in `certs-public`, readable by every uid. `certs` runs offline as its own uid, with no capabilities, in the three key groups. Leaves last 365 days (`--days`) and the CA twice as long.
+
+### Trust the install CA
 
 Copy the CA out for a client on the host, and pass it to the proxy:
 
@@ -162,9 +412,24 @@ $ agent-bailiff proxy run --gateway-url https://127.0.0.1:18090/mcp --gateway-ca
 
 Without `--gateway-ca` the client verifies the gateway against the system roots, and the handshake fails.
 
-`cert-watch` checks the set every 6 hours, and connects to `stub-upstream`, `gateway` and, when it is the configured upstream, `gitea-mcp-tls` on the internal `upstream` network to check that each serves its current leaf, verified with the install CA. `docker compose ps cert-watch` shows `unhealthy` once the set is incomplete, a leaf does not chain to the CA, a certificate expires within 30 days, or a service serves an older certificate. The whole check, probes included, runs under one 8 second deadline, below the 10 second healthcheck timeout, so a silent service or a slow name lookup fails the check with its reason rather than the timeout. `cert-watch` mounts no key, so it never checks that a key matches its certificate; `certs` checks that only when it runs, at `up` and at `docker compose restart certs`. The rest of the stack keeps running.
-
 The stub and Gitea upstream configs name `"ca_file": "install"`, so `gateway-init` copies the install CA into the gateway config, and the gateway trusts only that CA for `https://stub-upstream:8443` and `https://gitea-mcp-tls:8443`. Bootstrap refuses an `https://` url to an upstream server in the stack without it.
+
+### Watch the certificates
+
+`cert-watch` checks the set every 6 hours. It connects to `stub-upstream`, `gateway` and, when it is the configured upstream, `gitea-mcp-tls` on the internal `upstream` network to check that each serves its current leaf, verified with the install CA.
+
+`docker compose ps cert-watch` shows `unhealthy` once any of these holds:
+
+- the set is incomplete;
+- a leaf does not chain to the CA;
+- a certificate expires within 30 days;
+- a service serves an older certificate.
+
+The whole check, probes included, runs under one 8 second deadline, below the 10 second healthcheck timeout, so a silent service or a slow name lookup fails the check with its reason rather than the timeout.
+
+`cert-watch` mounts no key, so it never checks that a key matches its certificate; `certs` checks that only when it runs, at `up` and at `docker compose restart certs`. The rest of the stack keeps running.
+
+### Reissue
 
 Reissue with the stack stopped. It makes a new CA, so every client needs the new `ca.pem`:
 
@@ -174,11 +439,22 @@ $ docker compose run --rm certs issue --reissue
 $ docker compose up --detach --wait
 ```
 
-A reissue writes a new generation (`gen-0002`) in every volume, then switches each volume's `current` link, then deletes every other generation and syncs each volume's directory, so no earlier key stays on disk once the reissue returns. A reissue is not atomic across the volumes: each switch is atomic, the set of four is not, since each service mounts only its own key volume. Instead it fails closed. A crash after the new generation is written leaves a volume with two generations, or volumes on different generations; the next `up` refuses either with the runbook, and `certs issue --reissue` recovers. There is no live reissue: a service reads its certificate only at start.
+A reissue runs in three steps:
+
+1. It writes a new generation (`gen-0002`) in every volume.
+2. It then switches each volume's `current` link.
+3. It then deletes every other generation and syncs each volume's directory, so no earlier key stays on disk once the reissue returns.
+
+A reissue is not atomic across the volumes: each switch is atomic, the set of four is not, since each service mounts only its own key volume. Instead it fails closed. A crash after the new generation is written leaves a volume with two generations, or volumes on different generations; the next `up` refuses either with the runbook, and `certs issue --reissue` recovers.
+
+There is no live reissue: a service reads its certificate only at start.
 
 ## Tracing and the revoke rule
 
-Two optional profiles. `trace` runs Jaeger and `agent-bailiff docket export`; `rule` runs `rule.py`, a rule (not detection) that revokes a task when decide refuses one of its `gitea.contents.read` calls as `out_of_scope` or records `refusals_capped` for it.
+Two optional profiles:
+
+- `trace` runs Jaeger and `agent-bailiff docket export`.
+- `rule` runs `rule.py`, a rule (not detection) that revokes a task when decide refuses one of its `gitea.contents.read` calls as `out_of_scope` or records `refusals_capped` for it.
 
 ```console
 $ COMPOSE_PROFILES=gitea,trace,rule docker compose up --build --detach --wait
@@ -202,13 +478,20 @@ $ docker compose run --rm -T agent after-revoke
     {"scenario": "call after revoke refused", "expected": "refused: chain_invalid", "observed": "refused: chain_invalid", "pass": true}
 ```
 
-`inject` stops after the refused call, so no later scenario races the revoke. Jaeger is at <http://127.0.0.1:16686> (`JAEGER_PORT`). Each docket writer is one service, for example `agent-bailiff-rule.quickstart`. The revoke span is a child of the `decide refuse` span in the same trace.
+`inject` stops after the refused call, so no later scenario races the revoke.
+
+### The revoke rule
 
 - The rule matches signed fields only: writer `decide.quickstart`, decision `refuse`, reason `out_of_scope`, and a configured tool. It sees only what decide recorded, and it decides nothing about intent.
 - It follows the verified docket with its own checkpoint (`rule-data`), saved after each batch it handled. A restart does not revoke again. A crash before the checkpoint is saved repeats every revoke in that batch on restart: one extra `revoke` record per task, no second effect, because the ledger revoke is idempotent.
 - The rule exits on any failed revoke (ledger busy, docket unreachable, or a revoke applied whose docket record was not acknowledged) and compose restarts it (`restart: on-failure`); the restart repeats the unsaved batch, which records any missing revoke. A record that fails every time shows as a restart loop in `docker compose ps`; while it loops, later refusals are not revoked.
 - The revoke is asynchronous. Between decide's refusal and the revoke, at least one 0.5 s poll, the task's in-scope calls are still allowed. A refusal the docket did not record never reaches the rule.
 - It signs as its own docket writer, `rule.quickstart`, so it never shares a sequence with the operator `control` command. It runs as decide's uid, like `control`; see H1.
+
+### Traces
+
+Jaeger is at <http://127.0.0.1:16686> (`JAEGER_PORT`). Each docket writer is one service, for example `agent-bailiff-rule.quickstart`. The revoke span is a child of the `decide refuse` span in the same trace.
+
 - Spans come from verified docket records, never from the call path. The exporter reads the docket read-only, as uid 10008 in the docket reader group, on an internal network that reaches only Jaeger. A slow or stopped exporter delays spans; it never delays or refuses a call. The gateway itself is not traced.
 - Export is not evidence. Jaeger is a view; the signed docket is the record, and `docket verify` checks it.
 - The Jaeger UI has no login. Spans carry no secrets or arguments, but they show each record's principal, agent key and tenant/task handles to anyone who can reach `127.0.0.1` on this host.
@@ -230,6 +513,8 @@ agent-bailiff docket verify: 0 retained segments match their receipts
 - The quickstart cuts a segment at 256 MiB and keeps 16 GiB, so a demo run seals no segment and removes nothing. `tests/test_docket_rotation_e2e.py` covers cut, archive and removal.
 - Only the archiver can read the archive, so `docket verify --archive` and `docket export --archive` cannot run against it from the reader or exporter here.
 
+## Remove the stack
+
 Remove the stack and its volumes, including any profile services:
 
 ```console
@@ -237,12 +522,28 @@ $ rm -f run.json inject.json
 $ docker compose --profile "*" down --volumes --remove-orphans
 ```
 
-`tests/test_quickstart_stack.py`, `tests/test_quickstart.py`, `tests/test_quickstart_trace.py`, `tests/test_quickstart_canary.py` and `tests/test_quickstart_load.py` run the Gitea stack, `tests/test_quickstart_default.py` the default stub stack, `tests/test_adopt_stack.py` the adopter path on it (credential, route draft, agent key, task issue, stdio proxy; the proxy runs as `AGENT_BAILIFF_TEST_AGENT_USER` without `--allow-shared-user`, or as the test's own user with it when that variable is unset; one test also runs `proxy run` as the test's own user without the flag and expects a refusal that names the Docker socket), and `tests/test_quickstart_tls.py` an `https://` upstream behind a configured CA, under `AGENT_BAILIFF_TEST_QUICKSTART=1` (load also needs `AGENT_BAILIFF_TEST_QUICKSTART_LOAD=1`).
+## Stack tests
+
+These tests run under `AGENT_BAILIFF_TEST_QUICKSTART=1` (load also needs `AGENT_BAILIFF_TEST_QUICKSTART_LOAD=1`):
+
+- `tests/test_quickstart_stack.py`, `tests/test_quickstart.py`, `tests/test_quickstart_trace.py`, `tests/test_quickstart_canary.py` and `tests/test_quickstart_load.py` run the Gitea stack.
+- `tests/test_quickstart_default.py` runs the default stub stack.
+- `tests/test_adopt_stack.py` runs the adopter path on the default stub stack: credential, route draft, agent key, task issue, stdio proxy.
+  - The proxy runs as `AGENT_BAILIFF_TEST_AGENT_USER` without `--allow-shared-user`, or as the test's own user with it when that variable is unset.
+  - One test also runs `proxy run` as the test's own user without the flag and expects a refusal that names the Docker socket.
+- `tests/test_quickstart_tls.py` runs an `https://` upstream behind a configured CA.
 
 ## What this shows
 
-- Scoped claims: decide allows a call only when the tool and resource are in the task scope, the budget has room and the call was not seen before. The resource comes from the route: a fixed string, or a template filled from named arguments that must be identifiers (`[A-Za-z0-9_][A-Za-z0-9._-]{0,99}`, and the filled resource must be a valid scope entry). A resource grant must be exact or end at `/*`, and a tool grant exact or end at `.*`; `task issue` refuses any other pattern, and decide refuses a task whose leaf grant is one with `unbounded_scope`.
-- The agent never holds the Gitea token. The canary test reads the stored token and scans for it, its base64 form and the base64 of `token <value>` across every bailiff named volume (not Gitea's own `gitea-data` and `gitea-config`), the agent container's whole filesystem and environment, and the logs of every service. The only place the test permits a hit is Gitea's own logs. It passed on agent-warrant 0.3.0.
+- Scoped claims: decide allows a call only when the tool and resource are in the task scope, the budget has room and the call was not seen before.
+  - The resource comes from the route: a fixed string, or a template filled from named arguments that must be identifiers (`[A-Za-z0-9_][A-Za-z0-9._-]{0,99}`, and the filled resource must be a valid scope entry).
+  - A resource grant must be exact or end at `/*`, and a tool grant exact or end at `.*`; `task issue` refuses any other pattern, and decide refuses a task whose leaf grant is one with `unbounded_scope`.
+- The agent never holds the Gitea token. The canary test reads the stored token and scans for it, its base64 form and the base64 of `token <value>` across:
+  - every bailiff named volume (not Gitea's own `gitea-data` and `gitea-config`);
+  - the agent container's whole filesystem and environment;
+  - the logs of every service.
+
+  The only place the test permits a hit is Gitea's own logs. It passed on agent-warrant 0.3.0.
 - Each release is bound to one decide allow, and the custodian limits releases to 60 per task per 60 seconds (`rate_limit`, `rate_window`).
 - An operator revoke stops later calls on the task, and so does the rule's revoke after an out-of-scope refusal.
 - Load baseline with tracing on (`benchmarks/quickstart-2026-11-20.json`, one Apple-silicon Docker Desktop host, `list_issues`, 20 calls per client): every call returned a result and none was refused with `docket_unavailable`. Backlog is the docket records not yet exported when the clients finished; catch-up is the time until the exporter's checkpoint reached the end of the docket.
@@ -274,15 +575,27 @@ $ docker compose --profile "*" down --volumes --remove-orphans
 - gitea-mcp's `tools/list` exposes 48 tools, writes included, and the gateway returns all of them. Only the three routed tools can be called; the decide processor refuses any other name with `unknown_tool` before a scope check.
 - The rule is not detection. It acts on an `out_of_scope` refusal of one configured tool, or on 17 agent-caused refusals of one task in 60 s; misuse that decide allows, or a few refusals for another reason, does not trigger it. An agent probing the payroll repo with `list_issues` (`gitea.issues.list`) a few times is refused as `out_of_scope` but not revoked.
 - Evidence is scoped:
-  - Not every refusal is recorded. An `unknown_tool` refusal, a refusal on an unverifiable chain (`chain_invalid`, including a call after a revoke) and, per task in 60 s, refusals past the 17th caused by the agent's request (scope, cost, binding, policy) or past the 17th of any other reason write no record. The 17th agent-caused refusal is recorded as `refusals_capped` and the rule revokes on it as on `out_of_scope`, so padding a task with refusals does not hide a later probe. Suspension, outage and replay refusals get `operational_refusals_capped`, which does not revoke. Past 4096 windows in one tenant per 60 s, decide records one `tenant_refusals_capped` marker and the rule takes no action (THREAT_MODEL "Unrecorded refusals").
+  - Not every refusal is recorded. These write no record: an `unknown_tool` refusal, a refusal on an unverifiable chain (`chain_invalid`, including a call after a revoke) and, per task in 60 s, refusals past the 17th caused by the agent's request (scope, cost, binding, policy) or past the 17th of any other reason.
+    - The 17th agent-caused refusal is recorded as `refusals_capped` and the rule revokes on it as on `out_of_scope`, so padding a task with refusals does not hide a later probe.
+    - Suspension, outage and replay refusals get `operational_refusals_capped`, which does not revoke.
+    - Past 4096 windows in one tenant per 60 s, decide records one `tenant_refusals_capped` marker and the rule takes no action (THREAT_MODEL "Unrecorded refusals").
   - A `release` record means the custodian released the token, not that Gitea applied the call: `released, target outcome unknown`.
   - The docket owner (uid 10001) can truncate the docket. The reader verifies signatures and order of what is there, not that nothing was removed from the end.
 - Limits of this setup:
-  - H1: each long-running Bailiff service runs as its own uid, except `rule`, which runs, like the operator's one-shot `control`, as decide's uid (10002) because they write the decide-owned ledger. Both mount `decide-data` read-only for decide's config, so they can also read decide's signing key; anyone who can run `control`, or who controls the `rule` container, can sign as decide. The one-shot `custodian-init`, `gitea-secret`, `bootstrap`, `credential-put` and `gateway-check` run as the custodian's uid (10003). That uid owns the Gitea admin password in the `gitea-admin` volume, which `bootstrap` reads to create the agent user and token; the running `custodian` does not mount that volume. `custodian-data` holds the custodian's signing key and the key encryption key (`kek`) next to the encrypted `credentials.db`. Only the containers that mount it, `custodian-init`, `custodian`, `credential-put` and, read-only, `gateway-check`, can decrypt the Gitea token and, as with decide's key, sign as the custodian; `bootstrap` and `gitea-secret` run as the same uid without it. Any process that can start a container with that volume can do the same; forged custodian records pass `docket verify`. `gitea-admin` runs as uid 1000 and mounts Gitea's data and config read-write. The isolation rests on uids and socket peer checks, not on separate hosts.
+  - H1: each long-running Bailiff service runs as its own uid, except `rule`, which runs, like the operator's one-shot `control`, as decide's uid (10002) because they write the decide-owned ledger.
+    - Both mount `decide-data` read-only for decide's config, so they can also read decide's signing key; anyone who can run `control`, or who controls the `rule` container, can sign as decide.
+    - The one-shot `custodian-init`, `gitea-secret`, `bootstrap`, `credential-put` and `gateway-check` run as the custodian's uid (10003). That uid owns the Gitea admin password in the `gitea-admin` volume, which `bootstrap` reads to create the agent user and token; the running `custodian` does not mount that volume.
+    - `custodian-data` holds the custodian's signing key and the key encryption key (`kek`) next to the encrypted `credentials.db`. Only the containers that mount it, `custodian-init`, `custodian`, `credential-put` and, read-only, `gateway-check`, can decrypt the Gitea token and, as with decide's key, sign as the custodian; `bootstrap` and `gitea-secret` run as the same uid without it.
+    - Any process that can start a container with that volume can do the same; forged custodian records pass `docket verify`.
+    - `gitea-admin` runs as uid 1000 and mounts Gitea's data and config read-write.
+    - The isolation rests on uids and socket peer checks, not on separate hosts.
   - H2: state lives in named volumes only; a bind mount on macOS breaks socket ownership.
   - H3: containers share the host kernel. Isolation is as strong as separate host users, no stronger.
   - H5: the agent is a script. This shows what the gateway enforces, not how a model behaves under injection.
   - H6: an allowed tool used for harm inside its scope is not stopped (OWASP ASI02, LLM06).
-  - H7: tracing is optional (`trace` profile), built after the fact from verified docket records, and off the call path. It is not evidence; the docket is. Span delivery is at least once: a restart after a failed export can send a span again. The trace id is the one in the agent's `traceparent` header, which the leaf proof does not bind, so the agent chooses which trace the decide and custodian records join, including another task's. The gateway forwards `traceparent` and `tracestate` to the upstream as the agent sent them.
+  - H7: tracing is optional (`trace` profile), built after the fact from verified docket records, and off the call path. It is not evidence; the docket is.
+    - Span delivery is at least once: a restart after a failed export can send a span again.
+    - The trace id is the one in the agent's `traceparent` header, which the leaf proof does not bind, so the agent chooses which trace the decide and custodian records join, including another task's.
+    - The gateway forwards `traceparent` and `tracestate` to the upstream as the agent sent them.
   - H8: the task root comes from a local issuer key, not a human login. A later login flow uses device code; the password grant is forbidden (RFC 9700 section 2.4).
 - The gateway config is `gateway.json`, not `gateway.yaml`: `check-config` reads JSON only, and `gateway-check` verifies that same file against the routes and bindings before the gateway starts.
