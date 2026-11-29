@@ -538,13 +538,13 @@ def call_access_line(gateway):
 
 def record_redactor_calls(monkeypatch):
     seen = []
-    check_response = RedactorProcessor.check_response
+    claim_response = RedactorProcessor.claim_response
 
     def recording(processor, message):
         seen.append(message.method)
-        return check_response(processor, message)
+        return claim_response(processor, message)
 
-    monkeypatch.setattr(RedactorProcessor, "check_response", recording)
+    monkeypatch.setattr(RedactorProcessor, "claim_response", recording)
     return seen
 
 
@@ -559,6 +559,10 @@ def test_an_echo_in_a_json_rpc_error_reaches_a_direct_client_but_not_the_access_
     line = call_access_line(stack["gateway"])
     assert "mcp.error.message" not in line and DEPLOY_SECRET.decode() not in line, line
     assert alerts(workdir) == []
+    stack["upstream"].call_reply = None
+    status, body = call_once(stack, "n-2")
+    assert status == 200 and body["result"] == text_result("deployed"), body
+    assert redacted == ["tools/call"]
 
 
 MIB = 1024 * 1024
@@ -593,14 +597,14 @@ def call_once(stack, nonce="n-1"):
 @pytest.mark.parametrize("delay", [0, 3])
 def test_the_gateway_sends_check_response_once_per_result(stack, monkeypatch, delay):
     seen = []
-    check_response = RedactorProcessor.check_response
+    claim_response = RedactorProcessor.claim_response
 
     def slow(processor, message):
         seen.append(message.method)
         time.sleep(delay)
-        return check_response(processor, message)
+        return claim_response(processor, message)
 
-    monkeypatch.setattr(RedactorProcessor, "check_response", slow)
+    monkeypatch.setattr(RedactorProcessor, "claim_response", slow)
     status, body = call_once(stack)
     assert status == 200 and body["result"] == text_result("deployed"), body
     assert seen == ["tools/call"]
@@ -608,14 +612,14 @@ def test_the_gateway_sends_check_response_once_per_result(stack, monkeypatch, de
 
 def test_the_gateway_does_not_repeat_a_timed_out_check_response_while_watched(stack, monkeypatch):
     seen = []
-    check_response = RedactorProcessor.check_response
+    claim_response = RedactorProcessor.claim_response
 
     def late(processor, message):
         seen.append(message.method)
         time.sleep(PROCESSOR_TIMEOUT_SECONDS + 1)
-        return check_response(processor, message)
+        return claim_response(processor, message)
 
-    monkeypatch.setattr(RedactorProcessor, "check_response", late)
+    monkeypatch.setattr(RedactorProcessor, "claim_response", late)
     started = time.monotonic()
     status, body = call_once(stack)
     waited = time.monotonic() - started
@@ -630,13 +634,13 @@ def test_the_gateway_does_not_repeat_a_timed_out_check_response_while_watched(st
 def test_max_buffer_size_bounds_an_mcp_result_body(stack, stack_options, monkeypatch):
     limit = stack_options.get("max_buffer_size", DEFAULT_BODY_LIMIT)
     seen = []
-    check_response = RedactorProcessor.check_response
+    claim_response = RedactorProcessor.claim_response
 
     def measuring(processor, message):
         seen.append(len(message.mcp_response))
-        return check_response(processor, message)
+        return claim_response(processor, message)
 
-    monkeypatch.setattr(RedactorProcessor, "check_response", measuring)
+    monkeypatch.setattr(RedactorProcessor, "claim_response", measuring)
     stack["upstream"].call_reply = body_of_size(limit)
     status, body = call_once(stack, "n-1")
     assert status == 200 and len(body["result"]["content"][0]["text"]) > limit - 128, status
@@ -653,7 +657,7 @@ def test_the_body_limit_does_not_bound_the_result_a_processor_returns(stack, mon
     mutated = json.dumps(text_result("b" * (2 * DEFAULT_BODY_LIMIT))).encode()
     monkeypatch.setattr(
         RedactorProcessor,
-        "check_response",
+        "claim_response",
         lambda processor, message: ext_mcp_pb2.McpResponseResult(mutated=mutated),
     )
     status, body = call_once(stack)

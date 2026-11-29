@@ -278,6 +278,13 @@ def call_result(text, **extra):
     return json.dumps({"content": [{"type": "text", "text": text}], **extra}).encode()
 
 
+def check_response(custodian, token, result, now):
+    claim = custodian.claim_response(token, now)
+    if isinstance(claim, ResponseRefused):
+        return claim
+    return custodian.scan_response(claim, result, now)
+
+
 def released(make_custodian, issue, **options):
     request, token = issue()
     custodian = make_custodian(monotonic_ns=Clock(), **options)
@@ -288,14 +295,14 @@ def released(make_custodian, issue, **options):
 
 def test_a_result_without_an_echo_passes_unchanged(make_custodian, issue, workdir):
     custodian, token, _ = released(make_custodian, issue)
-    assert custodian.check_response(token, call_result("deployed"), NOW + 2) == ResponseChecked(None)
+    assert check_response(custodian, token, call_result("deployed"), NOW + 2) == ResponseChecked(None)
     assert [entry.decision for entry in custodian_entries(workdir)] == ["release"]
 
 
 def test_an_echoed_credential_is_redacted_and_alerted(make_custodian, issue, workdir):
     custodian, token, result = released(make_custodian, issue)
     raw = base64.b64encode(f"Authorization: {SECRET}".encode()).decode()
-    checked = custodian.check_response(token, call_result(f"got {SECRET}", structuredContent={"b": raw}), NOW + 2)
+    checked = check_response(custodian, token, call_result(f"got {SECRET}", structuredContent={"b": raw}), NOW + 2)
     assert isinstance(checked, ResponseChecked)
     document = json.loads(checked.result)
     assert document["content"][0]["text"] == f"got {MARKER}"
@@ -372,7 +379,7 @@ def test_scan_response_records_a_refusal_under_the_claimed_release(make_custodia
 
 def test_an_error_result_is_redacted(make_custodian, issue):
     custodian, token, _ = released(make_custodian, issue)
-    checked = custodian.check_response(token, call_result(f"401 for {SECRET}", isError=True), NOW + 2)
+    checked = check_response(custodian, token, call_result(f"401 for {SECRET}", isError=True), NOW + 2)
     assert json.loads(checked.result) == {"content": [{"type": "text", "text": f"401 for {MARKER}"}], "isError": True}
 
 
@@ -380,7 +387,7 @@ def test_a_failed_alert_still_returns_the_redacted_result(make_custodian, issue,
     docket = FailAlertDocket(open_docket("custodian", "custodian-1", test_custodian.CUSTODIAN_KEY))
     custodian, token, result = released(make_custodian, issue, docket=docket)
     with caplog.at_level(logging.ERROR, logger="agent_bailiff.custodian.custodian"):
-        checked = custodian.check_response(token, call_result(SECRET), NOW + 2)
+        checked = check_response(custodian, token, call_result(SECRET), NOW + 2)
     assert json.loads(checked.result)["content"][0]["text"] == MARKER
     assert "credential echo alert" in caplog.text and result.op_id in caplog.text
     assert "deploy-secret" not in caplog.text
@@ -389,31 +396,31 @@ def test_a_failed_alert_still_returns_the_redacted_result(make_custodian, issue,
 def test_logs_never_carry_the_credential(make_custodian, issue, caplog):
     custodian, token, _ = released(make_custodian, issue)
     with caplog.at_level(logging.DEBUG):
-        custodian.check_response(token, call_result(f"x {SECRET} y"), NOW + 2)
-        custodian.check_response(token, call_result(SECRET), NOW + 2)
+        check_response(custodian, token, call_result(f"x {SECRET} y"), NOW + 2)
+        check_response(custodian, token, call_result(SECRET), NOW + 2)
     assert "deploy-secret" not in caplog.text
     assert "ZGVwbG95LXNlY3JldA" not in caplog.text
 
 
 def test_a_result_is_checked_once(make_custodian, issue, caplog):
     custodian, token, _ = released(make_custodian, issue)
-    assert custodian.check_response(token, call_result("ok"), NOW + 2) == ResponseChecked(None)
+    assert check_response(custodian, token, call_result("ok"), NOW + 2) == ResponseChecked(None)
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
-        assert custodian.check_response(token, call_result(SECRET), NOW + 2) == ResponseRefused("response_unmatched")
+        assert check_response(custodian, token, call_result(SECRET), NOW + 2) == ResponseRefused("response_unmatched")
     assert "no in-flight release" in caplog.text
 
 
 def test_an_unknown_clearance_is_unmatched(make_custodian, issue):
     custodian, token, _ = released(make_custodian, issue)
     other_request, other_token = issue(nonce="n-2")
-    assert custodian.check_response(other_token, call_result(SECRET), NOW + 2) == ResponseRefused("response_unmatched")
-    assert custodian.check_response(token, call_result(SECRET), NOW + 2) != ResponseRefused("response_unmatched")
+    assert check_response(custodian, other_token, call_result(SECRET), NOW + 2) == ResponseRefused("response_unmatched")
+    assert check_response(custodian, token, call_result(SECRET), NOW + 2) != ResponseRefused("response_unmatched")
 
 
 @pytest.mark.parametrize("token", [None, "", 7])
 def test_a_missing_clearance_is_refused(make_custodian, issue, workdir, token):
     custodian, _, _ = released(make_custodian, issue)
-    assert custodian.check_response(token, call_result(SECRET), NOW + 2) == ResponseRefused(
+    assert check_response(custodian, token, call_result(SECRET), NOW + 2) == ResponseRefused(
         "response_clearance_missing"
     )
     assert [entry.decision for entry in custodian_entries(workdir)] == ["release"]
@@ -421,18 +428,18 @@ def test_a_missing_clearance_is_refused(make_custodian, issue, workdir, token):
 
 def test_a_non_ascii_clearance_is_unmatched(make_custodian, issue):
     custodian, _, _ = released(make_custodian, issue)
-    assert custodian.check_response("clé", call_result(SECRET), NOW + 2) == ResponseRefused("response_unmatched")
+    assert check_response(custodian, "clé", call_result(SECRET), NOW + 2) == ResponseRefused("response_unmatched")
 
 
 def test_an_unreadable_result_is_refused(make_custodian, issue):
     custodian, token, _ = released(make_custodian, issue)
-    assert custodian.check_response(token, b'{"a": NaN}', NOW + 2) == ResponseRefused("response_unreadable")
+    assert check_response(custodian, token, b'{"a": NaN}', NOW + 2) == ResponseRefused("response_unreadable")
 
 
 def test_an_oversize_redacted_result_is_refused(make_custodian, issue):
     custodian, token, _ = released(make_custodian, issue)
     raw = json.dumps({"text": "é" * 1_000_000 + SECRET}, ensure_ascii=False).encode()
-    assert custodian.check_response(token, raw, NOW + 2) == ResponseRefused("response_oversize")
+    assert check_response(custodian, token, raw, NOW + 2) == ResponseRefused("response_oversize")
 
 
 def test_an_internal_error_is_refused(make_custodian, issue, workdir, monkeypatch, caplog):
@@ -443,7 +450,7 @@ def test_an_internal_error_is_refused(make_custodian, issue, workdir, monkeypatc
 
     monkeypatch.setattr(custodian_module, "redact", explode)
     with caplog.at_level(logging.ERROR, logger="agent_bailiff.custodian.custodian"):
-        assert custodian.check_response(token, call_result(SECRET), NOW + 2) == ResponseRefused(
+        assert check_response(custodian, token, call_result(SECRET), NOW + 2) == ResponseRefused(
             "response_internal_error"
         )
     assert "deploy-secret" not in caplog.text
@@ -457,7 +464,7 @@ def test_an_expired_release_is_unmatched(make_custodian, issue):
     custodian = make_custodian(monotonic_ns=clock)
     assert isinstance(custodian.release(token, request, NOW + 1), Released)
     clock.now += TTL_NS
-    assert custodian.check_response(token, call_result(SECRET), NOW + 2) == ResponseRefused("response_unmatched")
+    assert check_response(custodian, token, call_result(SECRET), NOW + 2) == ResponseRefused("response_unmatched")
 
 
 def test_every_response_reason_is_outside_the_client_refusal_reasons():
@@ -481,7 +488,7 @@ def test_an_echoed_effector_release_token_is_redacted(make_custodian, issue, wor
     )
     result = custodian.release(token, request, NOW + 1)
     assert result.tier == "effector"
-    checked = custodian.check_response(token, call_result(f"release was {result.header_value}"), NOW + 2)
+    checked = check_response(custodian, token, call_result(f"release was {result.header_value}"), NOW + 2)
     assert json.loads(checked.result)["content"][0]["text"] == f"release was {MARKER}"
     assert [entry.reason for entry in custodian_entries(workdir)] == ["ok", "credential_echo"]
 
@@ -517,7 +524,7 @@ OVERSIZE = json.dumps({"text": "é" * 1_000_000 + SECRET}, ensure_ascii=False).e
 @pytest.mark.parametrize(("raw", "reason"), [(b'{"a": NaN}', "response_unreadable"), (OVERSIZE, "response_oversize")])
 def test_a_refused_result_is_recorded_under_its_release(make_custodian, issue, workdir, raw, reason):
     custodian, token, result = released(make_custodian, issue)
-    assert custodian.check_response(token, raw, NOW + 2) == ResponseRefused(reason)
+    assert check_response(custodian, token, raw, NOW + 2) == ResponseRefused(reason)
     release_entry, refusal = custodian_entries(workdir)
     assert (refusal.decision, refusal.reason, refusal.parent_entry, refusal.at) == (
         "refuse",
@@ -545,7 +552,7 @@ def test_a_result_after_its_release_expired_is_recorded_once_under_the_decide_en
     later = NOW + DEFAULT_INFLIGHT_TTL + 1
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
         for _ in range(2):
-            assert custodian.check_response(token, call_result("ok"), later) == ResponseRefused("response_unmatched")
+            assert check_response(custodian, token, call_result("ok"), later) == ResponseRefused("response_unmatched")
     release_entry, refusal = custodian_entries(workdir)
     assert (refusal.decision, refusal.reason, refusal.at, refusal.parent_entry) == (
         "refuse",
@@ -569,7 +576,7 @@ def test_an_unmatched_result_after_a_restart_is_recorded(make_custodian, issue, 
     request, token = issue()
     assert isinstance(make_custodian(monotonic_ns=Clock()).release(token, request, NOW + 1), Released)
     restarted = make_custodian(monotonic_ns=Clock())
-    assert restarted.check_response(token, call_result("ok"), NOW + 2) == ResponseRefused("response_unmatched")
+    assert check_response(restarted, token, call_result("ok"), NOW + 2) == ResponseRefused("response_unmatched")
     assert [entry.reason for entry in custodian_entries(workdir)] == ["ok", "response_unmatched"]
 
 
@@ -588,7 +595,7 @@ def test_an_unmatched_result_with_an_unverified_clearance_is_only_logged(
     }
     custodian = make_custodian(monotonic_ns=Clock())
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
-        assert custodian.check_response(tokens[variant], call_result("ok"), NOW + 2) == ResponseRefused(
+        assert check_response(custodian, tokens[variant], call_result("ok"), NOW + 2) == ResponseRefused(
             "response_unmatched"
         )
     assert "clearance does not verify" in caplog.text
@@ -605,6 +612,6 @@ def test_an_unmatched_refusal_the_docket_did_not_take_is_recorded_on_the_next_re
     custodian = make_custodian(docket=docket, monotonic_ns=Clock())
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
         for _ in range(3):
-            assert custodian.check_response(token, call_result("ok"), NOW + 2) == ResponseRefused("response_unmatched")
+            assert check_response(custodian, token, call_result("ok"), NOW + 2) == ResponseRefused("response_unmatched")
     assert "response_unmatched) was not written" in caplog.text
     assert [entry.reason for entry in custodian_entries(workdir)] == ["response_unmatched"]

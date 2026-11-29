@@ -15,6 +15,7 @@ import grpc
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS, MAX_RESPONSE_WORKERS
+from agent_bailiff.custodian.inflight import InflightRelease
 from agent_bailiff.docket.peer import PeerCredentialsUnavailable, peer_uid
 from agent_bailiff.docket.socket_dir import (
     SOCKET_MODE,
@@ -46,8 +47,15 @@ class ExtMcpProcessor(Protocol):
     def check_request(self, message: ext_mcp_pb2.McpRequest) -> ext_mcp_pb2.McpRequestResult: ...
 
 
-class ExtMcpResponseProcessor(Protocol):
-    def check_response(self, message: ext_mcp_pb2.McpResponse) -> ext_mcp_pb2.McpResponseResult: ...
+ClaimResult = ext_mcp_pb2.McpResponseResult | InflightRelease
+
+
+class ClaimingProcessor(Protocol):
+    def claim_response(self, message: ext_mcp_pb2.McpResponse) -> ClaimResult: ...
+
+    def scan_response(
+        self, claimed: InflightRelease, message: ext_mcp_pb2.McpResponse
+    ) -> ext_mcp_pb2.McpResponseResult: ...
 
 
 class ProcessorLocked(Exception):
@@ -57,7 +65,7 @@ class ProcessorLocked(Exception):
 class ResponseAdmission:
     def __init__(
         self,
-        processor: ExtMcpResponseProcessor,
+        processor: ClaimingProcessor,
         workers: int,
         limit: int,
         clock: Callable[[], float] = time.monotonic,
@@ -73,6 +81,9 @@ class ResponseAdmission:
         self._reported_at: float | None = None
 
     def check_response(self, message: ext_mcp_pb2.McpResponse, context: Any) -> ext_mcp_pb2.McpResponseResult:
+        claim = self._processor.claim_response(message)
+        if isinstance(claim, ext_mcp_pb2.McpResponseResult):
+            return claim
         if not self._admitted.acquire(blocking=False):
             self._record_shed()
             context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit reached")
@@ -80,7 +91,7 @@ class ResponseAdmission:
             if not self._wait_to_scan(context):
                 context.abort(grpc.StatusCode.CANCELLED, "response check abandoned while queued")
             try:
-                return self._processor.check_response(message)
+                return self._processor.scan_response(claim, message)
             finally:
                 self._scanning.release()
         finally:
@@ -298,7 +309,7 @@ def response_handlers(admission: ResponseAdmission) -> dict[str, grpc.RpcMethodH
 
 
 def response_server(
-    processor: ExtMcpResponseProcessor,
+    processor: ClaimingProcessor,
     socket_path: Path,
     private_dir: Path,
     *,

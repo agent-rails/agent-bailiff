@@ -188,12 +188,6 @@ class Custodian:
             logger.exception("custodian release failed with an internal error")
             return Refused("internal_error")
 
-    def check_response(self, clearance_token: object, result: bytes, now: int) -> ResponseResult:
-        claim = self.claim_response(clearance_token, now)
-        if isinstance(claim, ResponseRefused):
-            return claim
-        return self.scan_response(claim, result, now)
-
     def claim_response(self, clearance_token: object, now: int) -> ResponseClaim:
         try:
             return self._claim_response(clearance_token, now)
