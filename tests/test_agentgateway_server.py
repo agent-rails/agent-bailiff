@@ -472,6 +472,32 @@ def test_a_shed_response_check_frees_no_slot_it_did_not_take():
     assert len(redactor.messages) == 2
 
 
+def test_a_client_gone_while_queued_is_counted_as_an_abandon(caplog):
+    now = [100.0]
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=1, limit=4, clock=lambda: now[0])
+    scanning = AdmissionCall(admission)
+    assert redactor.entered.acquire(timeout=5)
+    for at in (0.0, 1.0, SHED_LOG_INTERVAL_SECONDS):
+        now[0] = 100.0 + at
+        gone = FakeContext()
+        gone.active = False
+        abandoned = AdmissionCall(admission, gone)
+        abandoned.join()
+        assert abandoned.code == grpc.StatusCode.CANCELLED
+    redactor.release.set()
+    scanning.join()
+    assert (len(redactor.claims), len(redactor.messages)) == (4, 1)
+    assert [record.getMessage() for record in caplog.records] == [
+        "abandoned 1 response checks whose caller left while they were queued, after the upstream acted,"
+        " since the last report (1 abandoned since start)",
+        "abandoned 2 response checks whose caller left while they were queued, after the upstream acted,"
+        " since the last report (3 abandoned since start)",
+    ]
+    for _ in range(4):
+        assert admission.check_response(ext_mcp_pb2.McpResponse(method="tools/call"), FakeContext()) == passed()
+
+
 def test_sheds_are_logged_at_most_once_per_interval_with_the_count_since_the_last_line(caplog):
     now = [100.0]
     redactor = GatedRedactor()
