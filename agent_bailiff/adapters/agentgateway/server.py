@@ -25,6 +25,7 @@ from agent_bailiff.docket.socket_dir import (
     try_lock,
     unlink_if_same,
 )
+from agent_bailiff.reported_count import ReportedCount
 
 SERVICE = "agentgateway.dev.ext_mcp.ExtMcp"
 GRPC_SOCKET_NAME = "grpc.sock"
@@ -62,27 +63,6 @@ class ProcessorLocked(Exception):
     pass
 
 
-class ReportedCount:
-    def __init__(self, clock: Callable[[], float]) -> None:
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._total = 0
-        self._unreported = 0
-        self._reported_at: float | None = None
-
-    def add(self) -> tuple[int, int] | None:
-        now = self._clock()
-        with self._lock:
-            self._total += 1
-            self._unreported += 1
-            if self._reported_at is not None and now - self._reported_at < SHED_LOG_INTERVAL_SECONDS:
-                return None
-            due = self._unreported, self._total
-            self._unreported = 0
-            self._reported_at = now
-        return due
-
-
 class ResponseAdmission:
     def __init__(
         self,
@@ -95,8 +75,8 @@ class ResponseAdmission:
         self._limit = limit
         self._admitted = threading.BoundedSemaphore(limit)
         self._scanning = threading.BoundedSemaphore(workers)
-        self._shed = ReportedCount(clock)
-        self._abandoned = ReportedCount(clock)
+        self._shed = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
+        self._abandoned = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
 
     def check_response(self, message: ext_mcp_pb2.McpResponse, context: Any) -> ext_mcp_pb2.McpResponseResult:
         claim = self._processor.claim_response(message)
