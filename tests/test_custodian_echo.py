@@ -33,7 +33,13 @@ from agent_bailiff.custodian.config import (
     DEFAULT_INFLIGHT_TTL,
     MAX_UPSTREAM_TIMEOUT,
 )
-from agent_bailiff.custodian.custodian import RESPONSE_REASONS, ResponseChecked, ResponseRefused
+from agent_bailiff.custodian.custodian import (
+    RESPONSE_REASONS,
+    UNMATCHED_LOG_INTERVAL_NS,
+    UNMATCHED_RECORD_LIMIT,
+    ResponseChecked,
+    ResponseRefused,
+)
 from agent_bailiff.custodian.echo import MARKER, MAX_REDACTED_BYTES, MAX_RESULT_BYTES
 from agent_bailiff.custodian.inflight import InflightRelease
 from agent_bailiff.signing import token_hash
@@ -670,4 +676,82 @@ def test_an_unmatched_refusal_the_docket_did_not_take_is_recorded_on_the_next_re
         for _ in range(3):
             assert check_response(custodian, token, call_result("ok"), NOW + 2) == ResponseRefused("response_unmatched")
     assert "response_unmatched) was not written" in caplog.text
+    assert [entry.reason for entry in custodian_entries(workdir)] == ["response_unmatched"]
+
+
+class HeldDocket:
+    def __init__(self, inner):
+        self.inner = inner
+        self.entered = threading.Semaphore(0)
+        self.free = threading.Event()
+
+    def append(self, entry):
+        self.entered.release()
+        assert self.free.wait(10)
+        return self.inner.append(entry)
+
+
+def unmatched_token(task_id):
+    root = make_root(task_id=task_id)
+    return sign_clearance(clearance_for(make_request(root), root))
+
+
+SKIPPED = "did not record %d unmatched call results (%d since start)"
+
+
+def test_the_unmatched_gate_writes_up_to_four_records_at_once(make_custodian, open_docket, workdir, caplog):
+    assert UNMATCHED_RECORD_LIMIT == 4
+    docket = HeldDocket(open_docket("custodian", "custodian-1", test_custodian.CUSTODIAN_KEY))
+    custodian = make_custodian(docket=docket, monotonic_ns=Clock())
+    writers = [
+        threading.Thread(target=custodian.claim_response, args=(unmatched_token(f"task-{index}"), 0, NOW + 2))
+        for index in range(UNMATCHED_RECORD_LIMIT)
+    ]
+    for writer in writers:
+        writer.start()
+    try:
+        for _ in writers:
+            assert docket.entered.acquire(timeout=10)
+        with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
+            fifth = custodian.claim_response(unmatched_token("task-fifth"), 0, NOW + 2)
+        assert fifth == ResponseRefused("response_unmatched")
+        assert not docket.entered.acquire(blocking=False)
+        assert SKIPPED % (1, 1) in caplog.text
+    finally:
+        docket.free.set()
+        for writer in writers:
+            writer.join(10)
+    assert [entry.reason for entry in custodian_entries(workdir)] == ["response_unmatched"] * UNMATCHED_RECORD_LIMIT
+
+
+def test_the_unmatched_count_line_names_no_tenant(make_custodian, workdir, caplog):
+    clock = Clock()
+    custodian = make_custodian(monotonic_ns=clock)
+    for _ in range(UNMATCHED_RECORD_LIMIT):
+        assert custodian._unmatched_gate.acquire(blocking=False)
+    root = make_root()
+    clearance = clearance_for(make_request(root), root)
+    token = sign_clearance(clearance)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
+        for at in (0, 1, UNMATCHED_LOG_INTERVAL_NS):
+            clock.now = at
+            assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_unmatched")
+    lines = [record.getMessage() for record in caplog.records]
+    assert [line.split(":")[0] for line in lines] == [SKIPPED % (1, 1), SKIPPED % (2, 3)]
+    assert not any(name in line for line in lines for name in (TENANT, clearance.task, clearance.op_id))
+    assert custodian_entries(workdir) == []
+
+
+def test_the_unmatched_gate_is_released_when_the_write_raises(make_custodian, workdir, monkeypatch):
+    custodian = make_custodian(monotonic_ns=Clock())
+    token = unmatched_token("task-1")
+
+    def fail(clearance_token, now):
+        raise RuntimeError("record failed")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(custodian, "_record_unmatched", fail)
+        for _ in range(UNMATCHED_RECORD_LIMIT + 1):
+            assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_internal_error")
+    assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_unmatched")
     assert [entry.reason for entry in custodian_entries(workdir)] == ["response_unmatched"]

@@ -42,6 +42,7 @@ from agent_bailiff.decide.identity import ArgsError, ArgsSnapshot, derive_op_id,
 from agent_bailiff.decide.request import OperationRequest
 from agent_bailiff.docket.client import UNACKNOWLEDGED, DocketError
 from agent_bailiff.docket.entry import Entry, Record
+from agent_bailiff.reported_count import ReportedCount
 from agent_bailiff.scope_pattern import scope_refusal
 from agent_bailiff.signing import Refused as SigningRefused
 from agent_bailiff.signing import token_hash
@@ -66,6 +67,8 @@ RESPONSE_REASONS = frozenset(
     }
 )
 MAX_RECORDED_REFUSALS = 65536
+UNMATCHED_RECORD_LIMIT = 4
+UNMATCHED_LOG_INTERVAL_NS = 10_000_000_000
 REFUSAL_ENTRY = "docket entry for custodian refusal (tenant %r, task %r, op %r, reason %s)"
 
 logger = logging.getLogger(__name__)
@@ -183,6 +186,8 @@ class Custodian:
         self._admit_lock = threading.Lock()
         self._recorded_refusals: dict[tuple[str, str, str, str], None] = {}
         self._refusals_lock = threading.Lock()
+        self._unmatched_gate = threading.BoundedSemaphore(UNMATCHED_RECORD_LIMIT)
+        self._unmatched_skipped = ReportedCount(monotonic_ns, UNMATCHED_LOG_INTERVAL_NS)
         logger.info("custodian %s effective scope_v1_cutoff=%d", config.custodian_id, config.scope_v1_cutoff)
 
     def release(self, clearance_token: object, request: object, now: int) -> ReleaseResult:
@@ -216,7 +221,7 @@ class Custodian:
             return ResponseRefused("response_clearance_missing")
         release = self._inflight.take(token_hash(clearance_token)) if clearance_token.isascii() else None
         if release is None:
-            self._record_unmatched(clearance_token, now)
+            self._note_unmatched(clearance_token, now)
             return ResponseRefused("response_unmatched")
         if result_size > MAX_RESULT_BYTES:
             logger.warning("call result for op %s is over the size cap", release.entry.op_id)
@@ -258,6 +263,22 @@ class Custodian:
         )
         self._append_refusal((release.tenant, entry.handles["task"], str(entry.op_id), reason), refusal)
         return ResponseRefused(reason)
+
+    def _note_unmatched(self, clearance_token: str, now: int) -> None:
+        if not self._unmatched_gate.acquire(blocking=False):
+            due = self._unmatched_skipped.add()
+            if due is not None:
+                logger.warning(
+                    "did not record %d unmatched call results (%d since start): %d records were already being "
+                    "written; their clearances were not verified",
+                    *due,
+                    UNMATCHED_RECORD_LIMIT,
+                )
+            return
+        try:
+            self._record_unmatched(clearance_token, now)
+        finally:
+            self._unmatched_gate.release()
 
     def _record_unmatched(self, clearance_token: str, now: int) -> None:
         clearance = self._signed_clearance(clearance_token)
