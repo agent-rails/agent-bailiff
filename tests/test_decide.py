@@ -261,12 +261,12 @@ def make_decider(workdir, docket_paths, sink, ledger, client_options):
         client.close()
 
 
-def make_root(*, budget=100, ttl=3600, scope=None, task_id="task-1"):
+def make_root(*, budget=100, ttl=3600, scope=None, task_id="task-1", tenant_id=TENANT):
     return issue_task_root(
         ISSUER_KEY,
         issuer=ISSUER_ID,
         task_id=task_id,
-        tenant_id=TENANT,
+        tenant_id=tenant_id,
         principal=PRINCIPAL,
         purpose="release-bot",
         budget=budget,

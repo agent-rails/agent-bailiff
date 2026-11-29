@@ -17,6 +17,7 @@ import pytest
 import test_custodian
 from google.protobuf import __version__ as protobuf_version
 from test_custodian import DEPLOY_SECRET, NOW, Released
+from test_decide import make_root
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.adapters.agentgateway.processors import CLEARANCE_KEY, RedactorProcessor
@@ -25,7 +26,7 @@ from agent_bailiff.adapters.agentgateway.server import (
     RESPONSE_MAX_CONCURRENT_RPCS,
     response_server,
 )
-from agent_bailiff.custodian.echo import MARKER, MAX_RESULT_BYTES
+from agent_bailiff.custodian.echo import MARKER
 from agent_bailiff.signing import token_hash
 
 make_custodian = test_custodian.make_custodian
@@ -50,7 +51,8 @@ CHECK_RESPONSE = "/agentgateway.dev.ext_mcp.ExtMcp/CheckResponse"
 SECRET = DEPLOY_SECRET.decode()
 GATEWAY_TIMEOUT_SECONDS = 10
 ENVELOPE_HEADROOM = 1024
-SIZES = {"64KiB": 64 * 1024, "1MiB": 1024 * 1024, "2MiB": 2 * 1024 * 1024, "4MiB": MAX_RESULT_BYTES - ENVELOPE_HEADROOM}
+MIB = 1024 * 1024
+SIZES = {"64KiB": 64 * 1024, "1MiB": MIB, "2MiB": 2 * MIB, "4MiB": 4 * MIB - ENVELOPE_HEADROOM}
 SHAPES = ("text", "records")
 CONCURRENCY = (1, 4, 16, 32, 64, 128)
 CALLS_PER_SETTING = 32
@@ -60,6 +62,10 @@ DRAIN_SECONDS = 30
 DRIVER_REPLY_SECONDS = 120
 DRIVER_POLL_SECONDS = 0.5
 DRIVER_EXIT_SECONDS = 30
+CLAIMERS = (0, 8, RESPONSE_GRPC_THREADS)
+RELEASES_PER_SETTING = 100
+CLAIM_PAUSE_SECONDS = 0.001
+CLAIMERS_START_SECONDS = 5
 
 
 def calls_per_client(concurrency):
@@ -377,4 +383,94 @@ def test_redactor_load(make_custodian, issue, workdir, private, workers):
     assert not [item for item in settings if any(key.startswith("WRONG") for key in item["outcomes"])]
     BENCHMARKS.mkdir(exist_ok=True)
     path = BENCHMARKS / f"redactor-load-{workers}-worker-{now:%Y-%m-%d}.local.json"
+    path.write_text(json.dumps(baseline, indent=2) + "\n")
+
+
+class Claimers:
+    def __init__(self, custodian, held, count):
+        self.custodian = custodian
+        self.held = held
+        self.claims = [0] * count
+        self.errors = []
+        self.stopping = threading.Event()
+        self.threads = [threading.Thread(target=self.run, args=(index,), daemon=True) for index in range(count)]
+
+    def run(self, index):
+        name = f"claimer-{index}"
+        try:
+            while not self.stopping.wait(CLAIM_PAUSE_SECONDS):
+                seed(self.custodian, self.held, [name])
+                if self.custodian._inflight.take(token_hash(name)) is None:
+                    raise AssertionError(f"{name} did not take its own entry")
+                self.claims[index] += 1
+        except BaseException as error:
+            self.errors.append(error)
+
+    def __enter__(self):
+        for thread in self.threads:
+            thread.start()
+        deadline = time.monotonic() + CLAIMERS_START_SECONDS
+        while not all(self.claims) and not self.errors:
+            assert time.monotonic() < deadline, "claimers did not all claim before the deadline"
+            time.sleep(CLAIM_PAUSE_SECONDS)
+        self.warmup = sum(self.claims)
+        return self
+
+    def __exit__(self, *exc):
+        self.measured = sum(self.claims) - self.warmup
+        self.stopping.set()
+        for thread in self.threads:
+            thread.join()
+        if self.errors:
+            raise self.errors[0]
+
+
+@bench
+def test_release_latency_under_claim_contention(make_custodian, issue):
+    custodian = make_custodian(rate_limit=RELEASES_PER_SETTING, inflight_max=4096, inflight_per_tenant=4096)
+    request, token = issue()
+    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    held = custodian._inflight.take(token_hash(token))
+    recorded = host()
+    settings = []
+    for count in CLAIMERS:
+        root = make_root(budget=RELEASES_PER_SETTING, task_id=f"claim-contention-{count}")
+        issued = [issue(root, nonce=f"n-{number}") for number in range(RELEASES_PER_SETTING)]
+        latencies = []
+        with Claimers(custodian, held, count) as claimers:
+            started = time.perf_counter()
+            for request, token in issued:
+                began = time.perf_counter_ns()
+                released = custodian.release(token, request, NOW + 1)
+                latencies.append((time.perf_counter_ns() - began) / 1e6)
+                assert isinstance(released, Released), released
+                assert custodian._inflight.take(token_hash(token)) is not None
+            wall = time.perf_counter() - started
+        assert count == 0 or claimers.measured > 0
+        settings.append(
+            {
+                "claimers": count,
+                "releases": len(latencies),
+                "release_p50_ms": percentile(latencies, 50),
+                "release_p99_ms": percentile(latencies, 99),
+                "release_max_ms": round(max(latencies), 2),
+                "claims_per_s": round(claimers.measured / wall, 1),
+            }
+        )
+    now = datetime.now(UTC)
+    baseline = {
+        "recorded_at": now.isoformat(timespec="seconds"),
+        "host": recorded,
+        "measured_at": (
+            "Custodian.release called in process by one thread, without gRPC or agentgateway, over a real credential "
+            "store, in-flight map and docket sink thread, while claimer threads each commit and take one in-flight "
+            f"entry, then pause {CLAIM_PAUSE_SECONDS * 1000:.0f} ms; the redactor server runs at most "
+            f"{RESPONSE_GRPC_THREADS} response checks at once"
+        ),
+        "release": "wall time of one Custodian.release that returned a credential",
+        "claims_per_s": "in-flight entries committed and taken by all claimer threads per second of the setting",
+        "settings": settings,
+    }
+    BENCHMARKS.mkdir(exist_ok=True)
+    path = BENCHMARKS / f"release-under-claims-{now:%Y-%m-%d}.local.json"
     path.write_text(json.dumps(baseline, indent=2) + "\n")

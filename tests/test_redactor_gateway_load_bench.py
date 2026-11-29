@@ -9,10 +9,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import test_agentgateway_e2e
+import test_custodian
+from agent_warrant.trust import IssuerAllowance, IssuerTrustPolicy, TenantAllowance
 from test_agentgateway_config import gateway_config
 from test_agentgateway_e2e import CREDENTIAL_HEADERS, Gateway, free_ports
-from test_custodian import NOW
-from test_decide import AGENT_KEY, DECIDER_ID, make_root
+from test_custodian import CUSTODIAN_BINDINGS, DECIDE_BINDINGS, DEPLOY_SECRET, NOW
+from test_decide import AGENT_KEY, CUSTODIAN_ID, DECIDER_ID, ISSUER_ID, PRINCIPAL, TENANT, make_root
 from test_redactor_load_bench import (
     BENCHMARKS,
     SECRET,
@@ -28,20 +30,30 @@ from test_redactor_load_bench import (
 )
 from test_redactor_load_bench import make_result as make_document
 
+from agent_bailiff.adapters.agentgateway import server as server_module
 from agent_bailiff.adapters.agentgateway.calls import TOOLS_CALL
 from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
-from agent_bailiff.adapters.agentgateway.processors import CustodianProcessor, DecideProcessor, RedactorProcessor
+from agent_bailiff.adapters.agentgateway.processors import (
+    CLEARANCE_KEY,
+    CustodianProcessor,
+    DecideProcessor,
+    RedactorProcessor,
+)
 from agent_bailiff.adapters.agentgateway.server import (
     RESPONSE_GRPC_THREADS,
     RESPONSE_MAX_CONCURRENT_RPCS,
     ProcessorServer,
+    ResponseAdmission,
     request_handlers,
     response_server,
 )
 from agent_bailiff.client import BailiffClient, GatewayError, Holder, NeedsApproval, OutcomeUnknown, Refused, Result
+from agent_bailiff.custodian import CredentialBinding, CredentialStore, LocalBackend
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL
-from agent_bailiff.custodian.echo import MARKER, MAX_RESULT_BYTES
+from agent_bailiff.custodian.echo import MARKER
+from agent_bailiff.decide import TargetBinding
 from agent_bailiff.routes import ToolRoute, ToolRoutes
+from agent_bailiff.signing import token_hash
 
 binary = test_agentgateway_e2e.binary
 ledger_path = test_agentgateway_e2e.ledger_path
@@ -67,7 +79,7 @@ SIZES = {
     "64KiB": 64 * 1024,
     "1MiB": 1024 * 1024,
     "2MiB": GATEWAY_BODY_LIMIT - GATEWAY_BODY_HEADROOM,
-    "4MiB": MAX_RESULT_BYTES - 1024,
+    "4MiB": 4 * 1024 * 1024 - 1024,
 }
 SHAPES = ("text", "records")
 CONCURRENCY = (1, 4, 16, 32, 64)
@@ -78,6 +90,19 @@ DRIVER_EXIT_SECONDS = 30
 UPSTREAM_BACKLOG = 256
 QUIESCE_SECONDS = 70
 TTL_NS = (DEFAULT_INFLIGHT_TTL + 1) * 1_000_000_000
+NOISY_TENANT = "tenant-b"
+TENANT_BUDGET = 100_000
+SOLO_SECONDS = 15
+CONTENDED_SECONDS = 45
+VICTIM_PAUSE_SECONDS = 0.05
+VICTIM = {"name": "victim", "tenant": TENANT, "clients": 2, "shape": "text", "size": 64 * 1024}
+NOISY = {
+    "name": "noisy",
+    "tenant": NOISY_TENANT,
+    "clients": 64,
+    "shape": "records",
+    "size": GATEWAY_BODY_LIMIT - GATEWAY_BODY_HEADROOM,
+}
 
 
 class TicketUpstream(ThreadingHTTPServer):
@@ -90,6 +115,7 @@ class TicketUpstream(ThreadingHTTPServer):
         self.executions = Counter()
         self.active = 0
         self.result = b"{}"
+        self.results = {}
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
 
@@ -101,6 +127,12 @@ class TicketUpstream(ThreadingHTTPServer):
         with self.lock:
             self.executions = Counter()
             self.result = result
+            self.results = {}
+
+    def reset_groups(self, results):
+        with self.lock:
+            self.executions = Counter()
+            self.results = results
 
     def take(self):
         deadline = time.monotonic() + QUIESCE_SECONDS
@@ -137,9 +169,10 @@ class TicketHandler(BaseHTTPRequestHandler):
             return
         envelope = b'{"jsonrpc":"2.0","id":' + json.dumps(body["id"]).encode() + b',"result":'
         if body["method"] == "tools/call":
+            ticket = body["params"]["arguments"]["ticket"]
             with self.server.lock:
-                self.server.executions[body["params"]["arguments"]["ticket"]] += 1
-                result = self.server.result
+                self.server.executions[ticket] += 1
+                result = self.server.results.get(ticket.partition("-")[0], self.server.result)
         else:
             result = json.dumps(self.session_result(body)).encode()
         data = envelope + result + b"}"
@@ -219,6 +252,70 @@ def _drive(upstream, setting):
     return {"wall_s": wall, "calls": [item for batch in outcomes for item in batch], "executions": upstream.take()}
 
 
+def drive_tenants(connection):
+    upstream = TicketUpstream()
+    connection.send(upstream.url)
+    try:
+        while (setting := connection.recv()) is not None:
+            connection.send(_drive_tenants(upstream, setting))
+    finally:
+        upstream.stop()
+
+
+def _drive_tenants(upstream, setting):
+    groups = setting["groups"]
+    upstream.reset_groups({group["name"]: make_document(group["shape"], group["size"], False) for group in groups})
+    deadline = []
+    ready = threading.Barrier(
+        sum(group["clients"] for group in groups) + 1,
+        action=lambda: deadline.append(time.monotonic() + setting["seconds"]),
+    )
+    calls = {group["name"]: [] for group in groups}
+    failures = []
+    lock = threading.Lock()
+
+    def client(group, index):
+        name = f"{group['name']}-{setting['tag']}-{index}"
+        root = make_root(budget=TENANT_BUDGET, task_id=name, tenant_id=group["tenant"])
+        instance = BailiffClient(
+            setting["url"],
+            Holder(root.encode(), (), AGENT_KEY, DECIDER_ID),
+            ROUTES,
+            timeout=CLIENT_TIMEOUT_SECONDS,
+            clock=lambda: NOW,
+        )
+        try:
+            try:
+                instance.list_tools()
+            except BaseException:
+                ready.abort()
+                raise
+            ready.wait()
+            number = 0
+            while time.monotonic() < deadline[0]:
+                outcome = _call(instance, setting, f"{name}-{number}")
+                with lock:
+                    calls[group["name"]].append(outcome)
+                number += 1
+                time.sleep(group["pause"])
+        except BaseException as error:
+            with lock:
+                failures.append(repr(error))
+        finally:
+            instance.close()
+
+    threads = [
+        threading.Thread(target=client, args=(group, index)) for group in groups for index in range(group["clients"])
+    ]
+    for thread in threads:
+        thread.start()
+    ready.wait()
+    for thread in threads:
+        thread.join()
+    assert not failures, failures
+    return {"calls": calls, "executions": upstream.take()}
+
+
 def _call(instance, setting, ticket):
     began = time.perf_counter_ns()
     try:
@@ -264,6 +361,88 @@ class TimedProcessor:
         with self.lock:
             samples, self.samples = self.samples, []
         return samples
+
+
+class AbortRecorder:
+    def __init__(self, context, record):
+        self.context = context
+        self.record = record
+
+    def __getattr__(self, name):
+        return getattr(self.context, name)
+
+    def abort(self, code, details):
+        self.record(f"{code.name}: {details}")
+        self.context.abort(code, details)
+
+
+class TenantAdmission(ResponseAdmission):
+    def __init__(self, processor, workers, limit, tenant_of):
+        super().__init__(processor, workers, limit)
+        self.tenant_of = tenant_of
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.reached = Counter()
+            self.aborted = {}
+            self.inside = Counter()
+            self.peak_inside = Counter()
+
+    def take(self):
+        with self.lock:
+            taken = {
+                "reached": dict(self.reached),
+                "aborted": {tenant: dict(counts) for tenant, counts in self.aborted.items()},
+                "peak_inside": dict(self.peak_inside),
+            }
+        self.reset()
+        return taken
+
+    def check_response(self, message, context):
+        tenant = self.tenant_of(message)
+        if tenant is None:
+            return super().check_response(message, context)
+        with self.lock:
+            self.reached[tenant] += 1
+            self.inside[tenant] += 1
+            self.peak_inside[tenant] = max(self.peak_inside[tenant], self.inside[tenant])
+        try:
+            return super().check_response(message, AbortRecorder(context, lambda label: self.abort(tenant, label)))
+        finally:
+            with self.lock:
+                self.inside[tenant] -= 1
+
+    def abort(self, tenant, label):
+        with self.lock:
+            self.aborted.setdefault(tenant, Counter())[label] += 1
+
+
+def summarize_tenant(group, calls, executions, admission):
+    tenant = group["tenant"]
+    labels = Counter(label for _ticket, label, _elapsed in calls)
+    latencies = [elapsed for _ticket, label, elapsed in calls if label == "result"]
+    failed = [elapsed for _ticket, label, elapsed in calls if label != "result"]
+    executed = sum(count for ticket, count in executions.items() if ticket.startswith(group["name"] + "-"))
+    reached = admission["reached"].get(tenant, 0)
+    return {
+        "tenant": tenant,
+        "clients": group["clients"],
+        "shape": group["shape"],
+        "result_bytes": group["size"],
+        "calls": len(calls),
+        "outcomes": dict(sorted(labels.items())),
+        "p50_ms": percentile(latencies, 50),
+        "p99_ms": percentile(latencies, 99),
+        "max_ms": round(max(latencies), 2) if latencies else None,
+        "failed_max_ms": round(max(failed), 2) if failed else None,
+        "upstream_executions": executed,
+        "reached_handler": reached,
+        "not_reached_handler": executed - reached,
+        "handler_aborts": admission["aborted"].get(tenant, {}),
+        "peak_inside_handler": admission["peak_inside"].get(tenant, 0),
+    }
 
 
 def summarize(setting, measured, releases, inflight_left, gateway_rss_mib):
@@ -414,3 +593,157 @@ def test_redactor_load_through_agentgateway(binary, workdir, private, make_decid
     BENCHMARKS.mkdir(exist_ok=True)
     path = BENCHMARKS / f"redactor-gateway-load-{workers}-worker-{now:%Y-%m-%d}.local.json"
     path.write_text(json.dumps(baseline, indent=2) + "\n")
+
+
+@bench
+@pytest.mark.parametrize("run", [1, 2, 3])
+def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
+    binary, workdir, private, state, make_decider, make_custodian, monkeypatch, run
+):
+    allowance = IssuerAllowance(
+        tenants={tenant: TenantAllowance(principals={PRINCIPAL}) for tenant in (TENANT, NOISY_TENANT)},
+        max_budget=TENANT_BUDGET,
+        max_depth=4,
+    )
+    monkeypatch.setattr(test_custodian, "trust_policy", lambda: IssuerTrustPolicy({ISSUER_ID: allowance}))
+    store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
+    store.put(NOISY_TENANT, "deploy-api", "deploy.example", DEPLOY_SECRET)
+    store.close()
+    custodian = make_custodian(
+        rate_limit=TENANT_BUDGET,
+        bindings=(
+            *CUSTODIAN_BINDINGS,
+            CredentialBinding(
+                NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", "Authorization", False
+            ),
+        ),
+    )
+    decider = make_decider(
+        bindings=(
+            *DECIDE_BINDINGS,
+            TargetBinding(
+                NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID
+            ),
+        )
+    )
+
+    def tenant_of(message):
+        if message.method != TOOLS_CALL:
+            return None
+        value = message.metadata_context.fields.get(CLEARANCE_KEY)
+        slot = custodian._inflight._slots.get(token_hash(value.string_value)) if value is not None else None
+        return "unmatched" if slot is None else slot.reservation.tenant
+
+    admissions = []
+
+    def admit(processor, workers, limit):
+        admissions.append(TenantAdmission(processor, workers, limit, tenant_of))
+        return admissions[0]
+
+    monkeypatch.setattr(server_module, "ResponseAdmission", admit)
+    decide = DecideProcessor(decider, ROUTES, clock=lambda: NOW)
+    releases = TimedProcessor(CustodianProcessor(custodian, ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW + 1))
+    redactor = CountingRedactor(RedactorProcessor(custodian, clock=lambda: NOW + 2))
+    sockets = {name: workdir / name[0] / f"{name}.sock" for name in ("decide", "custodian", "redactor")}
+    servers = [
+        ProcessorServer(request_handlers(decide), sockets["decide"], private("decide-grpc"), gateway_uid=os.geteuid()),
+        ProcessorServer(
+            request_handlers(releases), sockets["custodian"], private("custodian-grpc"), gateway_uid=os.geteuid()
+        ),
+        response_server(redactor, sockets["redactor"], private("redactor-grpc"), gateway_uid=os.geteuid(), workers=1),
+    ]
+    (admission,) = admissions
+    connection = driver = gateway = None
+    phases = {}
+    try:
+        for server in servers:
+            server.start()
+        recorded = host()
+        connection, driver = start_driver(drive_tenants)
+        upstream_url = receive(connection, driver, DRIVER_REPLY_SECONDS)
+        config = gateway_config(
+            sockets["decide"], sockets["custodian"], upstream_url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
+        )
+        admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
+        config["config"] = {
+            "adminAddr": f"127.0.0.1:{admin}",
+            "statsAddr": f"127.0.0.1:{stats}",
+            "readinessAddr": f"127.0.0.1:{readiness}",
+        }
+        expected = GatewayExpectations(
+            sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+        )
+        assert validate_gateway_config(config, expected) == ()
+        gateway = Gateway(binary, config, workdir)
+        url = f"http://127.0.0.1:{gateway.port}/mcp"
+        victim = dict(VICTIM, pause=VICTIM_PAUSE_SECONDS)
+        noisy = dict(NOISY, pause=0)
+        for phase, seconds, groups in (
+            ("solo", SOLO_SECONDS, [victim]),
+            ("contended", CONTENDED_SECONDS, [victim, noisy]),
+        ):
+            releases.take()
+            admission.take()
+            connection.send({"url": url, "tag": f"{phase}{run}", "match": False, "seconds": seconds, "groups": groups})
+            measured = receive(connection, driver, DRIVER_REPLY_SECONDS)
+            wait_drained(redactor)
+            counted = admission.take()
+            timed = releases.take()
+            phases[phase] = {
+                "seconds": seconds,
+                "duplicate_executions": sum(count - 1 for count in measured["executions"].values()),
+                "release_p50_ms": percentile(timed, 50),
+                "release_p99_ms": percentile(timed, 99),
+                "inflight_left": len(custodian._inflight._slots),
+                "unmatched_reached_handler": counted["reached"].get("unmatched", 0),
+                "tenants": {
+                    group["name"]: summarize_tenant(
+                        group, measured["calls"][group["name"]], measured["executions"], counted
+                    )
+                    for group in groups
+                },
+            }
+        connection.send(None)
+        driver.join(DRIVER_EXIT_SECONDS)
+        assert driver.exitcode == 0
+    finally:
+        if driver is not None:
+            stop_driver(connection, driver)
+        if gateway is not None:
+            gateway.stop()
+        for server in servers:
+            server.close()
+    now = datetime.now(UTC)
+    baseline = {
+        "recorded_at": now.isoformat(timespec="seconds"),
+        "host": recorded,
+        "measured_at": (
+            "two tenants calling a non-idempotent create_ticket tool through agentgateway v1.7.0 at the same time; "
+            "decide, custodian, redactor and the docket sink share the test process; the upstream runs in the client "
+            "process and picks the result by tenant"
+        ),
+        "run": run,
+        "workers": 1,
+        "admission_limit": RESPONSE_MAX_CONCURRENT_RPCS,
+        "grpc_threads": RESPONSE_GRPC_THREADS,
+        "client_timeout_s": CLIENT_TIMEOUT_SECONDS,
+        "victim_pause_s": VICTIM_PAUSE_SECONDS,
+        "reached_handler": "CheckResponse calls for the tenant that entered the redactor's admission handler",
+        "not_reached_handler": (
+            "upstream executions minus reached_handler: results refused or lost before the handler ran, "
+            "by the gRPC server's concurrent call limit or by the gateway; the two are not told apart"
+        ),
+        "handler_aborts": "calls the admission handler aborted, by status and detail; the shed is RESOURCE_EXHAUSTED",
+        "peak_inside_handler": "most calls of the tenant inside the admission handler at once, queued or scanning",
+        "phases": phases,
+    }
+    BENCHMARKS.mkdir(exist_ok=True)
+    path = BENCHMARKS / f"redactor-gateway-two-tenant-run-{run}-{now:%Y-%m-%d}.local.json"
+    path.write_text(json.dumps(baseline, indent=2) + "\n")
+    assert not [phase for phase in phases.values() if phase["duplicate_executions"]]
+    assert not [
+        tenant
+        for phase in phases.values()
+        for tenant in phase["tenants"].values()
+        if "result_wrong" in tenant["outcomes"]
+    ]
