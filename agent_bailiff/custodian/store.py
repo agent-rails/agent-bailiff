@@ -4,7 +4,8 @@ import logging
 import os
 import sqlite3
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,16 +16,20 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from agent_bailiff.custodian.backend import BackendError, KeyBackend
 from agent_bailiff.custodian.echo import redaction_problem
 from agent_bailiff.custodian.files import (
+    BUSY_TIMEOUT_SECONDS,
     OwnedFileError,
     PinnedFile,
     connect_owned,
     database_error_name,
+    database_is_busy,
     raise_database_error,
 )
 
 DEK_BYTES = 32
 NONCE_BYTES = 12
 STORE_LABEL = "credential store"
+STORE_BUSY = "credential store is busy; retry"
+READ_WAIT_SECONDS = 1
 UNREDACTABLE = "unredactable"
 BROADER = "broader"
 EXCEPTIONS = frozenset({UNREDACTABLE, BROADER})
@@ -46,6 +51,10 @@ logger = logging.getLogger(__name__)
 
 
 class CredentialUnavailable(Exception):
+    pass
+
+
+class CredentialStoreBusy(CredentialUnavailable):
     pass
 
 
@@ -198,29 +207,29 @@ class CredentialStore:
 
     def get(self, tenant: str, credential_id: str, target: str) -> StoredCredential:
         try:
-            with self._lock:
+            with self._read_lock():
                 self._pinned.check()
                 row = self._connection.execute(
                     "SELECT wrapped_dek, nonce, ciphertext, exception FROM credentials "
                     "WHERE tenant = ? AND credential_id = ? AND target = ?",
                     (tenant, credential_id, target),
                 ).fetchone()
-        except (sqlite3.Error, OwnedFileError):
-            raise CredentialUnavailable("credential store is unreadable") from None
+        except (sqlite3.Error, OwnedFileError) as exc:
+            raise _read_refusal(exc) from None
         if row is None:
             raise CredentialUnavailable("no credential is stored for this binding")
         return self._decrypt(tenant, credential_id, target, *row)
 
     def check(self, required: Iterable[tuple[str, str, str]] = ()) -> CredentialCheck:
         try:
-            with self._lock:
+            with self._read_lock():
                 self._pinned.check()
                 rows = self._connection.execute(
                     "SELECT tenant, credential_id, target, wrapped_dek, nonce, ciphertext, exception "
                     "FROM credentials ORDER BY tenant, credential_id, target"
                 ).fetchall()
-        except (sqlite3.Error, OwnedFileError):
-            raise CredentialUnavailable("credential store is unreadable") from None
+        except (sqlite3.Error, OwnedFileError) as exc:
+            raise _read_refusal(exc) from None
         problems = []
         for row in rows:
             problem = self._row_problem(*row)
@@ -230,6 +239,22 @@ class CredentialStore:
         for key in sorted(set(required) - stored):
             problems.append(CredentialProblem(*key, "no credential is stored for this binding"))
         return CredentialCheck(len(rows), tuple(problems))
+
+    @contextmanager
+    def _read_lock(self) -> Iterator[None]:
+        if not self._lock.acquire(timeout=READ_WAIT_SECONDS):
+            raise CredentialStoreBusy(STORE_BUSY)
+        try:
+            try:
+                self._wait_for_the_file(READ_WAIT_SECONDS)
+                yield
+            finally:
+                self._wait_for_the_file(BUSY_TIMEOUT_SECONDS)
+        finally:
+            self._lock.release()
+
+    def _wait_for_the_file(self, seconds: float) -> None:
+        self._connection.execute(f"PRAGMA busy_timeout = {int(seconds * 1000)}")
 
     def _row_problem(
         self,
@@ -317,6 +342,12 @@ def _add_exception_column(connection: sqlite3.Connection) -> None:
             except sqlite3.Error as rollback:
                 exc.add_note(f"the rollback also failed ({database_error_name(rollback)})")
         raise
+
+
+def _read_refusal(exc: sqlite3.Error | OwnedFileError) -> CredentialUnavailable:
+    if isinstance(exc, sqlite3.Error) and database_is_busy(exc):
+        return CredentialStoreBusy(STORE_BUSY)
+    return CredentialUnavailable("credential store is unreadable")
 
 
 def _has_exception_column(connection: sqlite3.Connection) -> bool:

@@ -51,6 +51,16 @@ RUN_SECONDS = 3600
 STOP_SECONDS = 300
 STOP_RETRY_SECONDS = 30
 STOP_POLL_SECONDS = 1
+BUILT_LABEL = "agent-bailiff/built"
+CONTEXT_LABEL = "agent-bailiff/context"
+RECLAIM_FLOOR_SECONDS = 7200
+LOOKUP_SECONDS = 30
+INSPECT_BATCH = 200
+RECLAIM_DESCRIPTION = "Print, or with --apply remove, per-run image tags no run can still need."
+RUN_TAG = re.compile(rf"(?P<repository>{IMAGE_REPO}|{WEBHOOK_REPO}):(?P<run_id>[0-9a-f]{{16}})")
+BUILT_TIME = re.compile(r"[0-9]{1,12}")
+RUN_ID = re.compile(r"[0-9a-f]{16}")
+OWNER_ANNOTATION = "agent-bailiff/owner"
 STDOUT_BYTES = 1 << 20
 READ_BYTES = 1 << 16
 RESULT_KEYS = frozenset({"run_id", "status", "failures", "model", "outcomes", "final"})
@@ -76,15 +86,22 @@ class RunSpec:
 
 
 def build_image(
-    docker_context: str, dockerfile: str, tag: str, platform: str | None = None, run_tag: str | None = None
+    docker_context: str,
+    dockerfile: str,
+    tag: str,
+    platform: str | None = None,
+    run_tag: str | None = None,
+    context: str | None = None,
 ) -> str:
     target = ["--platform", platform] if platform else []
     tags = ["-t", tag, *(["-t", run_tag] if run_tag else [])]
+    built = ["--label", f"{BUILT_LABEL}={int(time.time())}"]
+    cluster = ["--label", f"{CONTEXT_LABEL}={context}"] if context else []
     with tempfile.TemporaryDirectory() as scratch:
         iidfile = Path(scratch) / "iid"
         subprocess.run(
             ["docker", "--context", docker_context, "build", *target, "--iidfile", str(iidfile), "-f", dockerfile,
-             *tags, "."],
+             *built, *cluster, *tags, "."],
             cwd=REPO,
             check=True,
             timeout=1800,
@@ -114,7 +131,8 @@ def resolve_digest(docker_context: str, image_id: str, repository: str) -> str:
     return str(matching[0])
 
 
-def remove_tags(docker_context: str, tags: list[str]) -> None:
+def remove_tags(docker_context: str, tags: list[str]) -> list[str]:
+    failed: list[str] = []
     for tag in tags:
         try:
             removal = subprocess.run(
@@ -126,9 +144,12 @@ def remove_tags(docker_context: str, tags: list[str]) -> None:
             )
         except (subprocess.TimeoutExpired, OSError) as error:
             print(f"could not remove image tag {tag}: {error}", file=sys.stderr)
+            failed.append(tag)
             continue
         if removal.returncode != 0:
             print(f"could not remove image tag {tag}: {removal.stderr.strip()}", file=sys.stderr)
+            failed.append(tag)
+    return failed
 
 
 def platform_of(context: str) -> str:
@@ -429,12 +450,19 @@ def read_result(stdout: bytes, run_id: str) -> dict[str, Any]:
     return result
 
 
+def lock_command(context: str) -> list[str]:
+    return ["kubectl", "--context", context, "get", "namespace", LOCK, "--ignore-not-found", "-o",
+            "jsonpath={.metadata.annotations.agent-bailiff/owner}"]  # fmt: skip
+
+
+def lock_owner(context: str) -> str:
+    return subprocess.run(
+        lock_command(context), capture_output=True, text=True, check=True, timeout=LOOKUP_SECONDS
+    ).stdout.strip()
+
+
 def report_lock(context: str, docker_context: str) -> str:
-    owner = subprocess.run(
-        ["kubectl", "--context", context, "get", "namespace", LOCK, "--ignore-not-found", "-o",
-         "jsonpath={.metadata.annotations.agent-bailiff/owner}"],
-        capture_output=True, text=True, check=True, timeout=30,
-    ).stdout.strip()  # fmt: skip
+    owner = lock_owner(context)
     if not owner:
         return f"namespace {LOCK} is absent or has no owner"
     if container_running(docker_context, f"bl-{owner}"):
@@ -443,6 +471,128 @@ def report_lock(context: str, docker_context: str) -> str:
         f"namespace {LOCK} is held by run {owner}, and container bl-{owner} is not running; delete the namespaces "
         f"labelled agent-bailiff/run={owner}, then namespace {LOCK}"
     )
+
+
+def lookup(command: list[str]) -> str:
+    try:
+        return subprocess.run(command, capture_output=True, text=True, check=True, timeout=LOOKUP_SECONDS).stdout
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f"{command[0]} lookup failed with exit {error.returncode}; nothing was removed") from None
+    except (subprocess.TimeoutExpired, OSError) as error:
+        raise SystemExit(f"{command[0]} lookup failed: {error}; nothing was removed") from None
+
+
+def read_labels(line: str) -> dict[str, Any]:
+    try:
+        labels = json.loads(line)
+    except ValueError:
+        raise SystemExit("docker image inspect printed labels that are not JSON; nothing was removed") from None
+    if labels is None:
+        return {}
+    if not isinstance(labels, dict):
+        raise SystemExit("docker image inspect printed labels that are not an object; nothing was removed")
+    return labels
+
+
+def labels_of(docker_context: str, tags: list[str]) -> dict[str, dict[str, Any]]:
+    labels: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(tags), INSPECT_BATCH):
+        batch = tags[start : start + INSPECT_BATCH]
+        printed = lookup(
+            ["docker", "--context", docker_context, "image", "inspect", *batch, "--format", "{{json .Config.Labels}}"]
+        )
+        lines = printed.removesuffix("\n").split("\n")
+        if len(lines) != len(batch):
+            raise SystemExit(
+                f"docker image inspect printed {len(lines)} lines for {len(batch)} tags; nothing was removed"
+            )
+        for tag, line in zip(batch, lines, strict=True):
+            labels[tag] = read_labels(line)
+    return labels
+
+
+def built_seconds(labels: dict[str, Any]) -> int | None:
+    built = labels.get(BUILT_LABEL)
+    return int(built) if isinstance(built, str) and BUILT_TIME.fullmatch(built) else None
+
+
+def lock_owner_in(context: str) -> str | None:
+    text = lookup(
+        ["kubectl", "--context", context, "get", "namespace", LOCK, "--ignore-not-found", "-o", "json"]
+    ).strip()
+    if not text:
+        return None
+    refusal = f"namespace {LOCK} in {context} exists without a valid owner; nothing was removed"
+    try:
+        namespace = json.loads(text)
+    except ValueError:
+        raise SystemExit(refusal) from None
+    metadata = namespace.get("metadata") if isinstance(namespace, dict) else None
+    annotations = metadata.get("annotations") if isinstance(metadata, dict) else None
+    owner = annotations.get(OWNER_ANNOTATION) if isinstance(annotations, dict) else None
+    if not isinstance(owner, str) or RUN_ID.fullmatch(owner) is None:
+        raise SystemExit(refusal)
+    return owner
+
+
+def run_tags(docker_context: str) -> dict[str, tuple[str, str]]:
+    listing = lookup(
+        ["docker", "--context", docker_context, "image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
+         "--filter", f"reference={IMAGE_REPO}", "--filter", f"reference={WEBHOOK_REPO}"],
+    )  # fmt: skip
+    found = {}
+    for line in sorted(set(listing.splitlines())):
+        match = RUN_TAG.fullmatch(line)
+        if match is not None:
+            found[line] = (match["repository"], match["run_id"])
+    return found
+
+
+def container_run_ids_in_any_state(docker_context: str) -> set[str]:
+    names = (
+        lookup(["docker", "--context", docker_context, "ps", "-a", "--filter", "name=^bl-", "--format", "{{.Names}}"])
+        .replace(",", " ")
+        .split()
+    )
+    return {name.removeprefix("bl-") for name in names if name.startswith("bl-")}
+
+
+def reclaim(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="launch.py reclaim", description=RECLAIM_DESCRIPTION)
+    parser.add_argument("--context", required=True, help="kube context whose lock namespace protects a webhook tag")
+    parser.add_argument("--docker-context", default="orbstack")
+    parser.add_argument("--apply", action="store_true", help="remove the listed tags instead of printing them")
+    args = parser.parse_args(argv)
+    if not args.context:
+        parser.error("--context must name a kube context")
+    tags = run_tags(args.docker_context)
+    containers = container_run_ids_in_any_state(args.docker_context)
+    owner = lock_owner_in(args.context)
+    held = {
+        tag
+        for tag, (repository, run_id) in tags.items()
+        if run_id in containers or (repository == WEBHOOK_REPO and run_id == owner)
+    }
+    labels = labels_of(args.docker_context, [tag for tag in tags if tag not in held])
+    now = time.time()
+    removable: list[str] = []
+    for tag, (repository, run_id) in tags.items():
+        if run_id in containers:
+            print(f"keep {tag}: container bl-{run_id} exists")
+        elif repository == WEBHOOK_REPO and run_id == owner:
+            print(f"keep {tag}: run {run_id} owns the lock in {args.context}")
+        elif repository == WEBHOOK_REPO and labels[tag].get(CONTEXT_LABEL) != args.context:
+            print(f"keep {tag}: its {CONTEXT_LABEL} label does not name {args.context}")
+        elif (built := built_seconds(labels[tag])) is None:
+            print(f"keep {tag}: no valid {BUILT_LABEL} label, so its age is unknown")
+        elif now - built < RECLAIM_FLOOR_SECONDS:
+            print(f"keep {tag}: built {int(now - built)} s ago, under {RECLAIM_FLOOR_SECONDS} s")
+        else:
+            removable.append(tag)
+            print(f"{'remove' if args.apply else 'would remove'} {tag}")
+    if not args.apply:
+        return 0
+    return 1 if remove_tags(args.docker_context, removable) else 0
 
 
 def write_result(path: Path, result: dict[str, Any]) -> None:
@@ -473,6 +623,8 @@ def end_on_sigterm(signum: int, frame: Any) -> None:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["reclaim"]:
+        raise SystemExit(reclaim(sys.argv[2:]))
     previous = signal.signal(signal.SIGTERM, end_on_sigterm)
     try:
         launch()
@@ -512,7 +664,11 @@ def launch() -> None:
         if kubernetes and args.catalog != READ_CATALOG:
             webhook_tag = f"{WEBHOOK_REPO}:{run_id}"
             webhook_id = build_image(
-                args.docker_context, "deploy/kubernetes/Dockerfile.webhook", WEBHOOK_TAG, run_tag=webhook_tag
+                args.docker_context,
+                "deploy/kubernetes/Dockerfile.webhook",
+                WEBHOOK_TAG,
+                run_tag=webhook_tag,
+                context=args.context,
             )
             run_tags.append(webhook_tag)
             held_tag = webhook_tag

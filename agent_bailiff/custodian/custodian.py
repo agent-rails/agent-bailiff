@@ -22,7 +22,13 @@ from agent_bailiff.custodian.inflight import InflightFull, InflightRelease, Infl
 from agent_bailiff.custodian.inflight import Reservation as InflightReservation
 from agent_bailiff.custodian.ratelimit import TaskRateLimiter
 from agent_bailiff.custodian.release import RELEASE_HEADER, ReleaseSigner, ReleaseTooLarge
-from agent_bailiff.custodian.store import UNREDACTABLE, CredentialStore, CredentialUnavailable, header_value
+from agent_bailiff.custodian.store import (
+    UNREDACTABLE,
+    CredentialStore,
+    CredentialStoreBusy,
+    CredentialUnavailable,
+    header_value,
+)
 from agent_bailiff.decide.clearance import Clearance, decode_clearance, verify_clearance
 from agent_bailiff.decide.decider import DocketWriter, SuspensionCheck
 from agent_bailiff.decide.identity import ArgsError, ArgsSnapshot, derive_op_id, request_digest, snapshot_args
@@ -521,6 +527,8 @@ class Custodian:
     def _decrypt(self, binding: CredentialBinding) -> tuple[str, tuple[str, ...]]:
         try:
             stored = self._store.get(binding.tenant, binding.credential_id, binding.target)
+        except CredentialStoreBusy:
+            raise _Refusal("store_busy") from None
         except CredentialUnavailable:
             raise _Refusal("credential_unavailable") from None
         value = header_value(stored.secret)

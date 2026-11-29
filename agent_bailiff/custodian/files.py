@@ -39,13 +39,20 @@ class OwnedFileError(Exception):
 def raise_database_error(context: str, exc: sqlite3.Error) -> NoReturn:
     if isinstance(exc, sqlite3.ProgrammingError):
         raise exc
-    code = getattr(exc, "sqlite_errorcode", None)
-    problem = DATABASE_REFUSED if code is None else DATABASE_PROBLEMS.get(code & PRIMARY_CODE_MASK, DATABASE_REFUSED)
-    raise OwnedFileError(f"{context}: {problem} ({database_error_name(exc)})") from None
+    raise OwnedFileError(f"{context}: {_database_problem(exc)} ({database_error_name(exc)})") from None
 
 
 def database_error_name(exc: sqlite3.Error) -> str:
     return getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+
+
+def database_is_busy(exc: sqlite3.Error) -> bool:
+    return _database_problem(exc) == BUSY
+
+
+def _database_problem(exc: sqlite3.Error) -> str:
+    code = getattr(exc, "sqlite_errorcode", None)
+    return DATABASE_REFUSED if code is None else DATABASE_PROBLEMS.get(code & PRIMARY_CODE_MASK, DATABASE_REFUSED)
 
 
 @dataclass(frozen=True)
