@@ -19,12 +19,14 @@ from agent_bailiff.custodian.files import (
     PinnedFile,
     connect_owned,
     database_error_name,
+    database_is_busy,
     raise_database_error,
 )
 
 DEK_BYTES = 32
 NONCE_BYTES = 12
 STORE_LABEL = "credential store"
+STORE_BUSY = "credential store is busy; retry"
 UNREDACTABLE = "unredactable"
 BROADER = "broader"
 EXCEPTIONS = frozenset({UNREDACTABLE, BROADER})
@@ -46,6 +48,10 @@ logger = logging.getLogger(__name__)
 
 
 class CredentialUnavailable(Exception):
+    pass
+
+
+class CredentialStoreBusy(CredentialUnavailable):
     pass
 
 
@@ -205,8 +211,8 @@ class CredentialStore:
                     "WHERE tenant = ? AND credential_id = ? AND target = ?",
                     (tenant, credential_id, target),
                 ).fetchone()
-        except (sqlite3.Error, OwnedFileError):
-            raise CredentialUnavailable("credential store is unreadable") from None
+        except (sqlite3.Error, OwnedFileError) as exc:
+            raise _read_refusal(exc) from None
         if row is None:
             raise CredentialUnavailable("no credential is stored for this binding")
         return self._decrypt(tenant, credential_id, target, *row)
@@ -219,8 +225,8 @@ class CredentialStore:
                     "SELECT tenant, credential_id, target, wrapped_dek, nonce, ciphertext, exception "
                     "FROM credentials ORDER BY tenant, credential_id, target"
                 ).fetchall()
-        except (sqlite3.Error, OwnedFileError):
-            raise CredentialUnavailable("credential store is unreadable") from None
+        except (sqlite3.Error, OwnedFileError) as exc:
+            raise _read_refusal(exc) from None
         problems = []
         for row in rows:
             problem = self._row_problem(*row)
@@ -317,6 +323,12 @@ def _add_exception_column(connection: sqlite3.Connection) -> None:
             except sqlite3.Error as rollback:
                 exc.add_note(f"the rollback also failed ({database_error_name(rollback)})")
         raise
+
+
+def _read_refusal(exc: sqlite3.Error | OwnedFileError) -> CredentialUnavailable:
+    if isinstance(exc, sqlite3.Error) and database_is_busy(exc):
+        return CredentialStoreBusy(STORE_BUSY)
+    return CredentialUnavailable("credential store is unreadable")
 
 
 def _has_exception_column(connection: sqlite3.Connection) -> bool:

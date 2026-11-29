@@ -26,6 +26,7 @@ from agent_bailiff.custodian.store import (
     ADD_EXCEPTION,
     CredentialCheck,
     CredentialProblem,
+    CredentialStoreBusy,
     StoredCredential,
     UnredactableCredential,
     _add_exception_column,
@@ -771,3 +772,55 @@ def test_check_reports_a_required_binding_with_no_stored_credential(store):
     assert store.check({BINDING, missing}) == CredentialCheck(
         1, (CredentialProblem(*missing, "no credential is stored for this binding"),)
     )
+
+
+@pytest.fixture
+def locked_out(state, store, backend, monkeypatch):
+    opened = []
+
+    def open_then_lock(timeout):
+        store.put(*BINDING, SECRET)
+        monkeypatch.setattr(files, "BUSY_TIMEOUT_SECONDS", timeout)
+        reader = CredentialStore.open(state / "credentials.db", backend)
+        opened.append(reader)
+        holder = sqlite3.connect(state / "credentials.db", isolation_level=None)
+        opened.append(holder)
+        holder.execute("BEGIN EXCLUSIVE")
+        return reader
+
+    yield open_then_lock
+    for item in reversed(opened):
+        item.close()
+
+
+def test_get_refuses_a_locked_store_as_busy(locked_out):
+    reader = locked_out(0)
+    with pytest.raises(CredentialStoreBusy) as raised:
+        reader.get(*BINDING)
+    assert str(raised.value) == "credential store is busy; retry"
+
+
+def test_check_refuses_a_locked_store_as_busy(locked_out):
+    reader = locked_out(0)
+    with pytest.raises(CredentialStoreBusy) as raised:
+        reader.check()
+    assert str(raised.value) == "credential store is busy; retry"
+
+
+def test_a_replaced_store_is_unreadable_not_busy(state, store, backend):
+    store.put(*BINDING, SECRET)
+    replace_with_another_store(state / "credentials.db", backend)
+    with pytest.raises(CredentialUnavailable, match="unreadable") as raised:
+        store.get(*BINDING)
+    assert not isinstance(raised.value, CredentialStoreBusy)
+
+
+def test_a_store_without_its_table_is_unreadable_not_busy(state, store):
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("DROP TABLE credentials")
+    connection.commit()
+    connection.close()
+    for read in (lambda: store.get(*BINDING), store.check):
+        with pytest.raises(CredentialUnavailable, match="unreadable") as raised:
+            read()
+        assert not isinstance(raised.value, CredentialStoreBusy)
