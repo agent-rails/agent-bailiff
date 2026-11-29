@@ -14,7 +14,8 @@ from agent_bailiff.strict_json import parse_strict_json
 
 MIN_NEEDLE_LENGTH = 12
 MARKER = "[redacted by agent-bailiff]"
-MAX_RESULT_BYTES = 4 * 1024 * 1024
+MAX_RESULT_BYTES = 2 * 1024 * 1024
+MAX_REDACTED_BYTES = 4 * 1024 * 1024
 BASE64_ENCODERS = (base64.b64encode, base64.urlsafe_b64encode)
 PREFIX_CHARACTERS = (0, 2, 3)
 PERCENT_ESCAPE = re.compile(r"%[0-9A-F]{2}")
@@ -56,14 +57,12 @@ def redaction_problem(header_value: str) -> str | None:
 
 
 def redact(result: bytes, needles: Sequence[str]) -> Redaction | None:
-    if len(result) > MAX_RESULT_BYTES:
-        raise UnreadableResult("result exceeds the size cap")
     document = _parse(result)
     hits = _scrub_document(document, needles)
     if hits == 0:
         return None
     mutated = json.dumps(document, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-    if len(mutated) > MAX_RESULT_BYTES:
+    if len(mutated) > MAX_REDACTED_BYTES:
         raise Oversize("redacted result exceeds the size cap")
     return Redaction(mutated, hits)
 

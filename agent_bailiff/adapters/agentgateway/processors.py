@@ -54,7 +54,7 @@ class CredentialReleaser(Protocol):
 
 
 class CallResultChecker(Protocol):
-    def claim_response(self, clearance_token: object, now: int) -> ResponseClaim: ...
+    def claim_response(self, clearance_token: object, result_size: int, now: int) -> ResponseClaim: ...
 
     def scan_response(self, release: InflightRelease, result: bytes, now: int) -> ResponseResult: ...
 
@@ -179,7 +179,7 @@ class RedactorProcessor:
         if clearance is None:
             logger.warning("redactor processor refused a call result without a clearance in the metadata context")
             return refuse_response("response_clearance_missing")
-        claim = self._custodian.claim_response(clearance, self._clock())
+        claim = self._custodian.claim_response(clearance, len(message.mcp_response), self._clock())
         if isinstance(claim, ResponseRefused):
             return refuse_response(claim.reason)
         return claim

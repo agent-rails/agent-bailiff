@@ -9,6 +9,7 @@ import pytest
 from agent_bailiff.client.client import REFUSAL_REASONS
 from agent_bailiff.custodian.echo import (
     MARKER,
+    MAX_REDACTED_BYTES,
     MAX_RESULT_BYTES,
     MIN_NEEDLE_LENGTH,
     Oversize,
@@ -246,10 +247,10 @@ def test_a_key_collision_after_redaction_is_refused():
         redact(raw, needles(HEADER))
 
 
-def test_an_input_over_the_cap_is_refused():
+def test_redact_scans_an_input_over_the_input_cap():
     raw = result("a" * MAX_RESULT_BYTES)
-    with pytest.raises(UnreadableResult):
-        redact(raw, needles(HEADER))
+    assert len(raw) > MAX_RESULT_BYTES
+    assert redact(raw, needles(HEADER)) is None
 
 
 def test_a_mutated_result_over_the_cap_is_oversize():
@@ -257,6 +258,12 @@ def test_a_mutated_result_over_the_cap_is_oversize():
     assert len(raw) <= MAX_RESULT_BYTES
     with pytest.raises(Oversize):
         redact(raw, needles(HEADER))
+
+
+def test_a_mutated_result_between_the_input_and_output_caps_is_returned():
+    raw = json.dumps({"text": "é" * 500_000 + TOKEN}, ensure_ascii=False).encode()
+    redaction = redact(raw, needles(HEADER))
+    assert MAX_RESULT_BYTES < len(redaction.result) <= MAX_REDACTED_BYTES
 
 
 @pytest.mark.parametrize("pair", [b"user-long-name:", b":password-long"])
