@@ -409,6 +409,7 @@ def test_the_container_command_is_confined_and_carries_no_secret(token_environme
     assert command == [
         "docker", "--context", "orbstack", "run", "--rm", "-i", "--init",
         "--name", "bl-r1", "--label", "agent-bailiff/run=r1", "--stop-timeout", "300", "--platform", "linux/amd64",
+        "--log-driver", "json-file", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
         "--tmpfs", "/live:size=512m", "-e", "ROOT=/live", "-e", "ARCHIVER_UID=10009", "-e", "SCRIPT=run.py",
         DIGEST, "--run-id", "r1", "--model", "m",

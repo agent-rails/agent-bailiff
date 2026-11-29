@@ -280,6 +280,7 @@ def container_command(spec: RunSpec, image: str) -> list[str]:
         "docker", "--context", spec.docker_context, "run", "--rm", "-i", "--init",
         "--name", f"bl-{spec.run_id}", "--label", f"agent-bailiff/run={spec.run_id}",
         "--stop-timeout", str(STOP_SECONDS), "--platform", "linux/amd64",
+        "--log-driver", "json-file", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
         "--tmpfs", f"{ROOT}:size=512m",
         "-e", f"ROOT={ROOT}", "-e", f"ARCHIVER_UID={spec.archiver_uid}", "-e", f"SCRIPT={spec.script}.py",
