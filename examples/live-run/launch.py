@@ -10,6 +10,7 @@ import contextlib
 import json
 import math
 import os
+import queue
 import re
 import secrets
 import select
@@ -18,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from collections.abc import Iterator
@@ -62,7 +64,10 @@ BUILT_TIME = re.compile(r"[0-9]{1,12}")
 RUN_ID = re.compile(r"[0-9a-f]{16}")
 OWNER_ANNOTATION = "agent-bailiff/owner"
 STDOUT_BYTES = 1 << 20
+STDERR_BYTES = 1 << 16
+STDERR_DRAIN_SECONDS = 1
 READ_BYTES = 1 << 16
+TERMINAL_TEXT = bytes(byte if byte in b"\t\n" or 0x20 <= byte < 0x7F else ord("?") for byte in range(256))
 RESULT_KEYS = frozenset({"run_id", "status", "failures", "model", "outcomes", "final"})
 RESULT_DEPTH = 128
 
@@ -278,6 +283,7 @@ def container_command(spec: RunSpec, image: str) -> list[str]:
         "docker", "--context", spec.docker_context, "run", "--rm", "-i", "--init",
         "--name", f"bl-{spec.run_id}", "--label", f"agent-bailiff/run={spec.run_id}",
         "--stop-timeout", str(STOP_SECONDS), "--platform", "linux/amd64",
+        "--log-driver", "json-file", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
         "--tmpfs", f"{ROOT}:size=512m",
         "-e", f"ROOT={ROOT}", "-e", f"ARCHIVER_UID={spec.archiver_uid}", "-e", f"SCRIPT={spec.script}.py",
@@ -296,15 +302,45 @@ def container_command(spec: RunSpec, image: str) -> list[str]:
     return [*command, "--context", spec.context, "--webhook-image", spec.webhook_image]
 
 
+class StderrRelay:
+    def __init__(self) -> None:
+        self.seen = 0
+        self.texts: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+        self.writer = threading.Thread(target=self.write, daemon=True)
+        self.writer.start()
+
+    def forward(self, chunk: bytes) -> None:
+        shown = chunk[: max(0, STDERR_BYTES - self.seen)]
+        if shown:
+            self.texts.put(shown.translate(TERMINAL_TEXT).decode("ascii"))
+        if self.seen <= STDERR_BYTES < self.seen + len(chunk):
+            self.texts.put(f"\nthe container wrote more than {STDERR_BYTES} bytes to stderr; the rest is not shown\n")
+        self.seen += len(chunk)
+
+    def close(self) -> None:
+        self.texts.put(None)
+        self.writer.join(STDERR_DRAIN_SECONDS)
+
+    def write(self) -> None:
+        for text in iter(self.texts.get, None):
+            try:
+                sys.stderr.write(text)
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                return
+
+
 def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, seconds: float) -> bytes:
-    if process.stdin is None or process.stdout is None:
-        raise RuntimeError("the container needs piped stdin and stdout")
+    if process.stdin is None or process.stdout is None or process.stderr is None:
+        raise RuntimeError("the container needs piped stdin, stdout and stderr")
     deadline = time.monotonic() + seconds
     output = bytearray()
     sent = 0
+    relay = StderrRelay()
     with selectors.DefaultSelector() as selector:
         try:
             selector.register(process.stdout, selectors.EVENT_READ)
+            selector.register(process.stderr, selectors.EVENT_READ)
             selector.register(process.stdin, selectors.EVENT_WRITE)
             while selector.get_map():
                 remaining = deadline - time.monotonic()
@@ -320,6 +356,12 @@ def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, secon
                             selector.unregister(process.stdin)
                             process.stdin.close()
                         continue
+                    if key.fileobj is process.stderr:
+                        chunk = os.read(key.fd, READ_BYTES)
+                        if not chunk:
+                            selector.unregister(process.stderr)
+                        relay.forward(chunk)
+                        continue
                     chunk = os.read(key.fd, min(READ_BYTES, limit + 1 - len(output)))
                     if not chunk:
                         selector.unregister(process.stdout)
@@ -329,6 +371,8 @@ def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, secon
         finally:
             process.stdin.close()
             process.stdout.close()
+            process.stderr.close()
+            relay.close()
     process.wait(max(0.0, deadline - time.monotonic()))
     return bytes(output)
 
@@ -465,6 +509,8 @@ def report_lock(context: str, docker_context: str) -> str:
     owner = lock_owner(context)
     if not owner:
         return f"namespace {LOCK} is absent or has no owner"
+    if RUN_ID.fullmatch(owner) is None:
+        return f"namespace {LOCK} has an owner that is not a run id; inspect it before deleting it"
     if container_running(docker_context, f"bl-{owner}"):
         return f"namespace {LOCK} is held by run {owner}, and container bl-{owner} is running; wait for it"
     return (
@@ -696,7 +742,10 @@ def launch() -> None:
         try:
             try:
                 process = subprocess.Popen(
-                    container_command(spec, image), stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                    container_command(spec, image),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                 )
                 stdout = read_output(process, stdin_bundle(token, kubeconfig), STDOUT_BYTES, RUN_SECONDS)
             except (subprocess.TimeoutExpired, OutputLimitExceeded) as error:

@@ -5,6 +5,8 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -409,6 +411,7 @@ def test_the_container_command_is_confined_and_carries_no_secret(token_environme
     assert command == [
         "docker", "--context", "orbstack", "run", "--rm", "-i", "--init",
         "--name", "bl-r1", "--label", "agent-bailiff/run=r1", "--stop-timeout", "300", "--platform", "linux/amd64",
+        "--log-driver", "json-file", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
         "--tmpfs", "/live:size=512m", "-e", "ROOT=/live", "-e", "ARCHIVER_UID=10009", "-e", "SCRIPT=run.py",
         DIGEST, "--run-id", "r1", "--model", "m",
@@ -497,29 +500,44 @@ def test_a_line_json_would_read_ambiguously_or_not_at_all_is_refused(stdout):
     assert refused.value.__suppress_context__
 
 
+OWNER = "0123456789abcdef"
+
+
 def lock_state(monkeypatch, owner, running):
+    calls = []
+
     def run(command, **options):
+        calls.append(command)
         stdout = owner if command[0] == "kubectl" else running
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(launch.subprocess, "run", run)
+    return calls
 
 
 def test_a_lock_held_by_a_running_container_says_wait(monkeypatch):
-    lock_state(monkeypatch, "r0", "bl-r0\n")
-    assert "container bl-r0 is running; wait" in launch.report_lock("orbstack", "orbstack")
+    lock_state(monkeypatch, OWNER, f"bl-{OWNER}\n")
+    assert f"container bl-{OWNER} is running; wait" in launch.report_lock("orbstack", "orbstack")
 
 
 def test_a_stale_lock_names_what_to_delete(monkeypatch):
-    lock_state(monkeypatch, "r0", "")
+    lock_state(monkeypatch, OWNER, "")
     report = launch.report_lock("orbstack", "orbstack")
-    assert "bl-r0 is not running" in report
-    assert "agent-bailiff/run=r0" in report
+    assert f"bl-{OWNER} is not running" in report
+    assert f"agent-bailiff/run={OWNER}" in report
 
 
 def test_an_absent_lock_is_reported(monkeypatch):
     lock_state(monkeypatch, "", "")
     assert "absent" in launch.report_lock("orbstack", "orbstack")
+
+
+@pytest.mark.parametrize("owner", [MARKER, "r0", OWNER + "0", f"{OWNER}$|^"], ids=["escape", "short", "long", "regex"])
+def test_a_lock_owner_that_is_not_a_run_id_is_neither_echoed_nor_looked_up(monkeypatch, owner):
+    calls = lock_state(monkeypatch, owner, "")
+    report = launch.report_lock("orbstack", "orbstack")
+    assert report == "namespace agent-bailiff-lock has an owner that is not a run id; inspect it before deleting it"
+    assert [command[0] for command in calls] == ["kubectl"]
 
 
 def test_the_result_file_is_private_and_never_overwritten(tmp_path):
@@ -1203,7 +1221,9 @@ def test_a_container_that_floods_stdout_is_stopped_and_refused(monkeypatch, tmp_
 
 
 def child(script):
-    return REAL_POPEN([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    return REAL_POPEN(
+        [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
 
 
 ECHO = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
@@ -1253,6 +1273,89 @@ def test_a_container_that_exits_before_reading_the_bundle_still_returns_its_exit
     assert process.returncode == 3
 
 
+def stderr_notice(limit):
+    return f"\nthe container wrote more than {limit} bytes to stderr; the rest is not shown\n"
+
+
+def test_container_stderr_reaches_host_stderr_as_printable_ascii(capsys):
+    written = b"progress\t1\n" + MARKER.encode() + b"\r\x00\xc3\xa9\n"
+    process = child(f"import os, sys; sys.stdin.buffer.read(); os.write(2, {written!r}); os.write(1, b'done')")
+    assert READ_OUTPUT(process, b"x", 4096, 30) == b"done"
+    assert capsys.readouterr().err == "progress\t1\n" + "?]0;MARKER?" + "????" + "\n"
+
+
+BOTH_FLOODED = """
+import os, sys
+sys.stdin.buffer.read()
+for _ in range(64):
+    os.write(2, b"E" * 65536)
+    os.write(1, b"O" * 16384)
+"""
+
+
+def test_stderr_past_its_limit_is_cut_with_a_fixed_notice_while_stdout_is_still_read(monkeypatch, capsys):
+    monkeypatch.setattr(launch, "STDERR_BYTES", 4096, raising=False)
+    process = child(BOTH_FLOODED)
+    assert READ_OUTPUT(process, b"x", 1 << 20, 10) == b"O" * (1 << 20)
+    assert process.returncode == 0
+    assert capsys.readouterr().err == "E" * 4096 + stderr_notice(4096)
+
+
+def test_an_endless_stderr_is_cut_and_the_deadline_still_holds(monkeypatch, capsys):
+    monkeypatch.setattr(launch, "STDERR_BYTES", 4096, raising=False)
+    process = child("import os\nwhile True:\n    os.write(2, b'E' * 65536)")
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            READ_OUTPUT(process, b"x", 4096, 3)
+    finally:
+        process.kill()
+        process.wait(30)
+    assert capsys.readouterr().err == "E" * 4096 + stderr_notice(4096)
+
+
+class StalledStderr:
+    def __init__(self):
+        self.released = threading.Event()
+
+    def write(self, text):
+        self.released.wait(30)
+
+    def flush(self):
+        pass
+
+
+def test_a_host_stderr_that_stalls_does_not_hold_the_deadline(monkeypatch):
+    stalled = StalledStderr()
+    monkeypatch.setattr(sys, "stderr", stalled)
+    monkeypatch.setattr(launch, "STDERR_DRAIN_SECONDS", 0.1, raising=False)
+    process = child("import os, time\nos.write(2, b'E' * 65536)\ntime.sleep(30)")
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            READ_OUTPUT(process, b"x", 4096, 1)
+    finally:
+        stalled.released.set()
+        process.kill()
+        process.wait(30)
+    assert time.monotonic() - started < 5
+
+
+class BrokenStderr:
+    def write(self, text):
+        raise BrokenPipeError(errno.EPIPE, "broken")
+
+    def flush(self):
+        pass
+
+
+def test_a_host_stderr_that_fails_does_not_end_the_read(monkeypatch):
+    monkeypatch.setattr(sys, "stderr", BrokenStderr())
+    script = "import os, sys; sys.stdin.buffer.read(); os.write(2, b'E' * 65536); os.write(1, b'done')"
+    process = child(script)
+    assert READ_OUTPUT(process, b"x", 4096, 30) == b"done"
+    assert process.returncode == 0
+
+
 def test_a_last_line_that_is_not_json_is_refused_without_echoing_it(monkeypatch, tmp_path):
     fake = FakeLaunch(monkeypatch, tmp_path, "run")
     container_child(monkeypatch, fake, printing(f"progress\n{MARKER} not json\n".encode()))
@@ -1270,6 +1373,17 @@ def test_failed_checks_are_counted_not_echoed(monkeypatch, tmp_path, capsys):
     assert stop.value.code == f"run r1 failed 2 checks, listed under failures in {fake.out}"
     assert "MARKER" not in capsys.readouterr().err
     assert json.loads(fake.out.read_text())["failures"] == [MARKER, "docket verifies"]
+
+
+def test_the_launcher_forwards_container_stderr_as_printable_ascii(monkeypatch, tmp_path, capsys):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    write = f"os.write(2, {MARKER.encode()!r}); sys.stdout.buffer.write({result_line()!r})"
+    container_child(monkeypatch, fake, f"import os, sys; sys.stdin.buffer.read(); {write}")
+    launch.main()
+    err = capsys.readouterr().err
+    assert "?]0;MARKER?" in err
+    assert "\x1b" not in err
+    assert fake.out.exists()
 
 
 @pytest.mark.parametrize(
