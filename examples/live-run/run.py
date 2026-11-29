@@ -326,7 +326,10 @@ class Deployment:
                 "statsAddr": f"127.0.0.1:{free_port()}",
                 "readinessAddr": f"127.0.0.1:{free_port()}",
             },
-            "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message"]}},
+            "frontendPolicies": {
+                "accessLog": {"remove": ["mcp.error.message"]},
+                "http": {"maxBufferSize": 2 * 1024 * 1024},
+            },
             "mcp": {
                 "port": self.gateway_port,
                 "statefulMode": "stateless",
