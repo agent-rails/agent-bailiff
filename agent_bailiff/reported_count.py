@@ -14,8 +14,8 @@ class ReportedCount:
         self._reported_at: float | None = None
 
     def add(self) -> tuple[int, int] | None:
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             self._total += 1
             self._unreported += 1
             if self._reported_at is not None and now - self._reported_at < self._interval:
