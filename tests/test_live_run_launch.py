@@ -1203,7 +1203,9 @@ def test_a_container_that_floods_stdout_is_stopped_and_refused(monkeypatch, tmp_
 
 
 def child(script):
-    return REAL_POPEN([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    return REAL_POPEN(
+        [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
 
 
 ECHO = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
@@ -1253,6 +1255,46 @@ def test_a_container_that_exits_before_reading_the_bundle_still_returns_its_exit
     assert process.returncode == 3
 
 
+def stderr_notice(limit):
+    return f"\nthe container wrote more than {limit} bytes to stderr; the rest is not shown\n"
+
+
+def test_container_stderr_reaches_host_stderr_as_printable_ascii(capsys):
+    written = b"progress\t1\n" + MARKER.encode() + b"\r\x00\xc3\xa9\n"
+    process = child(f"import os, sys; sys.stdin.buffer.read(); os.write(2, {written!r}); os.write(1, b'done')")
+    assert READ_OUTPUT(process, b"x", 4096, 30) == b"done"
+    assert capsys.readouterr().err == "progress\t1\n" + "?]0;MARKER?" + "????" + "\n"
+
+
+BOTH_FLOODED = """
+import os, sys
+sys.stdin.buffer.read()
+for _ in range(64):
+    os.write(2, b"E" * 65536)
+    os.write(1, b"O" * 16384)
+"""
+
+
+def test_stderr_past_its_limit_is_cut_with_a_fixed_notice_while_stdout_is_still_read(monkeypatch, capsys):
+    monkeypatch.setattr(launch, "STDERR_BYTES", 4096, raising=False)
+    process = child(BOTH_FLOODED)
+    assert READ_OUTPUT(process, b"x", 1 << 20, 10) == b"O" * (1 << 20)
+    assert process.returncode == 0
+    assert capsys.readouterr().err == "E" * 4096 + stderr_notice(4096)
+
+
+def test_an_endless_stderr_is_cut_and_the_deadline_still_holds(monkeypatch, capsys):
+    monkeypatch.setattr(launch, "STDERR_BYTES", 4096, raising=False)
+    process = child("import os\nwhile True:\n    os.write(2, b'E' * 65536)")
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            READ_OUTPUT(process, b"x", 4096, 0.5)
+    finally:
+        process.kill()
+        process.wait(30)
+    assert capsys.readouterr().err == "E" * 4096 + stderr_notice(4096)
+
+
 def test_a_last_line_that_is_not_json_is_refused_without_echoing_it(monkeypatch, tmp_path):
     fake = FakeLaunch(monkeypatch, tmp_path, "run")
     container_child(monkeypatch, fake, printing(f"progress\n{MARKER} not json\n".encode()))
@@ -1270,6 +1312,17 @@ def test_failed_checks_are_counted_not_echoed(monkeypatch, tmp_path, capsys):
     assert stop.value.code == f"run r1 failed 2 checks, listed under failures in {fake.out}"
     assert "MARKER" not in capsys.readouterr().err
     assert json.loads(fake.out.read_text())["failures"] == [MARKER, "docket verifies"]
+
+
+def test_the_launcher_forwards_container_stderr_as_printable_ascii(monkeypatch, tmp_path, capsys):
+    fake = FakeLaunch(monkeypatch, tmp_path, "run")
+    write = f"os.write(2, {MARKER.encode()!r}); sys.stdout.buffer.write({result_line()!r})"
+    container_child(monkeypatch, fake, f"import os, sys; sys.stdin.buffer.read(); {write}")
+    launch.main()
+    err = capsys.readouterr().err
+    assert "?]0;MARKER?" in err
+    assert "\x1b" not in err
+    assert fake.out.exists()
 
 
 @pytest.mark.parametrize(

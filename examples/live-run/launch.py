@@ -62,7 +62,9 @@ BUILT_TIME = re.compile(r"[0-9]{1,12}")
 RUN_ID = re.compile(r"[0-9a-f]{16}")
 OWNER_ANNOTATION = "agent-bailiff/owner"
 STDOUT_BYTES = 1 << 20
+STDERR_BYTES = 1 << 16
 READ_BYTES = 1 << 16
+TERMINAL_TEXT = bytes(byte if byte in b"\t\n" or 0x20 <= byte < 0x7F else ord("?") for byte in range(256))
 RESULT_KEYS = frozenset({"run_id", "status", "failures", "model", "outcomes", "final"})
 RESULT_DEPTH = 128
 
@@ -296,15 +298,25 @@ def container_command(spec: RunSpec, image: str) -> list[str]:
     return [*command, "--context", spec.context, "--webhook-image", spec.webhook_image]
 
 
+def forward_stderr(chunk: bytes, seen: int) -> int:
+    sys.stderr.write(chunk[: max(0, STDERR_BYTES - seen)].translate(TERMINAL_TEXT).decode("ascii"))
+    if seen <= STDERR_BYTES < seen + len(chunk):
+        sys.stderr.write(f"\nthe container wrote more than {STDERR_BYTES} bytes to stderr; the rest is not shown\n")
+    sys.stderr.flush()
+    return seen + len(chunk)
+
+
 def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, seconds: float) -> bytes:
-    if process.stdin is None or process.stdout is None:
-        raise RuntimeError("the container needs piped stdin and stdout")
+    if process.stdin is None or process.stdout is None or process.stderr is None:
+        raise RuntimeError("the container needs piped stdin, stdout and stderr")
     deadline = time.monotonic() + seconds
     output = bytearray()
     sent = 0
+    seen = 0
     with selectors.DefaultSelector() as selector:
         try:
             selector.register(process.stdout, selectors.EVENT_READ)
+            selector.register(process.stderr, selectors.EVENT_READ)
             selector.register(process.stdin, selectors.EVENT_WRITE)
             while selector.get_map():
                 remaining = deadline - time.monotonic()
@@ -320,6 +332,12 @@ def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, secon
                             selector.unregister(process.stdin)
                             process.stdin.close()
                         continue
+                    if key.fileobj is process.stderr:
+                        chunk = os.read(key.fd, READ_BYTES)
+                        if not chunk:
+                            selector.unregister(process.stderr)
+                        seen = forward_stderr(chunk, seen)
+                        continue
                     chunk = os.read(key.fd, min(READ_BYTES, limit + 1 - len(output)))
                     if not chunk:
                         selector.unregister(process.stdout)
@@ -329,6 +347,7 @@ def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, secon
         finally:
             process.stdin.close()
             process.stdout.close()
+            process.stderr.close()
     process.wait(max(0.0, deadline - time.monotonic()))
     return bytes(output)
 
@@ -696,7 +715,10 @@ def launch() -> None:
         try:
             try:
                 process = subprocess.Popen(
-                    container_command(spec, image), stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                    container_command(spec, image),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                 )
                 stdout = read_output(process, stdin_bundle(token, kubeconfig), STDOUT_BYTES, RUN_SECONDS)
             except (subprocess.TimeoutExpired, OutputLimitExceeded) as error:
