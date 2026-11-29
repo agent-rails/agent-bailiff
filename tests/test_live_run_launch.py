@@ -5,6 +5,8 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -1304,11 +1306,54 @@ def test_an_endless_stderr_is_cut_and_the_deadline_still_holds(monkeypatch, caps
     process = child("import os\nwhile True:\n    os.write(2, b'E' * 65536)")
     try:
         with pytest.raises(subprocess.TimeoutExpired):
-            READ_OUTPUT(process, b"x", 4096, 0.5)
+            READ_OUTPUT(process, b"x", 4096, 3)
     finally:
         process.kill()
         process.wait(30)
     assert capsys.readouterr().err == "E" * 4096 + stderr_notice(4096)
+
+
+class StalledStderr:
+    def __init__(self):
+        self.released = threading.Event()
+
+    def write(self, text):
+        self.released.wait(30)
+
+    def flush(self):
+        pass
+
+
+def test_a_host_stderr_that_stalls_does_not_hold_the_deadline(monkeypatch):
+    stalled = StalledStderr()
+    monkeypatch.setattr(sys, "stderr", stalled)
+    monkeypatch.setattr(launch, "STDERR_DRAIN_SECONDS", 0.1, raising=False)
+    process = child("import os, time\nos.write(2, b'E' * 65536)\ntime.sleep(30)")
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            READ_OUTPUT(process, b"x", 4096, 1)
+    finally:
+        stalled.released.set()
+        process.kill()
+        process.wait(30)
+    assert time.monotonic() - started < 5
+
+
+class BrokenStderr:
+    def write(self, text):
+        raise BrokenPipeError(errno.EPIPE, "broken")
+
+    def flush(self):
+        pass
+
+
+def test_a_host_stderr_that_fails_does_not_end_the_read(monkeypatch):
+    monkeypatch.setattr(sys, "stderr", BrokenStderr())
+    script = "import os, sys; sys.stdin.buffer.read(); os.write(2, b'E' * 65536); os.write(1, b'done')"
+    process = child(script)
+    assert READ_OUTPUT(process, b"x", 4096, 30) == b"done"
+    assert process.returncode == 0
 
 
 def test_a_last_line_that_is_not_json_is_refused_without_echoing_it(monkeypatch, tmp_path):

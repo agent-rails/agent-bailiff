@@ -10,6 +10,7 @@ import contextlib
 import json
 import math
 import os
+import queue
 import re
 import secrets
 import select
@@ -18,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from collections.abc import Iterator
@@ -63,6 +65,7 @@ RUN_ID = re.compile(r"[0-9a-f]{16}")
 OWNER_ANNOTATION = "agent-bailiff/owner"
 STDOUT_BYTES = 1 << 20
 STDERR_BYTES = 1 << 16
+STDERR_DRAIN_SECONDS = 1
 READ_BYTES = 1 << 16
 TERMINAL_TEXT = bytes(byte if byte in b"\t\n" or 0x20 <= byte < 0x7F else ord("?") for byte in range(256))
 RESULT_KEYS = frozenset({"run_id", "status", "failures", "model", "outcomes", "final"})
@@ -299,12 +302,32 @@ def container_command(spec: RunSpec, image: str) -> list[str]:
     return [*command, "--context", spec.context, "--webhook-image", spec.webhook_image]
 
 
-def forward_stderr(chunk: bytes, seen: int) -> int:
-    sys.stderr.write(chunk[: max(0, STDERR_BYTES - seen)].translate(TERMINAL_TEXT).decode("ascii"))
-    if seen <= STDERR_BYTES < seen + len(chunk):
-        sys.stderr.write(f"\nthe container wrote more than {STDERR_BYTES} bytes to stderr; the rest is not shown\n")
-    sys.stderr.flush()
-    return seen + len(chunk)
+class StderrRelay:
+    def __init__(self) -> None:
+        self.seen = 0
+        self.texts: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+        self.writer = threading.Thread(target=self.write, daemon=True)
+        self.writer.start()
+
+    def forward(self, chunk: bytes) -> None:
+        shown = chunk[: max(0, STDERR_BYTES - self.seen)]
+        if shown:
+            self.texts.put(shown.translate(TERMINAL_TEXT).decode("ascii"))
+        if self.seen <= STDERR_BYTES < self.seen + len(chunk):
+            self.texts.put(f"\nthe container wrote more than {STDERR_BYTES} bytes to stderr; the rest is not shown\n")
+        self.seen += len(chunk)
+
+    def close(self) -> None:
+        self.texts.put(None)
+        self.writer.join(STDERR_DRAIN_SECONDS)
+
+    def write(self) -> None:
+        for text in iter(self.texts.get, None):
+            try:
+                sys.stderr.write(text)
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                return
 
 
 def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, seconds: float) -> bytes:
@@ -313,7 +336,7 @@ def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, secon
     deadline = time.monotonic() + seconds
     output = bytearray()
     sent = 0
-    seen = 0
+    relay = StderrRelay()
     with selectors.DefaultSelector() as selector:
         try:
             selector.register(process.stdout, selectors.EVENT_READ)
@@ -337,7 +360,7 @@ def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, secon
                         chunk = os.read(key.fd, READ_BYTES)
                         if not chunk:
                             selector.unregister(process.stderr)
-                        seen = forward_stderr(chunk, seen)
+                        relay.forward(chunk)
                         continue
                     chunk = os.read(key.fd, min(READ_BYTES, limit + 1 - len(output)))
                     if not chunk:
@@ -349,6 +372,7 @@ def read_output(process: subprocess.Popen[bytes], data: bytes, limit: int, secon
             process.stdin.close()
             process.stdout.close()
             process.stderr.close()
+            relay.close()
     process.wait(max(0.0, deadline - time.monotonic()))
     return bytes(output)
 
