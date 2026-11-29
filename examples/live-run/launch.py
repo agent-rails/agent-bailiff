@@ -484,6 +484,8 @@ def report_lock(context: str, docker_context: str) -> str:
     owner = lock_owner(context)
     if not owner:
         return f"namespace {LOCK} is absent or has no owner"
+    if RUN_ID.fullmatch(owner) is None:
+        return f"namespace {LOCK} has an owner that is not a run id; inspect it before deleting it"
     if container_running(docker_context, f"bl-{owner}"):
         return f"namespace {LOCK} is held by run {owner}, and container bl-{owner} is running; wait for it"
     return (

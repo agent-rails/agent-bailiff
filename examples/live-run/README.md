@@ -198,7 +198,7 @@ Delete the cluster afterwards; the service account and its binding go with it.
 
 The run takes a cluster-scoped lock first, the Namespace `agent-bailiff-lock` annotated with the run id, and labels everything it creates `agent-bailiff/run=<run id>`. A second run against the same cluster fails while the lock exists. `docker stop` (and the launcher's 3600 s limit) sends SIGTERM, and teardown runs within one 240 s deadline, inside the container's 300 s stop timeout; the lock is deleted last, and kept if any cleanup step failed.
 
-After `docker kill` or a host crash the lock stays. The launcher reports the owner run id and whether container `bl-<run id>` still runs; it never deletes the lock. Only when that container is not running, delete what the run labelled, then the lock:
+After `docker kill` or a host crash the lock stays. The launcher reports the owner run id and whether container `bl-<run id>` still runs; it never deletes the lock. An owner annotation that is not 16 hex characters is neither printed nor looked up; the launcher says so, and you inspect the namespace yourself. Only when that container is not running, delete what the run labelled, then the lock:
 
 ```sh
 kubectl --context orbstack delete validatingwebhookconfigurations,validatingadmissionpolicybindings,validatingadmissionpolicies,clusterrolebindings,clusterroles,namespaces -l agent-bailiff/run=<run id>

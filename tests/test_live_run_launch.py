@@ -497,29 +497,44 @@ def test_a_line_json_would_read_ambiguously_or_not_at_all_is_refused(stdout):
     assert refused.value.__suppress_context__
 
 
+OWNER = "0123456789abcdef"
+
+
 def lock_state(monkeypatch, owner, running):
+    calls = []
+
     def run(command, **options):
+        calls.append(command)
         stdout = owner if command[0] == "kubectl" else running
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(launch.subprocess, "run", run)
+    return calls
 
 
 def test_a_lock_held_by_a_running_container_says_wait(monkeypatch):
-    lock_state(monkeypatch, "r0", "bl-r0\n")
-    assert "container bl-r0 is running; wait" in launch.report_lock("orbstack", "orbstack")
+    lock_state(monkeypatch, OWNER, f"bl-{OWNER}\n")
+    assert f"container bl-{OWNER} is running; wait" in launch.report_lock("orbstack", "orbstack")
 
 
 def test_a_stale_lock_names_what_to_delete(monkeypatch):
-    lock_state(monkeypatch, "r0", "")
+    lock_state(monkeypatch, OWNER, "")
     report = launch.report_lock("orbstack", "orbstack")
-    assert "bl-r0 is not running" in report
-    assert "agent-bailiff/run=r0" in report
+    assert f"bl-{OWNER} is not running" in report
+    assert f"agent-bailiff/run={OWNER}" in report
 
 
 def test_an_absent_lock_is_reported(monkeypatch):
     lock_state(monkeypatch, "", "")
     assert "absent" in launch.report_lock("orbstack", "orbstack")
+
+
+@pytest.mark.parametrize("owner", [MARKER, "r0", OWNER + "0", f"{OWNER}$|^"], ids=["escape", "short", "long", "regex"])
+def test_a_lock_owner_that_is_not_a_run_id_is_neither_echoed_nor_looked_up(monkeypatch, owner):
+    calls = lock_state(monkeypatch, owner, "")
+    report = launch.report_lock("orbstack", "orbstack")
+    assert report == "namespace agent-bailiff-lock has an owner that is not a run id; inspect it before deleting it"
+    assert [command[0] for command in calls] == ["kubectl"]
 
 
 def test_the_result_file_is_private_and_never_overwritten(tmp_path):
