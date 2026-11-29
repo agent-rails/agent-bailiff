@@ -365,6 +365,7 @@ def test_concurrent_claims_of_one_token_yield_one_entry(make_custodian, issue):
         thread.start()
     for thread in threads:
         thread.join(10)
+        assert not thread.is_alive()
     results = [claims.get_nowait() for _ in range(claimers)]
     assert sum(isinstance(result, InflightRelease) for result in results) == 1
     assert results.count(ResponseRefused("response_unmatched")) == claimers - 1
@@ -382,7 +383,7 @@ def test_a_result_over_the_input_cap_is_refused_at_the_claim_under_its_release(m
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
         refused = custodian.claim_response(token, MAX_RESULT_BYTES + 1, NOW + 2)
     assert refused == ResponseRefused("response_oversize")
-    assert f"call result for op {result.op_id} is over the size cap" in caplog.text
+    assert f"call result for op {result.op_id} is over the input size cap" in caplog.text
     release, refusal = custodian_entries(workdir)
     assert (refusal.decision, refusal.reason, refusal.parent_entry, refusal.at) == (
         "refuse",
