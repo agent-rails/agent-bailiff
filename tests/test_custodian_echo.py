@@ -394,6 +394,28 @@ def test_a_result_over_the_input_cap_is_refused_at_the_claim_under_its_release(m
     assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_unmatched")
 
 
+@pytest.mark.parametrize("size", [None, "1", -1, True, 1.5])
+def test_a_claim_with_an_invalid_result_size_keeps_the_entry(make_custodian, issue, workdir, caplog, size):
+    custodian, token, _ = released(make_custodian, issue)
+    with caplog.at_level(logging.ERROR):
+        assert custodian.claim_response(token, size, NOW + 2) == ResponseRefused("response_internal_error")
+    assert isinstance(custodian.claim_response(token, 0, NOW + 2), InflightRelease)
+    assert [entry.decision for entry in custodian_entries(workdir)] == ["release"]
+
+
+def test_a_scan_of_more_bytes_than_the_input_cap_is_refused_unparsed(make_custodian, issue, workdir, monkeypatch):
+    custodian, token, _ = released(make_custodian, issue)
+    claim = custodian.claim_response(token, 0, NOW + 2)
+    assert isinstance(claim, InflightRelease)
+    parsed = []
+    monkeypatch.setattr(custodian_module, "redact", lambda result, needles: parsed.append(len(result)))
+    oversize = b"[" + b" " * MAX_RESULT_BYTES
+    assert custodian.scan_response(claim, oversize, NOW + 2) == ResponseRefused("response_oversize")
+    assert parsed == []
+    release, refusal = custodian_entries(workdir)
+    assert (refusal.reason, refusal.parent_entry) == ("response_oversize", release.entry_id)
+
+
 def test_a_result_at_the_input_cap_is_claimed(make_custodian, issue, workdir):
     custodian, token, _ = released(make_custodian, issue)
     assert isinstance(custodian.claim_response(token, MAX_RESULT_BYTES, NOW + 2), InflightRelease)
