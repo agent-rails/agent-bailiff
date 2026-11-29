@@ -13,7 +13,7 @@ from urllib.parse import quote
 OWNED_MODE = 0o600
 STAGED_SUFFIX = ".new"
 FORBIDDEN_PARENT_BITS = 0o022
-BUSY_TIMEOUT_SECONDS = 30
+BUSY_TIMEOUT_SECONDS = 1
 PRIMARY_CODE_MASK = 0xFF
 STORAGE_FAILED = "its storage failed"
 BUSY = "it is busy"

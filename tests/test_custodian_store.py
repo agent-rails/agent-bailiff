@@ -824,6 +824,51 @@ def test_concurrent_reads_are_each_refused_within_the_bound(locked_out):
     assert max(waits) < 1.2
 
 
+def wait_for_a_pending_writer(path):
+    probe = sqlite3.connect(path, timeout=0)
+    try:
+        for _ in range(400):
+            try:
+                probe.execute("SELECT count(*) FROM credentials").fetchall()
+            except sqlite3.OperationalError:
+                return
+            time.sleep(0.0025)
+    finally:
+        probe.close()
+    pytest.fail("no writer took the pending lock")
+
+
+def test_a_writer_behind_a_reader_gives_up_within_the_default_bound(state, store, backend):
+    store.put(*BINDING, SECRET)
+    path = state / "credentials.db"
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM credentials").fetchall()
+    writer = CredentialStore.open(path, backend)
+
+    def put():
+        started = time.monotonic()
+        with pytest.raises(OwnedFileError) as raised:
+            writer.put(*BINDING, b"Bearer rotated-secret")
+        return str(raised.value), time.monotonic() - started
+
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            refused = pool.submit(put)
+            wait_for_a_pending_writer(path)
+            time.sleep(0.25)
+            started = time.monotonic()
+            assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
+            read_seconds = time.monotonic() - started
+            message, write_seconds = refused.result()
+    finally:
+        writer.close()
+        reader.close()
+    assert message == f"cannot write the credential store at {path}: it is busy (SQLITE_BUSY)"
+    assert read_seconds < 3
+    assert write_seconds < 3
+
+
 def test_a_replaced_store_is_unreadable_not_busy(state, store, backend):
     store.put(*BINDING, SECRET)
     replace_with_another_store(state / "credentials.db", backend)
