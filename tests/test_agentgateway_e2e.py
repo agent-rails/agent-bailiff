@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import platform
+import queue
 import shutil
 import socket
 import ssl
@@ -21,6 +22,7 @@ from pathlib import Path
 import pytest
 import test_custodian
 from test_agentgateway_config import CUSTODIAN, DECIDE, REDACTOR, gateway_config
+from test_agentgateway_server import CHECK_RESPONSE, call
 from test_control import RESOLVER, TRUST_POLICY, MemoryDocket
 from test_control_suspension import shared_suspension
 from test_custodian import CUSTODIAN_BINDINGS, DEPLOY_SECRET, NOW, docket_entries
@@ -346,7 +348,7 @@ def stack_options():
 @pytest.fixture
 def stack(binary, workdir, private, make_decider, make_custodian, stack_options):
     upstream = Upstream()
-    custodian = make_custodian(monotonic_ns=stack_options.get("monotonic_ns"))
+    custodian = make_custodian(monotonic_ns=stack_options.get("monotonic_ns"), **stack_options.get("custodian", {}))
     sockets = {
         "decide": workdir / "d" / "decide.sock",
         "custodian": workdir / "c" / "custodian.sock",
@@ -397,6 +399,7 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
         yield {
             "agent": Agent(gateway.port, context),
             "upstream": upstream,
+            "custodian": custodian,
             "servers": servers,
             "gateway": gateway,
             "config": config,
@@ -628,6 +631,68 @@ def test_the_gateway_does_not_repeat_a_timed_out_check_response_while_watched(st
     time.sleep(REPEAT_WATCH_SECONDS)
     assert seen == ["tools/call"]
     assert len(stack["upstream"].calls()) == 1
+
+
+SHED_CALLS = 17
+
+
+@pytest.mark.parametrize("stack_options", [{"custodian": {"rate_limit": 2 * SHED_CALLS}}], ids=["many-calls"])
+def test_a_shed_result_has_already_freed_its_entry(stack, monkeypatch):
+    held = threading.Event()
+    scan_response = RedactorProcessor.scan_response
+
+    def holding(processor, claimed, message):
+        assert held.wait(PROCESSOR_TIMEOUT_SECONDS - 2)
+        return scan_response(processor, claimed, message)
+
+    monkeypatch.setattr(RedactorProcessor, "scan_response", holding)
+    outcomes = queue.Queue()
+    calls = [
+        threading.Thread(target=lambda nonce=f"n-{index}": outcomes.put(call_once(stack, nonce)))
+        for index in range(SHED_CALLS)
+    ]
+    for thread in calls:
+        thread.start()
+    try:
+        status, body = outcomes.get(timeout=PROCESSOR_TIMEOUT_SECONDS - 3)
+        assert (status, body.get("error")) == (200, {"code": -32603, "message": "guardrail check failed"}), body
+        assert outcomes.empty()
+        assert stack["custodian"]._inflight._slots == {}
+    finally:
+        held.set()
+        for thread in calls:
+            thread.join(15)
+    scanned = [outcomes.get(timeout=5) for _ in range(SHED_CALLS - 1)]
+    assert all(status == 200 and body.get("result") == text_result("deployed") for status, body in scanned), scanned
+    assert len(stack["upstream"].calls()) == SHED_CALLS
+
+
+def test_a_replayed_result_is_unmatched_and_scanned_once(stack, workdir, monkeypatch):
+    claimed, scanned = [], []
+    claim_response = RedactorProcessor.claim_response
+    scan_response = RedactorProcessor.scan_response
+
+    def recording_claim(processor, message):
+        claimed.append(message)
+        return claim_response(processor, message)
+
+    def recording_scan(processor, claim, message):
+        scanned.append(message.method)
+        return scan_response(processor, claim, message)
+
+    monkeypatch.setattr(RedactorProcessor, "claim_response", recording_claim)
+    monkeypatch.setattr(RedactorProcessor, "scan_response", recording_scan)
+    status, body = call_once(stack)
+    assert status == 200 and body["result"] == text_result("deployed"), body
+    [message] = claimed
+    replayed = call(
+        workdir / "c" / "redactor.sock",
+        method=CHECK_RESPONSE,
+        message=message,
+        response=ext_mcp_pb2.McpResponseResult,
+    )
+    assert replayed.error.reason == "response_unmatched"
+    assert (len(claimed), scanned) == (2, ["tools/call"])
 
 
 @pytest.mark.parametrize("stack_options", list(BODY_LIMITS.values()), ids=list(BODY_LIMITS))
