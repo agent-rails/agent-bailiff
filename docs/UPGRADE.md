@@ -22,9 +22,9 @@ check-config now accepts a body limit in the gateway config, beside the access-l
 `maxBufferSize` is the largest request or response body agentgateway buffers, in bytes. On agentgateway v1.7.0 an upstream `tools/call` response body of exactly that size reaches the redactor; a body one byte larger is refused by the gateway before the redactor runs, and the agent receives HTTP 500 with the JSON-RPC error `-32603 failed to send message`. The upstream has already acted by then.
 
 - The only accepted value is 2097152 (2 MiB). It is the value agentgateway v1.7.0 uses when the key is absent, so adding the key changes no behaviour.
-- A config without `http` still passes in this release. The next release requires the key.
+- A config without `http` still passes.
 - Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}`.
-- The key bounds request bodies too: a request body over 2 MiB is refused by the gateway. That was not measured here; it is what the agentgateway schema states for the key.
+- The agentgateway v1.7.0 schema describes the key as the "maximum request or response body size buffered by the frontend". Only the response side was measured here; what the gateway does with a larger request body was not.
 
 ### Order
 
