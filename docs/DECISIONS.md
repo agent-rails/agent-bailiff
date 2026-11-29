@@ -155,7 +155,7 @@ The defence stops at what the call designates and what the docket sees. Argument
 
 **Why:** the newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version. It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway` binaries carry their own zstd, which this does not change.
 
-**Bundled zstd:** both binaries carry libzstd 1.5.7 without the CVE-2026-124851 fix, which is in zstd 1.6.0 (commit `0c9d297`, in `lib/decompress/zstd_decompress_block.c`); the CVE covers 1.5.1 through 1.5.7. This rests on the build inputs; strings in the binaries only corroborate it. `claude` 2.1.301 is built with Bun v1.4.3, which compiles zstd at commit `f8745da`, the v1.5.7 tag, with only a patch to its BMI2 probe; the binary contains that commit hash. agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`, whose vendored source lacks 13 of the fix's 15 distinct added lines; `2.1.3+zstd.1.5.7` lacks them too, so the floor is `2.2.0+zstd.1.6.0`. Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd. agentgateway decodes zstd on LLM routes (`llm/mod.rs`), under the HTTP compression policy (`http/compression/mod.rs`) and in OIDC session cookies after decryption (`http/oidc/session.rs`); live-run configures only an MCP listener to the loopback fake upstream, with none of those. Whether the MCP proxy path or `claude`'s Bun fetch decodes zstd responses is not verified. As of 2026-11-27 no pin bump is known to fix either: agentgateway has no release after v1.7.0 and its main branch still locks `zstd-sys 2.1.2`; claude-code 2.1.332 reports Bun v1.4.6 (no `bun-v1.4.6` tag in oven-sh/bun as of 2026-11-27) and no longer contains the v1.5.7 hash, an unresolved candidate whose zstd is not established. Bump agentgateway to a release that locks `zstd-sys` 2.2.0 or later, and claude-code once its Bun is shown to carry zstd 1.6.0 or the fix. Recheck by 2026-12-26.
+**Bundled zstd:** both binaries carry libzstd 1.5.7 without the CVE-2026-124851 fix, which is in zstd 1.6.0 (commit `0c9d297`, in `lib/decompress/zstd_decompress_block.c`); the CVE covers 1.5.1 through 1.5.7. This rests on the build inputs; strings in the binaries only corroborate it. `claude` 2.1.301 is built with Bun v1.4.3, which compiles zstd at commit `f8745da`, the v1.5.7 tag, with only a patch to its BMI2 probe; the binary contains that commit hash. agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`, whose vendored source lacks 13 of the fix's 15 distinct added lines; `2.1.3+zstd.1.5.7` lacks them too, so the floor is `2.2.0+zstd.1.6.0`. Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd. agentgateway decodes zstd on LLM routes (`llm/mod.rs`), under the HTTP compression policy (`http/compression/mod.rs`) and in OIDC session cookies after decryption (`http/oidc/session.rs`); live-run configures only an MCP listener to the loopback fake upstream, with none of those. Whether the MCP proxy path or `claude`'s Bun fetch decodes zstd responses is not verified. As of 2026-11-27 no pin bump is known to fix either: agentgateway has no release after v1.7.0 and its main branch still locks `zstd-sys 2.1.2`; claude-code 2.1.332 reports Bun v1.4.6 (no `bun-v1.4.6` tag in oven-sh/bun as of 2026-11-27) and no longer contains the v1.5.7 hash, an unresolved candidate whose zstd is not established. The claude-code changelog for 2.1.325 lists "Fixed a security issue in how zstd-compressed responses are decoded", with no CVE, zstd version or Bun version named; whether that is this fix is not established either (read 2026-11-29). Bump agentgateway to a release that locks `zstd-sys` 2.2.0 or later, and claude-code once its Bun is shown to carry zstd 1.6.0 or the fix. Recheck by 2026-12-26.
 
 ## D24. Channel authentication on the single host
 
@@ -198,6 +198,30 @@ The `certs` init service makes the CA in memory, signs one leaf per TLS service,
 - Bounding a hung docket sink. A refusal's append runs on the calling thread before the refusal returns. A sink that does not answer holds up to 4 unmatched records, up to 32 input `response_oversize` records, which are appended before admission, and every scan-path refusal, and with them the scan workers, until the docket client's socket timeout (5 seconds by default) ends each wait.
 
 **Rejected:** freeing the entry from the shed path instead of claiming first (leaves the unmatched result holding a slot, and needs a second lookup); a blocking or timed wait on the unmatched gate (puts a wait back on the overload path); naming the tenant in the count line (the tenant is known only after the signature check that branch skips); raising grpcio's receive limit to carry a larger input cap (the gateway refuses the body first).
+
+## D28. Echoes outside the result, and streams past the in-flight window
+
+**Decision:** agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and it sets no deadline on a whole call. With agentgateway v1.7.0 it narrows both gaps instead:
+
+- check-config requires `frontendPolicies.accessLog.remove` to include `mcp.error.message`, refuses `config.logging` keys other than `level` and `format`, and refuses `fields` under `config.tracing` and `config.metrics`, so the access log does not keep upstream error text.
+- The client and the proxy report a JSON-RPC error as `OutcomeUnknown` without its text and skip stream messages for other ids.
+- A result that arrives after `inflight_ttl` is refused as `response_unmatched` and, within the limit in D27, recorded under decide's entry when the clearance verifies.
+
+A client that reaches the gateway directly, the agent's own uid included, can still read a credential that an upstream echoes in JSON-RPC error text or in an event-stream side message. An upstream can still act on a call whose result is later refused. Both are listed in [THREAT_MODEL.md](THREAT_MODEL.md#residual-risks).
+
+**Why:** v1.7.0 has no enforcement point for either.
+
+- A gateway listener binds an IP address (`gateways.*.bindAddress` in the v1.7.0 config schema), so a listener the agent uid cannot open is not available.
+- Client certificates on the agent listener (`tls.root`) would bind the gateway to a client key, but the agent user runs the proxy ([ADOPT.md](ADOPT.md)), so the agent could read that key and nothing would be kept out. check-config allows only `cert` and `key` there (D24).
+- The schema's timeout policy has three fields. `requestTimeout` and `backendRequestTimeout` stop applying once the response headers arrive, and `responseIdleTimeout` bounds the gap between body frames, so a stream that keeps sending is not cut (`tests/test_agentgateway_e2e.py`).
+- A deadline in the custodian would not stop an upstream that has already acted. The `response_unmatched` entry tells the operator which call to reconcile.
+- The response hook does not run on errors or side messages. The upstream change is agentgateway#4245, proposed in agentgateway#4345, which was open and unmerged on 2026-11-29.
+
+The control against an upstream that echoes its credential stays a short-lived, target-bound credential (D20).
+
+**Revisit when:** agentgateway ships response processing for errors and side messages (#177); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
+
+**Rejected:** client certificates on the agent listener today (the agent holds the key); a custodian-side call deadline (cannot undo an upstream action, and adds a refusal on calls that would have completed); our own patch to agentgateway (the maintainer's review of agentgateway#4345 already asks for what the redactor needs).
 
 ## Deferred
 
