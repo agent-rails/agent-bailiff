@@ -15,6 +15,7 @@ import grpc
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS, MAX_RESPONSE_WORKERS
+from agent_bailiff.custodian.inflight import InflightRelease
 from agent_bailiff.docket.peer import PeerCredentialsUnavailable, peer_uid
 from agent_bailiff.docket.socket_dir import (
     SOCKET_MODE,
@@ -46,41 +47,70 @@ class ExtMcpProcessor(Protocol):
     def check_request(self, message: ext_mcp_pb2.McpRequest) -> ext_mcp_pb2.McpRequestResult: ...
 
 
-class ExtMcpResponseProcessor(Protocol):
-    def check_response(self, message: ext_mcp_pb2.McpResponse) -> ext_mcp_pb2.McpResponseResult: ...
+ClaimResult = ext_mcp_pb2.McpResponseResult | InflightRelease
+
+
+class ClaimingProcessor(Protocol):
+    def claim_response(self, message: ext_mcp_pb2.McpResponse) -> ClaimResult: ...
+
+    def scan_response(
+        self, claimed: InflightRelease, message: ext_mcp_pb2.McpResponse
+    ) -> ext_mcp_pb2.McpResponseResult: ...
 
 
 class ProcessorLocked(Exception):
     pass
 
 
+class ReportedCount:
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._total = 0
+        self._unreported = 0
+        self._reported_at: float | None = None
+
+    def add(self) -> tuple[int, int] | None:
+        now = self._clock()
+        with self._lock:
+            self._total += 1
+            self._unreported += 1
+            if self._reported_at is not None and now - self._reported_at < SHED_LOG_INTERVAL_SECONDS:
+                return None
+            due = self._unreported, self._total
+            self._unreported = 0
+            self._reported_at = now
+        return due
+
+
 class ResponseAdmission:
     def __init__(
         self,
-        processor: ExtMcpResponseProcessor,
+        processor: ClaimingProcessor,
         workers: int,
         limit: int,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._processor = processor
         self._limit = limit
-        self._clock = clock
         self._admitted = threading.BoundedSemaphore(limit)
         self._scanning = threading.BoundedSemaphore(workers)
-        self._shed_lock = threading.Lock()
-        self._shed = 0
-        self._unreported = 0
-        self._reported_at: float | None = None
+        self._shed = ReportedCount(clock)
+        self._abandoned = ReportedCount(clock)
 
     def check_response(self, message: ext_mcp_pb2.McpResponse, context: Any) -> ext_mcp_pb2.McpResponseResult:
+        claim = self._processor.claim_response(message)
+        if isinstance(claim, ext_mcp_pb2.McpResponseResult):
+            return claim
         if not self._admitted.acquire(blocking=False):
             self._record_shed()
             context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit reached")
         try:
             if not self._wait_to_scan(context):
+                self._record_abandon()
                 context.abort(grpc.StatusCode.CANCELLED, "response check abandoned while queued")
             try:
-                return self._processor.check_response(message)
+                return self._processor.scan_response(claim, message)
             finally:
                 self._scanning.release()
         finally:
@@ -96,21 +126,25 @@ class ResponseAdmission:
         return False
 
     def _record_shed(self) -> None:
-        now = self._clock()
-        with self._shed_lock:
-            self._shed += 1
-            self._unreported += 1
-            if self._reported_at is not None and now - self._reported_at < SHED_LOG_INTERVAL_SECONDS:
-                return
-            count, total = self._unreported, self._shed
-            self._unreported = 0
-            self._reported_at = now
+        due = self._shed.add()
+        if due is None:
+            return
         logger.warning(
             "shed %d response checks over the %d concurrent check limit after the upstream acted"
             " since the last report (%d shed since start)",
-            count,
+            due[0],
             self._limit,
-            total,
+            due[1],
+        )
+
+    def _record_abandon(self) -> None:
+        due = self._abandoned.add()
+        if due is None:
+            return
+        logger.warning(
+            "abandoned %d response checks whose caller left while they were queued, after the upstream acted,"
+            " since the last report (%d abandoned since start)",
+            *due,
         )
 
 
@@ -298,7 +332,7 @@ def response_handlers(admission: ResponseAdmission) -> dict[str, grpc.RpcMethodH
 
 
 def response_server(
-    processor: ExtMcpResponseProcessor,
+    processor: ClaimingProcessor,
     socket_path: Path,
     private_dir: Path,
     *,

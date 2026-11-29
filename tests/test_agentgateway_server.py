@@ -10,7 +10,7 @@ import grpc
 import pytest
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
-from agent_bailiff.adapters.agentgateway.processors import passed, refuse
+from agent_bailiff.adapters.agentgateway.processors import passed, refuse, refuse_response
 from agent_bailiff.adapters.agentgateway.server import (
     RESPONSE_MAX_CONCURRENT_RPCS,
     SHED_LOG_INTERVAL_SECONDS,
@@ -74,6 +74,9 @@ def running(workdir, private_dir):
         server.close()
 
 
+CLAIMED = object()
+
+
 class RecordingRedactor:
     def __init__(self):
         self.messages = []
@@ -81,7 +84,11 @@ class RecordingRedactor:
         self.release = threading.Event()
         self.release.set()
 
-    def check_response(self, message):
+    def claim_response(self, message):
+        return CLAIMED
+
+    def scan_response(self, claimed, message):
+        assert claimed is CLAIMED
         self.messages.append(message)
         self.entered.set()
         self.release.wait(10)
@@ -332,8 +339,10 @@ class Aborted(Exception):
 class FakeContext:
     def __init__(self):
         self.active = True
+        self.asked = threading.Event()
 
     def is_active(self):
+        self.asked.set()
         return self.active
 
     def abort(self, code, _details):
@@ -342,14 +351,24 @@ class FakeContext:
 
 class GatedRedactor:
     def __init__(self):
+        self.claim = CLAIMED
+        self.claims = []
         self.messages = []
+        self.error = None
         self.entered = threading.Semaphore(0)
         self.release = threading.Event()
 
-    def check_response(self, message):
+    def claim_response(self, message):
+        self.claims.append(message)
+        return self.claim
+
+    def scan_response(self, claimed, message):
+        assert claimed is CLAIMED
         self.messages.append(message)
         self.entered.release()
         assert self.release.wait(10)
+        if self.error:
+            raise self.error
         return passed()
 
 
@@ -395,6 +414,49 @@ def test_a_response_check_abandoned_while_queued_frees_its_slot_unscanned():
     assert len(redactor.messages) == 2
 
 
+def test_a_shed_call_has_already_claimed_its_entry():
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=1, limit=RESPONSE_MAX_CONCURRENT_RPCS)
+    held = [AdmissionCall(admission) for _ in range(RESPONSE_MAX_CONCURRENT_RPCS)]
+    assert redactor.entered.acquire(timeout=5)
+    for call in held:
+        assert call.context.asked.wait(5)
+    assert shed_code(admission) == grpc.StatusCode.RESOURCE_EXHAUSTED
+    assert len(redactor.claims) == RESPONSE_MAX_CONCURRENT_RPCS + 1
+    assert len(redactor.messages) == 1
+    redactor.release.set()
+    for call in held:
+        call.join()
+    assert len(redactor.messages) == RESPONSE_MAX_CONCURRENT_RPCS
+
+
+def test_a_final_claim_result_takes_no_slot():
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=1, limit=1)
+    held = AdmissionCall(admission)
+    assert redactor.entered.acquire(timeout=5)
+    redactor.claim = refuse_response("response_unmatched")
+    message = ext_mcp_pb2.McpResponse(method="tools/call")
+    for _ in range(3):
+        assert admission.check_response(message, FakeContext()).error.reason == "response_unmatched"
+    redactor.release.set()
+    held.join()
+    assert (held.code, len(redactor.messages)) == (None, 1)
+
+
+def test_a_scan_that_raises_returns_both_slots():
+    redactor = GatedRedactor()
+    redactor.release.set()
+    redactor.error = RuntimeError("boom")
+    admission = ResponseAdmission(redactor, workers=1, limit=1)
+    message = ext_mcp_pb2.McpResponse(method="tools/call")
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            admission.check_response(message, FakeContext())
+    redactor.error = None
+    assert admission.check_response(message, FakeContext()) == passed()
+
+
 def test_a_shed_response_check_frees_no_slot_it_did_not_take():
     redactor = GatedRedactor()
     admission = ResponseAdmission(redactor, workers=2, limit=2)
@@ -408,6 +470,32 @@ def test_a_shed_response_check_frees_no_slot_it_did_not_take():
         call.join()
     assert [call.code for call in held] == [None, None]
     assert len(redactor.messages) == 2
+
+
+def test_a_client_gone_while_queued_is_counted_as_an_abandon(caplog):
+    now = [100.0]
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=1, limit=4, clock=lambda: now[0])
+    scanning = AdmissionCall(admission)
+    assert redactor.entered.acquire(timeout=5)
+    for at in (0.0, 1.0, SHED_LOG_INTERVAL_SECONDS):
+        now[0] = 100.0 + at
+        gone = FakeContext()
+        gone.active = False
+        abandoned = AdmissionCall(admission, gone)
+        abandoned.join()
+        assert abandoned.code == grpc.StatusCode.CANCELLED
+    redactor.release.set()
+    scanning.join()
+    assert (len(redactor.claims), len(redactor.messages)) == (4, 1)
+    assert [record.getMessage() for record in caplog.records] == [
+        "abandoned 1 response checks whose caller left while they were queued, after the upstream acted,"
+        " since the last report (1 abandoned since start)",
+        "abandoned 2 response checks whose caller left while they were queued, after the upstream acted,"
+        " since the last report (3 abandoned since start)",
+    ]
+    for _ in range(4):
+        assert admission.check_response(ext_mcp_pb2.McpResponse(method="tools/call"), FakeContext()) == passed()
 
 
 def test_sheds_are_logged_at_most_once_per_interval_with_the_count_since_the_last_line(caplog):

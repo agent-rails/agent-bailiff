@@ -315,16 +315,28 @@ def test_custodian_processor_needs_valid_credential_header_names(headers):
         CustodianProcessor(FakeCustodian(), ROUTES, headers)
 
 
-class FakeChecker:
-    def __init__(self, result=None, error=None):
-        self.result = result or ResponseChecked(None)
-        self.error = error
-        self.calls = []
+CLAIMED = object()
 
-    def check_response(self, clearance_token, result, now):
-        self.calls.append((clearance_token, result, now))
-        if self.error:
-            raise self.error
+
+class FakeChecker:
+    def __init__(self, result=None, claim=CLAIMED, claim_error=None, scan_error=None):
+        self.result = result or ResponseChecked(None)
+        self.claim = claim
+        self.claim_error = claim_error
+        self.scan_error = scan_error
+        self.claims = []
+        self.scans = []
+
+    def claim_response(self, clearance_token, now):
+        self.claims.append((clearance_token, now))
+        if self.claim_error:
+            raise self.claim_error
+        return self.claim
+
+    def scan_response(self, release, result, now):
+        self.scans.append((release, result, now))
+        if self.scan_error:
+            raise self.scan_error
         return self.result
 
 
@@ -338,24 +350,45 @@ def call_response(method="tools/call", clearance="clearance.token", body=CALL_RE
     return response
 
 
+def check_response(processor, message):
+    claim = processor.claim_response(message)
+    if isinstance(claim, ext_mcp_pb2.McpResponseResult):
+        return claim
+    return processor.scan_response(claim, message)
+
+
+def test_the_processor_has_no_check_response():
+    assert not hasattr(RedactorProcessor, "check_response")
+
+
+def test_claim_result_is_final_or_claimed_never_both():
+    redactor = RedactorProcessor(FakeChecker(), clock=lambda: NOW)
+    assert redactor.claim_response(call_response()) is CLAIMED
+    for final in (call_response("ping", clearance=None), call_response(clearance=None)):
+        assert isinstance(redactor.claim_response(final), ext_mcp_pb2.McpResponseResult)
+    refused = RedactorProcessor(FakeChecker(claim=ResponseRefused("response_unmatched")), clock=lambda: NOW)
+    assert isinstance(refused.claim_response(call_response()), ext_mcp_pb2.McpResponseResult)
+
+
 @pytest.mark.parametrize("method", ["initialize", "ping", "tools/list", "resources/read"])
 def test_redactor_passes_results_of_other_methods_without_a_check(method):
     checker = FakeChecker()
-    result = RedactorProcessor(checker, clock=lambda: NOW).check_response(call_response(method, clearance=None))
+    result = check_response(RedactorProcessor(checker, clock=lambda: NOW), call_response(method, clearance=None))
     assert result_kind(result) == "pass"
-    assert checker.calls == []
+    assert (checker.claims, checker.scans) == ([], [])
 
 
 def test_redactor_passes_an_unchanged_result():
     checker = FakeChecker()
-    result = RedactorProcessor(checker, clock=lambda: NOW).check_response(call_response())
+    result = check_response(RedactorProcessor(checker, clock=lambda: NOW), call_response())
     assert result_kind(result) == "pass"
-    assert checker.calls == [("clearance.token", CALL_RESULT, NOW)]
+    assert checker.claims == [("clearance.token", NOW)]
+    assert checker.scans == [(CLAIMED, CALL_RESULT, NOW)]
 
 
 def test_redactor_replaces_a_redacted_result():
     checker = FakeChecker(ResponseChecked(b'{"content":[]}'))
-    result = RedactorProcessor(checker, clock=lambda: NOW).check_response(call_response())
+    result = check_response(RedactorProcessor(checker, clock=lambda: NOW), call_response())
     assert (result_kind(result), result.mutated) == ("mutated", b'{"content":[]}')
 
 
@@ -367,21 +400,33 @@ def test_redactor_refuses_a_call_result_without_a_clearance(context):
         response.metadata_context.update({"clearance": ""})
     elif context == 7:
         response.metadata_context.update({"clearance": 7})
-    result = RedactorProcessor(checker, clock=lambda: NOW).check_response(response)
+    result = check_response(RedactorProcessor(checker, clock=lambda: NOW), response)
     assert (result_kind(result), result.error.code) == ("error", DENIED)
     assert result.error.reason == "response_clearance_missing"
-    assert checker.calls == []
+    assert (checker.claims, checker.scans) == ([], [])
 
 
 @pytest.mark.parametrize("reason", sorted(RESPONSE_REASONS))
 def test_redactor_refusals_carry_the_custodian_reason(reason):
-    result = RedactorProcessor(FakeChecker(ResponseRefused(reason)), clock=lambda: NOW).check_response(call_response())
+    refused_claim = FakeChecker(claim=ResponseRefused(reason))
+    result = check_response(RedactorProcessor(refused_claim, clock=lambda: NOW), call_response())
+    assert (result_kind(result), result.error.code, result.error.reason) == ("error", DENIED, reason)
+    assert refused_claim.scans == []
+    refused_scan = FakeChecker(ResponseRefused(reason))
+    result = check_response(RedactorProcessor(refused_scan, clock=lambda: NOW), call_response())
     assert (result_kind(result), result.error.code, result.error.reason) == ("error", DENIED, reason)
 
 
-def test_redactor_internal_error_refuses():
-    checker = FakeChecker(error=RuntimeError("boom"))
-    result = RedactorProcessor(checker, clock=lambda: NOW).check_response(call_response())
+def test_claim_maps_an_exception_to_response_internal_error():
+    checker = FakeChecker(claim_error=RuntimeError("boom"))
+    result = RedactorProcessor(checker, clock=lambda: NOW).claim_response(call_response())
+    assert (result_kind(result), result.error.reason) == ("error", "response_internal_error")
+    assert checker.scans == []
+
+
+def test_scan_maps_an_exception_to_response_internal_error():
+    checker = FakeChecker(scan_error=RuntimeError("boom"))
+    result = RedactorProcessor(checker, clock=lambda: NOW).scan_response(CLAIMED, call_response())
     assert (result_kind(result), result.error.reason) == ("error", "response_internal_error")
 
 
@@ -396,7 +441,7 @@ def test_a_released_credential_echoed_in_the_call_result_is_redacted(make_decide
     echo = json.dumps({"content": [{"type": "text", "text": f"sent {DEPLOY_SECRET.decode()}"}]}).encode()
     response = ext_mcp_pb2.McpResponse(method="tools/call", mcp_response=echo)
     response.metadata_context.CopyFrom(decided.metadata)
-    result = redactor.check_response(response)
+    result = check_response(redactor, response)
     assert result_kind(result) == "mutated"
     assert json.loads(result.mutated)["content"][0]["text"] == f"sent {MARKER}"
     release, alert = custodian_entries(workdir)

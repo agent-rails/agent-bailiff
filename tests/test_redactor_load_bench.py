@@ -146,11 +146,14 @@ class CountingRedactor:
         self.active = 0
         self.lock = threading.Lock()
 
-    def check_response(self, message):
+    def claim_response(self, message):
+        return self.inner.claim_response(message)
+
+    def scan_response(self, claimed, message):
         with self.lock:
             self.active += 1
         try:
-            return self.inner.check_response(message)
+            return self.inner.scan_response(claimed, message)
         finally:
             with self.lock:
                 self.active -= 1

@@ -9,6 +9,7 @@ from google.protobuf import struct_pb2
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.adapters.agentgateway.calls import TOOLS_CALL, CallRefused, read_call
+from agent_bailiff.adapters.agentgateway.server import ClaimResult
 from agent_bailiff.chain_headers import (
     LEAF_PROOF_HEADER,
     LINKS_HEADER,
@@ -17,7 +18,15 @@ from agent_bailiff.chain_headers import (
     TRACEPARENT_HEADER,
 )
 from agent_bailiff.custodian.bindings import HEADER_NAME
-from agent_bailiff.custodian.custodian import Released, ReleaseResult, ResponseChecked, ResponseResult
+from agent_bailiff.custodian.custodian import (
+    Released,
+    ReleaseResult,
+    ResponseChecked,
+    ResponseClaim,
+    ResponseRefused,
+    ResponseResult,
+)
+from agent_bailiff.custodian.inflight import InflightRelease
 from agent_bailiff.custodian.release import RELEASE_HEADER
 from agent_bailiff.decide.decider import Decision
 from agent_bailiff.decide.request import OperationRequest
@@ -45,7 +54,9 @@ class CredentialReleaser(Protocol):
 
 
 class CallResultChecker(Protocol):
-    def check_response(self, clearance_token: object, result: bytes, now: int) -> ResponseResult: ...
+    def claim_response(self, clearance_token: object, now: int) -> ResponseClaim: ...
+
+    def scan_response(self, release: InflightRelease, result: bytes, now: int) -> ResponseResult: ...
 
 
 def system_clock() -> int:
@@ -145,21 +156,36 @@ class RedactorProcessor:
         self._custodian = custodian
         self._clock = clock
 
-    def check_response(self, message: ext_mcp_pb2.McpResponse) -> ext_mcp_pb2.McpResponseResult:
+    def claim_response(self, message: ext_mcp_pb2.McpResponse) -> ClaimResult:
         try:
-            return self._check(message)
+            return self._claim(message)
+        except Exception:
+            logger.exception("redactor processor failed to claim a call result with an internal error")
+            return refuse_response("response_internal_error")
+
+    def scan_response(
+        self, claimed: InflightRelease, message: ext_mcp_pb2.McpResponse
+    ) -> ext_mcp_pb2.McpResponseResult:
+        try:
+            return self._scan(claimed, message)
         except Exception:
             logger.exception("redactor processor failed with an internal error")
             return refuse_response("response_internal_error")
 
-    def _check(self, message: ext_mcp_pb2.McpResponse) -> ext_mcp_pb2.McpResponseResult:
+    def _claim(self, message: ext_mcp_pb2.McpResponse) -> ClaimResult:
         if message.method != TOOLS_CALL:
             return ext_mcp_pb2.McpResponseResult(**{"pass": ext_mcp_pb2.Pass()})
         clearance = _clearance(message)
         if clearance is None:
             logger.warning("redactor processor refused a call result without a clearance in the metadata context")
             return refuse_response("response_clearance_missing")
-        result = self._custodian.check_response(clearance, message.mcp_response, self._clock())
+        claim = self._custodian.claim_response(clearance, self._clock())
+        if isinstance(claim, ResponseRefused):
+            return refuse_response(claim.reason)
+        return claim
+
+    def _scan(self, claimed: InflightRelease, message: ext_mcp_pb2.McpResponse) -> ext_mcp_pb2.McpResponseResult:
+        result = self._custodian.scan_response(claimed, message.mcp_response, self._clock())
         if not isinstance(result, ResponseChecked):
             return refuse_response(result.reason)
         if result.result is None:

@@ -106,6 +106,7 @@ class ResponseRefused:
 
 
 ResponseResult = ResponseChecked | ResponseRefused
+ResponseClaim = InflightRelease | ResponseRefused
 
 
 @dataclass(frozen=True)
@@ -187,14 +188,21 @@ class Custodian:
             logger.exception("custodian release failed with an internal error")
             return Refused("internal_error")
 
-    def check_response(self, clearance_token: object, result: bytes, now: int) -> ResponseResult:
+    def claim_response(self, clearance_token: object, now: int) -> ResponseClaim:
         try:
-            return self._check_response(clearance_token, result, now)
+            return self._claim_response(clearance_token, now)
+        except Exception:
+            logger.exception("custodian response claim failed with an internal error")
+            return ResponseRefused("response_internal_error")
+
+    def scan_response(self, release: InflightRelease, result: bytes, now: int) -> ResponseResult:
+        try:
+            return self._scan_response(release, result, now)
         except Exception:
             logger.exception("custodian response check failed with an internal error")
             return ResponseRefused("response_internal_error")
 
-    def _check_response(self, clearance_token: object, result: bytes, now: int) -> ResponseResult:
+    def _claim_response(self, clearance_token: object, now: int) -> ResponseClaim:
         if isinstance(now, bool) or not isinstance(now, int) or now < 0:
             raise ValueError("now must be a non-negative integer")
         if not isinstance(clearance_token, str) or not clearance_token:
@@ -203,6 +211,11 @@ class Custodian:
         if release is None:
             self._record_unmatched(clearance_token, now)
             return ResponseRefused("response_unmatched")
+        return release
+
+    def _scan_response(self, release: InflightRelease, result: bytes, now: int) -> ResponseResult:
+        if isinstance(now, bool) or not isinstance(now, int) or now < 0:
+            raise ValueError("now must be a non-negative integer")
         op_id = release.entry.op_id
         try:
             redaction = redact(result, needles(release.header_value))
