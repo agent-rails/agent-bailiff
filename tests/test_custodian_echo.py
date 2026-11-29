@@ -34,7 +34,7 @@ from agent_bailiff.custodian.config import (
     MAX_UPSTREAM_TIMEOUT,
 )
 from agent_bailiff.custodian.custodian import RESPONSE_REASONS, ResponseChecked, ResponseRefused
-from agent_bailiff.custodian.echo import MARKER
+from agent_bailiff.custodian.echo import MARKER, MAX_REDACTED_BYTES, MAX_RESULT_BYTES
 from agent_bailiff.custodian.inflight import InflightRelease
 from agent_bailiff.signing import token_hash
 
@@ -281,7 +281,7 @@ def call_result(text, **extra):
 
 
 def check_response(custodian, token, result, now):
-    claim = custodian.claim_response(token, now)
+    claim = custodian.claim_response(token, len(result), now)
     if isinstance(claim, ResponseRefused):
         return claim
     return custodian.scan_response(claim, result, now)
@@ -320,7 +320,7 @@ def test_an_echoed_credential_is_redacted_and_alerted(make_custodian, issue, wor
 
 def test_claim_response_returns_the_entry_with_its_tenant(make_custodian, issue):
     custodian, token, result = released(make_custodian, issue)
-    claim = custodian.claim_response(token, NOW + 2)
+    claim = custodian.claim_response(token, 0, NOW + 2)
     assert isinstance(claim, InflightRelease)
     assert (claim.tenant, claim.header_value) == (TENANT, result.header_value)
     assert SECRET not in repr(claim)
@@ -329,19 +329,19 @@ def test_claim_response_returns_the_entry_with_its_tenant(make_custodian, issue)
 @pytest.mark.parametrize("token", [None, "", 7])
 def test_claim_response_refuses_a_missing_clearance(make_custodian, issue, token):
     custodian, _, _ = released(make_custodian, issue)
-    assert custodian.claim_response(token, NOW + 2) == ResponseRefused("response_clearance_missing")
+    assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_clearance_missing")
 
 
 def test_claim_response_refuses_an_unmatched_token(make_custodian, issue):
     custodian, _, _ = released(make_custodian, issue)
     _, other_token = issue(nonce="n-2")
-    assert custodian.claim_response(other_token, NOW + 2) == ResponseRefused("response_unmatched")
+    assert custodian.claim_response(other_token, 0, NOW + 2) == ResponseRefused("response_unmatched")
 
 
 def test_a_second_claim_of_the_same_token_is_unmatched(make_custodian, issue):
     custodian, token, _ = released(make_custodian, issue)
-    assert isinstance(custodian.claim_response(token, NOW + 2), InflightRelease)
-    assert custodian.claim_response(token, NOW + 2) == ResponseRefused("response_unmatched")
+    assert isinstance(custodian.claim_response(token, 0, NOW + 2), InflightRelease)
+    assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_unmatched")
 
 
 def test_concurrent_claims_of_one_token_yield_one_entry(make_custodian, issue):
@@ -352,7 +352,7 @@ def test_concurrent_claims_of_one_token_yield_one_entry(make_custodian, issue):
 
     def claim():
         start.wait(5)
-        claims.put(custodian.claim_response(token, NOW + 2))
+        claims.put(custodian.claim_response(token, 0, NOW + 2))
 
     threads = [threading.Thread(target=claim) for _ in range(claimers)]
     for thread in threads:
@@ -368,13 +368,69 @@ def test_concurrent_claims_of_one_token_yield_one_entry(make_custodian, issue):
 def test_claim_response_maps_an_internal_error_to_a_refusal(make_custodian, issue, caplog):
     custodian, token, _ = released(make_custodian, issue)
     with caplog.at_level(logging.ERROR):
-        assert custodian.claim_response(token, -1) == ResponseRefused("response_internal_error")
-    assert isinstance(custodian.claim_response(token, NOW + 2), InflightRelease)
+        assert custodian.claim_response(token, 0, -1) == ResponseRefused("response_internal_error")
+    assert isinstance(custodian.claim_response(token, 0, NOW + 2), InflightRelease)
+
+
+def test_a_result_over_the_input_cap_is_refused_at_the_claim_under_its_release(make_custodian, issue, workdir, caplog):
+    custodian, token, result = released(make_custodian, issue)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
+        refused = custodian.claim_response(token, MAX_RESULT_BYTES + 1, NOW + 2)
+    assert refused == ResponseRefused("response_oversize")
+    assert f"call result for op {result.op_id} is over the input size cap" in caplog.text
+    release, refusal = custodian_entries(workdir)
+    assert (refusal.decision, refusal.reason, refusal.parent_entry, refusal.at) == (
+        "refuse",
+        "response_oversize",
+        release.entry_id,
+        NOW + 2,
+    )
+    assert custodian._inflight._slots == {}
+    assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_unmatched")
+
+
+@pytest.mark.parametrize("size", [None, "1", -1, True, 1.5])
+def test_a_claim_with_an_invalid_result_size_keeps_the_entry(make_custodian, issue, workdir, caplog, size):
+    custodian, token, _ = released(make_custodian, issue)
+    with caplog.at_level(logging.ERROR):
+        assert custodian.claim_response(token, size, NOW + 2) == ResponseRefused("response_internal_error")
+    assert isinstance(custodian.claim_response(token, 0, NOW + 2), InflightRelease)
+    assert [entry.decision for entry in custodian_entries(workdir)] == ["release"]
+
+
+def test_a_scan_of_more_bytes_than_the_input_cap_is_refused_unparsed(make_custodian, issue, workdir, monkeypatch):
+    custodian, token, _ = released(make_custodian, issue)
+    claim = custodian.claim_response(token, 0, NOW + 2)
+    assert isinstance(claim, InflightRelease)
+    parsed = []
+    monkeypatch.setattr(custodian_module, "redact", lambda result, needles: parsed.append(len(result)))
+    oversize = b"[" + b" " * MAX_RESULT_BYTES
+    assert custodian.scan_response(claim, oversize, NOW + 2) == ResponseRefused("response_oversize")
+    assert parsed == []
+    release, refusal = custodian_entries(workdir)
+    assert (refusal.reason, refusal.parent_entry) == ("response_oversize", release.entry_id)
+
+
+def test_a_result_at_the_input_cap_is_claimed(make_custodian, issue, workdir):
+    custodian, token, _ = released(make_custodian, issue)
+    assert isinstance(custodian.claim_response(token, MAX_RESULT_BYTES, NOW + 2), InflightRelease)
+    assert [entry.decision for entry in custodian_entries(workdir)] == ["release"]
+
+
+def test_the_input_cap_is_2_mib_and_the_output_cap_is_4_mib(make_custodian, issue):
+    assert (MAX_RESULT_BYTES, MAX_REDACTED_BYTES) == (2 * 1024 * 1024, 4 * 1024 * 1024)
+    custodian, token, _ = released(make_custodian, issue)
+    raw = json.dumps({"text": "é" * 500_000 + SECRET}, ensure_ascii=False).encode()
+    assert len(raw) <= MAX_RESULT_BYTES
+    checked = check_response(custodian, token, raw, NOW + 2)
+    assert isinstance(checked, ResponseChecked)
+    assert MAX_RESULT_BYTES < len(checked.result) <= MAX_REDACTED_BYTES
+    assert json.loads(checked.result) == {"text": "é" * 500_000 + MARKER}
 
 
 def test_scan_response_redacts_an_echo(make_custodian, issue, workdir):
     custodian, token, _ = released(make_custodian, issue)
-    claim = custodian.claim_response(token, NOW + 2)
+    claim = custodian.claim_response(token, 0, NOW + 2)
     checked = custodian.scan_response(claim, call_result(f"got {SECRET}"), NOW + 2)
     assert isinstance(checked, ResponseChecked)
     assert json.loads(checked.result)["content"][0]["text"] == f"got {MARKER}"
@@ -383,14 +439,14 @@ def test_scan_response_redacts_an_echo(make_custodian, issue, workdir):
 
 def test_scan_response_passes_a_clean_result(make_custodian, issue, workdir):
     custodian, token, _ = released(make_custodian, issue)
-    claim = custodian.claim_response(token, NOW + 2)
+    claim = custodian.claim_response(token, 0, NOW + 2)
     assert custodian.scan_response(claim, call_result("deployed"), NOW + 2) == ResponseChecked(None)
     assert [entry.decision for entry in custodian_entries(workdir)] == ["release"]
 
 
 def test_scan_response_records_a_refusal_under_the_claimed_release(make_custodian, issue, workdir):
     custodian, token, _ = released(make_custodian, issue)
-    claim = custodian.claim_response(token, NOW + 2)
+    claim = custodian.claim_response(token, 0, NOW + 2)
     assert custodian.scan_response(claim, b'{"a": NaN}', NOW + 2) == ResponseRefused("response_unreadable")
     release, refusal = custodian_entries(workdir)
     assert (refusal.decision, refusal.reason, refusal.parent_entry) == (

@@ -10,13 +10,15 @@ from test_decide import make_request
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.adapters.agentgateway.calls import read_call
 from agent_bailiff.adapters.agentgateway.processors import CustodianProcessor, DecideProcessor, RedactorProcessor
+from agent_bailiff.adapters.agentgateway.server import ResponseAdmission
 from agent_bailiff.custodian import Refused, Released, ResponseChecked, ResponseRefused
 from agent_bailiff.custodian.custodian import RESPONSE_REASONS
-from agent_bailiff.custodian.echo import MARKER
+from agent_bailiff.custodian.echo import MARKER, MAX_RESULT_BYTES
 from agent_bailiff.decide import Decision
 from agent_bailiff.decide.request import OperationRequest
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 
+issue = test_custodian.issue
 ledger_path = test_custodian.ledger_path
 make_custodian = test_custodian.make_custodian
 make_decider = test_custodian.make_decider
@@ -327,8 +329,8 @@ class FakeChecker:
         self.claims = []
         self.scans = []
 
-    def claim_response(self, clearance_token, now):
-        self.claims.append((clearance_token, now))
+    def claim_response(self, clearance_token, result_size, now):
+        self.claims.append((clearance_token, result_size, now))
         if self.claim_error:
             raise self.claim_error
         return self.claim
@@ -382,7 +384,7 @@ def test_redactor_passes_an_unchanged_result():
     checker = FakeChecker()
     result = check_response(RedactorProcessor(checker, clock=lambda: NOW), call_response())
     assert result_kind(result) == "pass"
-    assert checker.claims == [("clearance.token", NOW)]
+    assert checker.claims == [("clearance.token", len(CALL_RESULT), NOW)]
     assert checker.scans == [(CLAIMED, CALL_RESULT, NOW)]
 
 
@@ -446,3 +448,54 @@ def test_a_released_credential_echoed_in_the_call_result_is_redacted(make_decide
     assert json.loads(result.mutated)["content"][0]["text"] == f"sent {MARKER}"
     release, alert = custodian_entries(workdir)
     assert (alert.decision, alert.reason, alert.parent_entry) == ("alert", "credential_echo", release.entry_id)
+
+
+class ActiveContext:
+    def is_active(self):
+        return True
+
+    def abort(self, code, details):
+        raise AssertionError(f"{code}: {details}")
+
+
+def admission_after_release(make_custodian, issue, monkeypatch):
+    request, token = issue()
+    custodian = make_custodian()
+    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    scans = []
+    scan_response = custodian.scan_response
+
+    def recording(release, result, now):
+        scans.append(len(result))
+        return scan_response(release, result, now)
+
+    monkeypatch.setattr(custodian, "scan_response", recording)
+    admission = ResponseAdmission(RedactorProcessor(custodian, clock=lambda: NOW + 2), workers=1, limit=1)
+    return custodian, token, scans, admission
+
+
+def text_body(size):
+    empty = len(json.dumps({"content": [{"type": "text", "text": ""}]}))
+    body = json.dumps({"content": [{"type": "text", "text": "a" * (size - empty)}]}).encode()
+    assert len(body) == size
+    return body
+
+
+def test_an_oversize_body_is_refused_after_the_claim_and_before_the_slot(make_custodian, issue, workdir, monkeypatch):
+    custodian, token, scans, admission = admission_after_release(make_custodian, issue, monkeypatch)
+    assert admission._admitted.acquire(blocking=False)
+    response = call_response(clearance=token, body=text_body(MAX_RESULT_BYTES + 1))
+    result = admission.check_response(response, ActiveContext())
+    assert (result_kind(result), result.error.reason) == ("error", "response_oversize")
+    assert scans == []
+    assert custodian._inflight._slots == {}
+    release, refusal = custodian_entries(workdir)
+    assert (refusal.decision, refusal.reason, refusal.parent_entry) == ("refuse", "response_oversize", release.entry_id)
+
+
+def test_a_body_at_the_limit_is_scanned(make_custodian, issue, workdir, monkeypatch):
+    _, token, scans, admission = admission_after_release(make_custodian, issue, monkeypatch)
+    response = call_response(clearance=token, body=text_body(MAX_RESULT_BYTES))
+    assert result_kind(admission.check_response(response, ActiveContext())) == "pass"
+    assert scans == [MAX_RESULT_BYTES]
+    assert [entry.decision for entry in custodian_entries(workdir)] == ["release"]

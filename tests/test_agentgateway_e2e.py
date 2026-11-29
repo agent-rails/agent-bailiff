@@ -41,7 +41,7 @@ from agent_bailiff.adapters.agentgateway.processors import (
 from agent_bailiff.adapters.agentgateway.server import ProcessorServer, request_handlers, response_server
 from agent_bailiff.control import Control, Suspension
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL
-from agent_bailiff.custodian.echo import MARKER
+from agent_bailiff.custodian.echo import MARKER, MAX_RESULT_BYTES
 from agent_bailiff.docket import decode_record
 from agent_bailiff.docket.sink import build_kid_index
 from agent_bailiff.effector.catalog import Argument
@@ -571,7 +571,6 @@ def test_an_echo_in_a_json_rpc_error_reaches_a_direct_client_but_not_the_access_
 MIB = 1024 * 1024
 DEFAULT_BODY_LIMIT = 2 * MIB
 BODY_LIMITS = {"absent": {}, "1MiB": {"max_buffer_size": MIB}, "2MiB": {"max_buffer_size": 2 * MIB}}
-BODY_LIMITS["3MiB"] = {"max_buffer_size": 3 * MIB}
 PROCESSOR_TIMEOUT_SECONDS = 10
 REPEAT_WATCH_SECONDS = 3
 
@@ -712,6 +711,39 @@ def test_max_buffer_size_bounds_an_mcp_result_body(stack, stack_options, monkeyp
     [size] = seen
     assert limit - 128 < size <= limit
     stack["upstream"].call_reply = body_of_size(limit + 1)
+    status, body = call_once(stack, "n-2")
+    assert (status, body.get("error")) == (500, {"code": -32603, "message": "failed to send message"}), body
+    assert seen == [size]
+    assert len(stack["upstream"].calls()) == 2
+
+
+@pytest.mark.parametrize("stack_options", [{"max_buffer_size": 3 * MIB}], ids=["3MiB"])
+def test_an_oversize_result_is_refused_as_response_oversize_and_frees_its_entry(stack, workdir, monkeypatch):
+    seen, scanned = [], []
+    claim_response = RedactorProcessor.claim_response
+
+    def measuring(processor, message):
+        seen.append(len(message.mcp_response))
+        return claim_response(processor, message)
+
+    monkeypatch.setattr(RedactorProcessor, "claim_response", measuring)
+    monkeypatch.setattr(RedactorProcessor, "scan_response", lambda processor, claim, message: scanned.append(message))
+    stack["upstream"].call_reply = body_of_size(3 * MIB)
+    status, body = call_once(stack, "n-1")
+    assert (status, body.get("error")) == (200, {"code": -32001, "message": "response_oversize"}), status
+    [size] = seen
+    assert MAX_RESULT_BYTES < 3 * MIB - 128 < size <= 3 * MIB
+    assert scanned == []
+    assert stack["custodian"]._inflight._slots == {}
+    allow, release, refusal = docket_entries(workdir)
+    assert (refusal.hop, refusal.decision, refusal.reason, refusal.op_id, refusal.parent_entry) == (
+        "custodian",
+        "refuse",
+        "response_oversize",
+        release.op_id,
+        release.entry_id,
+    )
+    stack["upstream"].call_reply = body_of_size(3 * MIB + 1)
     status, body = call_once(stack, "n-2")
     assert (status, body.get("error")) == (500, {"code": -32603, "message": "failed to send message"}), body
     assert seen == [size]

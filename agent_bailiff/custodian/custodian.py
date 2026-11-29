@@ -17,7 +17,14 @@ from agent_warrant.trust import IssuerTrustPolicy
 from agent_bailiff.custodian.bindings import Binding, BindingTable, CredentialBinding, EffectorBinding
 from agent_bailiff.custodian.claims import ClaimsStore, ClaimsUnavailable
 from agent_bailiff.custodian.config import CustodianConfig
-from agent_bailiff.custodian.echo import Oversize, UnreadableResult, needles, redact, redaction_problem
+from agent_bailiff.custodian.echo import (
+    MAX_RESULT_BYTES,
+    Oversize,
+    UnreadableResult,
+    needles,
+    redact,
+    redaction_problem,
+)
 from agent_bailiff.custodian.inflight import InflightFull, InflightRelease, InflightReleases
 from agent_bailiff.custodian.inflight import Reservation as InflightReservation
 from agent_bailiff.custodian.ratelimit import TaskRateLimiter
@@ -188,9 +195,9 @@ class Custodian:
             logger.exception("custodian release failed with an internal error")
             return Refused("internal_error")
 
-    def claim_response(self, clearance_token: object, now: int) -> ResponseClaim:
+    def claim_response(self, clearance_token: object, result_size: int, now: int) -> ResponseClaim:
         try:
-            return self._claim_response(clearance_token, now)
+            return self._claim_response(clearance_token, result_size, now)
         except Exception:
             logger.exception("custodian response claim failed with an internal error")
             return ResponseRefused("response_internal_error")
@@ -202,21 +209,29 @@ class Custodian:
             logger.exception("custodian response check failed with an internal error")
             return ResponseRefused("response_internal_error")
 
-    def _claim_response(self, clearance_token: object, now: int) -> ResponseClaim:
+    def _claim_response(self, clearance_token: object, result_size: int, now: int) -> ResponseClaim:
         if isinstance(now, bool) or not isinstance(now, int) or now < 0:
             raise ValueError("now must be a non-negative integer")
+        if isinstance(result_size, bool) or not isinstance(result_size, int) or result_size < 0:
+            raise ValueError("result_size must be a non-negative integer")
         if not isinstance(clearance_token, str) or not clearance_token:
             return ResponseRefused("response_clearance_missing")
         release = self._inflight.take(token_hash(clearance_token)) if clearance_token.isascii() else None
         if release is None:
             self._record_unmatched(clearance_token, now)
             return ResponseRefused("response_unmatched")
+        if result_size > MAX_RESULT_BYTES:
+            logger.warning("call result for op %s is over the input size cap", release.entry.op_id)
+            return self._refuse_response(release, "response_oversize", now)
         return release
 
     def _scan_response(self, release: InflightRelease, result: bytes, now: int) -> ResponseResult:
         if isinstance(now, bool) or not isinstance(now, int) or now < 0:
             raise ValueError("now must be a non-negative integer")
         op_id = release.entry.op_id
+        if len(result) > MAX_RESULT_BYTES:
+            logger.warning("call result for op %s is over the input size cap", op_id)
+            return self._refuse_response(release, "response_oversize", now)
         try:
             redaction = redact(result, needles(release.header_value))
         except UnreadableResult:

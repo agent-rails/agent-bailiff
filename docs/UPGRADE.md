@@ -1,5 +1,6 @@
 # Upgrading
 
+- [Result size caps](#result-size-caps)
 - [Gateway body limit](#gateway-body-limit)
 - [Store lock wait](#store-lock-wait)
 - [Channel authentication](#channel-authentication)
@@ -7,6 +8,27 @@
 - [Credential checks](#credential-checks)
 - [Permission scopes](#permission-scopes)
 - [Docket grants](#docket-grants)
+
+## Result size caps
+
+The redactor now refuses a `tools/call` result over 2 MiB (2,097,152 bytes) as `response_oversize`. The earlier release scanned results up to 4 MiB and refused a larger one as `response_unreadable`. The redacted result may still be up to 4 MiB, because redaction re-encodes with ASCII escapes and can grow the result.
+
+| Result | Earlier release | This release |
+| --- | --- | --- |
+| Up to 2 MiB | scanned | scanned |
+| Over 2 MiB, up to 4 MiB | scanned | refused, `response_oversize` |
+| Over 4 MiB | refused, `response_unreadable` | refused, `response_oversize` |
+| Redacted result over 4 MiB | refused, `response_oversize` | refused, `response_oversize` |
+
+- Through agentgateway v1.7.0 with the body limit check-config accepts (2 MiB, also the value when the key is absent), nothing changes for the agent: the gateway already refused a body over 2 MiB with HTTP 500 before the redactor ran. The new refusal is reached only by a gateway running with a larger `maxBufferSize`, which check-config refuses.
+- The refusal is made after the redactor takes the in-flight entry and before the result is scanned or queued. The custodian records a `refuse` entry with reason `response_oversize` under the release, and logs `call result for op <op_id> is over the input size cap`.
+- A query or alert that counts `response_unreadable` to find oversize results no longer counts them; count `response_oversize`. The reason reaches the agent as JSON-RPC `-32001` with the reason as the message, and the client reports `OutcomeUnknown` for both.
+- The redactor's gRPC server refuses an `McpResponse` over grpcio's 4 MiB receive limit before the redactor runs, in both releases, so the last-but-one row of the table is reached only by a caller of the custodian's Python API.
+- The reason for a redacted result over 4 MiB is unchanged, so `response_oversize` now covers both cases. The custodian's log line tells them apart: `redacted call result for op <op_id> is over the size cap` for the output.
+
+### Rollback
+
+Nothing on disk changes. An earlier release scans results up to 4 MiB again and records an input over 4 MiB as `response_unreadable`. Entries with `response_oversize` stay in the docket; the earlier release already wrote that reason.
 
 ## Gateway body limit
 
