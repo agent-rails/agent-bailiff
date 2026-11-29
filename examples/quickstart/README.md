@@ -256,11 +256,11 @@ The `github` profile stores no credential when it starts. The custodian holds on
 
 One run does this, in order:
 
-1. Takes a lock in the state directory. If another run holds it, this run prints `another refresh is running` and exits 0.
+1. Takes a lock in the state directory. If another run holds it, this run prints `another refresh is running` and exits 0; it fails instead when the last success is unknown, missing or over 50 minutes old, so a run that hangs is reported.
 2. Signs an App JWT with the App's private key, valid from 60 seconds ago to 9 minutes ahead.
 3. Asks GitHub for an installation token limited to one repository, with `contents`, `issues`, `metadata` and `pull_requests` at `read`.
 4. Refuses the response unless its permissions equal that set, it names that one repository by owner and name and no other, and it expires between 50 and 65 minutes ahead.
-5. Removes any container named `bailiff-github-token-put`, running or not. One can only be left by an earlier run that timed out; removing it stops that run's put.
+5. Removes any container named `bailiff-github-token-put`, running or not, with `docker container rm --force`. An earlier run that timed out or was killed leaves one; removing it stops that run's put.
 6. Runs `custodian put-credential` in a container of that name, with `Bearer <token>` on stdin, and requires `stored`.
 7. Runs `custodian check-credentials` and requires that the custodian would release every stored credential.
 8. Writes the UTC time to `last-success` in the state directory.
@@ -275,12 +275,12 @@ The config is a JSON file of at most 16 KiB, a regular file owned by the user wh
 | --- | --- |
 | `app_id` | The GitHub App's id or client id, as a string of letters, digits and dots |
 | `installation_id` | The installation's id, an integer |
-| `private_key_file` | Absolute path of the App's RSA private key, PEM; a regular file owned by the user who runs the job, mode 0600 or 0400 |
+| `private_key_file` | Absolute path of the App's RSA private key, PEM; a regular file owned by the user who runs the job, with no access for group or others |
 | `owner` | The account that owns the repository |
 | `repository` | The one repository name the token may reach, without the owner |
 | `compose_file` | Absolute path of this directory's `compose.yaml` |
 | `docker` | Absolute path of the `docker` binary |
-| `docker_context` | The Docker context to use; letters, digits, `.`, `_` and `-`, not starting with `-` |
+| `docker_context` | The Docker context to use; letters, digits, `.`, `_` and `-`, starting with a letter or digit |
 | `state_dir` | Absolute path of a directory owned by the user who runs the job and not group or other writable; holds `lock` and `last-success` |
 | `notify_command` | A command as a list of strings, run on failure with the message as one more argument; `[]` for none |
 
@@ -317,17 +317,17 @@ Schedule it every 15 minutes. On macOS, a launchd agent with `StartCalendarInter
 </array>
 ```
 
-A failed run prints one line to stderr, runs `notify_command`, exits 1 and leaves the stored token in place. Two cases differ. A config that is refused prints one line and exits 1 without a notification, since the command to run is in the config. An error the job does not expect sends a notification that names only the error's type, then ends with a Python traceback and a non-zero exit.
+A failed run prints one line to stderr, runs `notify_command`, exits 1 and leaves the stored token in place. Two cases differ. A config that is refused prints one line and exits 1 without a notification, since the command to run is in the config. An error the job does not expect sends a notification that names only the error's type, then ends with a Python traceback and a non-zero exit. Keep the job's stderr log readable by its user only.
 
 | Failure | What the line says | Stored token |
 | --- | --- | --- |
-| GitHub does not answer, or the exchange takes over 30 s | The kind of fault | Unchanged |
+| GitHub does not answer, a step of the exchange waits over 10 s, or the body takes over 30 s or is over 64 KiB | The kind of fault | Unchanged |
 | GitHub answers with a status other than 201 | The status; never the response body | Unchanged |
 | The response is wider, names another repository or owner, or expires too soon or too late | Which check failed | Unchanged; the minted token is dropped, and stays valid at GitHub until it expires |
 | The container left by an earlier run cannot be removed | The exit status | Unchanged |
 | `put-credential` exits non-zero or does not print `stored` | The exit status | Unchanged, unless the store was written before the failure |
 | `put-credential` does not finish in 60 s | That the result is unknown | Unknown; its container keeps running until the next run removes it and stores a new token |
-| `check-credentials` does not finish in 60 s | That the result is unknown | The new token is stored; `last-success` is not written |
+| `check-credentials` does not finish in 60 s | That it did not finish | The new token is stored; `last-success` is not written |
 | `check-credentials` finds a credential the custodian would refuse | The exit status | The new token is stored; `last-success` is not written |
 
 Once the state directory and the lock are open, each failure line ends with the age of the last success, and with `STALE` once that is over 50 minutes: the stored token may have expired, and calls then fail at GitHub with 401 until a run succeeds. A `last-success` that is unreadable or in the future is reported as unknown. A failure to open the state directory or the lock has no age.
@@ -340,7 +340,9 @@ Limits:
 - A replaced token is not revoked. It stays valid at GitHub until its own expiry, at most one hour after it was minted.
 - A `put-credential` that times out leaves its container running, and it can still store its token until the next run removes it. That token is older than the one the next run stores, and no newer one exists in between, since runs hold the lock in turn.
 - The job does not retry within a run and adds no jitter. One host and one installation make four requests an hour. Many hosts on the same schedule would all call GitHub in the same second; give each its own minutes.
-- One lock, one state directory and one container name serve one installation and one repository. A second repository needs a second token, credential id and job, which this script does not provide.
+- Run one job per Docker context. The lock covers one state directory, but the container name, the tenant and the credential id are fixed: a second job on the same context removes the first job's running put and overwrites its token. A second repository needs a second token, credential id and job, which this script does not provide.
+- The connection, TLS and response headers are each bounded by a 10 second socket timeout, not by one deadline; only the body has the 30 second deadline. A peer that sends headers slowly can hold a run, and the lock, for longer. Later runs then report it once the last success is over 50 minutes old.
+- Step 5 needs a Docker CLI whose `container rm --force` exits 0 when no such container exists. Where it exits non-zero, every run fails before the put.
 - While `put-credential` writes the store, a release can be refused as `store_busy`, which the agent sees as `release_refused` (D26). The call can be retried.
 
 ### Ports and upstream URLs

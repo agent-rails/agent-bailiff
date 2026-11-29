@@ -64,7 +64,7 @@ CONFIG_FIELDS = frozenset(
 
 PATTERNS = {
     "app_id": re.compile(r"[A-Za-z0-9.]{1,64}"),
-    "owner": re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"),
+    "owner": re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}"),
     "repository": re.compile(r"(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"),
     "docker_context": re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"),
 }
@@ -238,7 +238,9 @@ def post_https(url: str, headers: Mapping[str, str], body: bytes) -> tuple[int, 
                 if not chunk:
                     break
                 payload += chunk
-            return response.status, payload[:MAX_RESPONSE_BYTES]
+            if len(payload) > MAX_RESPONSE_BYTES:
+                raise RefreshError(f"GitHub's answer is larger than {MAX_RESPONSE_BYTES} bytes")
+            return response.status, payload
     except urllib.error.HTTPError as error:
         return error.code, b""
     except (OSError, ValueError, http.client.HTTPException) as error:
@@ -401,6 +403,9 @@ def refresh(config: Config, clock: Callable[[], float], post: Post, run: Run) ->
     try:
         lock = take_lock(dir_fd)
         if lock is None:
+            last = last_refresh(dir_fd, int(clock()))
+            if not last.startswith("the last refresh succeeded"):
+                raise RefreshError(f"another refresh is running; {last}")
             return "another refresh is running"
         try:
             try:

@@ -343,8 +343,13 @@ def test_a_second_refresh_does_nothing_while_the_lock_is_held(config):
     try:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         github, docker = Github(), Docker()
-        assert g.refresh(config, lambda: NOW, github, docker) == "another refresh is running"
-        assert (github.requests, docker.calls, last_success(config)) == ([], [], None)
+        with pytest.raises(g.RefreshError, match="another refresh is running; no refresh has succeeded yet"):
+            g.refresh(config, lambda: NOW, github, docker)
+        g.write_last_success(os.open(config.state_dir, os.O_RDONLY), NOW)
+        assert g.refresh(config, lambda: NOW + 50 * 60, github, docker) == "another refresh is running"
+        with pytest.raises(g.RefreshError, match="another refresh is running; STALE: the last refresh succeeded 50"):
+            g.refresh(config, lambda: NOW + 50 * 60 + 1, github, docker)
+        assert (github.requests, docker.calls) == ([], [])
     finally:
         os.close(held)
     assert g.refresh(config, lambda: NOW, Github(), Docker()) == "refreshed"
@@ -420,6 +425,7 @@ def test_a_config_loads(tmp_path):
         ({"app_id": "12345\n"}, "app_id has characters"),
         ({"owner": "agent-rails/x"}, "owner has characters"),
         ({"owner": "-agent"}, "owner has characters"),
+        ({"owner": "a" * 40}, "owner has characters"),
         ({"repository": "other/agent-bailiff"}, "repository has characters"),
         ({"repository": ".."}, "repository has characters"),
         ({"docker_context": "--host=tcp://198.51.100.1"}, "docker_context has characters"),
@@ -516,8 +522,10 @@ def post(monkeypatch, outcome):
 def test_post_reads_the_body_in_pieces_up_to_the_cap(monkeypatch):
     (status, payload), opener = post(monkeypatch, Response([b"ab", b"cd"]))
     assert (status, payload, opener.timeout, opener.request.get_method()) == (201, b"abcd", 10, "POST")
-    (_, payload), _ = post(monkeypatch, Response([b"x" * 70_000, b"y" * 70_000]))
-    assert payload == b"x" * g.MAX_RESPONSE_BYTES
+    (_, payload), _ = post(monkeypatch, Response([b"x" * g.MAX_RESPONSE_BYTES]))
+    assert len(payload) == g.MAX_RESPONSE_BYTES
+    with pytest.raises(g.RefreshError, match="answer is larger than 65536 bytes"):
+        post(monkeypatch, Response([b"x" * g.MAX_RESPONSE_BYTES, b"y"]))
 
 
 @pytest.mark.parametrize(
