@@ -59,7 +59,7 @@ flowchart LR
 
    It also removes every agent header except `accept`, `content-type`, `mcp-protocol-version`, `traceparent` and `tracestate`.
 4. The upstream MCP server receives the call with the credential header.
-5. agentgateway calls the custodian's redactor on its response socket with the `tools/call` result and the clearance. The redactor takes the call's in-flight entry, refuses a result over 2 MiB, and admits at most 16 results to the scan at once (D27). It replaces any echo of the released credential with a marker and writes an alert entry linked to the release; the refusal guard then checks the result.
+5. agentgateway calls the custodian's redactor on its response socket with the `tools/call` result and the clearance. The redactor takes the call's in-flight entry, refuses a result over 2 MiB, and admits at most 16 results to the scan at once (D27). A result with no in-flight entry is refused as `response_unmatched` before admission, and at most 4 such refusals are recorded at once. It replaces any echo of the released credential with a marker and writes an alert entry linked to the release; the refusal guard then checks the result.
 
 The entries for a verified call carry the clearance's trace id and op_id, so the decide and custodian entries for one call can be joined. Early refusals may have no op_id. Decide and custodian refusals before verification are logged, not docketed, and decide records at most 16 agent-caused and 16 other refusals per task root per 60 s, each followed by one capped marker.
 
