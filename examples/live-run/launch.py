@@ -54,9 +54,12 @@ STOP_POLL_SECONDS = 1
 BUILT_LABEL = "agent-bailiff/built"
 RECLAIM_FLOOR_SECONDS = 7200
 LOOKUP_SECONDS = 30
+INSPECT_BATCH = 200
 RECLAIM_DESCRIPTION = "Print, or with --apply remove, per-run image tags no run can still need."
 RUN_TAG = re.compile(rf"(?P<repository>{IMAGE_REPO}|{WEBHOOK_REPO}):(?P<run_id>[0-9a-f]{{16}})")
 BUILT_TIME = re.compile(r"[0-9]{1,12}")
+RUN_ID = re.compile(r"[0-9a-f]{16}")
+OWNER_ANNOTATION = "agent-bailiff/owner"
 STDOUT_BYTES = 1 << 20
 READ_BYTES = 1 << 16
 RESULT_KEYS = frozenset({"run_id", "status", "failures", "model", "outcomes", "final"})
@@ -472,12 +475,52 @@ def lookup(command: list[str]) -> str:
         raise SystemExit(f"{command[0]} lookup failed: {error}; nothing was removed") from None
 
 
-def built_seconds(docker_context: str, tag: str) -> int | None:
+def read_built(line: str) -> int | None:
+    try:
+        labels = json.loads(line)
+    except ValueError:
+        raise SystemExit("docker image inspect printed labels that are not JSON; nothing was removed") from None
+    if labels is None:
+        return None
+    if not isinstance(labels, dict):
+        raise SystemExit("docker image inspect printed labels that are not an object; nothing was removed")
+    built = labels.get(BUILT_LABEL)
+    return int(built) if isinstance(built, str) and BUILT_TIME.fullmatch(built) else None
+
+
+def built_seconds(docker_context: str, tags: list[str]) -> dict[str, int | None]:
+    built: dict[str, int | None] = {}
+    for start in range(0, len(tags), INSPECT_BATCH):
+        batch = tags[start : start + INSPECT_BATCH]
+        lines = lookup(
+            ["docker", "--context", docker_context, "image", "inspect", *batch, "--format", "{{json .Config.Labels}}"]
+        ).splitlines()
+        if len(lines) != len(batch):
+            raise SystemExit(
+                f"docker image inspect printed {len(lines)} lines for {len(batch)} tags; nothing was removed"
+            )
+        for tag, line in zip(batch, lines, strict=True):
+            built[tag] = read_built(line)
+    return built
+
+
+def lock_owner_in(context: str) -> str | None:
     text = lookup(
-        ["docker", "--context", docker_context, "image", "inspect", tag, "--format",
-         f'{{{{index .Config.Labels "{BUILT_LABEL}"}}}}'],
-    ).strip()  # fmt: skip
-    return int(text) if BUILT_TIME.fullmatch(text) else None
+        ["kubectl", "--context", context, "get", "namespace", LOCK, "--ignore-not-found", "-o", "json"]
+    ).strip()
+    if not text:
+        return None
+    refusal = f"namespace {LOCK} in {context} exists without a valid owner; nothing was removed"
+    try:
+        namespace = json.loads(text)
+    except ValueError:
+        raise SystemExit(refusal) from None
+    metadata = namespace.get("metadata") if isinstance(namespace, dict) else None
+    annotations = metadata.get("annotations") if isinstance(metadata, dict) else None
+    owner = annotations.get(OWNER_ANNOTATION) if isinstance(annotations, dict) else None
+    if not isinstance(owner, str) or RUN_ID.fullmatch(owner) is None:
+        raise SystemExit(refusal)
+    return owner
 
 
 def run_tags(docker_context: str) -> dict[str, tuple[str, str]]:
@@ -494,9 +537,11 @@ def run_tags(docker_context: str) -> dict[str, tuple[str, str]]:
 
 
 def container_run_ids_in_any_state(docker_context: str) -> set[str]:
-    names = lookup(
-        ["docker", "--context", docker_context, "ps", "-a", "--filter", "name=^bl-", "--format", "{{.Names}}"]
-    ).split()
+    names = (
+        lookup(["docker", "--context", docker_context, "ps", "-a", "--filter", "name=^bl-", "--format", "{{.Names}}"])
+        .replace(",", " ")
+        .split()
+    )
     return {name.removeprefix("bl-") for name in names if name.startswith("bl-")}
 
 
@@ -508,7 +553,13 @@ def reclaim(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     tags = run_tags(args.docker_context)
     containers = container_run_ids_in_any_state(args.docker_context)
-    owner = lookup(lock_command(args.context)).strip()
+    owner = lock_owner_in(args.context)
+    held = {
+        tag
+        for tag, (repository, run_id) in tags.items()
+        if run_id in containers or (repository == WEBHOOK_REPO and run_id == owner)
+    }
+    built_at = built_seconds(args.docker_context, [tag for tag in tags if tag not in held])
     now = time.time()
     removable: list[str] = []
     for tag, (repository, run_id) in tags.items():
@@ -516,7 +567,7 @@ def reclaim(argv: list[str]) -> int:
             print(f"keep {tag}: container bl-{run_id} exists")
         elif repository == WEBHOOK_REPO and run_id == owner:
             print(f"keep {tag}: run {run_id} owns the lock in {args.context}")
-        elif (built := built_seconds(args.docker_context, tag)) is None:
+        elif (built := built_at[tag]) is None:
             print(f"keep {tag}: no valid {BUILT_LABEL} label, so its age is unknown")
         elif now - built < RECLAIM_FLOOR_SECONDS:
             print(f"keep {tag}: built {int(now - built)} s ago, under {RECLAIM_FLOOR_SECONDS} s")
