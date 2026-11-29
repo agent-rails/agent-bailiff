@@ -65,6 +65,7 @@ DRIVER_EXIT_SECONDS = 30
 CLAIMERS = (0, 8, RESPONSE_GRPC_THREADS)
 RELEASES_PER_SETTING = 100
 CLAIM_PAUSE_SECONDS = 0.001
+CLAIMERS_START_SECONDS = 5
 
 
 def calls_per_client(concurrency):
@@ -390,25 +391,38 @@ class Claimers:
         self.custodian = custodian
         self.held = held
         self.claims = [0] * count
+        self.errors = []
         self.stopping = threading.Event()
         self.threads = [threading.Thread(target=self.run, args=(index,), daemon=True) for index in range(count)]
 
     def run(self, index):
         name = f"claimer-{index}"
-        while not self.stopping.wait(CLAIM_PAUSE_SECONDS):
-            seed(self.custodian, self.held, [name])
-            assert self.custodian._inflight.take(token_hash(name)) is not None
-            self.claims[index] += 1
+        try:
+            while not self.stopping.wait(CLAIM_PAUSE_SECONDS):
+                seed(self.custodian, self.held, [name])
+                if self.custodian._inflight.take(token_hash(name)) is None:
+                    raise AssertionError(f"{name} did not take its own entry")
+                self.claims[index] += 1
+        except BaseException as error:
+            self.errors.append(error)
 
     def __enter__(self):
         for thread in self.threads:
             thread.start()
+        deadline = time.monotonic() + CLAIMERS_START_SECONDS
+        while not all(self.claims) and not self.errors:
+            assert time.monotonic() < deadline, "claimers did not all claim before the deadline"
+            time.sleep(CLAIM_PAUSE_SECONDS)
+        self.warmup = sum(self.claims)
         return self
 
     def __exit__(self, *exc):
+        self.measured = sum(self.claims) - self.warmup
         self.stopping.set()
         for thread in self.threads:
             thread.join()
+        if self.errors:
+            raise self.errors[0]
 
 
 @bench
@@ -432,6 +446,7 @@ def test_release_latency_under_claim_contention(make_custodian, issue):
                 assert isinstance(released, Released), released
                 assert custodian._inflight.take(token_hash(token)) is not None
             wall = time.perf_counter() - started
+        assert count == 0 or claimers.measured > 0
         settings.append(
             {
                 "claimers": count,
@@ -439,7 +454,7 @@ def test_release_latency_under_claim_contention(make_custodian, issue):
                 "release_p50_ms": percentile(latencies, 50),
                 "release_p99_ms": percentile(latencies, 99),
                 "release_max_ms": round(max(latencies), 2),
-                "claims_per_s": round(sum(claimers.claims) / wall, 1),
+                "claims_per_s": round(claimers.measured / wall, 1),
             }
         )
     now = datetime.now(UTC)

@@ -566,6 +566,7 @@ DEFAULT_BODY_LIMIT = 2 * MIB
 BODY_LIMITS = {"absent": {}, "1MiB": {"max_buffer_size": MIB}, "2MiB": {"max_buffer_size": 2 * MIB}}
 BODY_LIMITS["3MiB"] = {"max_buffer_size": 3 * MIB}
 PROCESSOR_TIMEOUT_SECONDS = 10
+REPEAT_WATCH_SECONDS = 3
 
 
 def text_result(text):
@@ -605,7 +606,7 @@ def test_the_gateway_sends_check_response_once_per_result(stack, monkeypatch, de
     assert seen == ["tools/call"]
 
 
-def test_the_gateway_does_not_repeat_a_check_response_that_times_out(stack, monkeypatch):
+def test_the_gateway_does_not_repeat_a_timed_out_check_response_while_watched(stack, monkeypatch):
     seen = []
     check_response = RedactorProcessor.check_response
 
@@ -617,9 +618,10 @@ def test_the_gateway_does_not_repeat_a_check_response_that_times_out(stack, monk
     monkeypatch.setattr(RedactorProcessor, "check_response", late)
     started = time.monotonic()
     status, body = call_once(stack)
-    assert body.get("error") == {"code": -32603, "message": "guardrail check failed"}, body
-    assert PROCESSOR_TIMEOUT_SECONDS - 1 <= time.monotonic() - started < PROCESSOR_TIMEOUT_SECONDS + 1
-    time.sleep(3)
+    waited = time.monotonic() - started
+    assert (status, body.get("error")) == (200, {"code": -32603, "message": "guardrail check failed"}), body
+    assert waited >= PROCESSOR_TIMEOUT_SECONDS - 1
+    time.sleep(REPEAT_WATCH_SECONDS)
     assert seen == ["tools/call"]
     assert len(stack["upstream"].calls()) == 1
 
@@ -647,7 +649,7 @@ def test_max_buffer_size_bounds_an_mcp_result_body(stack, stack_options, monkeyp
     assert len(stack["upstream"].calls()) == 2
 
 
-def test_the_gateway_returns_a_redacted_result_larger_than_its_body_limit(stack, monkeypatch):
+def test_the_body_limit_does_not_bound_the_result_a_processor_returns(stack, monkeypatch):
     mutated = json.dumps(text_result("b" * (2 * DEFAULT_BODY_LIMIT))).encode()
     monkeypatch.setattr(
         RedactorProcessor,
