@@ -250,6 +250,89 @@ After a refusal the store holds the last token that passed, if any, which the cu
 
 The custodian still starts: its dependency on the pair is optional so that the stub upstream runs without it. `docker compose up --wait` exits non-zero when the pair fails; act on that exit code.
 
+### GitHub token refresh
+
+The `github` profile stores no credential when it starts. The custodian holds one static value per credential and mints nothing, and a GitHub App installation token expires after one hour. `github_token.py` runs on the host, as the operator, on a schedule: it mints a token and stores it as `github-token`.
+
+One run does this, in order:
+
+1. Takes a lock in the state directory. If another run holds it, this run prints `another refresh is running` and exits 0.
+2. Signs an App JWT with the App's private key, valid from 60 seconds ago to 9 minutes ahead.
+3. Asks GitHub for an installation token limited to one repository, with `contents`, `issues`, `metadata` and `pull_requests` at `read`.
+4. Refuses the response unless its permissions equal that set, it names that one repository and no other, and it expires at least 50 minutes ahead.
+5. Runs `custodian put-credential` in a container named `bailiff-github-token-put`, with `Bearer <token>` on stdin, and requires `stored`.
+6. Runs `custodian check-credentials` and requires that the custodian would release every stored credential.
+7. Writes the UTC time to `last-success` in the state directory.
+
+Step 4 is the only check of the token's reach: `credential-check` has no GitHub provider. A token stored by any other means is not checked at all.
+
+The config is a JSON file with exactly these fields:
+
+| Field | Value |
+| --- | --- |
+| `app_id` | The GitHub App's id or client id, as a string |
+| `installation_id` | The installation's id, an integer |
+| `private_key_file` | Absolute path of the App's RSA private key, PEM; a regular file owned by the user who runs the job, mode 0600 or 0400 |
+| `repository` | The one repository name the token may reach, without the owner |
+| `compose_file` | Absolute path of this directory's `compose.yaml` |
+| `docker` | Absolute path of the `docker` binary |
+| `docker_context` | The Docker context to use |
+| `state_dir` | Absolute path of a directory owned by the user who runs the job and not group or other writable; holds `lock` and `last-success` |
+| `notify_command` | A command as a list of strings, run on failure with the message as one more argument; `[]` for none |
+
+Run it from the repository's virtual environment, with the stack up under `UPSTREAM=github COMPOSE_PROFILES=github`:
+
+```console
+$ .venv/bin/python examples/quickstart/github_token.py --config /path/to/refresh.json
+github_token: refreshed
+```
+
+Schedule it every 15 minutes. On macOS, a launchd agent with `StartCalendarInterval` runs a fire that was missed during sleep once the machine wakes; `StartInterval` does not. Give the job the `UPSTREAM` and `COMPOSE_PROFILES` values the stack runs with; `compose.yaml` reads `UPSTREAM`:
+
+```xml
+<key>ProgramArguments</key>
+<array>
+  <string>/path/to/agent-bailiff/.venv/bin/python</string>
+  <string>/path/to/agent-bailiff/examples/quickstart/github_token.py</string>
+  <string>--config</string>
+  <string>/path/to/refresh.json</string>
+</array>
+<key>EnvironmentVariables</key>
+<dict>
+  <key>UPSTREAM</key><string>github</string>
+  <key>COMPOSE_PROFILES</key><string>github</string>
+</dict>
+<key>RunAtLoad</key><true/>
+<key>StartCalendarInterval</key>
+<array>
+  <dict><key>Minute</key><integer>0</integer></dict>
+  <dict><key>Minute</key><integer>15</integer></dict>
+  <dict><key>Minute</key><integer>30</integer></dict>
+  <dict><key>Minute</key><integer>45</integer></dict>
+</array>
+```
+
+A failed run prints one line to stderr, runs `notify_command`, exits 1 and leaves the stored token in place:
+
+| Failure | What the line says | Stored token |
+| --- | --- | --- |
+| GitHub answers with a status other than 201 | The status; never the response body | Unchanged |
+| The response is wider, names another repository or expires too soon | Which check failed | Unchanged; the minted token is dropped, and stays valid at GitHub until it expires |
+| `put-credential` exits non-zero or does not print `stored` | The exit status | Unchanged, unless the store was written before the failure |
+| `put-credential` or `check-credentials` does not finish in 60 s | That the result is unknown | Unknown; the next run stores a new token |
+| `check-credentials` finds a credential the custodian would refuse | The exit status | The new token is stored; `last-success` is not written |
+
+Each line ends with the age of the last success, and with `STALE` once that is over 50 minutes: the stored token may have expired, and calls then fail at GitHub with 401 until a run succeeds.
+
+Limits:
+
+- The token never appears in an argument, the output or the notification. It is in this process's memory, and on the pipe to the container.
+- The private key can mint a token with every permission the App installation has. Whoever can read it does not need this job. Keep it out of the agent user's reach, or accept that the agent can mint its own.
+- One token serves every task on the profile. A run of failures past the token's expiry stops every agent's GitHub calls at once.
+- A replaced token is not revoked. It stays valid at GitHub until its own expiry, at most one hour after it was minted.
+- A run that times out can leave its container running. The fixed container name makes the next `put-credential` fail until that container exits, so an older token cannot be stored after a newer one.
+- While `put-credential` writes the store, a release can be refused as `store_busy`, which the agent sees as `release_refused` (D26). The call can be retried.
+
 ### Ports and upstream URLs
 
 Bootstrap refuses an upstream URL that names a stack service, `localhost`, or a loopback, link-local, unspecified or multicast address.
