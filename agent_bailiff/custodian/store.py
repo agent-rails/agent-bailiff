@@ -4,7 +4,8 @@ import logging
 import os
 import sqlite3
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from agent_warrant.canonical import canonicalize
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from agent_bailiff.custodian import files
 from agent_bailiff.custodian.backend import BackendError, KeyBackend
 from agent_bailiff.custodian.echo import redaction_problem
 from agent_bailiff.custodian.files import (
@@ -204,7 +206,7 @@ class CredentialStore:
 
     def get(self, tenant: str, credential_id: str, target: str) -> StoredCredential:
         try:
-            with self._lock:
+            with self._read_lock():
                 self._pinned.check()
                 row = self._connection.execute(
                     "SELECT wrapped_dek, nonce, ciphertext, exception FROM credentials "
@@ -219,7 +221,7 @@ class CredentialStore:
 
     def check(self, required: Iterable[tuple[str, str, str]] = ()) -> CredentialCheck:
         try:
-            with self._lock:
+            with self._read_lock():
                 self._pinned.check()
                 rows = self._connection.execute(
                     "SELECT tenant, credential_id, target, wrapped_dek, nonce, ciphertext, exception "
@@ -236,6 +238,15 @@ class CredentialStore:
         for key in sorted(set(required) - stored):
             problems.append(CredentialProblem(*key, "no credential is stored for this binding"))
         return CredentialCheck(len(rows), tuple(problems))
+
+    @contextmanager
+    def _read_lock(self) -> Iterator[None]:
+        if not self._lock.acquire(timeout=files.BUSY_TIMEOUT_SECONDS):
+            raise CredentialStoreBusy(STORE_BUSY)
+        try:
+            yield
+        finally:
+            self._lock.release()
 
     def _row_problem(
         self,

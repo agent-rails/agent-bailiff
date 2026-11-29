@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -805,6 +806,22 @@ def test_check_refuses_a_locked_store_as_busy(locked_out):
     with pytest.raises(CredentialStoreBusy) as raised:
         reader.check()
     assert str(raised.value) == "credential store is busy; retry"
+
+
+def test_concurrent_reads_are_each_refused_within_the_bound(locked_out):
+    reader = locked_out(0.3)
+    barrier = threading.Barrier(6)
+
+    def read():
+        barrier.wait()
+        started = time.monotonic()
+        with pytest.raises(CredentialStoreBusy):
+            reader.get(*BINDING)
+        return time.monotonic() - started
+
+    with ThreadPoolExecutor(6) as pool:
+        waits = [future.result() for future in [pool.submit(read) for _ in range(6)]]
+    assert max(waits) < 1.2
 
 
 def test_a_replaced_store_is_unreadable_not_busy(state, store, backend):
