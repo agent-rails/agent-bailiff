@@ -744,6 +744,7 @@ def test_the_unmatched_gate_writes_up_to_four_records_at_once(make_custodian, op
         docket.free.set()
         for writer in writers:
             writer.join(10)
+            assert not writer.is_alive()
     assert [entry.reason for entry in custodian_entries(workdir)] == ["response_unmatched"] * UNMATCHED_RECORD_LIMIT
 
 
