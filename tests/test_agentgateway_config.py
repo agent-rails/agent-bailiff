@@ -378,6 +378,48 @@ def test_an_access_log_that_can_keep_upstream_error_text_is_refused(frontend):
     assert any(problem.startswith(ACCESS_LOG_PROBLEMS) for problem in problems_after(change))
 
 
+def test_a_max_buffer_size_of_two_mebibytes_is_accepted():
+    def change(config):
+        config["frontendPolicies"]["http"] = {"maxBufferSize": 2 * 1024 * 1024}
+
+    assert problems_after(change) == ()
+
+
+@pytest.mark.parametrize(
+    "http",
+    [
+        None,
+        [],
+        {},
+        {"maxBufferSize": 2 * 1024 * 1024 - 1},
+        {"maxBufferSize": 2 * 1024 * 1024 + 1},
+        {"maxBufferSize": 0},
+        {"maxBufferSize": 32 * 1024 * 1024},
+        {"maxBufferSize": "2097152"},
+        {"maxBufferSize": 2097152.0},
+        {"maxBufferSize": None},
+        {"maxBufferSize": True},
+        {"maxBufferSize": 2 * 1024 * 1024, "http1MaxHeaders": 100},
+        {"http1MaxHeaders": 100},
+    ],
+)
+def test_a_max_buffer_size_other_than_two_mebibytes_is_refused(http):
+    def change(config):
+        config["frontendPolicies"]["http"] = http
+
+    assert problems_after(change) == (
+        'frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}; '
+        "the redactor is sized for a result body of at most that many bytes",
+    )
+
+
+def test_a_max_buffer_size_does_not_excuse_a_missing_access_log():
+    def change(config):
+        config["frontendPolicies"] = {"http": {"maxBufferSize": 2 * 1024 * 1024}}
+
+    assert any(problem.startswith(ACCESS_LOG_PROBLEMS) for problem in problems_after(change))
+
+
 def test_check_config_refuses_a_redactor_on_another_socket(owned_files):
     result = run_check(owned_files, gateway_config(redactor_socket=Path("/run/other/redactor.sock")))
     assert result.returncode == 1

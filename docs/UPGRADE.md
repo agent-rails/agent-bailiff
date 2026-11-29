@@ -1,11 +1,41 @@
 # Upgrading
 
+- [Gateway body limit](#gateway-body-limit)
 - [Store lock wait](#store-lock-wait)
 - [Channel authentication](#channel-authentication)
 - [Access log](#access-log)
 - [Credential checks](#credential-checks)
 - [Permission scopes](#permission-scopes)
 - [Docket grants](#docket-grants)
+
+## Gateway body limit
+
+check-config now accepts a body limit in the gateway config, beside the access-log block:
+
+```json
+"frontendPolicies": {
+  "accessLog": {"remove": ["mcp.error.message"]},
+  "http": {"maxBufferSize": 2097152}
+}
+```
+
+`maxBufferSize` is the largest request or response body agentgateway buffers, in bytes. On agentgateway v1.7.0 an upstream `tools/call` response body of exactly that size reaches the redactor; a body one byte larger is refused by the gateway before the redactor runs, and the agent receives HTTP 500 with the JSON-RPC error `-32603 failed to send message`. The upstream has already acted by then.
+
+- The only accepted value is 2097152 (2 MiB). It is the value agentgateway v1.7.0 uses when the key is absent, so adding the key changes no behaviour.
+- A config without `http` still passes.
+- Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}`.
+- The agentgateway v1.7.0 schema describes the key as the "maximum request or response body size buffered by the frontend". Only the response side was measured here; what the gateway does with a larger request body was not.
+
+### Order
+
+1. Upgrade agent-bailiff.
+2. Add the `http` block to your `gateway.json` and restart the gateway.
+
+An earlier release refuses the `http` key, so a config changed first fails its check-config. The quickstart template and `examples/live-run` already carry the key.
+
+### Rollback
+
+Remove the `http` block, then install the earlier release. The gateway's limit stays 2 MiB either way.
 
 ## Store lock wait
 
