@@ -2,7 +2,9 @@ import base64
 import json
 import logging
 import os
+import queue
 import sqlite3
+import threading
 from dataclasses import replace
 
 import pytest
@@ -340,6 +342,26 @@ def test_a_second_claim_of_the_same_token_is_unmatched(make_custodian, issue):
     custodian, token, _ = released(make_custodian, issue)
     assert isinstance(custodian.claim_response(token, 0, NOW + 2), InflightRelease)
     assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_unmatched")
+
+
+def test_concurrent_claims_of_one_token_yield_one_entry(make_custodian, issue):
+    custodian, token, _ = released(make_custodian, issue)
+    claimers = 16
+    start = threading.Barrier(claimers)
+    claims = queue.Queue()
+
+    def claim():
+        start.wait(5)
+        claims.put(custodian.claim_response(token, 0, NOW + 2))
+
+    threads = [threading.Thread(target=claim) for _ in range(claimers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    results = [claims.get_nowait() for _ in range(claimers)]
+    assert sum(isinstance(result, InflightRelease) for result in results) == 1
+    assert results.count(ResponseRefused("response_unmatched")) == claimers - 1
 
 
 def test_claim_response_maps_an_internal_error_to_a_refusal(make_custodian, issue, caplog):
