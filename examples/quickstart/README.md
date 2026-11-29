@@ -259,31 +259,35 @@ One run does this, in order:
 1. Takes a lock in the state directory. If another run holds it, this run prints `another refresh is running` and exits 0.
 2. Signs an App JWT with the App's private key, valid from 60 seconds ago to 9 minutes ahead.
 3. Asks GitHub for an installation token limited to one repository, with `contents`, `issues`, `metadata` and `pull_requests` at `read`.
-4. Refuses the response unless its permissions equal that set, it names that one repository and no other, and it expires at least 50 minutes ahead.
-5. Runs `custodian put-credential` in a container named `bailiff-github-token-put`, with `Bearer <token>` on stdin, and requires `stored`.
-6. Runs `custodian check-credentials` and requires that the custodian would release every stored credential.
-7. Writes the UTC time to `last-success` in the state directory.
+4. Refuses the response unless its permissions equal that set, it names that one repository by owner and name and no other, and it expires between 50 and 65 minutes ahead.
+5. Removes any container named `bailiff-github-token-put`, running or not. One can only be left by an earlier run that timed out; removing it stops that run's put.
+6. Runs `custodian put-credential` in a container of that name, with `Bearer <token>` on stdin, and requires `stored`.
+7. Runs `custodian check-credentials` and requires that the custodian would release every stored credential.
+8. Writes the UTC time to `last-success` in the state directory.
 
-Step 4 is the only check of the token's reach: `credential-check` has no GitHub provider. A token stored by any other means is not checked at all.
+Step 4 is the only check of the token's reach: `credential-check` has no GitHub provider. A token stored by any other means is not checked at all. Step 4 trusts GitHub's response; the job makes no call with the token.
 
-The config is a JSON file with exactly these fields:
+Step 7 shows that every stored credential decrypts and would be released. It does not show that `github-token` is the value this run stored: another `put-credential` between steps 6 and 7 is not detected.
+
+The config is a JSON file of at most 16 KiB, a regular file owned by the user who runs the job and not group or other writable. It names the programs the job runs, so whoever can write it can run commands as that user. It has exactly these fields:
 
 | Field | Value |
 | --- | --- |
-| `app_id` | The GitHub App's id or client id, as a string |
+| `app_id` | The GitHub App's id or client id, as a string of letters, digits and dots |
 | `installation_id` | The installation's id, an integer |
 | `private_key_file` | Absolute path of the App's RSA private key, PEM; a regular file owned by the user who runs the job, mode 0600 or 0400 |
+| `owner` | The account that owns the repository |
 | `repository` | The one repository name the token may reach, without the owner |
 | `compose_file` | Absolute path of this directory's `compose.yaml` |
 | `docker` | Absolute path of the `docker` binary |
-| `docker_context` | The Docker context to use |
+| `docker_context` | The Docker context to use; letters, digits, `.`, `_` and `-`, not starting with `-` |
 | `state_dir` | Absolute path of a directory owned by the user who runs the job and not group or other writable; holds `lock` and `last-success` |
 | `notify_command` | A command as a list of strings, run on failure with the message as one more argument; `[]` for none |
 
-Run it from the repository's virtual environment, with the stack up under `UPSTREAM=github COMPOSE_PROFILES=github`:
+Run it from the repository's virtual environment, with the stack up under `UPSTREAM=github COMPOSE_PROFILES=github`. `-I` keeps Python from importing modules from the script's directory, the working directory or `PYTHONPATH`:
 
 ```console
-$ .venv/bin/python examples/quickstart/github_token.py --config /path/to/refresh.json
+$ .venv/bin/python -I examples/quickstart/github_token.py --config /path/to/refresh.json
 github_token: refreshed
 ```
 
@@ -293,6 +297,7 @@ Schedule it every 15 minutes. On macOS, a launchd agent with `StartCalendarInter
 <key>ProgramArguments</key>
 <array>
   <string>/path/to/agent-bailiff/.venv/bin/python</string>
+  <string>-I</string>
   <string>/path/to/agent-bailiff/examples/quickstart/github_token.py</string>
   <string>--config</string>
   <string>/path/to/refresh.json</string>
@@ -312,17 +317,20 @@ Schedule it every 15 minutes. On macOS, a launchd agent with `StartCalendarInter
 </array>
 ```
 
-A failed run prints one line to stderr, runs `notify_command`, exits 1 and leaves the stored token in place:
+A failed run prints one line to stderr, runs `notify_command`, exits 1 and leaves the stored token in place. Two cases differ. A config that is refused prints one line and exits 1 without a notification, since the command to run is in the config. An error the job does not expect sends a notification that names only the error's type, then ends with a Python traceback and a non-zero exit.
 
 | Failure | What the line says | Stored token |
 | --- | --- | --- |
+| GitHub does not answer, or the exchange takes over 30 s | The kind of fault | Unchanged |
 | GitHub answers with a status other than 201 | The status; never the response body | Unchanged |
-| The response is wider, names another repository or expires too soon | Which check failed | Unchanged; the minted token is dropped, and stays valid at GitHub until it expires |
+| The response is wider, names another repository or owner, or expires too soon or too late | Which check failed | Unchanged; the minted token is dropped, and stays valid at GitHub until it expires |
+| The container left by an earlier run cannot be removed | The exit status | Unchanged |
 | `put-credential` exits non-zero or does not print `stored` | The exit status | Unchanged, unless the store was written before the failure |
-| `put-credential` or `check-credentials` does not finish in 60 s | That the result is unknown | Unknown; the next run stores a new token |
+| `put-credential` does not finish in 60 s | That the result is unknown | Unknown; its container keeps running until the next run removes it and stores a new token |
+| `check-credentials` does not finish in 60 s | That the result is unknown | The new token is stored; `last-success` is not written |
 | `check-credentials` finds a credential the custodian would refuse | The exit status | The new token is stored; `last-success` is not written |
 
-Each line ends with the age of the last success, and with `STALE` once that is over 50 minutes: the stored token may have expired, and calls then fail at GitHub with 401 until a run succeeds.
+Once the state directory and the lock are open, each failure line ends with the age of the last success, and with `STALE` once that is over 50 minutes: the stored token may have expired, and calls then fail at GitHub with 401 until a run succeeds. A `last-success` that is unreadable or in the future is reported as unknown. A failure to open the state directory or the lock has no age.
 
 Limits:
 
@@ -330,7 +338,9 @@ Limits:
 - The private key can mint a token with every permission the App installation has. Whoever can read it does not need this job. Keep it out of the agent user's reach, or accept that the agent can mint its own.
 - One token serves every task on the profile. A run of failures past the token's expiry stops every agent's GitHub calls at once.
 - A replaced token is not revoked. It stays valid at GitHub until its own expiry, at most one hour after it was minted.
-- A run that times out can leave its container running. The fixed container name makes the next `put-credential` fail until that container exits, so an older token cannot be stored after a newer one.
+- A `put-credential` that times out leaves its container running, and it can still store its token until the next run removes it. That token is older than the one the next run stores, and no newer one exists in between, since runs hold the lock in turn.
+- The job does not retry within a run and adds no jitter. One host and one installation make four requests an hour. Many hosts on the same schedule would all call GitHub in the same second; give each its own minutes.
+- One lock, one state directory and one container name serve one installation and one repository. A second repository needs a second token, credential id and job, which this script does not provide.
 - While `put-credential` writes the store, a release can be refused as `store_busy`, which the agent sees as `release_refused` (D26). The call can be retried.
 
 ### Ports and upstream URLs

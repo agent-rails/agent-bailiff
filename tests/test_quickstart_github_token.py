@@ -1,5 +1,6 @@
 import base64
 import fcntl
+import http.client
 import importlib.util
 import json
 import os
@@ -41,6 +42,7 @@ def config(tmp_path):
         app_id="12345",
         installation_id=678,
         private_key_file=key_file,
+        owner="agent-rails",
         repository="agent-bailiff",
         compose_file=tmp_path / "compose.yaml",
         docker=Path("/usr/local/bin/docker"),
@@ -56,7 +58,7 @@ def response(**changes):
         "expires_at": g._timestamp(NOW + 3600),
         "permissions": dict(g.PERMISSIONS),
         "repository_selection": "selected",
-        "repositories": [{"name": "agent-bailiff"}],
+        "repositories": [{"name": "agent-bailiff", "full_name": "agent-rails/agent-bailiff"}],
     }
     document.update(changes)
     return {name: value for name, value in document.items() if value is not None}
@@ -74,19 +76,22 @@ class Github:
 
 
 class Docker:
-    def __init__(self, put=(0, b"stored\n"), check=0, timeout=None):
+    def __init__(self, put=(0, b"stored\n"), check=0, timeout=None, remove=0):
         self.put = put
         self.check = check
         self.timeout = timeout
+        self.remove = remove
         self.calls = []
 
     def __call__(self, command, **options):
         self.calls.append((list(command), options))
-        name = "put-credential" if "put-credential" in command else "check-credentials"
+        name = next(word for word in ("put-credential", "check-credentials", "rm") if word in command)
         if self.timeout == name:
             raise subprocess.TimeoutExpired(command, options["timeout"])
         if name == "put-credential":
             return subprocess.CompletedProcess(command, self.put[0], self.put[1], b"")
+        if name == "rm":
+            return subprocess.CompletedProcess(command, self.remove, b"", b"")
         return subprocess.CompletedProcess(command, self.check, b"", b"")
 
 
@@ -134,7 +139,16 @@ def test_mint_accepts_a_token_that_is_not_forty_characters(config):
         ({"repositories": None}, "not limited to the repository"),
         ({"repositories": []}, "not limited to the repository"),
         ({"repositories": [{"name": "agent-bailiff"}, {"name": "other"}]}, "not limited to the repository"),
-        ({"repositories": [{"name": "other"}]}, "not limited to the repository"),
+        ({"repositories": [{"name": "agent-bailiff"}]}, "not limited to the repository"),
+        (
+            {"repositories": [{"name": "agent-bailiff", "full_name": "other/agent-bailiff"}]},
+            "not limited to the repository agent-rails/agent-bailiff",
+        ),
+        (
+            {"repositories": [{"name": "other", "full_name": "agent-rails/agent-bailiff"}]},
+            "not limited to the repository",
+        ),
+        ({"expires_at": g._timestamp(NOW + 65 * 60 + 1)}, "expires in more than 65 minutes"),
         ({"repositories": ["agent-bailiff"]}, "not limited to the repository"),
         ({"expires_at": None}, "no expires_at"),
         ({"expires_at": "soon"}, "not a UTC timestamp"),
@@ -171,7 +185,17 @@ def test_mint_refuses_a_response_that_is_not_a_json_object(config, payload):
 def test_store_puts_the_header_value_on_stdin_then_checks_the_store(config):
     docker = Docker()
     g.store_token(config, TOKEN, docker)
-    (put, put_options), (check, check_options) = docker.calls
+    (remove, remove_options), (put, put_options), (check, check_options) = docker.calls
+    assert remove == [
+        "/usr/local/bin/docker",
+        "--context",
+        "orbstack",
+        "container",
+        "rm",
+        "--force",
+        "bailiff-github-token-put",
+    ]
+    assert remove_options["timeout"] == 30
     prefix = ["/usr/local/bin/docker", "--context", "orbstack", "compose", "--file", str(config.compose_file)]
     assert put == [
         *prefix,
@@ -224,7 +248,9 @@ def test_store_puts_the_header_value_on_stdin_then_checks_the_store(config):
         (Docker(put=(0, b"stored elsewhere")), "put-credential did not store the token"),
         (Docker(check=3), r"check-credentials reports .* \(exit 3\)"),
         (Docker(timeout="put-credential"), "put-credential did not finish in 60 s; whether the token was stored"),
-        (Docker(timeout="check-credentials"), "check did not finish in 60 s"),
+        (Docker(timeout="check-credentials"), "check-credentials did not finish in 60 s$"),
+        (Docker(remove=1), r"the last put-credential container could not be removed \(exit 1\)"),
+        (Docker(timeout="rm"), "removing the last put-credential container did not finish in 30 s$"),
     ],
 )
 def test_store_fails_when_the_put_or_the_check_fails(config, docker, message):
@@ -237,6 +263,13 @@ def test_store_does_not_check_after_a_failed_put(config):
     docker = Docker(put=(3, b""))
     with pytest.raises(g.RefreshError):
         g.store_token(config, TOKEN, docker)
+    assert len(docker.calls) == 2
+
+
+def test_store_does_not_put_when_the_last_container_cannot_be_removed(config):
+    docker = Docker(remove=1)
+    with pytest.raises(g.RefreshError):
+        g.store_token(config, TOKEN, docker)
     assert len(docker.calls) == 1
 
 
@@ -244,14 +277,16 @@ def test_store_reports_a_docker_binary_that_cannot_start(config):
     def missing(*_, **__):
         raise FileNotFoundError(2, "No such file or directory")
 
-    with pytest.raises(g.RefreshError, match="put-credential could not start: No such file or directory"):
+    with pytest.raises(
+        g.RefreshError, match="removing the last put-credential container could not start: No such file or directory"
+    ):
         g.store_token(config, TOKEN, missing)
 
 
 def test_refresh_mints_stores_and_records_the_time(config):
     docker = Docker()
     assert g.refresh(config, lambda: NOW, Github(), docker) == "refreshed"
-    assert len(docker.calls) == 2
+    assert len(docker.calls) == 3
     assert last_success(config) == "2027-01-15T08:00:00Z\n"
     assert sorted(os.listdir(config.state_dir)) == ["last-success", "lock"]
     assert (config.state_dir / "last-success").stat().st_mode & 0o777 == 0o600
@@ -318,7 +353,7 @@ def test_a_second_refresh_does_nothing_while_the_lock_is_held(config):
 @pytest.mark.parametrize("mode", [0o640, 0o604, 0o660])
 def test_a_private_key_readable_by_others_is_refused(config, mode):
     config.private_key_file.chmod(mode)
-    with pytest.raises(g.RefreshError, match="must be a regular file owned by this user with mode 0600 or 0400"):
+    with pytest.raises(g.RefreshError, match="must be a regular file owned by this user without the mode bits 0077"):
         g.refresh(config, lambda: NOW, Github(), Docker())
 
 
@@ -354,6 +389,7 @@ def document(tmp_path, **changes):
         "app_id": "12345",
         "installation_id": 678,
         "private_key_file": str(tmp_path / "app.pem"),
+        "owner": "agent-rails",
         "repository": "agent-bailiff",
         "compose_file": str(tmp_path / "compose.yaml"),
         "docker": "/usr/local/bin/docker",
@@ -380,6 +416,13 @@ def test_a_config_loads(tmp_path):
         ({"docker": None}, "must hold exactly the fields"),
         ({"token": "x"}, "must hold exactly the fields"),
         ({"app_id": 12345}, "must be non-empty strings"),
+        ({"owner": None}, "must hold exactly the fields"),
+        ({"app_id": "12345\n"}, "app_id has characters"),
+        ({"owner": "agent-rails/x"}, "owner has characters"),
+        ({"owner": "-agent"}, "owner has characters"),
+        ({"repository": "other/agent-bailiff"}, "repository has characters"),
+        ({"repository": ".."}, "repository has characters"),
+        ({"docker_context": "--host=tcp://198.51.100.1"}, "docker_context has characters"),
         ({"repository": ""}, "must be non-empty strings"),
         ({"installation_id": "678"}, "installation_id must be a positive integer"),
         ({"installation_id": True}, "installation_id must be a positive integer"),
@@ -396,11 +439,153 @@ def test_a_config_with_a_wrong_field_is_refused(tmp_path, changes, message):
 
 
 def test_an_unreadable_config_is_refused(tmp_path):
-    with pytest.raises(g.RefreshError, match="is unreadable"):
+    with pytest.raises(g.RefreshError, match="cannot be opened"):
         g.load_config(tmp_path / "missing.json")
     (tmp_path / "bad.json").write_text("{")
     with pytest.raises(g.RefreshError, match="is unreadable"):
         g.load_config(tmp_path / "bad.json")
+    (tmp_path / "deep.json").write_text("[" * 10_000)
+    with pytest.raises(g.RefreshError, match="is unreadable"):
+        g.load_config(tmp_path / "deep.json")
+
+
+def test_a_config_others_can_write_or_behind_a_symlink_or_too_large_is_refused(tmp_path):
+    path = document(tmp_path)
+    path.chmod(0o664)
+    with pytest.raises(g.RefreshError, match="without the mode bits 0022"):
+        g.load_config(path)
+    path.chmod(0o644)
+    assert g.load_config(path).owner == "agent-rails"
+    link = tmp_path / "link.json"
+    link.symlink_to(path)
+    with pytest.raises(g.RefreshError, match="cannot be opened"):
+        g.load_config(link)
+    path.write_text(" " * (g.MAX_CONFIG_BYTES + 1))
+    with pytest.raises(g.RefreshError, match="is larger than"):
+        g.load_config(path)
+
+
+def test_a_private_key_that_is_a_fifo_is_refused_without_waiting(config):
+    config.private_key_file.unlink()
+    os.mkfifo(config.private_key_file, 0o600)
+    with pytest.raises(g.RefreshError, match="must be a regular file"):
+        g.load_private_key(config.private_key_file)
+
+
+def test_mint_refuses_deeply_nested_json(config):
+    with pytest.raises(g.RefreshError, match="token response is not JSON"):
+        g.mint_token(config, KEY, NOW, lambda *_: (201, b"[" * 100_000))
+
+
+class Response:
+    status = 201
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read1(self, size):
+        chunk = self.chunks.pop(0) if self.chunks else b""
+        if isinstance(chunk, Exception):
+            raise chunk
+        return chunk[:size]
+
+
+class Opener:
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+    def open(self, request, timeout):
+        self.request, self.timeout = request, timeout
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+def post(monkeypatch, outcome):
+    opener = Opener(outcome)
+    monkeypatch.setattr(g.urllib.request, "build_opener", lambda *handlers: opener)
+    return g.post_https("https://api.github.com/x", {"Accept": "a"}, b"{}"), opener
+
+
+def test_post_reads_the_body_in_pieces_up_to_the_cap(monkeypatch):
+    (status, payload), opener = post(monkeypatch, Response([b"ab", b"cd"]))
+    assert (status, payload, opener.timeout, opener.request.get_method()) == (201, b"abcd", 10, "POST")
+    (_, payload), _ = post(monkeypatch, Response([b"x" * 70_000, b"y" * 70_000]))
+    assert payload == b"x" * g.MAX_RESPONSE_BYTES
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        http.client.IncompleteRead(b""),
+        http.client.BadStatusLine("x"),
+        TimeoutError(),
+        ConnectionResetError(),
+        ValueError(),
+    ],
+)
+def test_post_reports_a_fault_as_a_refresh_error(monkeypatch, fault):
+    with pytest.raises(g.RefreshError, match=f"the token request to GitHub failed: {type(fault).__name__}"):
+        post(monkeypatch, Response([b"ab", fault]))
+    with pytest.raises(g.RefreshError, match="the token request to GitHub failed"):
+        post(monkeypatch, fault)
+
+
+def test_post_stops_a_body_that_trickles_past_the_deadline(monkeypatch):
+    ticks = iter(range(0, 1000, 20))
+    monkeypatch.setattr(g.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(g.RefreshError, match="did not finish in 30 s"):
+        post(monkeypatch, Response([b"a"] * 100))
+
+
+def test_post_returns_an_error_status_without_its_body(monkeypatch):
+    error = g.urllib.error.HTTPError("https://api.github.com/x", 302, "Found", {}, None)
+    assert post(monkeypatch, error)[0] == (302, b"")
+
+
+def test_a_redirect_is_not_followed():
+    assert g._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://example.invalid/") is None
+
+
+def test_a_last_success_in_the_future_is_reported_as_unknown(config):
+    g.refresh(config, lambda: NOW, Github(), Docker())
+    with pytest.raises(g.RefreshError, match="the last refresh is unknown: last-success holds a time in the future"):
+        g.refresh(config, lambda: NOW - 7200, Github(status=500), Docker())
+
+
+def test_a_lock_that_cannot_be_opened_is_a_refresh_error(config):
+    (config.state_dir / "lock").symlink_to(config.state_dir / "elsewhere")
+    with pytest.raises(g.RefreshError, match="the lock file cannot be opened"):
+        g.refresh(config, lambda: NOW, Github(), Docker())
+
+
+def test_a_crashed_write_leaves_one_staged_file_that_the_next_run_replaces(config):
+    (config.state_dir / "last-success.tmp").write_text("partial")
+    g.refresh(config, lambda: NOW, Github(), Docker())
+    assert sorted(os.listdir(config.state_dir)) == ["last-success", "lock"]
+
+
+def test_main_notifies_and_raises_on_an_unexpected_error(tmp_path, monkeypatch):
+    key_file = tmp_path / "app.pem"
+    key_file.write_bytes(pem())
+    key_file.chmod(0o600)
+    (tmp_path / "state").mkdir(mode=0o700)
+    runs = []
+
+    def broken(*_):
+        raise KeyError(TOKEN)
+
+    monkeypatch.setattr(g, "post_https", broken)
+    monkeypatch.setattr(g.subprocess, "run", lambda command, **_: runs.append(list(command)))
+    with pytest.raises(KeyError):
+        g.main(["--config", str(document(tmp_path))])
+    assert runs == [["/usr/bin/true", "GitHub token refresh failed: unexpected KeyError"]]
 
 
 def test_notify_appends_the_message_to_the_command(config):

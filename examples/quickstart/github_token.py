@@ -4,8 +4,10 @@ import argparse
 import base64
 import datetime
 import fcntl
+import http.client
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -26,10 +28,14 @@ PERMISSIONS = {"contents": "read", "issues": "read", "metadata": "read", "pull_r
 JWT_BACKDATE_SECONDS = 60
 JWT_LIFETIME_SECONDS = 540
 MIN_TOKEN_LIFETIME_SECONDS = 50 * 60
+MAX_TOKEN_LIFETIME_SECONDS = 65 * 60
 STALE_AFTER_SECONDS = 50 * 60
 HTTP_TIMEOUT_SECONDS = 10
+HTTP_DEADLINE_SECONDS = 30
 MAX_RESPONSE_BYTES = 65536
 MAX_KEY_BYTES = 16384
+MAX_CONFIG_BYTES = 16384
+REMOVE_TIMEOUT_SECONDS = 30
 PUT_TIMEOUT_SECONDS = 60
 CHECK_TIMEOUT_SECONDS = 60
 NOTIFY_TIMEOUT_SECONDS = 10
@@ -40,10 +46,12 @@ CREDENTIAL_ID = "github-token"
 TARGET = "github"
 LOCK_FILE = "lock"
 LAST_SUCCESS_FILE = "last-success"
+STAGED_FILE = "last-success.tmp"
 CONFIG_FIELDS = frozenset(
     {
         "app_id",
         "installation_id",
+        "owner",
         "private_key_file",
         "repository",
         "compose_file",
@@ -54,6 +62,13 @@ CONFIG_FIELDS = frozenset(
     }
 )
 
+PATTERNS = {
+    "app_id": re.compile(r"[A-Za-z0-9.]{1,64}"),
+    "owner": re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"),
+    "repository": re.compile(r"(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}"),
+    "docker_context": re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"),
+}
+
 Post = Callable[[str, Mapping[str, str], bytes], tuple[int, bytes]]
 Run = Callable[..., "subprocess.CompletedProcess[bytes]"]
 
@@ -62,11 +77,16 @@ class RefreshError(Exception):
     pass
 
 
+class TimedOut(RefreshError):
+    pass
+
+
 @dataclass(frozen=True)
 class Config:
     app_id: str
     installation_id: int
     private_key_file: Path
+    owner: str
     repository: str
     compose_file: Path
     docker: Path
@@ -77,14 +97,17 @@ class Config:
 
 def load_config(path: Path) -> Config:
     try:
-        document = json.loads(path.read_text())
-    except (OSError, ValueError) as error:
+        document = json.loads(_read_owned(path, MAX_CONFIG_BYTES, 0o022, "config"))
+    except (ValueError, RecursionError) as error:
         raise RefreshError(f"config {path} is unreadable: {type(error).__name__}") from None
     if not isinstance(document, dict) or set(document) != CONFIG_FIELDS:
         raise RefreshError(f"config {path} must hold exactly the fields {', '.join(sorted(CONFIG_FIELDS))}")
-    texts = ("app_id", "private_key_file", "repository", "compose_file", "docker", "docker_context", "state_dir")
+    texts = (*PATTERNS, "private_key_file", "compose_file", "docker", "state_dir")
     if not all(isinstance(document[name], str) and document[name] for name in texts):
         raise RefreshError(f"config {path}: {', '.join(texts)} must be non-empty strings")
+    for name, pattern in PATTERNS.items():
+        if not pattern.fullmatch(document[name]):
+            raise RefreshError(f"config {path}: {name} has characters or a length that are not allowed")
     installation = document["installation_id"]
     if not isinstance(installation, int) or isinstance(installation, bool) or installation <= 0:
         raise RefreshError(f"config {path}: installation_id must be a positive integer")
@@ -97,6 +120,7 @@ def load_config(path: Path) -> Config:
     return Config(
         app_id=document["app_id"],
         installation_id=installation,
+        owner=document["owner"],
         repository=document["repository"],
         docker_context=document["docker_context"],
         notify_command=tuple(notify),
@@ -105,17 +129,7 @@ def load_config(path: Path) -> Config:
 
 
 def load_private_key(path: Path) -> rsa.RSAPrivateKey:
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as error:
-        raise RefreshError(f"private key {path} cannot be opened: {error.strerror}") from None
-    with os.fdopen(descriptor, "rb") as handle:
-        status = os.fstat(handle.fileno())
-        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid() or status.st_mode & 0o077:
-            raise RefreshError(f"private key {path} must be a regular file owned by this user with mode 0600 or 0400")
-        data = handle.read(MAX_KEY_BYTES + 1)
-    if len(data) > MAX_KEY_BYTES:
-        raise RefreshError(f"private key {path} is larger than {MAX_KEY_BYTES} bytes")
+    data = _read_owned(path, MAX_KEY_BYTES, 0o077, "private key")
     try:
         key = load_pem_private_key(data, password=None)
     except (ValueError, TypeError):
@@ -123,6 +137,23 @@ def load_private_key(path: Path) -> rsa.RSAPrivateKey:
     if not isinstance(key, rsa.RSAPrivateKey):
         raise RefreshError(f"private key {path} is not an RSA key")
     return key
+
+
+def _read_owned(path: Path, limit: int, forbidden_mode: int, name: str) -> bytes:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as error:
+        raise RefreshError(f"{name} {path} cannot be opened: {error.strerror}") from None
+    with os.fdopen(descriptor, "rb") as handle:
+        status = os.fstat(handle.fileno())
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid() or status.st_mode & forbidden_mode:
+            raise RefreshError(
+                f"{name} {path} must be a regular file owned by this user without the mode bits {forbidden_mode:04o}"
+            )
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise RefreshError(f"{name} {path} is larger than {limit} bytes")
+    return data
 
 
 def app_jwt(app_id: str, key: rsa.RSAPrivateKey, now: int) -> str:
@@ -151,7 +182,7 @@ def mint_token(config: Config, key: rsa.RSAPrivateKey, now: int, post: Post) -> 
         raise RefreshError(f"GitHub answered the token request with HTTP {status}")
     try:
         document = json.loads(payload)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise RefreshError("GitHub's token response is not JSON") from None
     if not isinstance(document, dict):
         raise RefreshError("GitHub's token response is not an object")
@@ -164,10 +195,14 @@ def mint_token(config: Config, key: rsa.RSAPrivateKey, now: int, post: Post) -> 
         or len(repositories) != 1
         or not isinstance(repositories[0], dict)
         or repositories[0].get("name") != config.repository
+        or repositories[0].get("full_name") != f"{config.owner}/{config.repository}"
     ):
-        raise RefreshError(f"the token is not limited to the repository {config.repository}")
-    if _expiry(document.get("expires_at")) - now < MIN_TOKEN_LIFETIME_SECONDS:
+        raise RefreshError(f"the token is not limited to the repository {config.owner}/{config.repository}")
+    lifetime = _expiry(document.get("expires_at")) - now
+    if lifetime < MIN_TOKEN_LIFETIME_SECONDS:
         raise RefreshError(f"the token expires in less than {MIN_TOKEN_LIFETIME_SECONDS // 60} minutes")
+    if lifetime > MAX_TOKEN_LIFETIME_SECONDS:
+        raise RefreshError(f"the token expires in more than {MAX_TOKEN_LIFETIME_SECONDS // 60} minutes")
     token = document.get("token")
     if not isinstance(token, str) or not token or not all("!" <= character <= "~" for character in token):
         raise RefreshError("the token is not a non-empty printable ASCII string without spaces")
@@ -192,12 +227,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def post_https(url: str, headers: Mapping[str, str], body: bytes) -> tuple[int, bytes]:
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     opener = urllib.request.build_opener(_NoRedirect)
+    deadline = time.monotonic() + HTTP_DEADLINE_SECONDS
+    payload = b""
     try:
         with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-            return response.status, response.read(MAX_RESPONSE_BYTES + 1)[:MAX_RESPONSE_BYTES]
+            while len(payload) <= MAX_RESPONSE_BYTES:
+                if time.monotonic() > deadline:
+                    raise RefreshError(f"the token request to GitHub did not finish in {HTTP_DEADLINE_SECONDS} s")
+                chunk = response.read1(MAX_RESPONSE_BYTES + 1 - len(payload))
+                if not chunk:
+                    break
+                payload += chunk
+            return response.status, payload[:MAX_RESPONSE_BYTES]
     except urllib.error.HTTPError as error:
         return error.code, b""
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         raise RefreshError(f"the token request to GitHub failed: {type(error).__name__}") from None
 
 
@@ -237,10 +281,19 @@ def store_token(config: Config, token: str, run: Run) -> None:
         "--target",
         TARGET,
     )
-    result = _run(run, put, f"Bearer {token}".encode(), PUT_TIMEOUT_SECONDS, "put-credential")
+    remove = [str(config.docker), "--context", config.docker_context, "container", "rm", "--force", PUT_CONTAINER]
+    removed = _run(run, remove, b"", REMOVE_TIMEOUT_SECONDS, "removing the last put-credential container")
+    if removed.returncode != 0:
+        raise RefreshError(f"the last put-credential container could not be removed (exit {removed.returncode})")
+    try:
+        result = _run(run, put, f"Bearer {token}".encode(), PUT_TIMEOUT_SECONDS, "put-credential")
+    except TimedOut as error:
+        raise RefreshError(f"{error}; whether the token was stored is unknown") from None
     if result.returncode != 0 or result.stdout.strip() != b"stored":
         raise RefreshError(f"put-credential did not store the token (exit {result.returncode})")
-    check = _run(run, custodian_command(config, None, "check-credentials"), b"", CHECK_TIMEOUT_SECONDS, "check")
+    check = _run(
+        run, custodian_command(config, None, "check-credentials"), b"", CHECK_TIMEOUT_SECONDS, "check-credentials"
+    )
     if check.returncode != 0:
         raise RefreshError(
             f"check-credentials reports a stored credential that would be refused (exit {check.returncode})"
@@ -251,7 +304,7 @@ def _run(run: Run, command: Sequence[str], data: bytes, timeout: int, name: str)
     try:
         return run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
-        raise RefreshError(f"{name} did not finish in {timeout} s; whether the token was stored is unknown") from None
+        raise TimedOut(f"{name} did not finish in {timeout} s") from None
     except OSError as error:
         raise RefreshError(f"{name} could not start: {error.strerror}") from None
 
@@ -269,7 +322,10 @@ def open_state_dir(path: Path) -> int:
 
 
 def take_lock(dir_fd: int) -> int | None:
-    descriptor = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    try:
+        descriptor = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    except OSError as error:
+        raise RefreshError(f"the lock file cannot be opened: {error.strerror}") from None
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -279,16 +335,15 @@ def take_lock(dir_fd: int) -> int | None:
 
 
 def write_last_success(dir_fd: int, now: int) -> None:
-    staged = f"{LAST_SUCCESS_FILE}.{os.getpid()}.tmp"
     descriptor = os.open(
-        staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd
+        STAGED_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd
     )
     try:
         os.write(descriptor, f"{_timestamp(now)}\n".encode())
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-    os.rename(staged, LAST_SUCCESS_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    os.rename(STAGED_FILE, LAST_SUCCESS_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     os.fsync(dir_fd)
 
 
@@ -318,6 +373,8 @@ def last_refresh(dir_fd: int, now: int) -> str:
     if last_success is None:
         return "no refresh has succeeded yet"
     age = now - last_success
+    if age < 0:
+        return f"the last refresh is unknown: {LAST_SUCCESS_FILE} holds a time in the future"
     if age > STALE_AFTER_SECONDS:
         return f"STALE: the last refresh succeeded {age // 60} minutes ago and the stored token may have expired"
     return f"the last refresh succeeded {age // 60} minutes ago"
@@ -375,6 +432,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"github_token failed: {error}", file=sys.stderr)
         notify(config, f"GitHub token refresh failed: {error}", subprocess.run)
         return 1
+    except Exception as error:
+        notify(config, f"GitHub token refresh failed: unexpected {type(error).__name__}", subprocess.run)
+        raise
     return 0
 
 
