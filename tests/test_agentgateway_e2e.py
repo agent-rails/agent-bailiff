@@ -598,7 +598,7 @@ def call_once(stack, nonce="n-1"):
 
 
 @pytest.mark.parametrize("delay", [0, 3])
-def test_the_gateway_sends_check_response_once_per_result(stack, monkeypatch, delay):
+def test_the_gateway_asks_for_one_claim_per_result(stack, monkeypatch, delay):
     seen = []
     claim_response = RedactorProcessor.claim_response
 
