@@ -1,10 +1,25 @@
 # Upgrading
 
+- [Store lock wait](#store-lock-wait)
 - [Channel authentication](#channel-authentication)
 - [Access log](#access-log)
 - [Credential checks](#credential-checks)
 - [Permission scopes](#permission-scopes)
 - [Docket grants](#docket-grants)
+
+## Store lock wait
+
+The custodian, `put-credential` and `check-credentials` now wait at most 1 second for a lock another process holds on `credentials.db`; they waited up to 30 (D26 in [DECISIONS.md](DECISIONS.md)). The bound is fixed, with no config key. It also applies to `claims.db`, which the custodian opens the same way.
+
+- A release that finds the credential store locked for longer than the bound is refused, and the custodian's docket entry carries the new reason `store_busy`. The earlier release recorded `credential_unavailable`, after up to 30 seconds. The agent sees `release_refused` in both, and the custodian logs `custodian processor refused a release: store_busy`. The refusal comes before the operation is claimed, so the same call is released once the store is free. A query or alert that counts `credential_unavailable` no longer counts these; add `store_busy` to it.
+- A `put-credential` that cannot take the write lock within the bound exits 1 with `agent-bailiff put-credential refused: cannot write the credential store at <path>: it is busy (SQLITE_BUSY)`. Run it again once the other process is done. A script that stored a credential while a backup or another reader held the store, and relied on the 30 second wait, now needs to retry.
+- A `check-credentials` whose read finds the store locked exits 1 with `agent-bailiff check-credentials refused: credential store is busy; retry`.
+- Either command exits 1 with `cannot open the credential store at <path>: it is busy (SQLITE_BUSY)` when another process holds the store exclusively as the command opens it.
+- A release that finds `claims.db` locked for longer than the bound is refused as `claims_unavailable`, as before, after 1 second where it took 30.
+
+### Rollback
+
+Nothing on disk changes, so an earlier release opens the same `credentials.db` and `claims.db`. It waits up to 30 seconds again and records a busy store as `credential_unavailable`. Entries with the reason `store_busy` stay in the docket; the reason is a free string, which an earlier reader reads.
 
 ## Channel authentication
 
