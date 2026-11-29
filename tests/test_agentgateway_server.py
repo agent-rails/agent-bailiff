@@ -339,8 +339,10 @@ class Aborted(Exception):
 class FakeContext:
     def __init__(self):
         self.active = True
+        self.asked = threading.Event()
 
     def is_active(self):
+        self.asked.set()
         return self.active
 
     def abort(self, code, _details):
@@ -417,10 +419,8 @@ def test_a_shed_call_has_already_claimed_its_entry():
     admission = ResponseAdmission(redactor, workers=1, limit=RESPONSE_MAX_CONCURRENT_RPCS)
     held = [AdmissionCall(admission) for _ in range(RESPONSE_MAX_CONCURRENT_RPCS)]
     assert redactor.entered.acquire(timeout=5)
-    deadline = time.monotonic() + 5
-    while len(redactor.claims) < RESPONSE_MAX_CONCURRENT_RPCS:
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
+    for call in held:
+        assert call.context.asked.wait(5)
     assert shed_code(admission) == grpc.StatusCode.RESOURCE_EXHAUSTED
     assert len(redactor.claims) == RESPONSE_MAX_CONCURRENT_RPCS + 1
     assert len(redactor.messages) == 1

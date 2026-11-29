@@ -359,6 +359,7 @@ def test_concurrent_claims_of_one_token_yield_one_entry(make_custodian, issue):
         thread.start()
     for thread in threads:
         thread.join(10)
+        assert not thread.is_alive()
     results = [claims.get_nowait() for _ in range(claimers)]
     assert sum(isinstance(result, InflightRelease) for result in results) == 1
     assert results.count(ResponseRefused("response_unmatched")) == claimers - 1
