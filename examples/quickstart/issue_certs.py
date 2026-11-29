@@ -67,6 +67,7 @@ SERVICES: Mapping[str, Service] = {
     "gateway": Service(("gateway", "localhost", "127.0.0.1"), 20005),
     "stub-upstream": Service(("stub-upstream",), 20006),
     "gitea-mcp-tls": Service(("gitea-mcp-tls",), 20007),
+    "github-mcp-tls": Service(("github-mcp-tls",), 20008),
 }
 
 

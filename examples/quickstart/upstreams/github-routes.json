@@ -1,0 +1,8 @@
+{
+  "routes": [
+    {"service": "github", "name": "list_issues", "tool": "github.issues.list", "resource": "github/repos/{owner}/{repo}/issues", "schema": [{"name": "owner", "kind": "identifier"}, {"name": "repo", "kind": "identifier"}]},
+    {"service": "github", "name": "issue_read", "tool": "github.issues.read", "resource": "github/repos/{owner}/{repo}/issues/{method}", "schema": [{"name": "owner", "kind": "identifier"}, {"name": "repo", "kind": "identifier"}, {"name": "method", "kind": "identifier"}]},
+    {"service": "github", "name": "list_pull_requests", "tool": "github.pulls.list", "resource": "github/repos/{owner}/{repo}/pulls", "schema": [{"name": "owner", "kind": "identifier"}, {"name": "repo", "kind": "identifier"}]},
+    {"service": "github", "name": "pull_request_read", "tool": "github.pulls.read", "resource": "github/repos/{owner}/{repo}/pulls/{method}", "schema": [{"name": "owner", "kind": "identifier"}, {"name": "repo", "kind": "identifier"}, {"name": "method", "kind": "identifier"}]}
+  ]
+}

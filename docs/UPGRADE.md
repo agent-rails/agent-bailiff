@@ -8,6 +8,7 @@
 - [Credential checks](#credential-checks)
 - [Permission scopes](#permission-scopes)
 - [Docket grants](#docket-grants)
+- [GitHub sidecar certificate](#github-sidecar-certificate)
 
 ## Result size caps
 
@@ -236,3 +237,27 @@ After step 2, issue one task on one issuer host and make no call with it. `docke
 The issuer can go back: an earlier `task issue` writes no grant, readers keep reading the grants already written, and tasks it issues show as `ungranted` once used. Readers cannot go back below the docket grants release once the first grant is written. An earlier release refuses a grant, so its `docket verify`, `docket tasks`, archiver, exporter and rule stop at the first grant, and its sink refuses to start when a grant is among the records it verifies at start. Grants stay in sealed segments and the archive, so this holds for as long as the docket keeps them, not only while a grant is in the active segment.
 
 Rolling the sink or control back also needs its config rolled back: an earlier release refuses `grant_writers` in the docket config (`docket: unknown grant_writers`) and `grant_writers` and `issuers` in control's (`control: unknown grant_writers, issuers`). Remove those keys when you revert the release.
+
+## GitHub sidecar certificate
+
+The quickstart's install CA now signs a fourth leaf, for `github-mcp-tls`, the TLS sidecar of the new `github` profile. The leaf is part of the set on every profile, so a quickstart installed by an earlier release holds a partial set. `certs` refuses it with `the certificate set is partial or mixed`, and `docker compose up` stops there.
+
+Reissue the set once, with the stack stopped:
+
+```console
+$ docker compose stop
+$ docker compose run --rm certs issue --reissue
+$ docker compose up -d
+```
+
+A reissue makes a new CA. Every client that holds a copy of `ca.pem` needs the new one before it connects again:
+
+```console
+$ docker compose cp cert-watch:/var/lib/bailiff/certs/public/current/ca.pem ./ca.pem
+```
+
+A fresh install needs no step.
+
+### Rollback
+
+An earlier release reads only the three leaves it knows and keeps the reissued set; the `certs-github-mcp-tls` volume is left unused.

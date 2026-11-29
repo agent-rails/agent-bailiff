@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from agent_warrant.identity import encode_public_key
+from agent_warrant.scope import entry_covers
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -43,6 +44,7 @@ from agent_bailiff.custodian.backend import LocalBackend
 from agent_bailiff.custodian.store import CredentialStore
 from agent_bailiff.docket.client import DocketError
 from agent_bailiff.keys import load_signing_key
+from agent_bailiff.routes import ToolRoutes
 
 
 def test_a_probe_that_returns_ok_is_allowed():
@@ -219,7 +221,57 @@ def test_the_gitea_upstream_loads_with_one_unit_of_cost_per_routed_tool():
     assert upstream.costs == {"version": 1, "tools": {route["tool"]: 1 for route in routes}}
 
 
-@pytest.mark.parametrize("name", ["gitea.json", "stub.json"])
+def test_the_github_upstream_routes_only_the_four_read_tools_bound_to_owner_and_repo():
+    upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / "github.json")
+    binding = [{"name": "owner", "kind": "identifier"}, {"name": "repo", "kind": "identifier"}]
+    assert (upstream.service, upstream.credential_id, upstream.target) == ("github", "github-token", "github")
+    assert upstream.url == "https://github-mcp-tls:8443/mcp"
+    assert upstream.ca_file == b.INSTALL_CA
+    assert {route["name"]: route["tool"] for route in upstream.routes} == {
+        "list_issues": "github.issues.list",
+        "issue_read": "github.issues.read",
+        "list_pull_requests": "github.pulls.list",
+        "pull_request_read": "github.pulls.read",
+    }
+    method = [*binding, {"name": "method", "kind": "identifier"}]
+    assert {route["name"]: (route["resource"], route["schema"]) for route in upstream.routes} == {
+        "list_issues": ("github/repos/{owner}/{repo}/issues", binding),
+        "issue_read": ("github/repos/{owner}/{repo}/issues/{method}", method),
+        "list_pull_requests": ("github/repos/{owner}/{repo}/pulls", binding),
+        "pull_request_read": ("github/repos/{owner}/{repo}/pulls/{method}", method),
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "method", "resource"),
+    [
+        ("issue_read", "get", "github/repos/agent-rails/agent-bailiff/issues/get"),
+        ("issue_read", "get_sub_issues", "github/repos/agent-rails/agent-bailiff/issues/get_sub_issues"),
+        ("issue_read", "get_parent", "github/repos/agent-rails/agent-bailiff/issues/get_parent"),
+        ("pull_request_read", "get_diff", "github/repos/agent-rails/agent-bailiff/pulls/get_diff"),
+        ("issue_read", None, None),
+        ("pull_request_read", None, None),
+        ("issue_read", "get/../x", None),
+        ("issue_read", 7, None),
+    ],
+)
+def test_a_github_read_route_puts_the_method_in_the_resource(name, method, resource):
+    upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / "github.json")
+    route = ToolRoutes.from_document({"routes": list(upstream.routes)}).route("github", name)
+    arguments = {"owner": "agent-rails", "repo": "agent-bailiff", "issue_number": 1}
+    if method is not None:
+        arguments["method"] = method
+    assert route.resource_for(arguments) == resource
+
+
+def test_a_task_scoped_to_one_issue_method_does_not_cover_sub_issues():
+    granted = "github/repos/agent-rails/agent-bailiff/issues/get"
+    assert entry_covers(granted, granted)
+    assert not entry_covers(granted, "github/repos/agent-rails/agent-bailiff/issues/get_sub_issues")
+    assert not entry_covers(granted, "github/repos/agent-rails/agent-bailiff/issues/get_parent")
+
+
+@pytest.mark.parametrize("name", ["gitea.json", "github.json", "stub.json"])
 def test_the_gateway_config_targets_only_the_upstream_url(name):
     upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / name)
     template = json.loads(b.GATEWAY_TEMPLATE.read_text())
@@ -241,7 +293,7 @@ def test_gitea_mcp_is_reached_through_its_tls_sidecar_with_the_install_ca():
     assert upstream.ca_file == b.INSTALL_CA
 
 
-@pytest.mark.parametrize("name", ["gitea.json", "stub.json"])
+@pytest.mark.parametrize("name", ["gitea.json", "github.json", "stub.json"])
 def test_the_quickstart_gateway_config_passes_check_config(name):
     upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / name)
     expected = GatewayExpectations(
@@ -602,7 +654,7 @@ def test_an_https_url_to_an_in_stack_upstream_without_ca_file_install_fails_boot
 @pytest.mark.parametrize(
     "url, message",
     [
-        (HTTPS_URL, "ca_file install is the install CA, which signs only gitea-mcp-tls, stub-upstream"),
+        (HTTPS_URL, "ca_file install is the install CA, which signs only gitea-mcp-tls, github-mcp-tls, stub-upstream"),
         ("https://203.0.113.7/mcp", "ca_file install is the install CA"),
         ("http://stub-upstream:8443/mcp", "url must be https://<host>"),
     ],
