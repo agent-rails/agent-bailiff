@@ -50,7 +50,7 @@ from agent_bailiff.adapters.agentgateway.server import (
 from agent_bailiff.client import BailiffClient, GatewayError, Holder, NeedsApproval, OutcomeUnknown, Refused, Result
 from agent_bailiff.custodian import CredentialBinding, CredentialStore, LocalBackend
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL
-from agent_bailiff.custodian.echo import MARKER, MAX_RESULT_BYTES
+from agent_bailiff.custodian.echo import MARKER
 from agent_bailiff.decide import TargetBinding
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 from agent_bailiff.signing import token_hash
@@ -79,7 +79,7 @@ SIZES = {
     "64KiB": 64 * 1024,
     "1MiB": 1024 * 1024,
     "2MiB": GATEWAY_BODY_LIMIT - GATEWAY_BODY_HEADROOM,
-    "4MiB": MAX_RESULT_BYTES - 1024,
+    "4MiB": 4 * 1024 * 1024 - 1024,
 }
 SHAPES = ("text", "records")
 CONCURRENCY = (1, 4, 16, 32, 64)
