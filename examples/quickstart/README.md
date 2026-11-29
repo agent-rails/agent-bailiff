@@ -100,6 +100,7 @@ flowchart LR
     tls -.-|"shared network namespace"| mcp["gitea-mcp"]
     mcp -.-|"gitea-run socket"| gitea["gitea, no network"]
     spike["gitea-mcp-spike"] -.-|"gitea-run socket"| gitea
+    spike --- net_spike(("spike, routable"))
     bootstrap["bootstrap, offline"] -.-|"gitea-run socket"| gitea
     bootstrap -.-|"credential-handoff volume"| credput["credential-put, offline"]
     gateway -.-|"decide-run socket"| decide["decide"]
@@ -108,9 +109,10 @@ flowchart LR
     custodian -.-|"docket-run socket"| docket
     exporter["exporter"] --- net_trace(("trace, internal"))
     net_trace --- jaeger["jaeger"]
+    jaeger --- net_trace_ui(("trace-ui, routable"))
 ```
 
-Solid lines are networks; dotted lines are a shared namespace, a Unix socket or a shared volume. The diagram leaves out the one-shot and operator services and draws the `gitea`, `spike` and `trace` profile services next to the default ones.
+Solid lines are networks; dotted lines are a shared namespace, a Unix socket or a shared volume. The diagram leaves out the operator services and the init one-shots, and draws the `gitea`, `spike`, `trace`, `load` and `agent` profile services, the one-shot `bootstrap`, `credential-put` and `baseline` included, next to the default ones.
 
 - The upstream MCP servers, `cert-watch`, `baseline` and `gateway` have a network beyond `edge`: `upstream`, which is internal too.
 - Only the gateway also joins `egress`, a routable network with no destination filter: Docker publishes a port only for a container on a routable network, and an `https://` upstream needs it.
@@ -123,7 +125,7 @@ Gitea's `ROOT_URL` is `http://gitea/`, the host gitea-mcp names with `-gitea-uni
 
 ### Gitea credential hand-off
 
-`bootstrap` reaches Gitea only over that socket and holds no credential store. `credential-put` holds the store and is offline too.
+`bootstrap` reaches Gitea only over `/run/gitea/gitea.sock` and holds no credential store. `credential-put` holds the store and is offline too.
 
 The two run as a pair over `credential-handoff`, an in-memory volume of at most 1 MiB and 64 inodes (63 files) that only those two services mount:
 
@@ -144,10 +146,12 @@ sequenceDiagram
     B->>G: check the stored token or mint a new one
     alt check passes
         B->>H: checked
-        Note over B: token handed off, bootstrap no longer deletes it
-        P->>H: store a passing token, report stored, not stored or kept
+        Note over B: token handed off, a stop no longer deletes it
+        Note over P: store a passing new token in the credential store, or keep the stored one
+        P->>H: report stored, not stored or kept
         B->>H: wait for the report
         B->>G: on stored or kept, retire the other bailiff-quickstart tokens
+        B->>G: on not stored, delete the new token it minted
     else check refuses, or a stop from the wait for ready on
         B->>H: refused
         Note over P: stops waiting, stores nothing
@@ -173,8 +177,8 @@ A bootstrap that finds a `checked` from another run refuses before it touches Gi
 
 - Stopping bootstrap (`docker compose stop`, `down`, or Ctrl-C under `up`) sends it SIGTERM.
 - Bootstrap takes the first SIGTERM or SIGINT as a refusal and only records later ones.
-- A stop after the handler is installed and before the wait for `ready` exits 1 with no `refused`; no token is minted by then.
-- From the wait for `ready` until the hand-off, it exits 1 with `stopped by SIGTERM` after the same `refused` mark and delete.
+- A stop after bootstrap installs its handler (described below) and before the wait for `ready` exits 1 with no `refused`; no token is minted by then.
+- From the wait for `ready` until the hand-off, it exits 1 with `stopped by SIGTERM` after the same `refused` mark and delete as after a refusal.
 - Whether the token was handed off is decided inside bootstrap, which records it as it writes `checked`, with stop signals held, and never by reading `checked` back, since `credential-put` removes it after storing the token. A stop at any point once `checked` is written deletes nothing.
 - Bootstrap's `stop_grace_period` is 45 seconds, past the 30 second delete.
 
