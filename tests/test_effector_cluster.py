@@ -75,6 +75,7 @@ def cluster(tmp_path_factory):
             "manifests": manifests,
             "directory": directory,
             "transport": transport,
+            "review_transport": PooledTransport(url.hostname, url.port, directory / "ca.crt", 8),
             "client": KubernetesClient(transport, directory / "effector"),
             "audit": RbacAudit(
                 PooledTransport(url.hostname, url.port, directory / "ca.crt", 4),

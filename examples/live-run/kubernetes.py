@@ -49,9 +49,9 @@ from run import (
 from agent_bailiff.client import REFUSAL_REASONS
 from agent_bailiff.docket.report import verify_docket
 from agent_bailiff.effector.catalog import OperationCatalog, shipped_catalog
-from agent_bailiff.effector.kubernetes import HttpsTransport, read_token
+from agent_bailiff.effector.kubernetes import PooledTransport, read_token
 from agent_bailiff.service.settings import load_docket
-from agent_bailiff.webhook.audit import WebhookAudit
+from agent_bailiff.webhook.audit import REVIEW_WORKERS, WebhookAudit
 from agent_bailiff.webhook.certs import issue_serving_certificate
 from agent_bailiff.webhook.guard import guard_policies
 from agent_bailiff.webhook.manifests import IMAGE_DIGEST, generate_manifests
@@ -267,15 +267,21 @@ class Cluster:
 
     def audit_webhook(self, manifests: dict[str, Any]) -> None:
         staging = self.namespaces["staging"]
-        problems = WebhookAudit(
-            HttpsTransport(self.server.hostname or "", self.kube_port, self.directory / "ca.crt"),
-            read_token(self.directory / "audit.token"),
-            manifests,
-            self.namespaces["sys"],
-            "effector",
-            [f"bailiff:{TENANT}:{identity}" for identity in ("read", "scale", "restart")],
-            [staging],
-        ).check()
+        transport = PooledTransport(
+            self.server.hostname or "", self.kube_port, self.directory / "ca.crt", REVIEW_WORKERS
+        )
+        try:
+            problems = WebhookAudit(
+                transport,
+                read_token(self.directory / "audit.token"),
+                manifests,
+                self.namespaces["sys"],
+                "effector",
+                [f"bailiff:{TENANT}:{identity}" for identity in ("read", "scale", "restart")],
+                [staging],
+            ).check()
+        finally:
+            transport.close()
         if problems:
             raise RuntimeError(f"webhook audit failed: {problems}")
 

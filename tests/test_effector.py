@@ -896,6 +896,20 @@ def test_closing_the_pooled_transport_closes_idle_connections(pooled):
     assert PooledConnection.opened[0].closed
 
 
+def test_a_request_that_ends_after_the_pooled_transport_closed_closes_its_connection(pooled):
+    pooled.request("GET", "/api", {}, None)
+    connection = PooledConnection.opened[0]
+    response = connection.getresponse
+
+    def closing():
+        pooled.close()
+        return response()
+
+    connection.getresponse = closing
+    assert pooled.request("GET", "/api", {}, None) == (200, b"{}")
+    assert connection.closed
+
+
 def test_a_restart_patches_the_deployment_as_its_own_field_manager_at_the_release_time(token_file):
     from test_effector_catalog import with_restart
 

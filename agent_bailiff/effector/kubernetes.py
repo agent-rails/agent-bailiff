@@ -92,6 +92,7 @@ class PooledTransport:
         self._context = ssl.create_default_context(cafile=str(ca_file))
         self._max = max_response_bytes
         self._idle: queue.LifoQueue[http.client.HTTPSConnection] = queue.LifoQueue(maxsize=size)
+        self._closed = False
 
     def request(
         self,
@@ -124,6 +125,8 @@ class PooledTransport:
                 self._idle.put_nowait(connection)
             except queue.Full:
                 connection.close()
+            if self._closed:
+                self.close()
         if oversized:
             raise KubernetesUnavailable("response larger than the limit")
         if status == 429:
@@ -131,6 +134,7 @@ class PooledTransport:
         return status, data if 200 <= status < 300 else b""
 
     def close(self) -> None:
+        self._closed = True
         while True:
             try:
                 self._idle.get_nowait().close()

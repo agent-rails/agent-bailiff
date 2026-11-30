@@ -6,6 +6,7 @@ import time
 import pytest
 from test_effector import CATALOG
 
+from agent_bailiff.effector.kubernetes import Throttled
 from agent_bailiff.webhook import audit as audit_module
 from agent_bailiff.webhook import cli as webhook_cli
 from agent_bailiff.webhook.audit import (
@@ -791,10 +792,11 @@ def test_an_access_review_api_error_fails_the_audit():
 
 
 class ThrottledApi(FakeApi):
-    def __init__(self, manifests, throttled, methods=("POST",)):
+    def __init__(self, manifests, throttled, methods=("POST",), retry_after=None):
         super().__init__(manifests)
         self.throttled = throttled
         self.methods = methods
+        self.retry_after = retry_after
         self.lock = threading.Lock()
         self.throttles = 0
 
@@ -803,7 +805,7 @@ class ThrottledApi(FakeApi):
             with self.lock:
                 if self.throttles < self.throttled:
                     self.throttles += 1
-                    return 429, b""
+                    raise Throttled(self.retry_after)
         return super().request(method, path, headers, body)
 
 
@@ -850,6 +852,113 @@ def test_a_review_still_throttled_after_every_retry_fails_the_audit(fast_retries
     assert not any(thread.name.startswith("webhook-audit-review") for thread in threading.enumerate())
     assert attempts <= api.throttles <= attempts + 1
     assert api.reviews == []
+
+
+def test_a_failed_review_keeps_its_error_and_starts_no_later_review(fast_retries):
+    manifests = manifests_in("webhook-ns")
+    attempts = audit_module.THROTTLE_RETRIES + 1
+    for _ in range(20):
+        api = ThrottledApi(manifests, throttled=10**6)
+        audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=8)
+        with pytest.raises(RuntimeError, match="429 for /apis/authorization.k8s.io/v1/subjectaccessreviews after 5 "):
+            audit.check()
+        finish = time.monotonic() + 2
+        while time.monotonic() < finish and any(
+            thread.name.startswith("webhook-audit-review") for thread in threading.enumerate()
+        ):
+            time.sleep(0.01)
+        assert not any(thread.name.startswith("webhook-audit-review") for thread in threading.enumerate())
+        assert attempts <= api.throttles <= 8 * attempts
+
+
+def test_a_review_that_did_not_start_never_replaces_the_failure_that_stopped_it(monkeypatch):
+    calls = []
+    lock = threading.Lock()
+    denied = WebhookAudit._denied
+
+    def held(self, review, stop, failures):
+        with lock:
+            calls.append(review)
+            first = len(calls) == 1
+        finish = time.monotonic() + 5
+        while first and not failures and time.monotonic() < finish:
+            time.sleep(0.001)
+        return denied(self, review, stop, failures)
+
+    monkeypatch.setattr(WebhookAudit, "_denied", held)
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        FailingReviews(manifests), "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2
+    )
+    with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
+        audit.check()
+
+
+def test_a_retry_waits_at_least_the_retry_after_the_api_gave(monkeypatch):
+    waits = []
+    delay = audit_module._retry_delay
+    monkeypatch.setattr(audit_module, "_retry_delay", lambda *args: waits.append(delay(*args)) or 0.0)
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: high)
+    manifests = manifests_in("webhook-ns")
+    api = ThrottledApi(manifests, throttled=2, retry_after=3.0)
+    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1).check()
+    assert waits == [3.5, 3.5]
+
+
+def test_a_retry_after_of_exactly_the_limit_is_waited(monkeypatch):
+    waits = []
+    delay = audit_module._retry_delay
+    monkeypatch.setattr(audit_module, "_retry_delay", lambda *args: waits.append(delay(*args)) or 0.0)
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: high)
+    manifests = manifests_in("webhook-ns")
+    api = ThrottledApi(manifests, throttled=1, retry_after=audit_module.RETRY_AFTER_MAX_SECONDS)
+    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1).check()
+    assert waits == [30.5]
+
+
+class FirstReviewThrottled(FakeApi):
+    def __init__(self, manifests):
+        super().__init__(manifests)
+        self.first = None
+
+    def request(self, method, path, headers, body):
+        if method == "GET":
+            return super().request(method, path, headers, body)
+        if json.loads(body) == self.first:
+            raise Throttled(None)
+        return 500, b""
+
+
+def test_a_failed_review_is_reported_while_an_earlier_review_is_still_retrying(monkeypatch):
+    monkeypatch.setattr(audit_module, "RETRY_BASE_SECONDS", 30.0)
+    monkeypatch.setattr(audit_module, "RETRY_MAX_SECONDS", 30.0)
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: high)
+    manifests = manifests_in("webhook-ns")
+    api = FirstReviewThrottled(manifests)
+    requests = WebhookAudit._access_requests
+
+    def captured(self):
+        result = requests(self)
+        api.first = json.loads(json.dumps(result[0][1]))
+        return result
+
+    monkeypatch.setattr(WebhookAudit, "_access_requests", captured)
+    audit = WebhookAudit(
+        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, review_deadline=5.0
+    )
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
+        audit.check()
+    assert time.monotonic() - started < 4.0
+
+
+def test_a_retry_after_longer_than_the_audit_waits_fails_the_audit():
+    manifests = manifests_in("webhook-ns")
+    api = ThrottledApi(manifests, throttled=10**6, retry_after=31.0)
+    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1)
+    with pytest.raises(RuntimeError, match="asked for 31 seconds before a retry of .*, more than the 30 the audit"):
+        audit.check()
+    assert api.throttles == 1
 
 
 def test_the_review_deadline_stops_retries_that_are_waiting(monkeypatch):
@@ -933,6 +1042,8 @@ def audit_argv(tmp_path, *extra):
 
 def test_audit_cli_passes_review_workers_and_deadline(tmp_path, monkeypatch):
     seen = {}
+    sizes = []
+    closed = []
 
     class RecordingAudit:
         def __init__(self, *args, **kwargs):
@@ -941,14 +1052,23 @@ def test_audit_cli_passes_review_workers_and_deadline(tmp_path, monkeypatch):
         def check(self):
             return []
 
+    class RecordingTransport:
+        def __init__(self, host, port, ca, size):
+            sizes.append(size)
+
+        def close(self):
+            closed.append(True)
+
     monkeypatch.setattr(webhook_cli, "WebhookAudit", RecordingAudit)
-    monkeypatch.setattr(webhook_cli, "HttpsTransport", lambda *args: None)
+    monkeypatch.setattr(webhook_cli, "PooledTransport", RecordingTransport)
     monkeypatch.setattr(webhook_cli, "read_token", lambda path: "token")
     monkeypatch.setattr(webhook_cli, "_pins", lambda path: {})
     assert webhook_cli.main(audit_argv(tmp_path)) == 0
     assert seen == {"review_workers": 8, "review_deadline": 300.0}
     assert webhook_cli.main(audit_argv(tmp_path, "--review-workers", "2", "--review-deadline", "900")) == 0
     assert seen == {"review_workers": 2, "review_deadline": 900.0}
+    assert sizes == [8, 2]
+    assert closed == [True, True]
 
 
 @pytest.mark.parametrize(
