@@ -1,6 +1,47 @@
 # Decisions
 
-Each entry records what was decided and why. Later entries supersede earlier ones where they differ.
+This log records design decisions for agent-bailiff. Each entry records what was decided and why. Later entries supersede earlier ones where they differ.
+
+Each entry is headed `D<n>. <title>` and has a Decision section and a Why section. Some entries add sections: Limits, Rejected, Bundled zstd, Memory bound, At 10 times the load, Not goals, or Revisit when.
+
+Contents:
+
+- [Index of decisions](#index-of-decisions)
+- [Credits](#credits)
+- [Deferred](#deferred)
+
+## Index of decisions
+
+| ID | Title |
+|---|---|
+| D1 | [A decision core and a separate credential custodian](#d1-a-decision-core-and-a-separate-credential-custodian) |
+| D2 | [The clearance is necessary, not sufficient](#d2-the-clearance-is-necessary-not-sufficient) |
+| D3 | [Two chained agentgateway processors](#d3-two-chained-agentgateway-processors) |
+| D4 | [Unix sockets with peer uid checks](#d4-unix-sockets-with-peer-uid-checks) |
+| D5 | [Per-component Ed25519 keys, pinned by key id](#d5-per-component-ed25519-keys-pinned-by-key-id) |
+| D6 | [A separate docket sink](#d6-a-separate-docket-sink) |
+| D7 | [Ledger shared read-only through a group](#d7-ledger-shared-read-only-through-a-group) |
+| D8 | [Exactly-once is not a core property](#d8-exactly-once-is-not-a-core-property) |
+| D9 | [Credential tiers](#d9-credential-tiers) |
+| D10 | [Control from the docket](#d10-control-from-the-docket) |
+| D11 | [Suspension checked at decide and at the custodian](#d11-suspension-checked-at-decide-and-at-the-custodian) |
+| D12 | [Pinned dependencies](#d12-pinned-dependencies) |
+| D13 | [A Bailiff-owned effector for infrastructure operations](#d13-a-bailiff-owned-effector-for-infrastructure-operations) |
+| D14 | [Constrained impersonation, with generated admission and a drift check](#d14-constrained-impersonation-with-generated-admission-and-a-drift-check) |
+| D15 | [Restart through a full-comparison admission policy](#d15-restart-through-a-full-comparison-admission-policy) |
+| D16 | [One custodian key for docket entries and releases](#d16-one-custodian-key-for-docket-entries-and-releases) |
+| D17 | [Release-verifying admission for catalog writes](#d17-release-verifying-admission-for-catalog-writes) |
+| D18 | [Traces from the verified docket, off the call path](#d18-traces-from-the-verified-docket-off-the-call-path) |
+| D19 | [Each call carries its own authority](#d19-each-call-carries-its-own-authority) |
+| D20 | [Credential echo redaction at the custodian](#d20-credential-echo-redaction-at-the-custodian) |
+| D21 | [Scopes pair tools with resources](#d21-scopes-pair-tools-with-resources) |
+| D22 | [Credential checks at provisioning](#d22-credential-checks-at-provisioning) |
+| D23 | [Python images raise libzstd1 to a floor](#d23-python-images-raise-libzstd1-to-a-floor) |
+| D24 | [Channel authentication on the single host](#d24-channel-authentication-on-the-single-host) |
+| D25 | [Provider privilege check before a credential is stored](#d25-provider-privilege-check-before-a-credential-is-stored) |
+| D26 | [A bounded wait on the credential store](#d26-a-bounded-wait-on-the-credential-store) |
+| D27 | [Response admission: claim, then size, then slot](#d27-response-admission-claim-then-size-then-slot) |
+| D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
 
 ## Credits
 
@@ -12,196 +53,510 @@ Each entry records what was decided and why. Later entries supersede earlier one
 
 ## D1. A decision core and a separate credential custodian
 
-**Decision:** decide holds no credentials and no credential encryption key; it holds only its own signing key, and issues a signed clearance. The custodian holds the credentials and re-verifies the authority itself before every decrypt.
+### Decision
 
-**Why:** if the component that decides also holds the keys, one compromise exposes every credential. With the split, a compromised decide obtains only credentials covered by authority the caller can present, at a bounded rate.
+Decide holds no credentials and no credential encryption key; it holds only its own signing key, and issues a signed clearance. The custodian holds the credentials and re-verifies the authority itself before every decrypt.
+
+### Why
+
+If the component that decides also holds the keys, one compromise exposes every credential. With the split, a compromised decide obtains only credentials covered by authority the caller can present, at a bounded rate.
 
 ## D2. The clearance is necessary, not sufficient
 
-**Decision:** the custodian verifies the clearance and then re-verifies the chain, leaf proof and request digest from the call itself. It takes the credential binding and header name from its own table and refuses if the clearance disagrees.
+### Decision
 
-**Why:** a clearance signed by a compromised decide must not be enough to release a credential.
+The custodian verifies the clearance and then re-verifies the chain, leaf proof and request digest from the call itself. It takes the credential binding and header name from its own table and refuses if the clearance disagrees.
+
+### Why
+
+A clearance signed by a compromised decide must not be enough to release a credential.
 
 ## D3. Two chained agentgateway processors
 
-**Decision:** decide and the custodian are separate `ExtMcp` processors, decide first and the custodian last on the request phase. Decide returns only metadata (the clearance); the custodian returns the credential as a header mutation. D20 adds a response-phase processor.
+### Decision
 
-**Why:** a processor's header mutation is the only way to inject a header in agentgateway v1.7.0. Gateway metadata is access-logged and visible to CEL, so it must never carry a secret.
+Decide and the custodian are separate `ExtMcp` processors, decide first and the custodian last on the request phase. Decide returns only metadata (the clearance); the custodian returns the credential as a header mutation. D20 adds a response-phase processor.
+
+### Why
+
+A processor's header mutation is the only way to inject a header in agentgateway v1.7.0. Gateway metadata is access-logged and visible to CEL, so it must never carry a secret.
 
 ## D4. Unix sockets with peer uid checks
 
-**Decision:** each processor listens on a Unix socket in a 0750 directory with the gateway's group, checks the peer uid on accept, and relays to its gRPC server on a private socket. check-config requires `unix:` targets.
+### Decision
 
-**Why:** grpcio 1.85.1 does not expose the peer uid, and the custodian must accept only the gateway.
+Each processor listens on a Unix socket in a 0750 directory with the gateway's group, checks the peer uid on accept, and relays to its gRPC server on a private socket. check-config requires `unix:` targets.
+
+### Why
+
+grpcio 1.85.1 does not expose the peer uid, and the custodian must accept only the gateway.
 
 ## D5. Per-component Ed25519 keys, pinned by key id
 
-**Decision:** `agent-bailiff init` generates the decide, custodian and control keys, each under that component's uid; the docket's init writes a sink config with the pinned writer public keys. Verifiers pin peer public keys by key id in config they own. Records are Ed25519 over agent-warrant's canonical JSON, with `typ`, `v` and `kid` in the payload. Decoding is strict.
+### Decision
 
-**Why:** no component can sign as another, and a verifier never takes keys from the party it verifies.
+`agent-bailiff init` generates the decide, custodian and control keys, each under that component's uid; the docket's init writes a sink config with the pinned writer public keys. Verifiers pin peer public keys by key id in config they own. Records are Ed25519 over agent-warrant's canonical JSON, with `typ`, `v` and `kid` in the payload. Decoding is strict.
+
+### Why
+
+No component can sign as another, and a verifier never takes keys from the party it verifies.
 
 ## D6. A separate docket sink
 
-**Decision:** a sink process under its own uid verifies each record's signature, sequence and previous hash, appends with `O_APPEND`, fsyncs, then acknowledges. No acknowledgement means the caller refuses.
+### Decision
 
-**Why:** the record of a decision must sit out of reach of the component that made it. It is tamper-evident, not tamper-proof; see [DOCKET.md](DOCKET.md).
+A sink process under its own uid verifies each record's signature, sequence and previous hash, appends with `O_APPEND`, fsyncs, then acknowledges. No acknowledgement means the caller refuses.
+
+### Why
+
+The record of a decision must sit out of reach of the component that made it. It is tamper-evident, not tamper-proof; see [DOCKET.md](DOCKET.md).
 
 ## D7. Ledger shared read-only through a group
 
-**Decision:** decide owns the agent-warrant ledger and writes it in shared-group mode (0640). The custodian opens it read-only (`TaskLedger.open_read_only`). The read-only open was added to agent-warrant, which owns the ledger file checks (released in agent-warrant 0.2.0).
+### Decision
 
-**Why:** the custodian must see reservations and revocations without being able to write them. The fix belonged in the library that owns the file checks.
+Decide owns the agent-warrant ledger and writes it in shared-group mode (0640). The custodian opens it read-only (`TaskLedger.open_read_only`). The read-only open was added to agent-warrant, which owns the ledger file checks (released in agent-warrant 0.2.0).
+
+### Why
+
+The custodian must see reservations and revocations without being able to write them. The fix belonged in the library that owns the file checks.
 
 ## D8. Exactly-once is not a core property
 
-**Decision:** decide reserves and marks an op_id issued, and the custodian claims it once. An issued operation that expires without an outcome is moved to `outcome_unknown` by reconciliation. Reconciliation also reads expired issued operations from the ledger (`issued_expired`, at most 100 per pass), so operations left by a restart or another decide process are recorded with reason `untracked_issued_expired` in a new trace. For those, the docket entry is written before the ledger changes, so a failed append is retried on the next pass. Operations still being issued are skipped.
+### Decision
 
-**Why:** the ledger stops an op_id from being issued twice, which gives at-most-once issuance. `ExtMcp` gives no exactly-once execution at the target; that needs a target that honours an idempotency key, so it is a per-target capability.
+Decide reserves and marks an op_id issued, and the custodian claims it once. An issued operation that expires without an outcome is moved to `outcome_unknown` by reconciliation.
+
+Reconciliation also reads expired issued operations from the ledger (`issued_expired`, at most 100 per pass), so operations left by a restart or another decide process are recorded with reason `untracked_issued_expired` in a new trace. For those, the docket entry is written before the ledger changes, so a failed append is retried on the next pass. Operations still being issued are skipped.
+
+### Why
+
+The ledger stops an op_id from being issued twice, which gives at-most-once issuance. `ExtMcp` gives no exactly-once execution at the target; that needs a target that honours an idempotency key, so it is a per-target capability.
 
 ## D9. Credential tiers
 
-**Decision:** each release records a tier:
+### Decision
+
+Each release records a tier:
 - `target-bound`: narrowed or minted at the target;
 - `gateway-bound`: long-lived, never given to the agent;
 - `exposed`: would reach the agent.
 
 `gateway-bound` is implemented, and for catalog tools so is `effector` (D13): no credential is released. check-config refuses stdio, SSE and OpenAPI upstreams for services with a credential binding, because they cannot carry the released header.
 
-**Why:** most targets accept only long-lived keys, so a per-operation credential cannot be assumed. For `gateway-bound`, the upstream MCP server is trusted.
+### Why
+
+Most targets accept only long-lived keys, so a per-operation credential cannot be assumed. For `gateway-bound`, the upstream MCP server is trusted.
 
 ## D10. Control from the docket
 
-**Decision:** control revokes or suspends from one signed docket line, runs as decide's uid against decide's config, and records its own entry in the source record's trace. Levels: `link`, `task`, `tenant`, `root`.
+### Decision
 
-**Why:** an operator acts on what the trace shows, and the action joins the same trace. An `agent_key` level was removed because agent-warrant has no revocation of a key across chains, and the level revoked only one binding.
+Control revokes or suspends from one signed docket line, runs as decide's uid against decide's config, and records its own entry in the source record's trace. Levels: `link`, `task`, `tenant`, `root`.
+
+### Why
+
+An operator acts on what the trace shows, and the action joins the same trace. An `agent_key` level was removed because agent-warrant has no revocation of a key across chains, and the level revoked only one binding.
 
 ## D11. Suspension checked at decide and at the custodian
 
-**Decision:** the suspension directory is `<ledger>.suspension`, shared like the ledger. Its path is derived from the ledger path. Decide checks it before issuing a clearance; the custodian checks it just before claiming a release. Its parent must be owned by root or decide, be in the ledger group, and not be group or other writable.
+### Decision
 
-**Why:** with suspension checked only at decide, a clearance issued just before a suspension still released its credential until it expired.
+The suspension directory is `<ledger>.suspension`, shared like the ledger. Its path is derived from the ledger path. Decide checks it before issuing a clearance; the custodian checks it just before claiming a release. Its parent must be owned by root or decide, be in the ledger group, and not be group or other writable.
+
+### Why
+
+With suspension checked only at decide, a clearance issued just before a suspension still released its credential until it expired.
 
 ## D12. Pinned dependencies
 
-**Decision:** runtime dependencies are pinned exactly. CI installs only from a hash lock. The agentgateway proto and release binary are fetched at a pinned commit and version and checked by sha256, not vendored.
+### Decision
 
-**Why:** supply-chain integrity, and no copied gateway code.
+Runtime dependencies are pinned exactly. CI installs only from a hash lock. The agentgateway proto and release binary are fetched at a pinned commit and version and checked by sha256, not vendored.
+
+### Why
+
+Supply-chain integrity, and no copied gateway code.
 
 ## D13. A Bailiff-owned effector for infrastructure operations
 
-**Decision:** for Kubernetes, agent-bailiff runs its own MCP server, the effector, as the gateway's upstream for catalog tools. The custodian signs a single-use release instead of releasing a credential; the effector verifies it, rebuilds the request from an operation catalog and makes the call itself. One catalog produces the routes, tool schemas, RBAC and admission policies. Third-party MCP servers are used only for tools that need no credential.
+### Decision
 
-**Why:** passing a reusable token to a separate MCP server lets that server, or anything that captures the token, act beyond the approved call. An `ExtMcp` hook cannot return a result, so the effector has to be the upstream.
+For Kubernetes, agent-bailiff runs its own MCP server, the effector, as the gateway's upstream for catalog tools. The custodian signs a single-use release instead of releasing a credential; the effector verifies it, rebuilds the request from an operation catalog and makes the call itself. One catalog produces the routes, tool schemas, RBAC and admission policies. Third-party MCP servers are used only for tools that need no credential.
+
+### Why
+
+Passing a reusable token to a separate MCP server lets that server, or anything that captures the token, act beyond the approved call. An `ExtMcp` hook cannot return a result, so the effector has to be the upstream.
 
 ## D14. Constrained impersonation, with generated admission and a drift check
 
-**Decision:** the effector's service account uses Kubernetes constrained impersonation (beta in v1.36) of synthetic users `bailiff:<tenant>:<identity>`, with the op-id as a user extra. Admission policies are load-bearing: writes only through the catalog, only in the tenant's namespaces, replicas in range, one op-id. The effector refuses calls unless a check at most 120 s old found exactly the generated set, including no legacy `impersonate` grant anywhere.
+### Decision
 
-**Why:** minted service-account tokens outlive a single call, and Kubernetes falls back to a legacy `impersonate` grant even when constrained grants exist, so the grants must be checked across all namespaces. Impersonated users carry `system:authenticated`, so writes are tied to the tenant at admission as well as by RBAC.
+The effector's service account uses Kubernetes constrained impersonation (beta in v1.36) of synthetic users `bailiff:<tenant>:<identity>`, with the op-id as a user extra. Admission policies are load-bearing: writes only through the catalog, only in the tenant's namespaces, replicas in range, one op-id. The effector refuses calls unless a check at most 120 s old found exactly the generated set, including no legacy `impersonate` grant anywhere.
+
+### Why
+
+Minted service-account tokens outlive a single call, and Kubernetes falls back to a legacy `impersonate` grant even when constrained grants exist, so the grants must be checked across all namespaces. Impersonated users carry `system:authenticated`, so writes are tied to the tenant at admission as well as by RBAC.
 
 ## D15. Restart through a full-comparison admission policy
 
-**Decision:** the catalog offers `restart_deployment`: a forced server-side apply of the pod template's `restartedAt` and `bailiff.dev/restart-op` annotations. The second annotation carries the release op-id, distinguishes separate restarts issued in one second, and makes a retry of the same release a no-op. Admission confines the restart identity to those annotations and requires the marker to equal the request's single op-id extra. The drift check withdraws restart when the cluster's Deployment schema has fields the policy does not compare.
+### Decision
 
-**Why:** Kubernetes has no narrow restart API. A rolling restart is a patch to the whole Deployment, which RBAC cannot narrow, and pod eviction cannot be scoped to one Deployment's pods. A policy that checks only part of the object let other pod template annotations through. Comparing every field, including other field managers' entries, does not, and pinning the schema withdraws restart from the effector on a version with new fields. The op-id marker also prevents two separately released operations in the same second from collapsing into one identical template update. Deleting pods, scoped by their owner, was also tested: it can be confined to one Deployment's pods, but takes them all down at once and ignores PodDisruptionBudgets, so a stolen token could cause outages where a restart only rolls. Restart was deferred until this was tested on a cluster.
+The catalog offers `restart_deployment`: a forced server-side apply of the pod template's `restartedAt` and `bailiff.dev/restart-op` annotations. The second annotation carries the release op-id, distinguishes separate restarts issued in one second, and makes a retry of the same release a no-op.
+
+Admission confines the restart identity to those annotations and requires the marker to equal the request's single op-id extra. The drift check withdraws restart when the cluster's Deployment schema has fields the policy does not compare.
+
+### Why
+
+Kubernetes has no narrow restart API. A rolling restart is a patch to the whole Deployment, which RBAC cannot narrow, and pod eviction cannot be scoped to one Deployment's pods. A policy that checks only part of the object let other pod template annotations through. Comparing every field, including other field managers' entries, does not, and pinning the schema withdraws restart from the effector on a version with new fields. The op-id marker also prevents two separately released operations in the same second from collapsing into one identical template update.
+
+Deleting pods, scoped by their owner, was also tested: it can be confined to one Deployment's pods, but takes them all down at once and ignores PodDisruptionBudgets, so a stolen token could cause outages where a restart only rolls. Restart was deferred until this was tested on a cluster.
 
 ## D16. One custodian key for docket entries and releases
 
-**Decision:** the custodian signs docket entries and effector releases with one key.
+### Decision
 
-**Why:** the record type is inside the signed payload and checked on verify, so a docket entry cannot pass as a release. Both keys would sit in the same process and directory, so a second key adds no isolation. A release-only key pays off once keys can live apart, with a KMS or OpenBao backend.
+The custodian signs docket entries and effector releases with one key.
+
+### Why
+
+The record type is inside the signed payload and checked on verify, so a docket entry cannot pass as a release. Both keys would sit in the same process and directory, so a second key adds no isolation. A release-only key pays off once keys can live apart, with a KMS or OpenBao backend.
 
 ## D17. Release-verifying admission for catalog writes
 
-**Decision:** Kubernetes admission requires a signed, 10-second custodian release for each catalog write. The webhook uses the same pure release-and-clearance verifier as the effector, pins both signing key sets, and compares the full admitted operation and old-to-new object change. The webhook is stateless: a captured, still-live release may be replayed and may undo a later write; suspension does not invalidate a release already issued. The verifier's skew limit applies only to the issue time: a release is accepted from that many seconds before its issue time until its expiry, on the verifier's clock. A stolen effector token alone cannot create a valid release. Rollback changes the webhook to Audit mode; deleting its registration is not a safe rollback.
+### Decision
 
-**Why:** admission can verify signatures and the exact object change without requiring API-server flags or a state store in the write path. The remaining replay and suspension window is explicitly accepted to keep admission stateless; on the verifier's clock it lasts no longer than the release lifetime plus the skew limit, and a verifier clock behind the custodian's moves it later in real time by the lag without lengthening it.
+Kubernetes admission requires a signed, 10-second custodian release for each catalog write. The webhook uses the same pure release-and-clearance verifier as the effector, pins both signing key sets, and compares the full admitted operation and old-to-new object change.
+
+The webhook is stateless: a captured, still-live release may be replayed and may undo a later write; suspension does not invalidate a release already issued. The verifier's skew limit applies only to the issue time: a release is accepted from that many seconds before its issue time until its expiry, on the verifier's clock.
+
+A stolen effector token alone cannot create a valid release.
+
+Rollback changes the webhook to Audit mode; deleting its registration is not a safe rollback.
+
+### Why
+
+Admission can verify signatures and the exact object change without requiring API-server flags or a state store in the write path.
+
+The remaining replay and suspension window is explicitly accepted to keep admission stateless; on the verifier's clock it lasts no longer than the release lifetime plus the skew limit, and a verifier clock behind the custodian's moves it later in real time by the lag without lengthening it.
 
 ## D18. Traces from the verified docket, off the call path
 
-**Decision:** spans are built by a separate exporter that follows the docket, verifies each record against pinned writer keys and sends it over OTLP/HTTP. Decide, the custodian and the gateway emit no spans. Automated responses, such as a revoke rule, follow the same verified docket with their own checkpoint and act through `Control` as their own docket writer.
+### Decision
 
-**Why:** emitting spans on the call path would add a dependency that can slow or fail calls, and would produce a second, unsigned record that could disagree with the docket. Building spans from verified records keeps one source of truth, and a stopped exporter changes no decision. A separate writer for automation avoids two processes sharing one writer sequence, which the docket client does not lock across processes.
+Spans are built by a separate exporter that follows the docket, verifies each record against pinned writer keys and sends it over OTLP/HTTP. Decide, the custodian and the gateway emit no spans. Automated responses, such as a revoke rule, follow the same verified docket with their own checkpoint and act through `Control` as their own docket writer.
+
+### Why
+
+Emitting spans on the call path would add a dependency that can slow or fail calls, and would produce a second, unsigned record that could disagree with the docket. Building spans from verified records keeps one source of truth, and a stopped exporter changes no decision.
+
+A separate writer for automation avoids two processes sharing one writer sequence, which the docket client does not lock across processes.
 
 ## D19. Each call carries its own authority
 
-**Decision:** a component that holds a credential uses it for an agent call only when the call carries authority for it. The agent presents a task root signed by the issuer and bound to the agent's key, and a leaf proof over the tool, resource, arguments and a nonce. The decide and custodian processors each map the call to a tool and resource through their own route table, fixed or built from the arguments, and each verifies the chain and proof (D2). Decide checks scope, budget and revocation before it issues a clearance; the custodian releases the credential for that one operation. A delegated link can narrow scope, budget and expiry, within the root's `max_depth` (agent-warrant `chain.py`). Components still hold standing authority: the custodian holds the upstream credential, and the effector calls Kubernetes with its own service account token, which it can use only to impersonate `bailiff:<tenant>:<identity>` (D14).
+### Decision
 
-**Why:** this is the confused deputy problem described by Norm Hardy ([The Confused Deputy](https://doi.org/10.1145/54289.871709), ACM SIGOPS Operating Systems Review 22(4), 1988): a component that holds authority is tricked into using it for a requester who lacks it. A gateway that injects a credential into any call it forwards is such a deputy. Requiring authority bound to the request, as a capability, removes that ambient authority from the call path. Splitting decision from release (D1) means a compromised decide cannot release a credential on its own. Each allow, release and verified refusal is a signed docket entry (D6), and control can revoke a link, task, tenant or root named in one (D10).
+A component that holds a credential uses it for an agent call only when the call carries authority for it. The agent presents a task root signed by the issuer and bound to the agent's key, and a leaf proof over the tool, resource, arguments and a nonce. The decide and custodian processors each map the call to a tool and resource through their own route table, fixed or built from the arguments, and each verifies the chain and proof (D2). Decide checks scope, budget and revocation before it issues a clearance; the custodian releases the credential for that one operation.
 
-The defence stops at what the call designates and what the docket sees. Arguments that do not build the route's resource reach the upstream unchecked, so a route with a coarse resource leaves the upstream able to act on objects the task did not name. The proof does not cover `_meta` or `traceparent`. The upstream MCP server holds the credential on every allowed call and is a deputy agent-bailiff does not constrain; what it does with the credential is not docketed. A task that never made an allowed call has no docket record to revoke from. An agent steered by injected instructions is itself a confused deputy for its user; the task scope bounds it but does not stop a call in scope. See [THREAT_MODEL.md](THREAT_MODEL.md).
+A delegated link can narrow scope, budget and expiry, within the root's `max_depth` (agent-warrant `chain.py`).
+
+Components still hold standing authority: the custodian holds the upstream credential, and the effector calls Kubernetes with its own service account token, which it can use only to impersonate `bailiff:<tenant>:<identity>` (D14).
+
+### Why
+
+This is the confused deputy problem described by Norm Hardy ([The Confused Deputy](https://doi.org/10.1145/54289.871709), ACM SIGOPS Operating Systems Review 22(4), 1988): a component that holds authority is tricked into using it for a requester who lacks it.
+
+A gateway that injects a credential into any call it forwards is such a deputy. Requiring authority bound to the request, as a capability, removes that ambient authority from the call path.
+
+Splitting decision from release (D1) means a compromised decide cannot release a credential on its own. Each allow, release and verified refusal is a signed docket entry (D6), and control can revoke a link, task, tenant or root named in one (D10).
+
+### Limits
+
+The defence stops at what the call designates and what the docket sees. Arguments that do not build the route's resource reach the upstream unchecked, so a route with a coarse resource leaves the upstream able to act on objects the task did not name.
+
+The proof does not cover `_meta` or `traceparent`.
+
+The upstream MCP server holds the credential on every allowed call and is a deputy agent-bailiff does not constrain; what it does with the credential is not docketed.
+
+A task that never made an allowed call has no docket record to revoke from.
+
+An agent steered by injected instructions is itself a confused deputy for its user; the task scope bounds it but does not stop a call in scope. See [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## D20. Credential echo redaction at the custodian
 
-**Decision:** the custodian serves a third processor, the redactor, on its own socket, gRPC server and workers, on `tools/call` responses only, `failClosed`, before the refusal guard. At each release the custodian keeps the released header value in memory, keyed by the hash of the verified clearance and bounded by `inflight_ttl` (180 s, at least the 120 s upstream timeout cap plus 30 s), `inflight_max` (4096 entries), `inflight_max_bytes` (8 MiB) and `inflight_per_tenant` (512). A full map refuses the release as `inflight_full`, before the upstream acts. The redactor takes the entry for the clearance in the gateway metadata, replaces each echo of the value in the result's JSON strings and keys with `[redacted by agent-bailiff]`, and records an `alert` entry with reason `credential_echo` and the release entry as `parent_entry`. It matches the raw header value, the token after an auth scheme, a Basic credential's decoded `user:pass` and password, their percent encodings and their base64 and base64url encodings at every byte offset, each only when it is at least 12 characters long. A shorter form is not matched; a credential with one is refused when stored and at release unless it carries an accepted exception (D22). Matching is literal and case-sensitive. A result with no matching entry, a size over 2 MiB, unreadable JSON or a redacted size over 4 MiB fails the call with a `response_*` reason; the client reports `OutcomeUnknown`. The custodian records the refusal as a `refuse` entry under the release, or, for `response_unmatched`, under decide's entry when the clearance's signature verifies (see AGENTGATEWAY.md). check-config requires the processor order decide, custodian, redactor, refusal guard, and `requestTimeout`, `backendRequestTimeout` and any `responseIdleTimeout` of at most 120 s.
+### Decision
 
-**Why:** an upstream can return the credential it received, and the result goes to the agent. Only the custodian holds the plaintext, and the gateway's response hook is the one place the result passes before any caller sees it. Redacting keeps a result whose effect already happened; refusing it would hide that effect. The redactor runs before the guard so the guard sees the redacted result, and on its own workers so a large result does not delay releases. Redacting on the agent side would put the credential on the agent host. Redaction is best-effort suppression of the listed literal forms, not a containment boundary: a hex dump, re-wrapped base64, Unicode lookalikes and a value split across strings are not found. The control is short-lived, target-bound credentials; effector releases and short-lived upstream credentials remove the asset instead of the echo and stay preferred where a target supports them. JSON-RPC error text and event-stream side messages skip the response hook in agentgateway v1.7.0; see [THREAT_MODEL.md](THREAT_MODEL.md).
+The custodian serves a third processor, the redactor, on its own socket, gRPC server and workers, on `tools/call` responses only, `failClosed`, before the refusal guard.
+
+At each release the custodian keeps the released header value in memory, keyed by the hash of the verified clearance and bounded by `inflight_ttl` (180 s, at least the 120 s upstream timeout cap plus 30 s), `inflight_max` (4096 entries), `inflight_max_bytes` (8 MiB) and `inflight_per_tenant` (512). A full map refuses the release as `inflight_full`, before the upstream acts.
+
+The redactor takes the entry for the clearance in the gateway metadata, replaces each echo of the value in the result's JSON strings and keys with `[redacted by agent-bailiff]`, and records an `alert` entry with reason `credential_echo` and the release entry as `parent_entry`.
+
+It matches the raw header value, the token after an auth scheme, a Basic credential's decoded `user:pass` and password, their percent encodings and their base64 and base64url encodings at every byte offset, each only when it is at least 12 characters long. A shorter form is not matched; a credential with one is refused when stored and at release unless it carries an accepted exception (D22). Matching is literal and case-sensitive.
+
+A result with no matching entry, a size over 2 MiB, unreadable JSON or a redacted size over 4 MiB fails the call with a `response_*` reason; the client reports `OutcomeUnknown`. The custodian records the refusal as a `refuse` entry under the release, or, for `response_unmatched`, under decide's entry when the clearance's signature verifies (see AGENTGATEWAY.md).
+
+check-config requires the processor order decide, custodian, redactor, refusal guard, and `requestTimeout`, `backendRequestTimeout` and any `responseIdleTimeout` of at most 120 s.
+
+### Why
+
+An upstream can return the credential it received, and the result goes to the agent. Only the custodian holds the plaintext, and the gateway's response hook is the one place the result passes before any caller sees it.
+
+Redacting keeps a result whose effect already happened; refusing it would hide that effect. The redactor runs before the guard so the guard sees the redacted result, and on its own workers so a large result does not delay releases. Redacting on the agent side would put the credential on the agent host.
+
+Redaction is best-effort suppression of the listed literal forms, not a containment boundary: a hex dump, re-wrapped base64, Unicode lookalikes and a value split across strings are not found. The control is short-lived, target-bound credentials; effector releases and short-lived upstream credentials remove the asset instead of the echo and stay preferred where a target supports them.
+
+JSON-RPC error text and event-stream side messages skip the response hook in agentgateway v1.7.0; see [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## D21. Scopes pair tools with resources
 
-**Decision:** a task scope is `{"permissions": [{"tools": [...], "resources": [...], "max_cost_per_call": n}, ...]}` (agent-warrant 0.4.0). A call is allowed only when one permission covers both its tool and its resource and its cost is at most that permission's cap; otherwise decide refuses it as `out_of_scope` (no permission covers the pair) or `cost_over_call_cap`. A delegated link narrows per permission: each child permission must sit inside one parent permission, with a cap no higher. agent-warrant bounds a scope at 16 permissions and 64 entries, and agent-bailiff's 4,096 B task file is the lower limit in practice; `task issue` refuses a larger scope before signing. Decide and the custodian share one scope check, `scope_pattern.scope_refusal`. A v1 scope, with `tools`, `resources` and `max_cost_per_call` at the top level and no `permissions`, is read as one permission and accepted only on a root issued before `scope_v1_cutoff`, set in both decide's and the custodian's config; `init` writes 0, which accepts no v1 root. `task issue` issues v2 only. Decide logs each v1 root it accepts as `scope_v1_accepted`; the docket entry format is unchanged.
+### Decision
 
-**Why:** a v1 scope is a cross product. A task meant to read `payroll` and write `todo` must list both tools and both resources, so it can also write `payroll`. Binding tables already limit which tool and resource pairs a deployment releases credentials for (`no_binding`), but not per task or per delegation. A list of permissions, each pairing tools with resources, is the shape of RFC 9396 `authorization_details`, which pairs `actions` with `locations` in each object ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)). Listing explicit tool and resource pairs grows as tools times resources: 4 tools on 20 repos is 80 entries, past the 64-entry bound. A relationship store such as OpenFGA needs an online lookup, which breaks offline chain verification and attenuation. Recording the scope version in the docket would change the entry codec, which old and new readers each refuse; v1 roots last at most 86,400 s, so docket entries before the cutoff plus that are the only v1 candidates. Raising the task file limit would put a larger root in a header on every call, through gateway header limits that were not measured. Keeping v1 readable until a cutoff lets roots issued before an upgrade finish their work; an issuer key can still mint v1 roots, with free pairing, until the cutoff. See [UPGRADE.md](UPGRADE.md) for the cutoff and rollout order and [THREAT_MODEL.md](THREAT_MODEL.md) for the residuals.
+A task scope is `{"permissions": [{"tools": [...], "resources": [...], "max_cost_per_call": n}, ...]}` (agent-warrant 0.4.0).
+
+A call is allowed only when one permission covers both its tool and its resource and its cost is at most that permission's cap; otherwise decide refuses it as `out_of_scope` (no permission covers the pair) or `cost_over_call_cap`.
+
+A delegated link narrows per permission: each child permission must sit inside one parent permission, with a cap no higher.
+
+agent-warrant bounds a scope at 16 permissions and 64 entries, and agent-bailiff's 4,096 B task file is the lower limit in practice; `task issue` refuses a larger scope before signing. Decide and the custodian share one scope check, `scope_pattern.scope_refusal`.
+
+A v1 scope, with `tools`, `resources` and `max_cost_per_call` at the top level and no `permissions`, is read as one permission and accepted only on a root issued before `scope_v1_cutoff`, set in both decide's and the custodian's config; `init` writes 0, which accepts no v1 root. `task issue` issues v2 only. Decide logs each v1 root it accepts as `scope_v1_accepted`; the docket entry format is unchanged.
+
+### Why
+
+A v1 scope is a cross product. A task meant to read `payroll` and write `todo` must list both tools and both resources, so it can also write `payroll`. Binding tables already limit which tool and resource pairs a deployment releases credentials for (`no_binding`), but not per task or per delegation.
+
+A list of permissions, each pairing tools with resources, is the shape of RFC 9396 `authorization_details`, which pairs `actions` with `locations` in each object ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)).
+
+Listing explicit tool and resource pairs grows as tools times resources: 4 tools on 20 repos is 80 entries, past the 64-entry bound. A relationship store such as OpenFGA needs an online lookup, which breaks offline chain verification and attenuation.
+
+Recording the scope version in the docket would change the entry codec, which old and new readers each refuse; v1 roots last at most 86,400 s, so docket entries before the cutoff plus that are the only v1 candidates. Raising the task file limit would put a larger root in a header on every call, through gateway header limits that were not measured.
+
+Keeping v1 readable until a cutoff lets roots issued before an upgrade finish their work; an issuer key can still mint v1 roots, with free pairing, until the cutoff. See [UPGRADE.md](UPGRADE.md) for the cutoff and rollout order and [THREAT_MODEL.md](THREAT_MODEL.md) for the residuals.
 
 ## D22. Credential checks at provisioning
 
-**Decision:** `CredentialStore.put`, and so `put-credential`, refuses a value the custodian could not release: one that is not printable ASCII without leading or trailing space or tab. No flag overrides this, and at release such a value, stored by an earlier release, is refused as `credential_unavailable`. It also refuses a valid header value echo redaction cannot cover: a Basic token, the only scheme the redactor decodes, that is not base64 of a UTF-8 `user:password`, and a value with a form under 12 characters, the forms being the ones the redactor matches (D20), computed by the same code. `--accept-unredactable` stores only such a valid header value, with the exception `unredactable` in the row's `exception` column, which is also part of the AES-GCM associated data and the key-wrap context, and logs a warning naming the credential id and target. Storing it again without the flag clears the exception; the flag is refused for a credential that needs none. At release the custodian runs the same check: a credential that fails it without an exception is refused as `credential_unredactable` and the problem is logged; one with an exception is released with a warning. Opening a store adds the nullable column to a store that lacks it. `custodian check-credentials` runs the release check over every stored row, and over every non-canary binding for a missing row, and lists, without the secret value, each one release would refuse, so an operator finds them before a restart rather than one release at a time; the custodian does not scan the store at startup, so one bad credential does not stop every tenant.
+### Decision
 
-**Why:** the release-time warning reached neither the agent nor the person who stored the credential, and came only once the credential was in use. The operator storing it is the one who can replace it. Binding the exception into the encryption context means a write to the store file cannot add or remove an exception without the key encryption key, and a row an earlier `put-credential` rewrote under a recorded exception does not decrypt, instead of being released under a stale exception. The binding gives no freshness: restoring an earlier complete row for the same binding, which needs write access to the store file, still decrypts, with the exception that row was stored with. Tokens of other schemes stay opaque: the redactor knows no structure in them, so a short field inside a longer token is neither matched nor checked. See [UPGRADE.md](UPGRADE.md) for stores written by an earlier release.
+`CredentialStore.put`, and so `put-credential`, refuses a value the custodian could not release: one that is not printable ASCII without leading or trailing space or tab. No flag overrides this, and at release such a value, stored by an earlier release, is refused as `credential_unavailable`.
+
+It also refuses a valid header value echo redaction cannot cover: a Basic token, the only scheme the redactor decodes, that is not base64 of a UTF-8 `user:password`, and a value with a form under 12 characters, the forms being the ones the redactor matches (D20), computed by the same code.
+
+`--accept-unredactable` stores only such a valid header value, with the exception `unredactable` in the row's `exception` column, which is also part of the AES-GCM associated data and the key-wrap context, and logs a warning naming the credential id and target. Storing it again without the flag clears the exception; the flag is refused for a credential that needs none.
+
+At release the custodian runs the same check: a credential that fails it without an exception is refused as `credential_unredactable` and the problem is logged; one with an exception is released with a warning.
+
+Opening a store adds the nullable column to a store that lacks it.
+
+`custodian check-credentials` runs the release check over every stored row, and over every non-canary binding for a missing row, and lists, without the secret value, each one release would refuse, so an operator finds them before a restart rather than one release at a time; the custodian does not scan the store at startup, so one bad credential does not stop every tenant.
+
+### Why
+
+The release-time warning reached neither the agent nor the person who stored the credential, and came only once the credential was in use. The operator storing it is the one who can replace it.
+
+Binding the exception into the encryption context means a write to the store file cannot add or remove an exception without the key encryption key, and a row an earlier `put-credential` rewrote under a recorded exception does not decrypt, instead of being released under a stale exception. The binding gives no freshness: restoring an earlier complete row for the same binding, which needs write access to the store file, still decrypts, with the exception that row was stored with.
+
+Tokens of other schemes stay opaque: the redactor knows no structure in them, so a short field inside a longer token is neither matched nor checked. See [UPGRADE.md](UPGRADE.md) for stores written by an earlier release.
 
 ## D23. Python images raise libzstd1 to a floor
 
-**Decision:** every python image stage first runs `apt-get install --only-upgrade libzstd1` and fails the build unless the installed version is at least `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), then runs `apt-get dist-clean` as the base does. A test requires the step directly after each python `FROM`, and the image scan reads the installed version in each built image and fails below the floor. No image carries a JAR today. The scan runs with `--skip-java-db-update`, which makes trivy fail if one appears; then add the Java DB download to the database job (about 1 GB per cache entry, measured in run 45931977588). Remove the step once the pinned python base ships that version or later.
+### Decision
 
-**Why:** the newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version. It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway` binaries carry their own zstd, which this does not change.
+Every python image stage first runs `apt-get install --only-upgrade libzstd1` and fails the build unless the installed version is at least `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), then runs `apt-get dist-clean` as the base does.
 
-**Bundled zstd:** both binaries carry libzstd 1.5.7 without the CVE-2026-124851 fix, which is in zstd 1.6.0 (commit `0c9d297`, in `lib/decompress/zstd_decompress_block.c`); the CVE covers 1.5.1 through 1.5.7. This rests on the build inputs; strings in the binaries only corroborate it. `claude` 2.1.301 is built with Bun v1.4.3, which compiles zstd at commit `f8745da`, the v1.5.7 tag, with only a patch to its BMI2 probe; the binary contains that commit hash. agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`, whose vendored source lacks 13 of the fix's 15 distinct added lines; `2.1.3+zstd.1.5.7` lacks them too, so the floor is `2.2.0+zstd.1.6.0`. Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd. agentgateway decodes zstd on LLM routes (`llm/mod.rs`), under the HTTP compression policy (`http/compression/mod.rs`) and in OIDC session cookies after decryption (`http/oidc/session.rs`); live-run configures only an MCP listener to the loopback fake upstream, with none of those. Whether the MCP proxy path or `claude`'s Bun fetch decodes zstd responses is not verified. As of 2026-11-27 no pin bump is known to fix either: agentgateway has no release after v1.7.0 and its main branch still locks `zstd-sys 2.1.2`; claude-code 2.1.332 reports Bun v1.4.6 (no `bun-v1.4.6` tag in oven-sh/bun as of 2026-11-27) and no longer contains the v1.5.7 hash, an unresolved candidate whose zstd is not established. The claude-code changelog for 2.1.325 lists "Fixed a security issue in how zstd-compressed responses are decoded", with no CVE, zstd version or Bun version named; whether that is this fix is not established either (read 2026-11-29). Bump agentgateway to a release that locks `zstd-sys` 2.2.0 or later, and claude-code once its Bun is shown to carry zstd 1.6.0 or the fix. Recheck by 2026-12-26.
+A test requires the step directly after each python `FROM`, and the image scan reads the installed version in each built image and fails below the floor.
+
+No image carries a JAR today. The scan runs with `--skip-java-db-update`, which makes trivy fail if one appears; then add the Java DB download to the database job (about 1 GB per cache entry, measured in run 45931977588).
+
+Remove the step once the pinned python base ships that version or later.
+
+### Why
+
+The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
+
+It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway` binaries carry their own zstd, which this does not change.
+
+### Bundled zstd
+
+Both binaries carry libzstd 1.5.7 without the CVE-2026-124851 fix, which is in zstd 1.6.0 (commit `0c9d297`, in `lib/decompress/zstd_decompress_block.c`); the CVE covers 1.5.1 through 1.5.7. This rests on the build inputs; strings in the binaries only corroborate it.
+
+`claude` 2.1.301 is built with Bun v1.4.3, which compiles zstd at commit `f8745da`, the v1.5.7 tag, with only a patch to its BMI2 probe; the binary contains that commit hash.
+
+agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`, whose vendored source lacks 13 of the fix's 15 distinct added lines; `2.1.3+zstd.1.5.7` lacks them too, so the floor is `2.2.0+zstd.1.6.0`. Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd.
+
+agentgateway decodes zstd on LLM routes (`llm/mod.rs`), under the HTTP compression policy (`http/compression/mod.rs`) and in OIDC session cookies after decryption (`http/oidc/session.rs`); live-run configures only an MCP listener to the loopback fake upstream, with none of those. Whether the MCP proxy path or `claude`'s Bun fetch decodes zstd responses is not verified.
+
+As of 2026-11-27 no pin bump is known to fix either: agentgateway has no release after v1.7.0 and its main branch still locks `zstd-sys 2.1.2`; claude-code 2.1.332 reports Bun v1.4.6 (no `bun-v1.4.6` tag in oven-sh/bun as of 2026-11-27) and no longer contains the v1.5.7 hash, an unresolved candidate whose zstd is not established.
+
+The claude-code changelog for 2.1.325 lists "Fixed a security issue in how zstd-compressed responses are decoded", with no CVE, zstd version or Bun version named; whether that is this fix is not established either (read 2026-11-29).
+
+Bump agentgateway to a release that locks `zstd-sys` 2.2.0 or later, and claude-code once its Bun is shown to carry zstd 1.6.0 or the fix. Recheck by 2026-12-26.
 
 ## D24. Channel authentication on the single host
 
-**Decision:** plain http is allowed only to the literal addresses `127.0.0.1` and `[::1]`, in check-config, the client and the stdio proxy; `localhost` and a single-label service name are refused. The quickstart serves TLS on every hop that carries a released credential, an agent's proof headers or a Gitea password:
+### Decision
+
+Plain http is allowed only to the literal addresses `127.0.0.1` and `[::1]`, in check-config, the client and the stdio proxy; `localhost` and a single-label service name are refused.
+
+The quickstart serves TLS on every hop that carries a released credential, an agent's proof headers or a Gitea password:
 - Agent to gateway: the gateway's MCP listener is `gateways.default` with `tls`. check-config allows only that listener, with `tls` holding only `cert` and `key`, and no `mcp.port` beside it. The client takes the CA as `cafile` and the proxy as `--gateway-ca`.
 - Gateway to upstream: the stub serves TLS itself. gitea-mcp sits behind a sidecar built from the pinned agentgateway image, which owns the network namespace and serves TLS; gitea-mcp joins that namespace and binds `127.0.0.1`. For both, the gateway trusts only the install CA (`ca_file: install`, which bootstrap writes as `backendTLS.root`).
 - gitea-mcp and bootstrap to Gitea: a Unix socket on a tmpfs volume. Gitea and bootstrap have no network; bootstrap runs `credential-check --unix-socket` (D25) over the same socket.
 
-The `certs` init service makes the CA in memory, signs one leaf per TLS service, writes each leaf key mode 0440 in its service's group, and discards the CA key. A later run keeps a complete set; `certs issue --reissue` makes a new CA and set and deletes the earlier generation, keys included. A reissue is not atomic across the volumes: each `current` switch is atomic, the set of five is not, since each service mounts only its own key volume. Instead it fails closed: a run interrupted after it writes the new generation leaves a volume with two generations, or volumes on different generations, which the next run refuses until `certs issue --reissue` recovers. `cert-watch` turns unhealthy 30 days before a certificate expires and when a service serves an older one.
+The `certs` init service makes the CA in memory, signs one leaf per TLS service, writes each leaf key mode 0440 in its service's group, and discards the CA key. A later run keeps a complete set; `certs issue --reissue` makes a new CA and set and deletes the earlier generation, keys included.
 
-**Why:** the earlier rule trusted a single-label name over plain http to resolve inside the host's container network. An absent name falls through to the host resolver, for example while its container restarts, so the name does not fix the peer; the kernel does fix a loopback peer. `localhost` is a name too: the client and the gateway resolve it after the check, and a hosts file or resolver can point it off loopback. TLS with a pinned CA fixes it on every other hop. A CA key that is never written cannot be taken from the host later; the cost is that revoking a leaf means a reissue and a new `ca.pem` for every client. A sidecar from an image already pinned adds no image to the supply chain, and sharing its namespace keeps gitea-mcp's plain http on loopback. Mutual TLS to upstreams was rejected, since the released credential already authenticates the gateway; automatic rotation, ACME and SPIFFE are fleet and multi-host concerns. Public `https` upstreams keep the system roots, since the install CA signs only names in the stack. The OTLP hop to Jaeger stays plaintext; it carries docket metadata, never arguments or credentials. TLS adds no defence against prompt injection. See [THREAT_MODEL.md](THREAT_MODEL.md) and [UPGRADE.md](UPGRADE.md).
+A reissue is not atomic across the volumes: each `current` switch is atomic, the set of five is not, since each service mounts only its own key volume. Instead it fails closed: a run interrupted after it writes the new generation leaves a volume with two generations, or volumes on different generations, which the next run refuses until `certs issue --reissue` recovers.
+
+`cert-watch` turns unhealthy 30 days before a certificate expires and when a service serves an older one.
+
+### Why
+
+The earlier rule trusted a single-label name over plain http to resolve inside the host's container network. An absent name falls through to the host resolver, for example while its container restarts, so the name does not fix the peer; the kernel does fix a loopback peer. `localhost` is a name too: the client and the gateway resolve it after the check, and a hosts file or resolver can point it off loopback. TLS with a pinned CA fixes it on every other hop.
+
+A CA key that is never written cannot be taken from the host later; the cost is that revoking a leaf means a reissue and a new `ca.pem` for every client. A sidecar from an image already pinned adds no image to the supply chain, and sharing its namespace keeps gitea-mcp's plain http on loopback.
+
+Mutual TLS to upstreams was rejected, since the released credential already authenticates the gateway; automatic rotation, ACME and SPIFFE are fleet and multi-host concerns.
+
+Public `https` upstreams keep the system roots, since the install CA signs only names in the stack. The OTLP hop to Jaeger stays plaintext; it carries docket metadata, never arguments or credentials. TLS adds no defence against prompt injection. See [THREAT_MODEL.md](THREAT_MODEL.md) and [UPGRADE.md](UPGRADE.md).
 
 ## D25. Provider privilege check before a credential is stored
 
-**Decision:** for a Gitea upstream, `agent-bailiff credential-check` reads the header value on stdin and asks the provider what the token can do: `GET /api/v1/token` for its scopes, then `/repos/search` filtered to private repositories and again unfiltered, paged under one deadline (`--timeout`, default 10 seconds) and an item cap (`--max-repos`, default 1000); the quickstart upstream config sets them with `check_timeout_seconds` (at most 60) and `max_repos` (at most 10000). It refuses a token whose scopes go beyond `required_permissions` (`write:x` covers `read:x`, `all` is always broader, `public-only` narrows and never grants), any reached repository outside `binding_resource` that is private or whose owner has `limited` or `private` visibility, a provider that does not answer within the deadline, a redirect, paging that drifts between pages, and a 429, each with no retry. Its messages never include the token, and name only scopes and repositories that match their expected form. A pass prints the sha256 of the header value; `put-credential --expect-fingerprint` stores only a value with that fingerprint. The check runs with no store or key encryption key; `put-credential` stays offline. `--unix-socket` reaches the provider over a Unix socket instead of the network: the API URL must then be `http`, its host is only the `Host` header, and the loopback rule for plain http does not apply, since no network hop carries the token. `put-credential --accept-broader` stores a token the check refused, with `broader` in the row's exception set, and logs a warning. The set is sorted and comma-joined in the `exception` column and in the encryption context (D22), and the custodian dockets it as `credential_exceptions` on each release entry, `unredactable` included; an empty set leaves the field out. In the quickstart, `bootstrap` checks the token over Gitea's Unix socket (`provider_api_url` `http://gitea/api/v1`) and `credential-put` stores it, both with no network, running as a pair over an in-memory volume only their uid can read. Bootstrap marks the volume when it starts, and `credential-put` waits 300 seconds for the checked token from that mark; every Gitea call, wait and check bootstrap makes before the hand-off gets at most what is left of a 295 second budget that starts before the mark, and bootstrap refuses rather than mint a token, start a check that the budget cannot cover, or hand off once it is spent. Every Gitea request ends at its deadline, connect and send included, and the hand-off needs at least 1 second left to start. After a refusal bootstrap writes `refused` first, so `credential-put` stops waiting, then deletes a minted token under its own 30 second deadline; a failed or interrupted delete is added as a note to the first error, not raised in its place. Bootstrap deletes nothing once it has handed off the token, which it records in memory as it writes `checked` and never infers from `checked` on disk, since `credential-put` removes that file after storing the token; it then writes no `refused` either, since `credential-put` looks for `checked` and `refused` in turn and could miss `checked`, then find a `refused` written after it, storing nothing while the token stays live; it refuses to start beside a `checked` left by another run. Bootstrap runs as PID 1, which the kernel sends no signal it has no handler for (pid_namespaces(7)), so without one a compose stop's SIGTERM did nothing and the SIGKILL 10 seconds later skipped this cleanup; bootstrap now raises a `Stopped` error on the first SIGTERM or SIGINT, outside the `Exception` hierarchy so no ordinary handler swallows it, that takes the same refusal path from the wait for `ready` until the hand-off and exits 1, and its compose `stop_grace_period` of 45 seconds covers the 30 second delete. Later signals are only recorded, so none cuts the `refused` mark or the delete short, and a first one that lands while `checked` is written is held until the hand-off is recorded, so it never deletes a handed-off token; a first one that lands as another error enters the refusal path, before stops are held there, is caught one handler further out, so the refusal still runs, once; SIGKILL after the grace stays the bound. `init: true` alone was rejected: it forwards SIGTERM to a child that still has no handler, so the cleanup is skipped all the same. Blocking SIGTERM with `pthread_sigmask` around the `checked` write was rejected: it masks only the calling thread, and with a second thread alive the Python handler still ran in the main thread while it was blocked (Python 3.13 on macOS); Gitea requests run a watchdog thread. A stop while bootstrap waits for the store report or retires older tokens, with `credential-put` stopped too, leaves the minted token unstored in Gitea until a later successful run retires it, as does a stop timeout under the grace or a `docker kill`. `credential-put` waits at most about 660 seconds: 300 for the mark, 300 for the checked token, 60 for `put-credential`. The hand-off files carry no run identity, so one pair runs at a time per volume; two concurrent pairs on one volume, or another same-uid writer, are not detected, a non-goal here that [#151](https://github.com/agent-rails/agent-bailiff/issues/151) tracks. Bootstrap replaces the stored token only when the check refuses it as `broader_scopes` or `token_rejected`; any other refusal aborts and keeps the stored token. It mints the replacement under a name unique to the run and deletes no token before the replacement is stored: once `credential-put` reports it stored, bootstrap deletes by id every other token named `bailiff-quickstart`, or `bailiff-quickstart-` and 16 hex characters, and if the check refuses the replacement or a later bootstrap step fails, it deletes only the replacement, by id, so the stored token stays live. A store result in doubt never deletes the replacement: if `put-credential` fails or does not finish, `credential-put` reads the store back and reports the replacement stored, exiting non-zero, when the store holds its fingerprint, and not stored otherwise; only a not-stored report deletes it, and a report that does not reach bootstrap within its deadline fails bootstrap and leaves the replacement in Gitea. A run that keeps the stored token deletes the other tokens of those names, sparing the one whose `token_last_eight` matches the stored token, so a replacement left in doubt is deleted on the next run unless the store holds it; a failure to list or delete fails bootstrap. To list or mint tokens, every run that mints or keeps a token first resets the `agent` user's Gitea password to a new random value with the admin password. A minted token whose answer is lost or malformed is deleted by its exact name, on the first page that lists it, before bootstrap fails; a token Gitea lists or mints without a positive integer id fails bootstrap and is neither deleted nor named. After a refusal the store holds the last token that passed, and the custodian, whose dependency on the pair stays optional for the stub upstream, still starts and releases it; `docker compose up --wait` exits non-zero, and the operator must act on that exit code.
+### Decision
 
-**Why:** the upstream receives the credential on every allowed call, so what the token can do is what a compromised upstream can do with it. The primary bound is the token's user: a dedicated non-admin bot user that can read only the repositories the bindings cover, as the quickstart's `agent` user is. Gitea scopes are per category and capped by that user's rights, so the check bounds reach by the binding resource, not by the task. Repository names are compared case-folded and renames are not followed. The check reports what the provider says at the moment it runs: rights granted to the user later, a repository renamed into the binding's name, or an organization made `limited` afterwards are not seen until it runs again. Reach into a `limited` organization comes with any account on the instance, not with this token; the fixes are that organization's visibility or `--accept-broader`. Only the operator links the check to the store: the fingerprint catches a wrong token, it does not attest that the check ran. Running the check inside the custodian would put the key encryption key on a networked process, and a signed check result would need a new key and trust root for one provider. An earlier release cannot decrypt a row stored with an exception set; see [UPGRADE.md](UPGRADE.md#credential-checks). See [THREAT_MODEL.md](THREAT_MODEL.md) for the residuals.
+For a Gitea upstream, `agent-bailiff credential-check` reads the header value on stdin and asks the provider what the token can do: `GET /api/v1/token` for its scopes, then `/repos/search` filtered to private repositories and again unfiltered, paged under one deadline (`--timeout`, default 10 seconds) and an item cap (`--max-repos`, default 1000); the quickstart upstream config sets them with `check_timeout_seconds` (at most 60) and `max_repos` (at most 10000). It refuses a token whose scopes go beyond `required_permissions` (`write:x` covers `read:x`, `all` is always broader, `public-only` narrows and never grants), any reached repository outside `binding_resource` that is private or whose owner has `limited` or `private` visibility, a provider that does not answer within the deadline, a redirect, paging that drifts between pages, and a 429, each with no retry. Its messages never include the token, and name only scopes and repositories that match their expected form.
+
+A pass prints the sha256 of the header value; `put-credential --expect-fingerprint` stores only a value with that fingerprint. The check runs with no store or key encryption key; `put-credential` stays offline.
+
+`--unix-socket` reaches the provider over a Unix socket instead of the network: the API URL must then be `http`, its host is only the `Host` header, and the loopback rule for plain http does not apply, since no network hop carries the token.
+
+`put-credential --accept-broader` stores a token the check refused, with `broader` in the row's exception set, and logs a warning. The set is sorted and comma-joined in the `exception` column and in the encryption context (D22), and the custodian dockets it as `credential_exceptions` on each release entry, `unredactable` included; an empty set leaves the field out.
+
+In the quickstart, `bootstrap` checks the token over Gitea's Unix socket (`provider_api_url` `http://gitea/api/v1`) and `credential-put` stores it, both with no network, running as a pair over an in-memory volume only their uid can read. Bootstrap marks the volume when it starts, and `credential-put` waits 300 seconds for the checked token from that mark; every Gitea call, wait and check bootstrap makes before the hand-off gets at most what is left of a 295 second budget that starts before the mark, and bootstrap refuses rather than mint a token, start a check that the budget cannot cover, or hand off once it is spent.
+
+Every Gitea request ends at its deadline, connect and send included, and the hand-off needs at least 1 second left to start.
+
+After a refusal bootstrap writes `refused` first, so `credential-put` stops waiting, then deletes a minted token under its own 30 second deadline; a failed or interrupted delete is added as a note to the first error, not raised in its place.
+
+Bootstrap deletes nothing once it has handed off the token, which it records in memory as it writes `checked` and never infers from `checked` on disk, since `credential-put` removes that file after storing the token; it then writes no `refused` either, since `credential-put` looks for `checked` and `refused` in turn and could miss `checked`, then find a `refused` written after it, storing nothing while the token stays live; it refuses to start beside a `checked` left by another run.
+
+Bootstrap runs as PID 1, which the kernel sends no signal it has no handler for (pid_namespaces(7)), so without one a compose stop's SIGTERM did nothing and the SIGKILL 10 seconds later skipped this cleanup; bootstrap now raises a `Stopped` error on the first SIGTERM or SIGINT, outside the `Exception` hierarchy so no ordinary handler swallows it, that takes the same refusal path from the wait for `ready` until the hand-off and exits 1, and its compose `stop_grace_period` of 45 seconds covers the 30 second delete. Later signals are only recorded, so none cuts the `refused` mark or the delete short, and a first one that lands while `checked` is written is held until the hand-off is recorded, so it never deletes a handed-off token; a first one that lands as another error enters the refusal path, before stops are held there, is caught one handler further out, so the refusal still runs, once; SIGKILL after the grace stays the bound. `init: true` alone was rejected: it forwards SIGTERM to a child that still has no handler, so the cleanup is skipped all the same. Blocking SIGTERM with `pthread_sigmask` around the `checked` write was rejected: it masks only the calling thread, and with a second thread alive the Python handler still ran in the main thread while it was blocked (Python 3.13 on macOS); Gitea requests run a watchdog thread.
+
+A stop while bootstrap waits for the store report or retires older tokens, with `credential-put` stopped too, leaves the minted token unstored in Gitea until a later successful run retires it, as does a stop timeout under the grace or a `docker kill`.
+
+`credential-put` waits at most about 660 seconds: 300 for the mark, 300 for the checked token, 60 for `put-credential`.
+
+The hand-off files carry no run identity, so one pair runs at a time per volume; two concurrent pairs on one volume, or another same-uid writer, are not detected, a non-goal here that [#151](https://github.com/agent-rails/agent-bailiff/issues/151) tracks.
+
+Bootstrap replaces the stored token only when the check refuses it as `broader_scopes` or `token_rejected`; any other refusal aborts and keeps the stored token. It mints the replacement under a name unique to the run and deletes no token before the replacement is stored: once `credential-put` reports it stored, bootstrap deletes by id every other token named `bailiff-quickstart`, or `bailiff-quickstart-` and 16 hex characters, and if the check refuses the replacement or a later bootstrap step fails, it deletes only the replacement, by id, so the stored token stays live.
+
+A store result in doubt never deletes the replacement: if `put-credential` fails or does not finish, `credential-put` reads the store back and reports the replacement stored, exiting non-zero, when the store holds its fingerprint, and not stored otherwise; only a not-stored report deletes it, and a report that does not reach bootstrap within its deadline fails bootstrap and leaves the replacement in Gitea.
+
+A run that keeps the stored token deletes the other tokens of those names, sparing the one whose `token_last_eight` matches the stored token, so a replacement left in doubt is deleted on the next run unless the store holds it; a failure to list or delete fails bootstrap.
+
+To list or mint tokens, every run that mints or keeps a token first resets the `agent` user's Gitea password to a new random value with the admin password.
+
+A minted token whose answer is lost or malformed is deleted by its exact name, on the first page that lists it, before bootstrap fails; a token Gitea lists or mints without a positive integer id fails bootstrap and is neither deleted nor named.
+
+After a refusal the store holds the last token that passed, and the custodian, whose dependency on the pair stays optional for the stub upstream, still starts and releases it; `docker compose up --wait` exits non-zero, and the operator must act on that exit code.
+
+### Why
+
+The upstream receives the credential on every allowed call, so what the token can do is what a compromised upstream can do with it. The primary bound is the token's user: a dedicated non-admin bot user that can read only the repositories the bindings cover, as the quickstart's `agent` user is.
+
+Gitea scopes are per category and capped by that user's rights, so the check bounds reach by the binding resource, not by the task. Repository names are compared case-folded and renames are not followed. The check reports what the provider says at the moment it runs: rights granted to the user later, a repository renamed into the binding's name, or an organization made `limited` afterwards are not seen until it runs again. Reach into a `limited` organization comes with any account on the instance, not with this token; the fixes are that organization's visibility or `--accept-broader`.
+
+Only the operator links the check to the store: the fingerprint catches a wrong token, it does not attest that the check ran.
+
+Running the check inside the custodian would put the key encryption key on a networked process, and a signed check result would need a new key and trust root for one provider.
+
+An earlier release cannot decrypt a row stored with an exception set; see [UPGRADE.md](UPGRADE.md#credential-checks). See [THREAT_MODEL.md](THREAT_MODEL.md) for the residuals.
 
 ## D26. A bounded wait on the credential store
 
-**Decision:** a read of the credential store, `CredentialStore.get` or `check`, waits at most 1 second (`READ_WAIT_SECONDS` in `custodian/store.py`) for the store's in-process lock, and then at most 1 second for a lock another connection holds on `credentials.db`, about 2 seconds in all. The store sets its connection's SQLite busy timeout to 1 second for the read and back to 30 afterwards, both under the in-process lock. Everything else keeps the 30 second busy timeout (`BUSY_TIMEOUT_SECONDS` in `custodian/files.py`): opening either file, `put`, and every use of `claims.db`. Both files stay in rollback-journal mode. A read that runs out of either wait raises `CredentialStoreBusy`, a subclass of `CredentialUnavailable`, with the message `credential store is busy; retry`; the custodian refuses that release as `store_busy`, before the claim, so the operation can still be released on a later attempt. Nothing retries inside the custodian, and the bound is not a config key. The agent still sees `release_refused`; the reason is in the docket and the custodian's log. The quickstart bootstrap fails on a busy read; it does not treat it as "no credential stored". A `check-credentials` or bootstrap run that finds the store locked as it opens it still waits up to 30 seconds and fails with `cannot open the credential store at <path>: it is busy (SQLITE_BUSY)`. See [UPGRADE.md](UPGRADE.md#store-lock-wait).
+### Decision
 
-**Why:** in rollback-journal mode a writer that is committing shuts out every reader, and a writer waiting behind a reader shuts out new readers while it waits ([File Locking And Concurrency In SQLite Version 3](https://www.sqlite.org/lockingv3.html)). With a 30 second timeout on reads, a `put-credential` waiting behind a long read in another process kept a release waiting for up to 30 seconds, the request timeout of the quickstart gateway, and a store locked for longer was refused as `credential_unavailable`, the reason for a credential that is missing or does not decrypt. The in-process lock made it worse: a read held the lock while SQLite waited, so reads queued and each began its own wait, the sixth of six waiting six timeouts. A short bound on reads turns the stall into a refusal an operator can tell apart. The bound covers reads only because the release path is what stalled: a shorter wait for writes, for opening a file or for `claims.db` would make `put-credential`, service start and the canary deny write fail where they wait today, for no gain on that path. Commit time was measured only on a macOS laptop, not on deployment storage: a store whose commits take longer than 1 second refuses releases during each write, which shows as `store_busy` in the docket. Each refused release writes one docket entry, so a client that retries against a busy store writes one entry per attempt. Write-ahead logging was rejected for now. It would let readers run during a commit, but it changes the journal mode stored in each file, adds `-wal` and `-shm` files beside it that the owned-file checks do not pin, and breaks a backup that copies the one file ([Write-Ahead Logging](https://www.sqlite.org/wal.html)). Retrying inside the custodian was rejected: it restores the stall it replaces. A second connection for reads was rejected: another process's pending or exclusive lock blocks it exactly as it blocks the first. If `store_busy` refusals become common, revisit write-ahead logging with those costs in the plan.
+A read of the credential store, `CredentialStore.get` or `check`, waits at most 1 second (`READ_WAIT_SECONDS` in `custodian/store.py`) for the store's in-process lock, and then at most 1 second for a lock another connection holds on `credentials.db`, about 2 seconds in all.
+
+The store sets its connection's SQLite busy timeout to 1 second for the read and back to 30 afterwards, both under the in-process lock.
+
+Everything else keeps the 30 second busy timeout (`BUSY_TIMEOUT_SECONDS` in `custodian/files.py`): opening either file, `put`, and every use of `claims.db`. Both files stay in rollback-journal mode.
+
+A read that runs out of either wait raises `CredentialStoreBusy`, a subclass of `CredentialUnavailable`, with the message `credential store is busy; retry`; the custodian refuses that release as `store_busy`, before the claim, so the operation can still be released on a later attempt.
+
+Nothing retries inside the custodian, and the bound is not a config key. The agent still sees `release_refused`; the reason is in the docket and the custodian's log.
+
+The quickstart bootstrap fails on a busy read; it does not treat it as "no credential stored".
+
+A `check-credentials` or bootstrap run that finds the store locked as it opens it still waits up to 30 seconds and fails with `cannot open the credential store at <path>: it is busy (SQLITE_BUSY)`. See [UPGRADE.md](UPGRADE.md#store-lock-wait).
+
+### Why
+
+In rollback-journal mode a writer that is committing shuts out every reader, and a writer waiting behind a reader shuts out new readers while it waits ([File Locking And Concurrency In SQLite Version 3](https://www.sqlite.org/lockingv3.html)).
+
+With a 30 second timeout on reads, a `put-credential` waiting behind a long read in another process kept a release waiting for up to 30 seconds, the request timeout of the quickstart gateway, and a store locked for longer was refused as `credential_unavailable`, the reason for a credential that is missing or does not decrypt.
+
+The in-process lock made it worse: a read held the lock while SQLite waited, so reads queued and each began its own wait, the sixth of six waiting six timeouts. A short bound on reads turns the stall into a refusal an operator can tell apart.
+
+The bound covers reads only because the release path is what stalled: a shorter wait for writes, for opening a file or for `claims.db` would make `put-credential`, service start and the canary deny write fail where they wait today, for no gain on that path.
+
+Commit time was measured only on a macOS laptop, not on deployment storage: a store whose commits take longer than 1 second refuses releases during each write, which shows as `store_busy` in the docket. Each refused release writes one docket entry, so a client that retries against a busy store writes one entry per attempt.
+
+### Rejected
+
+Write-ahead logging was rejected for now. It would let readers run during a commit, but it changes the journal mode stored in each file, adds `-wal` and `-shm` files beside it that the owned-file checks do not pin, and breaks a backup that copies the one file ([Write-Ahead Logging](https://www.sqlite.org/wal.html)).
+
+Retrying inside the custodian was rejected: it restores the stall it replaces.
+
+A second connection for reads was rejected: another process's pending or exclusive lock blocks it exactly as it blocks the first.
+
+### Revisit when
+
+If `store_busy` refusals become common, revisit write-ahead logging with those costs in the plan.
 
 ## D27. Response admission: claim, then size, then slot
 
-**Decision:** the redactor handles a `tools/call` result in a fixed order. It first takes the in-flight entry for the clearance (D20), which frees the entry on every later exit. The custodian then refuses a result over 2 MiB (`MAX_RESULT_BYTES`) as `response_oversize`. Only then does the call take one of 16 admission slots, or get shed with `RESOURCE_EXHAUSTED`, and wait for one of `response_workers` (1, at most 2) scan workers. A redacted result may be up to 4 MiB (`MAX_REDACTED_BYTES`). A result with no entry is refused as `response_unmatched` before it takes a slot; at most 4 such refusals are recorded at once (`UNMATCHED_RECORD_LIMIT`), and one that arrives while 4 are being written is refused without a signature check or a docket entry and counted in a log line written at most once every 10 seconds. check-config refuses a gateway `maxBufferSize` over 2 MiB. [AGENTGATEWAY.md](AGENTGATEWAY.md#response-check-order) has the order as a diagram.
+### Decision
 
-**Why:** the earlier order took the slot first and the entry last. A call shed for lack of a slot, or abandoned while it waited, left its entry and the released credential in memory until `inflight_ttl`, and counted against `inflight_max` and the tenant's share, so shed results could refuse later releases as `inflight_full`. A result with no entry held a slot and a scan worker's queue place before it was refused. Taking the entry first removes both. The input cap matches the body limit agentgateway v1.7.0 already enforces, so the redactor no longer accepts scans the gateway never delivers: one 2 MiB result (an array of empty objects) peaked at 54 MiB of Python heap in the scan, measured with `tracemalloc` on 2026-11-29. The output cap stays at 4 MiB because redaction re-encodes with ASCII escapes and can grow a result. The gate on unmatched records exists because claim-first moved that record ahead of the slot: without it a flood of unmatched or replayed results, or every result in flight across a custodian restart, would put up to 32 gRPC threads into docket appends behind the client lock releases use. The limit of 4 comes from a probe on the prototype over the Unix socket at 115 unmatched results per second: limit 1 lost 34% of records, 2 lost 8%, 4 lost 0.2%. It was not measured through agentgateway.
+The redactor handles a `tools/call` result in a fixed order. It first takes the in-flight entry for the clearance (D20), which frees the entry on every later exit. The custodian then refuses a result over 2 MiB (`MAX_RESULT_BYTES`) as `response_oversize`. Only then does the call take one of 16 admission slots, or get shed with `RESOURCE_EXHAUSTED`, and wait for one of `response_workers` (1, at most 2) scan workers. A redacted result may be up to 4 MiB (`MAX_REDACTED_BYTES`).
 
-**Memory bound:** the bound is not "16 slots times the body cap". The gRPC server deserializes each `McpResponse` (up to grpcio's 4 MiB receive limit) on one of 32 threads before the handler runs, so up to 32 bodies, 128 MiB, can be held whatever admission decides. On top of that each scan worker holds the parsed result while it scans, 54 MiB at the peak measured above, so at most 2 such scans at once.
+A result with no entry is refused as `response_unmatched` before it takes a slot; at most 4 such refusals are recorded at once (`UNMATCHED_RECORD_LIMIT`), and one that arrives while 4 are being written is refused without a signature check or a docket entry and counted in a log line written at most once every 10 seconds.
 
-**At 10 times the load:** results beyond the 16 slots are shed after the upstream acted; each has already freed its entry, so releases are not refused for it. At 1150 unmatched results per second the planning estimate, not a measurement, is 34% of records lost at limit 4; the count line keeps the flood visible. Release latency under that flood was not measured: up to 4 unmatched appends at once share the docket client lock with releases. The fix for sheds is a scanner that does not hold the request processor's GIL, which is not built.
+check-config refuses a gateway `maxBufferSize` over 2 MiB. [AGENTGATEWAY.md](AGENTGATEWAY.md#response-check-order) has the order as a diagram.
 
-**Not goals:**
+### Why
+
+The earlier order took the slot first and the entry last. A call shed for lack of a slot, or abandoned while it waited, left its entry and the released credential in memory until `inflight_ttl`, and counted against `inflight_max` and the tenant's share, so shed results could refuse later releases as `inflight_full`. A result with no entry held a slot and a scan worker's queue place before it was refused. Taking the entry first removes both.
+
+The input cap matches the body limit agentgateway v1.7.0 already enforces, so the redactor no longer accepts scans the gateway never delivers: one 2 MiB result (an array of empty objects) peaked at 54 MiB of Python heap in the scan, measured with `tracemalloc` on 2026-11-29. The output cap stays at 4 MiB because redaction re-encodes with ASCII escapes and can grow a result.
+
+The gate on unmatched records exists because claim-first moved that record ahead of the slot: without it a flood of unmatched or replayed results, or every result in flight across a custodian restart, would put up to 32 gRPC threads into docket appends behind the client lock releases use.
+
+The limit of 4 comes from a probe on the prototype over the Unix socket at 115 unmatched results per second: limit 1 lost 34% of records, 2 lost 8%, 4 lost 0.2%. It was not measured through agentgateway.
+
+### Memory bound
+
+The bound is not "16 slots times the body cap". The gRPC server deserializes each `McpResponse` (up to grpcio's 4 MiB receive limit) on one of 32 threads before the handler runs, so up to 32 bodies, 128 MiB, can be held whatever admission decides. On top of that each scan worker holds the parsed result while it scans, 54 MiB at the peak measured above, so at most 2 such scans at once.
+
+### At 10 times the load
+
+Results beyond the 16 slots are shed after the upstream acted; each has already freed its entry, so releases are not refused for it. At 1150 unmatched results per second the planning estimate, not a measurement, is 34% of records lost at limit 4; the count line keeps the flood visible. Release latency under that flood was not measured: up to 4 unmatched appends at once share the docket client lock with releases. The fix for sheds is a scanner that does not hold the request processor's GIL, which is not built.
+
+### Not goals
 
 - Fairness between tenants. Admission is one budget of 16 for all tenants, so one tenant's slow scans can shed another tenant's results. A per-tenant share was planned and dropped: in the planning bench of 2026-11-29, with real scans, the noisy tenant never held more than one slot at a time, so the share did not bind, and the victim's refusals came from gRPC's concurrent-call limit before the handler ran.
 - A docket record for a shed or abandoned result. The entry is freed, the shed and abandon counts are logged at most once every 10 seconds, and the docket gets no entry naming the operation. The client reports `OutcomeUnknown`.
 - A docket record for every unmatched result. The record is best-effort: a result refused while 4 records are being written leaves no entry naming its operation, and because a clean result writes no entry either, the docket cannot show which released calls were refused this way. The count line and the client's `OutcomeUnknown` are the only traces.
 - Bounding a hung docket sink. A refusal's append runs on the calling thread before the refusal returns. A sink that does not answer holds up to 4 unmatched records, up to 32 input `response_oversize` records, which are appended before admission, and every scan-path refusal, and with them the scan workers, until the docket client's socket timeout (5 seconds by default) ends each wait.
 
-**Rejected:** freeing the entry from the shed path instead of claiming first (leaves the unmatched result holding a slot, and needs a second lookup); a blocking or timed wait on the unmatched gate (puts a wait back on the overload path); naming the tenant in the count line (the tenant is known only after the signature check that branch skips); raising grpcio's receive limit to carry a larger input cap (the gateway refuses the body first).
+### Rejected
+
+Freeing the entry from the shed path instead of claiming first (leaves the unmatched result holding a slot, and needs a second lookup); a blocking or timed wait on the unmatched gate (puts a wait back on the overload path); naming the tenant in the count line (the tenant is known only after the signature check that branch skips); raising grpcio's receive limit to carry a larger input cap (the gateway refuses the body first).
 
 ## D28. Echoes outside the result, and streams past the in-flight window
 
-**Decision:** agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and nothing in the gateway or the custodian sets a deadline on a whole call; the client's read deadline (30 s by default, counted from the response headers) ends only its own wait. With agentgateway v1.7.0 it narrows both gaps instead:
+### Decision
+
+agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and nothing in the gateway or the custodian sets a deadline on a whole call; the client's read deadline (30 s by default, counted from the response headers) ends only its own wait. With agentgateway v1.7.0 it narrows both gaps instead:
 
 - check-config requires `frontendPolicies.accessLog.remove` to include `mcp.error.message`, refuses `config.logging` keys other than `level` and `format`, and refuses `fields` under `config.tracing` and `config.metrics`, so the measured access line does not keep the upstream error message.
 - The client and the proxy report a JSON-RPC error as `OutcomeUnknown` without its text and skip stream messages for other ids.
@@ -209,7 +564,9 @@ The `certs` init service makes the CA in memory, signs one leaf per TLS service,
 
 A client that reaches the gateway directly, the agent's own uid included, can still read a credential that an upstream echoes in JSON-RPC error text or in an event-stream side message. An upstream can still act on a call whose result is later refused. Both are listed in [THREAT_MODEL.md](THREAT_MODEL.md#residual-risks).
 
-**Why:** v1.7.0 has no enforcement point for either.
+### Why
+
+v1.7.0 has no enforcement point for either.
 
 - A gateway listener binds an IP address (`gateways.*.bindAddress` in the v1.7.0 config schema), so a listener the agent uid cannot open is not available.
 - Client certificates on the agent listener (`tls.root`) would bind the gateway to a client key, but the agent user runs the proxy ([ADOPT.md](ADOPT.md)), so the agent could read that key and nothing would be kept out. check-config allows only `cert` and `key` there (D24).
@@ -219,9 +576,13 @@ A client that reaches the gateway directly, the agent's own uid included, can st
 
 The control against an upstream that echoes its credential stays a short-lived, target-bound credential where the target supports one (D20); target-bound minting is deferred.
 
-**Revisit when:** agentgateway ships response processing for errors and side messages (#177); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
+### Revisit when
 
-**Rejected:** client certificates on the agent listener today (the agent holds the key); a custodian-side call deadline (cannot undo an upstream action, and adds a refusal on calls that would have completed); our own patch to agentgateway (a collaborator's review of agentgateway#4345 on 2026-11-20 asks for an explicit error slot and per-method opt-in for notifications and server requests, the shape the redactor needs; no commit had followed it by 2026-11-29).
+agentgateway ships response processing for errors and side messages (#177); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
+
+### Rejected
+
+Client certificates on the agent listener today (the agent holds the key); a custodian-side call deadline (cannot undo an upstream action, and adds a refusal on calls that would have completed); our own patch to agentgateway (a collaborator's review of agentgateway#4345 on 2026-11-20 asks for an explicit error slot and per-method opt-in for notifications and server requests, the shape the redactor needs; no commit had followed it by 2026-11-29).
 
 ## Deferred
 
