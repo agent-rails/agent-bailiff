@@ -96,9 +96,9 @@ Each check logs its duration, request count and throttled count. Per account the
 
 ## Stop and roll back
 
-Nothing from bailiff runs in the cluster, so stopping the effector stops every call. Releases live at most 10 s and tokens at most 600 s.
+Nothing from bailiff runs in the cluster, so stopping the effector stops every call. Releases live at most 10 s. Tokens have a lifetime of at most 600 s, and an API server can accept one for longer than that (about 65 s longer on 1.36.4-gke.2377000; not measured elsewhere).
 
-- Stop now: delete the ClusterRoleBinding `bailiff-effector-impersonate`. On OrbStack v1.36.5 calls stopped 5 to 15 s later; not measured on GKE. Then stop the minter; the last tokens expire within 600 s, and on GKE the API server accepted an expired token for about 65 s more (`GKE_QUICKSTART.md`, Tested).
+- Stop now: delete the ClusterRoleBinding `bailiff-effector-impersonate`. On OrbStack v1.36.5 calls stopped 5 to 15 s later; not measured on GKE. Then stop the minter; the last tokens expire within 600 s, and on 1.36.4-gke.2377000 the API server accepted an expired token for about 65 s more (`GKE_QUICKSTART.md`, Tested).
 - Remove bailiff from a cluster: suspend through `agent-bailiff control suspend`, wait 10 s, stop the effector and the minter, and delete the applied set as the applier (`kubectl delete -f effector.json`). The binding policy allows deleting generated RBAC.
 - Roll back the effector version: on GKE, stop the effector instead. A version from before `platform` refuses a config that has it, and treats the incomplete rules review as drift, so it does not start.
 - Change catalog or platform (for example from `kubernetes` to `kubernetes-read`). The catalog digest is signed into every release and the drift check compares RBAC with the configured catalog, so switch these together:

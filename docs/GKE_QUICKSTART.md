@@ -4,17 +4,17 @@ Run the effector read-only against a GKE Standard cluster, with its tokens minte
 
 Tested twice on 2026-11-30 at 825d593 against 1.36.4-gke.2377000 in europe-west1-b, each time on a new cluster with a Compute Engine VM (Debian 13) as the bailiff host, running as its own service account. The commands in steps 1 to 6 ran as written with the values filled in, except that the cluster was created with one e2-medium node (`--num-nodes 1 --machine-type e2-medium`). The host's service account was created for the run and granted only the `secretAccessor` binding from step 6. The first run's `services enable` list turned Cloud Scheduler on; the other APIs were already on.
 
-In the first run the fetcher ran from a shell loop and the effector ran alone, with no released call. It showed the RBAC check passing across five token replacements, failing with `GET /version returned 401` once the installed tokens had expired, and passing again after one more fetch, without a restart.
+In the first run the fetcher ran from a shell loop and the effector ran alone, with no valid released call (one call with a malformed release, sent during the failed checks, was refused with `release_malformed`). It showed the RBAC check passing across five token replacements, failing with `GET /version returned 401` once the installed tokens had expired, and passing again after one more fetch, without a restart.
 
 In the second run the fetcher ran from a systemd timer (a oneshot service as the effector's uid, `OnUnitActiveSec=60`), and the host ran the docket, decide, the custodian, the effector with `--platform gke` and agentgateway v1.7.0, set up by the classes of the live-run harness. A scripted client, with no model, sent one released `list_pods` call every 3 s for 34 minutes through the gateway: 682 calls, 558 answered with the pod list, 123 refused with `effector_rbac_unverified` after a failed RBAC check, and the first refused with `effector_release_predates_start`. The docket it wrote was not verified. What that run showed:
 
 - Released calls were answered on the tokens the fetcher wrote, across six installed tokens, each with a lifetime of 600 s.
-- The API server accepted a token for about 65 s after its `exp`. With the fetcher stopped, 22 released calls sent after the expiry were answered, the last one 63 s after it. A `GET /version` with the same token every second, in a second expiry later in the run, got 200 until 64.7 s after the expiry and 401 from 65.7 s on. Kubernetes release-1.36 validates `exp` with go-jose's default leeway of one minute (`pkg/serviceaccount/claims.go`; `jwt/validation.go` in go-jose v2.6.3); the rest of the 65 s was not traced.
-- Both times the effector's next RBAC check ran 65 s to 66 s after the expiry and failed with `GET /version returned 401`, and every released call after it was refused with `effector_rbac_unverified` (first refusal 66 s after the expiry, 666 s after the token was minted). No call fell between the API server's first rejection and that check, so what a released call returns there was not observed.
+- The API server accepted a token for about 65 s after its `exp`. The installed tokens expired twice: once with the timer stopped, and once after the host's read grant was removed (below). Each time 22 released calls sent after the expiry were answered, the last one 63 s after it. In the second expiry a `GET /version` with the installed token every second got 200 until 64.7 s after the expiry and 401 from 65.7 s on. Kubernetes release-1.36 validates `exp` with go-jose's default leeway of one minute (`pkg/serviceaccount/claims.go`; `jwt/validation.go` in go-jose v2.6.3); the rest of the 65 s was not traced.
+- Both times an RBAC check happened to run 65.6 s to 65.8 s after the expiry and failed with `GET /version returned 401`, and every released call after it was refused with `effector_rbac_unverified` (first refusal 66 s after the expiry, 666 s after the token was minted). The check runs every 60 s, so in general it can fail up to 60 s after the API server starts rejecting the token. No call was sent between the last answered one and that check, so what a released call returns in that gap was not observed.
 - After the timer was started again the next check passed and calls were answered, without a restart.
 - The fetcher refused, with exit 1 and nothing written: an existing token file with mode 0644, a directory with mode 0777, a token naming another account, and a secret it could not read.
 - Stop, cancelling: an execution started by hand and cancelled ended as `Cancelled by user`.
-- Stop, the host's read grant: after the binding was removed, fetches 9 s and 70 s later still succeeded and the second installed new tokens; the fetch 131 s later and every later one failed with `PERMISSION_DENIED`. The effector then closed as above, 666 s after the last installed token was minted.
+- Stop, the host's read grant: after the binding was removed, fetches 9 s and 70 s later still succeeded and the second installed new tokens; the fetch 131 s later and every later one failed with `PERMISSION_DENIED`. The token installed 70 s after the removal had been minted 57 s after it, and the API server accepted it until about 12 minutes after the removal.
 - Stop, the RoleBinding: after it was deleted, the next two executions (one already started by the schedule, one by hand) failed with `the token request for bailiff-system/effector answered 403`. No secret version was added and the newest one stayed enabled.
 - Cloud Run listed 19 executions: 16 succeeded, the two above failed and one was cancelled.
 
@@ -34,8 +34,8 @@ Cloud Scheduler (every 2 min) --> Cloud Run job "bailiff-minter" --TokenRequest 
 ```
 
 - The minter's Google service account can create tokens only for `effector` and `effector-audit` in `bailiff-system`. It cannot read the secret.
-- The host can read the secret and nothing else; it cannot mint. Its `secretAccessor` grant is standing, so whoever takes the host's Google identity reads every new token the minter publishes until that grant is revoked (Stop). Each token expires 600 s after it is minted, and the API server accepts it for about 65 s more (Tested).
-- If the minter or the fetcher stops, the effector answers calls until the API server rejects the installed tokens, about 665 s after they were minted, and then refuses every call.
+- The host can read the secret and nothing else; it cannot mint. Its `secretAccessor` grant is standing, so whoever takes the host's Google identity reads every new token the minter publishes until that grant is revoked (Stop). Each token expires 600 s after it is minted, and on the tested cluster (1.36.4-gke.2377000) the API server accepted it for about 65 s more.
+- If the minter or the fetcher stops, the effector answers calls until the API server rejects the installed tokens, about 665 s after they were minted on the tested cluster. The effector's next RBAC check, up to 60 s later, then fails and it refuses every call. What a call returns between the two was not tested.
 
 ## 1. Variables
 
@@ -138,7 +138,7 @@ gcloud scheduler jobs create http bailiff-minter --location $REGION --schedule '
 
 Each run checks that both tokens name the right account and live at most 600 s (GKE issued exactly 600 s), adds one version, and destroys only versions numbered below its own, so a late run never destroys a newer one. A run that fails before adding its version destroys nothing; one that fails while destroying leaves older versions enabled until the next run. Each socket operation times out after 10 s, and the job's `--task-timeout 120s` bounds the whole run.
 
-The effector uses an installed token until it expires, 600 s after minting; the fetcher refuses to install one with under 60 s left. At every 2 minutes, three runs in a row can fail and the effector keeps working if the fourth publishes within about 60 s of its schedule tick; a slower fourth run (up to the 120 s task timeout) can leave a gap. At every 5 minutes, one failed run stops the effector. Alert on the job's failed executions and on the age of the installed tokens (for example, over 360 s); the fetcher also exits non-zero once the newest published token has under 60 s left.
+The effector uses an installed token until the API server rejects it. Its `exp` is 600 s after minting, and the tested API server accepted it about 65 s longer; the fetcher refuses to install one with under 60 s left. The rest of this paragraph counts only the 600 s, which leaves that 65 s as slack and does not rely on it. At every 2 minutes, three runs in a row can fail and the effector keeps working if the fourth publishes within about 60 s of its schedule tick; a slower fourth run (up to the 120 s task timeout) can leave a gap. At every 5 minutes, one failed run stops the effector. Alert on the job's failed executions and on the age of the installed tokens (for example, over 360 s); the fetcher also exits non-zero once the newest published token has under 60 s left.
 
 The fetcher never replaces an installed token with one issued earlier, so a run that minted first but published last cannot shorten the effector's tokens.
 
@@ -163,7 +163,7 @@ It refuses a secret unless each token names its own service account, lives at mo
 
 ## Stop
 
-- Stop minting: pause the schedule, then cancel executions until `executions list` shows none running. The effector stops about 665 s after the last published tokens were minted: their 600 s lifetime plus the API server's expiry leeway.
+- Stop minting: pause the schedule, then cancel executions until `executions list` shows none running. On the tested cluster no call was answered later than about 665 s after the last published tokens were minted: their 600 s lifetime plus the API server's expiry leeway. The effector refuses calls from its next RBAC check, up to 60 s after that.
 
   ```sh
   gcloud scheduler jobs pause bailiff-minter --location $REGION --project $PROJECT
@@ -171,7 +171,7 @@ It refuses a secret unless each token names its own service account, lives at mo
   gcloud run jobs executions cancel <execution> --region $REGION --project $PROJECT
   ```
 
-- Host lost or suspected: remove its read grant, then stop minting as above. IAM changes are not immediate (in the tested run the host could still read the secret 70 s after the removal), and tokens already fetched stay usable for about 665 s after minting.
+- Host lost or suspected: remove its read grant, then stop minting as above. IAM changes are not immediate: in the tested run the host could still read the secret 70 s after the removal and could not 131 s after it. Whoever holds a token already read can use it against the API server directly, for about 665 s after its minting on the tested cluster; the effector's checks play no part in that. In the tested run the last token read stayed usable until about 12 minutes after the removal. For a faster stop see `MANAGED_CLUSTERS.md` (Stop).
 
   ```sh
   gcloud secrets remove-iam-policy-binding bailiff-tokens --member <host principal> \
