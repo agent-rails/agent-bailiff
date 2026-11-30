@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from agent_bailiff.effector.kubernetes import Transport
+from agent_bailiff.effector.kubernetes import Throttled, Transport
 from agent_bailiff.webhook.guard import (
     CONTROLLERS,
     NAMESPACE_GUARD,
@@ -62,6 +62,7 @@ REVIEW_DEADLINE_SECONDS = 300.0
 THROTTLE_RETRIES = 5
 RETRY_BASE_SECONDS = 0.5
 RETRY_MAX_SECONDS = 8.0
+RETRY_AFTER_MAX_SECONDS = 30.0
 NODES_PATH = "/api/v1/nodes?limit=500"
 BINDING_PATHS = (
     "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings?limit=500",
@@ -365,6 +366,17 @@ def _path(item: Mapping[str, Any]) -> str:
     raise ValueError(f"unexpected webhook object kind {kind}")
 
 
+def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
+    if retry_after is None:
+        return random.uniform(0, min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2**attempt))
+    if retry_after > RETRY_AFTER_MAX_SECONDS:
+        raise RuntimeError(
+            f"webhook audit API asked for {retry_after:.0f} seconds before a retry of {path}, more than the "
+            f"{RETRY_AFTER_MAX_SECONDS:.0f} the audit waits; rerun audit after that time"
+        )
+    return retry_after + random.uniform(0, RETRY_BASE_SECONDS)
+
+
 class WebhookAudit:
     def __init__(
         self,
@@ -434,16 +446,18 @@ class WebhookAudit:
         for attempt in range(THROTTLE_RETRIES + 1):
             if stop.is_set():
                 raise RuntimeError(f"webhook audit stopped before {path}; the audit has already failed")
-            status, response = self._transport.request(method, path, headers, data)
-            if status != 429:
-                break
-            if attempt == THROTTLE_RETRIES:
-                raise RuntimeError(
-                    f"webhook audit API returned 429 for {path} after {THROTTLE_RETRIES} retries; "
-                    "lower --review-workers, then rerun audit"
-                )
-            if stop.wait(random.uniform(0, min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2**attempt))):
-                raise RuntimeError(f"webhook audit stopped retrying {path}; the audit has already failed")
+            try:
+                status, response = self._transport.request(method, path, headers, data)
+            except Throttled as exc:
+                if attempt == THROTTLE_RETRIES:
+                    raise RuntimeError(
+                        f"webhook audit API returned 429 for {path} after {THROTTLE_RETRIES} retries; "
+                        "lower --review-workers, then rerun audit"
+                    ) from None
+                if stop.wait(_retry_delay(attempt, exc.retry_after, path)):
+                    raise RuntimeError(f"webhook audit stopped retrying {path}; the audit has already failed") from None
+                continue
+            break
         if status not in (200, 201):
             raise RuntimeError(f"webhook audit API returned {status} for {path}")
         result = json.loads(response)
@@ -652,11 +666,12 @@ class WebhookAudit:
     def _access_reviews(self) -> list[str]:
         requests = self._access_requests()
         stop = threading.Event()
+        failed = threading.Event()
         executor = ThreadPoolExecutor(max_workers=self._review_workers, thread_name_prefix="webhook-audit-review")
         try:
             denied = list(
                 executor.map(
-                    functools.partial(self._denied, stop=stop),
+                    functools.partial(self._denied, stop=stop, failed=failed),
                     [review for _, review in requests],
                     timeout=self._review_deadline,
                 )
@@ -671,8 +686,15 @@ class WebhookAudit:
             executor.shutdown(wait=False, cancel_futures=True)
         return [problem for (problem, _), refused in zip(requests, denied, strict=True) if not refused]
 
-    def _denied(self, review: Mapping[str, Any], stop: threading.Event) -> bool:
-        result = self._request("POST", "/apis/authorization.k8s.io/v1/subjectaccessreviews", review, stop)
+    def _denied(self, review: Mapping[str, Any], stop: threading.Event, failed: threading.Event) -> bool:
+        path = "/apis/authorization.k8s.io/v1/subjectaccessreviews"
+        if failed.is_set():
+            raise RuntimeError(f"webhook audit stopped before {path}; the audit has already failed")
+        try:
+            result = self._request("POST", path, review, stop)
+        except BaseException:
+            failed.set()
+            raise
         status = result.get("status")
         return isinstance(status, dict) and status.get("allowed") is False
 
