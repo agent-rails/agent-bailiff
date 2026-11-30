@@ -25,6 +25,8 @@ TTL_SECONDS = 8 * 60 * 60
 ISSUER_UID = 10007
 TASK_DIR_MODE = 0o755
 TASK_FILE_NAME = "task.json"
+TASK_LOCK_SUFFIX = ".lock"
+TASK_LOCK_MODE = 0o600
 NEXT_SUBJECT_FILE = "next-subject"
 NEXT_SUBJECT_MODE = 0o600
 MAX_SUBJECT_BYTES = 64
@@ -139,13 +141,41 @@ def read_task(settings: Settings) -> TaskFile | None:
         raise TaskError(f"{settings.task_file} is not a task file ({error})") from None
 
 
-def read_next_subject(dir_fd: int) -> str | None:
+def check_roots_apart(settings: Settings) -> None:
+    key_root, task_root = settings.key_root.resolve(), settings.task_root.resolve()
+    if key_root.is_relative_to(task_root) or task_root.is_relative_to(key_root):
+        raise TaskError("the key root and the task root must not be the same directory or inside one another")
+
+
+def check_task_dir(settings: Settings) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        descriptor = os.open(NEXT_SUBJECT_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        descriptor = os.open(settings.task_dir, flags)
+    except OSError as error:
+        raise TaskError(f"the task directory {settings.task_dir} cannot be opened: {error.strerror}") from None
+    try:
+        status = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    if status.st_uid not in (os.geteuid(), ISSUER_UID) or status.st_mode & 0o022:
+        raise TaskError(
+            f"the task directory {settings.task_dir} must be owned by this user or uid {ISSUER_UID} "
+            "and not group or other writable"
+        )
+
+
+def read_next_subject(dir_fd: int) -> str | None:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        descriptor = os.open(NEXT_SUBJECT_FILE, flags, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
-    with os.fdopen(descriptor, "rb") as handle:
-        subject = handle.read(MAX_SUBJECT_BYTES + 1).decode("ascii", "replace").strip()
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        subject = os.read(descriptor, MAX_SUBJECT_BYTES + 1).decode("ascii", "replace").strip()
+    finally:
+        os.close(descriptor)
     if not is_valid_public_key(subject) or not _exists(dir_fd, subject + KEY_SUFFIX):
         return None
     return subject
@@ -249,19 +279,42 @@ def take_lock(settings: Settings) -> int:
     return dir_fd
 
 
+def take_task_lock(settings: Settings) -> int:
+    path = settings.task_root / f"{settings.agent}{TASK_LOCK_SUFFIX}"
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        descriptor = os.open(path, flags, TASK_LOCK_MODE)
+    except OSError as error:
+        raise TaskError(f"the lock file {path} cannot be opened: {error.strerror}") from None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        raise TaskError(f"another task issue is running for the agent {settings.agent}") from None
+    return descriptor
+
+
 def issue(
     settings: Settings, replace: bool, clock: Callable[[], float], environment: dict[str, str], run: Run
 ) -> TaskFile:
     check_root(settings.key_root, "key root")
     check_root(settings.task_root, "task root")
+    check_roots_apart(settings)
     make_directory(settings.key_dir, KEY_DIR_MODE)
     make_directory(settings.task_dir, TASK_DIR_MODE)
-    dir_fd = take_lock(settings)
+    check_task_dir(settings)
+    task_lock = take_task_lock(settings)
+    try:
+        dir_fd = take_lock(settings)
+    except TaskError:
+        os.close(task_lock)
+        raise
     try:
         current = read_task(settings)
         if current is not None and current.root.expires_at > clock() and not replace:
             if read_next_subject(dir_fd) == current.root.subject:
                 clear_next_subject(dir_fd)
+                return current
             raise TaskError(
                 f"the agent {settings.agent} has a live task until {_timestamp(current.root.expires_at)}: "
                 f"{current.root.task_id}; revoke it and pass --replace to issue another"
@@ -281,6 +334,7 @@ def issue(
         raise TaskError(f"the key directory {settings.key_dir} could not be used: {error.strerror}") from None
     finally:
         os.close(dir_fd)
+        os.close(task_lock)
 
 
 def _timestamp(moment: int) -> str:

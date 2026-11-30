@@ -243,9 +243,71 @@ def test_reports_a_docker_cli_that_cannot_start(settings):
 def test_a_success_whose_marker_was_left_behind_is_not_issued_twice(settings):
     first = issue(settings, Docker(settings))
     (settings.key_dir / g.NEXT_SUBJECT_FILE).write_text(first.root.subject + "\n")
+    docker = Docker(settings)
+    assert issue(settings, docker).root.task_id == first.root.task_id
+    assert (docker.calls, marker(settings)) == ([], None)
     with pytest.raises(g.TaskError, match="has a live task"):
         issue(settings, Docker(settings))
-    assert marker(settings) is None
+
+
+def test_a_task_written_after_a_timeout_is_returned_by_the_next_run(settings):
+    with pytest.raises(g.TaskError, match="did not finish"):
+        issue(settings, Docker(settings, timeout=True))
+    (subject,) = key_subjects(settings)
+    settings.task_file.write_bytes(task_bytes(settings, subject))
+    docker = Docker(settings)
+    assert issue(settings, docker).root.subject == subject
+    assert (docker.calls, marker(settings)) == ([], None)
+
+
+def test_a_marker_that_is_not_a_regular_file_is_replaced_by_a_new_key(settings):
+    settings.key_dir.mkdir(mode=0o700)
+    os.mkfifo(settings.key_dir / g.NEXT_SUBJECT_FILE)
+    descriptor = os.open(settings.key_dir, os.O_RDONLY)
+    try:
+        assert g.read_next_subject(descriptor) is None
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "file", "writable"])
+def test_refuses_a_task_directory_that_is_not_a_private_directory(settings, tmp_path, kind):
+    if kind == "symlink":
+        (tmp_path / "elsewhere").mkdir()
+        settings.task_dir.symlink_to(tmp_path / "elsewhere")
+    elif kind == "file":
+        settings.task_dir.write_bytes(b"")
+    else:
+        settings.task_dir.mkdir()
+        settings.task_dir.chmod(0o775)
+    docker = Docker(settings)
+    with pytest.raises(g.TaskError, match="the task directory .* (cannot be opened|must be owned)"):
+        issue(settings, docker)
+    assert (docker.calls, list(settings.key_dir.glob("*.key"))) == ([], [])
+
+
+@pytest.mark.parametrize(("key_root", "task_root"), [("keys", "keys"), ("keys/inner", "keys"), ("keys", "keys/inner")])
+def test_refuses_key_and_task_roots_that_overlap(settings, tmp_path, key_root, task_root):
+    (tmp_path / "keys" / "inner").mkdir(mode=0o700)
+    overlapping = make_settings(tmp_path, key_root=tmp_path / key_root, task_root=tmp_path / task_root)
+    docker = Docker(overlapping)
+    with pytest.raises(g.TaskError, match="must not be the same directory or inside one another"):
+        issue(overlapping, docker)
+    assert (docker.calls, list((tmp_path / "keys").rglob("*.key"))) == ([], [])
+
+
+def test_refuses_a_second_run_for_the_same_task_directory_from_another_key_root(settings, tmp_path):
+    (tmp_path / "other-keys").mkdir(mode=0o700)
+    other = make_settings(tmp_path, key_root=tmp_path / "other-keys")
+    holder = os.open(tmp_path / "tasks" / "main.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        docker = Docker(other)
+        with pytest.raises(g.TaskError, match="another task issue is running for the agent main"):
+            issue(other, docker)
+        assert docker.calls == []
+    finally:
+        os.close(holder)
 
 
 def test_a_marker_for_the_expired_task_key_is_not_reused(settings):

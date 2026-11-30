@@ -354,9 +354,9 @@ The task allows the four routed tools, `github.issues.list`, `github.issues.read
 One run does this, in order:
 
 1. Refuses an agent name that is not 1 to 32 of `a-z`, `0-9` and `-`, starting with a letter or digit.
-2. Requires the key root and the task root to be directories owned by the user and not group or other writable. Creates `<key-root>/<agent>` with mode 0700 and `<task-root>/<agent>` if they are missing.
-3. Takes a lock on the agent's key directory. A second run for the same agent is refused.
-4. Reads `<task-root>/<agent>/task.json`. If it holds a task that has not expired, the run is refused, unless `--replace` is given.
+2. Requires the key root and the task root to be directories owned by the user and not group or other writable, and neither to be the other or inside it. Creates `<key-root>/<agent>` with mode 0700 and `<task-root>/<agent>` if they are missing. Refuses a task directory that is a symlink, is not a directory, is owned by neither the user nor uid 10007, or is group or other writable.
+3. Takes a lock on `<task-root>/<agent>.lock`, which it creates and leaves in place, and one on the agent's key directory. A second run for the same task directory or the same key directory is refused.
+4. Reads `<task-root>/<agent>/task.json`. If it holds a task that has not expired, the run is refused, unless `--replace` is given. If that task is for the key in `next-subject`, an earlier run issued it without reporting it: the run removes `next-subject`, prints the task and stops.
 5. Makes a new key in the key directory, as `proxy keygen` does, and writes its public half to `next-subject` there.
 6. Gives the task directory to the issuer's uid (10007), with the `chown` run of [ADOPT.md](../../docs/ADOPT.md), step 3.
 7. Runs `task-issuer` with that scope, budget, lifetime and key, and `BAILIFF_TASK_DIR` set to the agent's task directory. This overrides a `BAILIFF_TASK_DIR` in `.env` for the run.
@@ -381,10 +381,11 @@ A run that fails after step 5 leaves `next-subject` in place, and the next run i
 Limits:
 
 - Step 4 reads only the expiry in `task.json`. A task whose budget is spent, or that was revoked, still counts as live until it expires. Pass `--replace` to issue over it.
-- `--replace` revokes nothing. The replaced task stays valid until it expires, for whoever holds its key, and its key stays in the key directory until the proxy prunes it. Revoke the old task first ([ADOPT.md](../../docs/ADOPT.md), step 7).
+- `--replace` revokes nothing. The replaced task stays valid until it expires, for whoever holds its key, and its key stays in the key directory until the proxy prunes it. The budget is per task, so an agent holding both has both budgets. Revoke the old task first ([ADOPT.md](../../docs/ADOPT.md), step 7).
+- The script passes its whole environment to `docker compose`, as a command typed in the same shell would. A `COMPOSE_PROJECT_NAME` there selects another project's stack and issuer state.
 - Eight hours is longer than the one hour default of `task issue`, so a copied key and task file are usable for longer. The lifetime and the budget are fixed in the script.
 - Whoever can run this script can issue a task. On a host where the agent runs as the operator's user, that includes the agent ([ADOPT.md](../../docs/ADOPT.md), Single-user development).
-- A `task-issuer` run that does not finish in 120 seconds is reported as unknown, and its container may still be running. Until it ends, the next run is refused by `task issue` as `another task issue is running`.
+- A `task-issuer` run that does not finish in 120 seconds is reported as unknown, and its container may still be running. Until it ends, the next run is refused by `task issue` as `another task issue is running`. Once it has written the task, the next run prints that task, as in step 4.
 - The issuer checks the task directory's owner from inside the container. On macOS with OrbStack, the host still lists the directory under the host user after step 6; observed with Docker 29.8.2, not checked on other hosts.
 
 ### Ports and upstream URLs
