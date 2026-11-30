@@ -822,13 +822,33 @@ def test_throttled_requests_are_retried(fast_retries, methods):
     assert api.throttles == audit_module.THROTTLE_RETRIES
 
 
+class HeldApi(ThrottledApi):
+    def __init__(self, manifests, unheld):
+        super().__init__(manifests, throttled=10**6)
+        self.unheld = unheld
+        self.released = threading.Event()
+
+    def request(self, method, path, headers, body):
+        if method in self.methods and self.throttles >= self.unheld:
+            self.released.wait(5)
+        return super().request(method, path, headers, body)
+
+
 def test_a_review_still_throttled_after_every_retry_fails_the_audit(fast_retries):
     manifests = manifests_in("webhook-ns")
-    api = ThrottledApi(manifests, throttled=10**6)
+    attempts = audit_module.THROTTLE_RETRIES + 1
+    api = HeldApi(manifests, unheld=attempts)
     audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1)
     with pytest.raises(RuntimeError, match="429 for /apis/authorization.k8s.io/v1/subjectaccessreviews after 5 "):
         audit.check()
-    assert audit_module.THROTTLE_RETRIES + 1 <= api.throttles <= audit_module.THROTTLE_RETRIES + 2
+    api.released.set()
+    finish = time.monotonic() + 2
+    while time.monotonic() < finish and any(
+        thread.name.startswith("webhook-audit-review") for thread in threading.enumerate()
+    ):
+        time.sleep(0.01)
+    assert not any(thread.name.startswith("webhook-audit-review") for thread in threading.enumerate())
+    assert attempts <= api.throttles <= attempts + 1
     assert api.reviews == []
 
 
