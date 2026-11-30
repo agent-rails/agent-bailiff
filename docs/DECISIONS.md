@@ -378,19 +378,13 @@ It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway
 
 ### Bundled zstd
 
-both binaries carry libzstd 1.5.7 without the CVE-2026-124851 fix, which is in zstd 1.6.0 (commit `0c9d297`, in `lib/decompress/zstd_decompress_block.c`); the CVE covers 1.5.1 through 1.5.7.
-
-This rests on the build inputs; strings in the binaries only corroborate it.
+Both binaries carry libzstd 1.5.7 without the CVE-2026-124851 fix, which is in zstd 1.6.0 (commit `0c9d297`, in `lib/decompress/zstd_decompress_block.c`); the CVE covers 1.5.1 through 1.5.7. This rests on the build inputs; strings in the binaries only corroborate it.
 
 `claude` 2.1.301 is built with Bun v1.4.3, which compiles zstd at commit `f8745da`, the v1.5.7 tag, with only a patch to its BMI2 probe; the binary contains that commit hash.
 
-agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`, whose vendored source lacks 13 of the fix's 15 distinct added lines; `2.1.3+zstd.1.5.7` lacks them too, so the floor is `2.2.0+zstd.1.6.0`.
+agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`, whose vendored source lacks 13 of the fix's 15 distinct added lines; `2.1.3+zstd.1.5.7` lacks them too, so the floor is `2.2.0+zstd.1.6.0`. Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd.
 
-Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd.
-
-agentgateway decodes zstd on LLM routes (`llm/mod.rs`), under the HTTP compression policy (`http/compression/mod.rs`) and in OIDC session cookies after decryption (`http/oidc/session.rs`); live-run configures only an MCP listener to the loopback fake upstream, with none of those.
-
-Whether the MCP proxy path or `claude`'s Bun fetch decodes zstd responses is not verified.
+agentgateway decodes zstd on LLM routes (`llm/mod.rs`), under the HTTP compression policy (`http/compression/mod.rs`) and in OIDC session cookies after decryption (`http/oidc/session.rs`); live-run configures only an MCP listener to the loopback fake upstream, with none of those. Whether the MCP proxy path or `claude`'s Bun fetch decodes zstd responses is not verified.
 
 As of 2026-11-27 no pin bump is known to fix either: agentgateway has no release after v1.7.0 and its main branch still locks `zstd-sys 2.1.2`; claude-code 2.1.332 reports Bun v1.4.6 (no `bun-v1.4.6` tag in oven-sh/bun as of 2026-11-27) and no longer contains the v1.5.7 hash, an unresolved candidate whose zstd is not established.
 
@@ -421,11 +415,9 @@ The earlier rule trusted a single-label name over plain http to resolve inside t
 
 A CA key that is never written cannot be taken from the host later; the cost is that revoking a leaf means a reissue and a new `ca.pem` for every client. A sidecar from an image already pinned adds no image to the supply chain, and sharing its namespace keeps gitea-mcp's plain http on loopback.
 
-Public `https` upstreams keep the system roots, since the install CA signs only names in the stack. The OTLP hop to Jaeger stays plaintext; it carries docket metadata, never arguments or credentials. TLS adds no defence against prompt injection. See [THREAT_MODEL.md](THREAT_MODEL.md) and [UPGRADE.md](UPGRADE.md).
-
-### Rejected
-
 Mutual TLS to upstreams was rejected, since the released credential already authenticates the gateway; automatic rotation, ACME and SPIFFE are fleet and multi-host concerns.
+
+Public `https` upstreams keep the system roots, since the install CA signs only names in the stack. The OTLP hop to Jaeger stays plaintext; it carries docket metadata, never arguments or credentials. TLS adds no defence against prompt injection. See [THREAT_MODEL.md](THREAT_MODEL.md) and [UPGRADE.md](UPGRADE.md).
 
 ## D25. Provider privilege check before a credential is stored
 
@@ -447,7 +439,7 @@ After a refusal bootstrap writes `refused` first, so `credential-put` stops wait
 
 Bootstrap deletes nothing once it has handed off the token, which it records in memory as it writes `checked` and never infers from `checked` on disk, since `credential-put` removes that file after storing the token; it then writes no `refused` either, since `credential-put` looks for `checked` and `refused` in turn and could miss `checked`, then find a `refused` written after it, storing nothing while the token stays live; it refuses to start beside a `checked` left by another run.
 
-Bootstrap runs as PID 1, which the kernel sends no signal it has no handler for (pid_namespaces(7)), so without one a compose stop's SIGTERM did nothing and the SIGKILL 10 seconds later skipped this cleanup; bootstrap now raises a `Stopped` error on the first SIGTERM or SIGINT, outside the `Exception` hierarchy so no ordinary handler swallows it, that takes the same refusal path from the wait for `ready` until the hand-off and exits 1, and its compose `stop_grace_period` of 45 seconds covers the 30 second delete. Later signals are only recorded, so none cuts the `refused` mark or the delete short, and a first one that lands while `checked` is written is held until the hand-off is recorded, so it never deletes a handed-off token; a first one that lands as another error enters the refusal path, before stops are held there, is caught one handler further out, so the refusal still runs, once; SIGKILL after the grace stays the bound.
+Bootstrap runs as PID 1, which the kernel sends no signal it has no handler for (pid_namespaces(7)), so without one a compose stop's SIGTERM did nothing and the SIGKILL 10 seconds later skipped this cleanup; bootstrap now raises a `Stopped` error on the first SIGTERM or SIGINT, outside the `Exception` hierarchy so no ordinary handler swallows it, that takes the same refusal path from the wait for `ready` until the hand-off and exits 1, and its compose `stop_grace_period` of 45 seconds covers the 30 second delete. Later signals are only recorded, so none cuts the `refused` mark or the delete short, and a first one that lands while `checked` is written is held until the hand-off is recorded, so it never deletes a handed-off token; a first one that lands as another error enters the refusal path, before stops are held there, is caught one handler further out, so the refusal still runs, once; SIGKILL after the grace stays the bound. `init: true` alone was rejected: it forwards SIGTERM to a child that still has no handler, so the cleanup is skipped all the same. Blocking SIGTERM with `pthread_sigmask` around the `checked` write was rejected: it masks only the calling thread, and with a second thread alive the Python handler still ran in the main thread while it was blocked (Python 3.13 on macOS); Gitea requests run a watchdog thread.
 
 A stop while bootstrap waits for the store report or retires older tokens, with `credential-put` stopped too, leaves the minted token unstored in Gitea until a later successful run retires it, as does a stop timeout under the grace or a `docker kill`.
 
@@ -478,12 +470,6 @@ Only the operator links the check to the store: the fingerprint catches a wrong 
 Running the check inside the custodian would put the key encryption key on a networked process, and a signed check result would need a new key and trust root for one provider.
 
 An earlier release cannot decrypt a row stored with an exception set; see [UPGRADE.md](UPGRADE.md#credential-checks). See [THREAT_MODEL.md](THREAT_MODEL.md) for the residuals.
-
-### Rejected
-
-`init: true` alone was rejected: it forwards SIGTERM to a child that still has no handler, so the cleanup is skipped all the same.
-
-Blocking SIGTERM with `pthread_sigmask` around the `checked` write was rejected: it masks only the calling thread, and with a second thread alive the Python handler still ran in the main thread while it was blocked (Python 3.13 on macOS); Gitea requests run a watchdog thread.
 
 ## D26. A bounded wait on the credential store
 
@@ -523,6 +509,8 @@ Retrying inside the custodian was rejected: it restores the stall it replaces.
 
 A second connection for reads was rejected: another process's pending or exclusive lock blocks it exactly as it blocks the first.
 
+### Revisit when
+
 If `store_busy` refusals become common, revisit write-ahead logging with those costs in the plan.
 
 ## D27. Response admission: claim, then size, then slot
@@ -537,9 +525,7 @@ check-config refuses a gateway `maxBufferSize` over 2 MiB. [AGENTGATEWAY.md](AGE
 
 ### Why
 
-The earlier order took the slot first and the entry last. A call shed for lack of a slot, or abandoned while it waited, left its entry and the released credential in memory until `inflight_ttl`, and counted against `inflight_max` and the tenant's share, so shed results could refuse later releases as `inflight_full`.
-
-A result with no entry held a slot and a scan worker's queue place before it was refused. Taking the entry first removes both.
+The earlier order took the slot first and the entry last. A call shed for lack of a slot, or abandoned while it waited, left its entry and the released credential in memory until `inflight_ttl`, and counted against `inflight_max` and the tenant's share, so shed results could refuse later releases as `inflight_full`. A result with no entry held a slot and a scan worker's queue place before it was refused. Taking the entry first removes both.
 
 The input cap matches the body limit agentgateway v1.7.0 already enforces, so the redactor no longer accepts scans the gateway never delivers: one 2 MiB result (an array of empty objects) peaked at 54 MiB of Python heap in the scan, measured with `tracemalloc` on 2026-11-29. The output cap stays at 4 MiB because redaction re-encodes with ASCII escapes and can grow a result.
 
@@ -549,11 +535,11 @@ The limit of 4 comes from a probe on the prototype over the Unix socket at 115 u
 
 ### Memory bound
 
-the bound is not "16 slots times the body cap". The gRPC server deserializes each `McpResponse` (up to grpcio's 4 MiB receive limit) on one of 32 threads before the handler runs, so up to 32 bodies, 128 MiB, can be held whatever admission decides. On top of that each scan worker holds the parsed result while it scans, 54 MiB at the peak measured above, so at most 2 such scans at once.
+The bound is not "16 slots times the body cap". The gRPC server deserializes each `McpResponse` (up to grpcio's 4 MiB receive limit) on one of 32 threads before the handler runs, so up to 32 bodies, 128 MiB, can be held whatever admission decides. On top of that each scan worker holds the parsed result while it scans, 54 MiB at the peak measured above, so at most 2 such scans at once.
 
 ### At 10 times the load
 
-results beyond the 16 slots are shed after the upstream acted; each has already freed its entry, so releases are not refused for it. At 1150 unmatched results per second the planning estimate, not a measurement, is 34% of records lost at limit 4; the count line keeps the flood visible. Release latency under that flood was not measured: up to 4 unmatched appends at once share the docket client lock with releases. The fix for sheds is a scanner that does not hold the request processor's GIL, which is not built.
+Results beyond the 16 slots are shed after the upstream acted; each has already freed its entry, so releases are not refused for it. At 1150 unmatched results per second the planning estimate, not a measurement, is 34% of records lost at limit 4; the count line keeps the flood visible. Release latency under that flood was not measured: up to 4 unmatched appends at once share the docket client lock with releases. The fix for sheds is a scanner that does not hold the request processor's GIL, which is not built.
 
 ### Not goals
 
@@ -570,9 +556,7 @@ Freeing the entry from the shed path instead of claiming first (leaves the unmat
 
 ### Decision
 
-agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and nothing in the gateway or the custodian sets a deadline on a whole call; the client's read deadline (30 s by default, counted from the response headers) ends only its own wait.
-
-With agentgateway v1.7.0 it narrows both gaps instead:
+agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and nothing in the gateway or the custodian sets a deadline on a whole call; the client's read deadline (30 s by default, counted from the response headers) ends only its own wait. With agentgateway v1.7.0 it narrows both gaps instead:
 
 - check-config requires `frontendPolicies.accessLog.remove` to include `mcp.error.message`, refuses `config.logging` keys other than `level` and `format`, and refuses `fields` under `config.tracing` and `config.metrics`, so the measured access line does not keep the upstream error message.
 - The client and the proxy report a JSON-RPC error as `OutcomeUnknown` without its text and skip stream messages for other ids.
