@@ -64,7 +64,7 @@ $ export UPSTREAM=gitea COMPOSE_PROFILES=gitea
 | `gitea` | image default | `gitea` profile: upstream Git service, with no network and HTTP only on a Unix socket |
 | `gitea-mcp-tls` | 10013 | `gitea` profile: TLS sidecar for gitea-mcp, the pinned agentgateway image with `gitea-mcp-tls.json`; serves its install leaf on `upstream` port 8443 and proxies plain HTTPS to `127.0.0.1:8080` with the Host set to that address (gitea-mcp refuses any other Host on a loopback bind), with its admin, stats and readiness ports on loopback |
 | `gitea-mcp` | 10014 | `gitea` profile: Gitea's MCP server (`gitea-mcp-server:1.13.0`), in the sidecar's network namespace, listening on `127.0.0.1:8080` only |
-| `github-mcp-tls` | 10016 | `github` profile: TLS sidecar for github-mcp, the pinned agentgateway image with `github-mcp-tls.json`; serves its install leaf on `upstream` port 8443 and proxies to `127.0.0.1:8082`; also joins `egress`, since github-mcp shares its network namespace and calls the GitHub API |
+| `github-mcp-tls` | 10016 | `github` profile: TLS sidecar for github-mcp, the pinned agentgateway image with `github-mcp-tls.json`; serves its install leaf on `upstream` port 8443 and proxies to `127.0.0.1:8082`; adds a placeholder `Authorization` header to a request that has none ([Run the github profile](#run-the-github-profile)); also joins `egress`, since github-mcp shares its network namespace and calls the GitHub API |
 | `github-mcp` | 10017 | `github` profile: GitHub's MCP server (`github-mcp-server:v2.3.0`), in the sidecar's network namespace, listening on `127.0.0.1:8082` only, started with `--read-only` and four tools |
 | `gateway` | 10004 | agentgateway v1.7.0 with the decide, custodian and redactor processors and the refusal guard, `failClosed`; serves MCP over TLS with its install leaf |
 | `decide` | 10002 | Verifies the chain, checks scope and budget, writes the ledger |
@@ -556,13 +556,15 @@ flowchart LR
    $ docker compose up --build --detach --wait
    ```
 
-   No credential is stored yet, so no call succeeds. With Docker 29.8.2 and Compose v5.5.0, `agent-bailiff proxy tools` then failed with `initialize returned HTTP 401`.
+   No credential is stored yet, so no call succeeds. The tools can be listed: `agent-bailiff proxy tools` prints the four of them once step 5 has issued a task.
 4. Store a token, then schedule the job that replaces it ([GitHub token refresh](#github-token-refresh)). The token lasts one hour.
 5. Issue a task to each agent ([GitHub task per agent](#github-task-per-agent)). The run prints the `--task-file` and `--key-dir` arguments for that agent.
 6. Copy the install CA to the host ([Trust the install CA](#trust-the-install-ca)).
 7. Add the proxy to the agent host's MCP config, as in [ADOPT.md](../../docs/ADOPT.md), step 6, with the two arguments of step 5, `--gateway-url https://127.0.0.1:18090/mcp`, `--gateway-ca` with the copy of step 6, and `--routes` with `upstreams/github-routes.json` or your copy of it. The proxy must use the routes decide loaded.
 
 A task lasts 8 hours and 100 calls. When it expires, run step 5 again. When its budget runs out first, the script refuses to issue over it: revoke the task ([ADOPT.md](../../docs/ADOPT.md), step 7), then run step 5 with `--replace`. The proxy reads the task file before each call and switches to the new task without a restart ([ADOPT.md](../../docs/ADOPT.md), Renew).
+
+github-mcp-server v2.3.0 answers every request that has no `Authorization` header with 401, `initialize` and `tools/list` included, and one whose token is not in a GitHub token form with 400. The custodian sets the credential header only on an allowed `tools/call`, so the gateway's own `initialize` and `tools/list` carry none. For those, `github-mcp-tls` sets `Authorization: Bearer ghs_placeholder` on a request that has no such header and leaves a request that has one unchanged (`github-mcp-tls.json`). The placeholder is a fixed string in the repository, not a credential. The server checks only its form before a tool runs.
 
 On a host where the agent runs as the user who owns the Docker socket, `proxy run` refuses to start without `--allow-shared-user`, and with it the task scope does not bind the agent ([ADOPT.md](../../docs/ADOPT.md), Single-user development). Such a host shows that the path works, not that it holds an agent.
 
@@ -573,7 +575,9 @@ Limits of the profile, beyond those of its two scripts:
 - The token carries `contents: read` on the whole repository. A task does not narrow what the token can reach; it narrows the calls that are given the token.
 - The egress of `github-mcp-tls` and `github-mcp` is not filtered, and a route binds only the owner, the repository and the method ([THREAT_MODEL.md](../../docs/THREAT_MODEL.md)). Issue and pull request numbers and every other argument are not checked. `issue_read` offers `get_sub_issues` and `get_parent`, which may return issues of another repository that the token can read; this was not tested.
 - One GitHub App installation serves every agent, and GitHub limits requests per installation. The stack sets no per-agent share of that limit.
-- No test in this repository calls GitHub. Steps 3 and 5 were run by hand on macOS with OrbStack; a tool call with a stored token was not.
+- The placeholder depends on github-mcp-server v2.3.0 checking only the form of a token on `initialize` and `tools/list`. A later version that checks the token at GitHub there would answer the gateway's `initialize` with an error, and no call would be forwarded. `tests/test_quickstart_github.py` starts the profile and fails then; it runs with the pinned image, so check it when you change the pin.
+- A request that reaches `github-mcp-tls` with no `Authorization` header is now answered by github-mcp instead of refused with 401. A tool call made that way carries the placeholder. In a test of the server alone, GitHub refused a call with a made-up token with 401 `Bad credentials`. A tool that needs no token at GitHub was not looked for.
+- No test in this repository calls GitHub. All seven steps were run by hand on 2026-11-30, on macOS with OrbStack, Docker 29.8.2 and Compose v5.5.0, with a token of a read-only GitHub App installed on one repository: `list_issues`, `issue_read` and `list_pull_requests` on that repository returned its data, and `list_issues` on another repository was refused with `out_of_scope`. `pull_request_read`, token expiry and the scheduled refresh were not run.
 
 ## Certificates
 

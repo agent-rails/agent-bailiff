@@ -31,6 +31,7 @@ pytestmark = [
 ]
 
 PROFILES = ("gitea",)
+UPSTREAM_PROFILES = ("gitea", "github")
 
 _spec = importlib.util.spec_from_file_location("quickstart_bootstrap", QUICKSTART / "bootstrap.py")
 assert _spec is not None and _spec.loader is not None
@@ -408,7 +409,7 @@ class Stack:
             "GITEA_MCP_PORT": str(gitea_mcp_port),
             "JAEGER_PORT": str(self.jaeger_port),
             "GATEWAY_PORT": str(self.gateway_port),
-            "UPSTREAM": "gitea" if "gitea" in self.profiles else "stub",
+            "UPSTREAM": next((profile for profile in self.profiles if profile in UPSTREAM_PROFILES), "stub"),
             **(env or {}),
         }
         self.volumes = {
