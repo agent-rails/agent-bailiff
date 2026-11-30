@@ -729,6 +729,7 @@ def test_an_unknown_reason_has_no_action():
         ("effector_rbac_unverified", "retry_later"),
         ("effector_restart_unverified", "retry_later"),
         ("effector_webhook_unverified", "retry_later"),
+        ("effector_token_expired", "retry_later"),
         ("effector_kubernetes_429", "retry_later"),
         ("effector_kubernetes_403", "stop"),
         ("effector_kubernetes_404", "stop"),

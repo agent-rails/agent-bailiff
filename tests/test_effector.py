@@ -470,6 +470,25 @@ def test_an_unreadable_token_file_is_recorded_as_outcome_unknown(token_file):
     assert docket.entries[-1].outcome == "outcome_unknown"
 
 
+@pytest.mark.parametrize("age", [600, 601, 660])
+def test_a_call_at_or_after_the_token_expiry_is_refused_and_not_sent(token_file, age):
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - age) + "\n")
+    instance, transport, docket = effector(token_file)
+    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_token_expired"
+    assert transport.requests == []
+    assert [(entry.decision, entry.outcome, entry.reason, entry.performed) for entry in docket.entries] == [
+        ("attempt", None, None, False),
+        ("outcome", "refused", "token_expired", False),
+    ]
+
+
+def test_a_call_one_second_before_the_token_expiry_is_sent(token_file):
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 599) + "\n")
+    instance, transport, _ = effector(token_file)
+    assert instance.call(scale_params(), release_for(), NOW + 2)["isError"] is False
+    assert len(transport.requests) == 1
+
+
 def test_an_unexpected_client_failure_is_recorded_as_outcome_unknown(token_file):
     instance, _, docket = effector(token_file, FakeTransport(error=RuntimeError("bug")))
     assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_outcome_unknown"
@@ -854,7 +873,7 @@ def test_a_restart_patches_the_deployment_as_its_own_field_manager_at_the_releas
         body=b'{"metadata": {"name": "api", "generation": 4}, "status": {"observedGeneration": 3}}'
     )
     result = KubernetesClient(transport, token_file).call(
-        operation, {"namespace": "staging", "name": "api"}, "tenant-a", "op-1", "t" * 32, NOW, "release"
+        operation, {"namespace": "staging", "name": "api"}, "tenant-a", "op-1", "t" * 32, NOW, NOW, "release"
     )
     [(method, path, headers, body)] = transport.requests
     assert (method, path) == (
@@ -931,6 +950,7 @@ def test_a_token_that_is_not_short_lived_is_refused_before_any_request(tmp_path,
             "tenant-a",
             "op-1",
             "t" * 32,
+            NOW,
             NOW,
         )
     assert transport.requests == []
