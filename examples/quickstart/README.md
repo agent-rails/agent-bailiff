@@ -538,16 +538,17 @@ The `github` profile puts GitHub's MCP server behind the gateway, for an agent o
 flowchart LR
     agent["agent host"] -->|"stdio"| proxy["agent-bailiff proxy"]
     proxy -->|"TLS, 127.0.0.1:18090"| gateway["gateway"]
+    gateway -->|"authorize call"| decide["decide"]
     gateway --> sidecar["github-mcp-tls"]
     sidecar --> server["github-mcp"]
-    server -->|"token of one call"| github["api.github.com"]
+    server -->|"installation token"| github["api.github.com"]
     job["github_token.py"] -->|"put-credential"| custodian["custodian"]
-    custodian -->|"header per allowed call"| gateway
+    custodian -->|"credential header on allowed call"| gateway
     task["github_task.py"] -->|"task.json, key"| proxy
 ```
 
 1. On an install made by an earlier release, reissue the certificates once ([UPGRADE.md](../../docs/UPGRADE.md), GitHub sidecar certificate). A fresh install needs no step.
-2. Check the repository. `upstreams/github.json` binds the credential to `github/repos/agent-rails/agent-bailiff/*`. For another repository, copy `github.json` and `github-routes.json` to a directory of your own, change `binding_resource`, and name the directory in `BAILIFF_UPSTREAMS` ([`upstreams/schema.md`](upstreams/schema.md)).
+2. Check the repository. `upstreams/github.json` binds the credential to `github/repos/agent-rails/agent-bailiff/*`. For another repository, copy `github.json` and `github-routes.json` to a directory of your own, change `binding_resource`, and name the directory in `BAILIFF_UPSTREAMS` ([`upstreams/schema.md`](upstreams/schema.md)). Set the same owner and repository in the token job's config (step 4) and in the arguments of the task script (step 5). Nothing compares the three.
 3. Start the stack:
 
    ```console
@@ -561,7 +562,7 @@ flowchart LR
 6. Copy the install CA to the host ([Trust the install CA](#trust-the-install-ca)).
 7. Add the proxy to the agent host's MCP config, as in [ADOPT.md](../../docs/ADOPT.md), step 6, with the two arguments of step 5, `--gateway-url https://127.0.0.1:18090/mcp`, `--gateway-ca` with the copy of step 6, and `--routes` with `upstreams/github-routes.json` or your copy of it. The proxy must use the routes decide loaded.
 
-A task lasts 8 hours and 100 calls. When either runs out, run step 5 again. The proxy reads the task file before each call and switches to the new task without a restart ([ADOPT.md](../../docs/ADOPT.md), Renew).
+A task lasts 8 hours and 100 calls. When it expires, run step 5 again. When its budget runs out first, the script refuses to issue over it: revoke the task ([ADOPT.md](../../docs/ADOPT.md), step 7), then run step 5 with `--replace`. The proxy reads the task file before each call and switches to the new task without a restart ([ADOPT.md](../../docs/ADOPT.md), Renew).
 
 On a host where the agent runs as the user who owns the Docker socket, `proxy run` refuses to start without `--allow-shared-user`, and with it the task scope does not bind the agent ([ADOPT.md](../../docs/ADOPT.md), Single-user development). Such a host shows that the path works, not that it holds an agent.
 
@@ -570,7 +571,7 @@ Limits of the profile, beyond those of its two scripts:
 - Issue and pull request text is written by other people and reaches the model as tool results. It can steer the agent to further reads the task allows, and to anything else the agent can do on its host without the gateway.
 - An agent that also holds a GitHub credential of its own, such as a `gh` login, does not need the gateway. The profile limits only calls made through it.
 - The token carries `contents: read` on the whole repository. A task does not narrow what the token can reach; it narrows the calls that are given the token.
-- The egress of `github-mcp-tls` and `github-mcp` is not filtered, and a route binds only the owner, the repository and the method ([THREAT_MODEL.md](../../docs/THREAT_MODEL.md)).
+- The egress of `github-mcp-tls` and `github-mcp` is not filtered, and a route binds only the owner, the repository and the method ([THREAT_MODEL.md](../../docs/THREAT_MODEL.md)). Issue and pull request numbers and every other argument are not checked. `issue_read` offers `get_sub_issues` and `get_parent`, which may return issues of another repository that the token can read; this was not tested.
 - One GitHub App installation serves every agent, and GitHub limits requests per installation. The stack sets no per-agent share of that limit.
 - No test in this repository calls GitHub. Steps 3 and 5 were run by hand on macOS with OrbStack; a tool call with a stored token was not.
 
