@@ -46,6 +46,8 @@ $ head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' \
       --config /var/lib/bailiff/custodian/config.json --tenant quickstart --credential-id stub-token --target stub
 ```
 
+The `github` profile runs GitHub's MCP server for an agent on the host; see [Run the github profile](#run-the-github-profile).
+
 The walkthrough below uses Gitea, which runs only under the `gitea` profile, so first:
 
 ```console
@@ -527,6 +529,50 @@ agent-bailiff docket verify: 9 records verified, 9 printed
 The `revoke` record is the operator's; the agent container mounts neither the control key nor the ledger.
 
 The refusal after the revoke is not in the docket: decide could not verify the chain, so it logs the refusal instead of recording it.
+
+## Run the github profile
+
+The `github` profile puts GitHub's MCP server behind the gateway, for an agent on the host that reads the issues and pull requests of one repository. Nothing in it is scripted end to end: the operator runs each step. The steps are in the order they depend on each other.
+
+```mermaid
+flowchart LR
+    agent["agent host"] -->|"stdio"| proxy["agent-bailiff proxy"]
+    proxy -->|"TLS, 127.0.0.1:18090"| gateway["gateway"]
+    gateway --> sidecar["github-mcp-tls"]
+    sidecar --> server["github-mcp"]
+    server -->|"token of one call"| github["api.github.com"]
+    job["github_token.py"] -->|"put-credential"| custodian["custodian"]
+    custodian -->|"header per allowed call"| gateway
+    task["github_task.py"] -->|"task.json, key"| proxy
+```
+
+1. On an install made by an earlier release, reissue the certificates once ([UPGRADE.md](../../docs/UPGRADE.md), GitHub sidecar certificate). A fresh install needs no step.
+2. Check the repository. `upstreams/github.json` binds the credential to `github/repos/agent-rails/agent-bailiff/*`. For another repository, copy `github.json` and `github-routes.json` to a directory of your own, change `binding_resource`, and name the directory in `BAILIFF_UPSTREAMS` ([`upstreams/schema.md`](upstreams/schema.md)).
+3. Start the stack:
+
+   ```console
+   $ export UPSTREAM=github COMPOSE_PROFILES=github
+   $ docker compose up --build --detach --wait
+   ```
+
+   No credential is stored yet, so no call succeeds. With Docker 29.8.2 and Compose v5.5.0, `agent-bailiff proxy tools` then failed with `initialize returned HTTP 401`.
+4. Store a token, then schedule the job that replaces it ([GitHub token refresh](#github-token-refresh)). The token lasts one hour.
+5. Issue a task to each agent ([GitHub task per agent](#github-task-per-agent)). The run prints the `--task-file` and `--key-dir` arguments for that agent.
+6. Copy the install CA to the host ([Trust the install CA](#trust-the-install-ca)).
+7. Add the proxy to the agent host's MCP config, as in [ADOPT.md](../../docs/ADOPT.md), step 6, with the two arguments of step 5, `--gateway-url https://127.0.0.1:18090/mcp`, `--gateway-ca` with the copy of step 6, and `--routes` with `upstreams/github-routes.json` or your copy of it. The proxy must use the routes decide loaded.
+
+A task lasts 8 hours and 100 calls. When either runs out, run step 5 again. The proxy reads the task file before each call and switches to the new task without a restart ([ADOPT.md](../../docs/ADOPT.md), Renew).
+
+On a host where the agent runs as the user who owns the Docker socket, `proxy run` refuses to start without `--allow-shared-user`, and with it the task scope does not bind the agent ([ADOPT.md](../../docs/ADOPT.md), Single-user development). Such a host shows that the path works, not that it holds an agent.
+
+Limits of the profile, beyond those of its two scripts:
+
+- Issue and pull request text is written by other people and reaches the model as tool results. It can steer the agent to further reads the task allows, and to anything else the agent can do on its host without the gateway.
+- An agent that also holds a GitHub credential of its own, such as a `gh` login, does not need the gateway. The profile limits only calls made through it.
+- The token carries `contents: read` on the whole repository. A task does not narrow what the token can reach; it narrows the calls that are given the token.
+- The egress of `github-mcp-tls` and `github-mcp` is not filtered, and a route binds only the owner, the repository and the method ([THREAT_MODEL.md](../../docs/THREAT_MODEL.md)).
+- One GitHub App installation serves every agent, and GitHub limits requests per installation. The stack sets no per-agent share of that limit.
+- No test in this repository calls GitHub. Steps 3 and 5 were run by hand on macOS with OrbStack; a tool call with a stored token was not.
 
 ## Certificates
 
