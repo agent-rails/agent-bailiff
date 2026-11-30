@@ -345,6 +345,49 @@ Limits:
 - Step 5 needs a Docker CLI whose `container rm --force` exits 0 when no such container exists. Where it exits non-zero, every run fails before the put.
 - While `put-credential` writes the store, a release can be refused as `store_busy`, which the agent sees as `release_refused` (D26). The call can be retried.
 
+### GitHub task per agent
+
+`github_task.py` runs on the host, as the operator. It issues one task for the `github` profile to one named agent, bound to a key made for that task. Each agent has its own key directory and task directory, so several agents can work at once without sharing a key, a task or a budget.
+
+The task allows the four routed tools, `github.issues.list`, `github.issues.read`, `github.pulls.list` and `github.pulls.read`, on `github/repos/<owner>/<repository>/*`. Its budget is 100 calls, the most the stack's issuer allows. It lasts 8 hours and cannot be delegated.
+
+One run does this, in order:
+
+1. Refuses an agent name that is not 1 to 32 of `a-z`, `0-9` and `-`, starting with a letter or digit.
+2. Requires the key root and the task root to be directories owned by the user and not group or other writable, and neither to be the other or inside it. Creates `<key-root>/<agent>` with mode 0700 and `<task-root>/<agent>` if they are missing. Refuses a task directory that is a symlink, is not a directory, is owned by neither the user nor uid 10007, or is group or other writable.
+3. Takes a lock on `<task-root>/<agent>.lock`, which it creates and leaves in place, and one on the agent's key directory. A second run for the same task directory or the same key directory is refused.
+4. Reads `<task-root>/<agent>/task.json`. If it holds a task that has not expired, the run is refused, unless `--replace` is given. If that task is for the key in `next-subject`, an earlier run issued it without reporting it: the run removes `next-subject`, prints the task and stops.
+5. Makes a new key in the key directory, as `proxy keygen` does, and writes its public half to `next-subject` there.
+6. Gives the task directory to the issuer's uid (10007), with the `chown` run of [ADOPT.md](../../docs/ADOPT.md), step 3.
+7. Runs `task-issuer` with that scope, budget, lifetime and key, and `BAILIFF_TASK_DIR` set to the agent's task directory. This overrides a `BAILIFF_TASK_DIR` in `.env` for the run.
+8. Reads `task.json` again, requires that it holds a task for the new key, and removes `next-subject`.
+
+Run it from the repository's virtual environment, with the stack up under `UPSTREAM=github COMPOSE_PROFILES=github`. It uses the `compose.yaml` beside it unless `--compose-file` names another:
+
+```console
+$ .venv/bin/python -I examples/quickstart/github_task.py --agent main --owner acme --repository widgets \
+    --key-root /path/to/keys --task-root /path/to/tasks --docker /usr/local/bin/docker --docker-context default
+agent-bailiff task issue: wrote /out/task.json, expires at 1796059299, grant_id 60ae91e201c34d06a7c380e00a88ee90
+task task-454e37667f4ddc13 for main, expires at 2026-11-30T17:21:39Z
+--task-file /path/to/tasks/main/task.json --key-dir /path/to/keys/main
+```
+
+The last line holds the two arguments `agent-bailiff proxy run` needs for this agent. `--owner` and `--repository` must name the repository in the upstream's `binding_resource`, the only resource the credential binding covers. The script does not compare them.
+
+A refusal prints one line that starts with `github_task refused:` and exits 1. The messages of `task issue` itself go to stderr unchanged.
+
+A run that fails after step 5 leaves `next-subject` in place, and the next run issues to the same key instead of making a new one. `task issue` then sees the same request and finishes an issue it left in `task.json.pending`, as in [ADOPT.md](../../docs/ADOPT.md), Grant recording. When `task issue` says to remove a pending file instead, do that as its message says.
+
+Limits:
+
+- Step 4 reads only the expiry in `task.json`. A task whose budget is spent, or that was revoked, still counts as live until it expires. Pass `--replace` to issue over it.
+- `--replace` revokes nothing. The replaced task stays valid until it expires, for whoever holds its key, and its key stays in the key directory until the proxy prunes it. The budget is per task, so an agent holding both has both budgets. Revoke the old task first ([ADOPT.md](../../docs/ADOPT.md), step 7).
+- The script passes its whole environment to `docker compose`, as a command typed in the same shell would. A `COMPOSE_PROJECT_NAME` there selects another project's stack and issuer state.
+- Eight hours is longer than the one hour default of `task issue`, so a copied key and task file are usable for longer. The lifetime and the budget are fixed in the script.
+- Whoever can run this script can issue a task. On a host where the agent runs as the operator's user, that includes the agent ([ADOPT.md](../../docs/ADOPT.md), Single-user development).
+- A `task-issuer` run that does not finish in 120 seconds is reported as unknown, and its container may still be running. Until it ends, the next run is refused by `task issue` as `another task issue is running`. Once it has written the task, the next run prints that task, as in step 4.
+- The issuer checks the task directory's owner from inside the container. On macOS with OrbStack, the host still lists the directory under the host user after step 6; observed with Docker 29.8.2, not checked on other hosts.
+
 ### Ports and upstream URLs
 
 Bootstrap refuses an upstream URL that names a stack service, `localhost`, or a loopback, link-local, unspecified or multicast address.
