@@ -905,6 +905,53 @@ def test_a_retry_waits_at_least_the_retry_after_the_api_gave(monkeypatch):
     assert waits == [3.5, 3.5]
 
 
+def test_a_retry_after_of_exactly_the_limit_is_waited(monkeypatch):
+    waits = []
+    delay = audit_module._retry_delay
+    monkeypatch.setattr(audit_module, "_retry_delay", lambda *args: waits.append(delay(*args)) or 0.0)
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: high)
+    manifests = manifests_in("webhook-ns")
+    api = ThrottledApi(manifests, throttled=1, retry_after=audit_module.RETRY_AFTER_MAX_SECONDS)
+    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1).check()
+    assert waits == [30.5]
+
+
+class FirstReviewThrottled(FakeApi):
+    def __init__(self, manifests):
+        super().__init__(manifests)
+        self.first = None
+
+    def request(self, method, path, headers, body):
+        if method == "GET":
+            return super().request(method, path, headers, body)
+        if json.loads(body) == self.first:
+            raise Throttled(None)
+        return 500, b""
+
+
+def test_a_failed_review_is_reported_while_an_earlier_review_is_still_retrying(monkeypatch):
+    monkeypatch.setattr(audit_module, "RETRY_BASE_SECONDS", 30.0)
+    monkeypatch.setattr(audit_module, "RETRY_MAX_SECONDS", 30.0)
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: high)
+    manifests = manifests_in("webhook-ns")
+    api = FirstReviewThrottled(manifests)
+    requests = WebhookAudit._access_requests
+
+    def captured(self):
+        result = requests(self)
+        api.first = json.loads(json.dumps(result[0][1]))
+        return result
+
+    monkeypatch.setattr(WebhookAudit, "_access_requests", captured)
+    audit = WebhookAudit(
+        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, review_deadline=5.0
+    )
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
+        audit.check()
+    assert time.monotonic() - started < 4.0
+
+
 def test_a_retry_after_longer_than_the_audit_waits_fails_the_audit():
     manifests = manifests_in("webhook-ns")
     api = ThrottledApi(manifests, throttled=10**6, retry_after=31.0)

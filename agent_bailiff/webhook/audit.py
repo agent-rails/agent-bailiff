@@ -681,12 +681,16 @@ class WebhookAudit:
                 )
             )
         except TimeoutError:
+            if failures:
+                raise failures[0] from None
             raise RuntimeError(
                 f"access reviews did not finish within {self._review_deadline} seconds; "
                 "check API server latency, then rerun audit"
             ) from None
-        except ReviewNotStarted:
-            raise failures[0] from None
+        except Exception:
+            if failures:
+                raise failures[0] from None
+            raise
         finally:
             stop.set()
             executor.shutdown(wait=False, cancel_futures=True)
@@ -699,6 +703,7 @@ class WebhookAudit:
             result = self._request("POST", "/apis/authorization.k8s.io/v1/subjectaccessreviews", review, stop)
         except BaseException as exc:
             failures.append(exc)
+            stop.set()
             raise
         status = result.get("status")
         return isinstance(status, dict) and status.get("allowed") is False
