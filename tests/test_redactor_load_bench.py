@@ -77,6 +77,11 @@ FLOOD_TASKS = 10
 UNMATCHED_RESULT_BYTES = 64 * 1024
 RESPONSE_SHED_DETAIL = "response check limit reached"
 INFLIGHT_LIMIT = 4096
+GRPC_CONCURRENCY_DETAIL = "Concurrent RPC limit exceeded!"
+RESOURCE_EXHAUSTED_LABELS = {
+    RESPONSE_SHED_DETAIL: "shed_by_handler",
+    GRPC_CONCURRENCY_DETAIL: "refused_before_handler",
+}
 SOLO_SECONDS = 15
 CONTENDED_SECONDS = 45
 VICTIM_PAUSE_SECONDS = 0.05
@@ -235,7 +240,7 @@ def _refusal(error):
     if code != grpc.StatusCode.RESOURCE_EXHAUSTED:
         return code.name, None
     detail = error.details()
-    return ("shed_by_handler" if detail == RESPONSE_SHED_DETAIL else "refused_before_handler"), detail
+    return RESOURCE_EXHAUSTED_LABELS.get(detail, "other_resource_exhausted"), detail
 
 
 class CountingRedactor:
@@ -310,14 +315,20 @@ class TenantAdmission(ResponseAdmission):
                 "aborted": {tenant: dict(counts) for tenant, counts in self.aborted.items()},
                 "peak_inside": dict(self.peak_inside),
             }
-        self.reset()
+            self.reached = Counter()
+            self.aborted = {}
+            self.peak_inside = Counter()
         return taken
+
+    def busy(self):
+        with self.lock:
+            return sum(self.inside.values())
 
     def wait_idle(self):
         deadline = time.monotonic() + DRAIN_SECONDS
-        while sum(self.inside.values()) and time.monotonic() < deadline:
+        while self.busy() and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert not sum(self.inside.values())
+        assert not self.busy()
 
     def check_response(self, message, context):
         tenant = clearance_tenant(message)
@@ -351,6 +362,7 @@ def summarize_group(group, calls, details, admission):
         "answered": labels["OK"],
         "refused_before_handler": labels["refused_before_handler"],
         "shed_by_handler": labels["shed_by_handler"],
+        "other_resource_exhausted": labels["other_resource_exhausted"],
         "abandoned": sum(count for label, count in aborts.items() if label.startswith("CANCELLED")),
         "outcomes": dict(sorted(labels.items())),
         "resource_exhausted_details": details,
@@ -651,7 +663,9 @@ def test_a_noisy_tenant_beside_a_victim_over_grpc(make_custodian, issue, workdir
         "measured_at": (
             "two tenants calling CheckResponse on the redactor socket through the relay from one gRPC channel in a "
             "separate process, without agentgateway; RedactorProcessor over a real Custodian and docket sink thread; "
-            "in-flight entries are committed by the redactor process as each call enters the handler"
+            "each call reserves and commits its in-flight entry inside the handler before the claim, work a real "
+            "release does outside it, and every entry is a copy of one held release under the calling tenant's name; "
+            f"both in-flight limits are raised to {INFLIGHT_LIMIT}, so the per-tenant in-flight bound never applies"
         ),
         "workers": 1,
         "admission_limit": RESPONSE_MAX_CONCURRENT_RPCS,
@@ -661,9 +675,10 @@ def test_a_noisy_tenant_beside_a_victim_over_grpc(make_custodian, issue, workdir
         "sent": "calls the client started in the phase",
         "answered": "calls that returned a pass or a mutated result",
         "refused_before_handler": (
-            f"calls refused RESOURCE_EXHAUSTED with a detail other than {RESPONSE_SHED_DETAIL!r}: the gRPC server's "
+            f"calls refused RESOURCE_EXHAUSTED with the detail {GRPC_CONCURRENCY_DETAIL!r}: the gRPC server's "
             "concurrent call limit, before the handler ran"
         ),
+        "other_resource_exhausted": "calls refused RESOURCE_EXHAUSTED with any other detail",
         "shed_by_handler": f"calls refused RESOURCE_EXHAUSTED with the detail {RESPONSE_SHED_DETAIL!r}",
         "abandoned": "calls the handler aborted as CANCELLED because the caller had left while the call was queued",
         "not_reached_handler": "sent minus reached_handler",
@@ -679,6 +694,12 @@ def test_a_noisy_tenant_beside_a_victim_over_grpc(make_custodian, issue, workdir
         for phase in phases.values()
         for tenant in phase["tenants"].values()
         if any(key.startswith("WRONG") for key in tenant["outcomes"])
+    ]
+    assert not [
+        tenant["tenant"]
+        for phase in phases.values()
+        for tenant in phase["tenants"].values()
+        if tenant["other_resource_exhausted"] or tenant["not_reached_handler"] < tenant["refused_before_handler"]
     ]
     assert phases["contended"]["tenants"]["victim"]["refused_before_handler"] == 0
 
@@ -821,22 +842,30 @@ class UnmatchedFlood:
             self.errors.append(error)
 
     def __enter__(self):
+        self.recorded_before = self.docket.count("refuse:response_unmatched")
+        self.started = time.perf_counter()
         for thread in self.threads:
             thread.start()
-        deadline = time.monotonic() + CLAIMERS_START_SECONDS
-        while self.threads and not all(self.calls) and not self.errors:
-            assert time.monotonic() < deadline, "unmatched clients did not all call before the deadline"
-            time.sleep(CLAIM_PAUSE_SECONDS)
-        self.warmup = sum(self.calls)
-        self.recorded_before = self.docket.count("refuse:response_unmatched")
+        try:
+            deadline = time.monotonic() + CLAIMERS_START_SECONDS
+            while self.threads and not all(self.calls) and not self.errors:
+                assert time.monotonic() < deadline, "unmatched clients did not all call before the deadline"
+                time.sleep(CLAIM_PAUSE_SECONDS)
+        except BaseException:
+            self.stop()
+            raise
         return self
 
-    def __exit__(self, *exc):
-        self.measured = sum(self.calls) - self.warmup
+    def stop(self):
         self.stopping.set()
         for thread in self.threads:
             thread.join()
+        self.wall = time.perf_counter() - self.started
+        self.sent = sum(self.calls)
         self.recorded = self.docket.count("refuse:response_unmatched") - self.recorded_before
+
+    def __exit__(self, *exc):
+        self.stop()
         if self.errors:
             raise self.errors[0]
 
@@ -869,7 +898,7 @@ def test_release_latency_under_an_unmatched_flood(make_custodian, issue, open_do
                 assert isinstance(released, Released), released
                 assert custodian._inflight.take(token_hash(token)) is not None
             wall = time.perf_counter() - started
-        assert rate == 0 or flood.measured > 0
+        assert rate == 0 or flood.sent > 0
         settings.append(
             {
                 "unmatched_clients": clients,
@@ -879,9 +908,11 @@ def test_release_latency_under_an_unmatched_flood(make_custodian, issue, open_do
                 "release_p99_ms": percentile(latencies, 99),
                 "release_max_ms": round(max(latencies), 2),
                 "wall_s": round(wall, 2),
-                "unmatched_sent_per_s": round(flood.measured / wall, 1),
-                "unmatched_recorded_per_s": round(flood.recorded / wall, 1),
-                "unmatched_recorded_share": round(flood.recorded / flood.measured, 3) if flood.measured else None,
+                "flood_s": round(flood.wall, 2),
+                "unmatched_sent": flood.sent,
+                "unmatched_recorded": flood.recorded,
+                "unmatched_sent_per_s": round(flood.sent / flood.wall, 1),
+                "unmatched_unrecorded_share": round(1 - flood.recorded / flood.sent, 3) if flood.sent else None,
             }
         )
     now = datetime.now(UTC)
@@ -895,8 +926,11 @@ def test_release_latency_under_an_unmatched_flood(make_custodian, issue, open_do
             "custodian records at most 4 of them at once and releases share its docket client"
         ),
         "release": "wall time of one Custodian.release that returned a credential",
-        "unmatched_sent_per_s": "claim_response calls by all unmatched threads per second of the release loop",
-        "unmatched_recorded_per_s": "response_unmatched docket entries acknowledged per second of the release loop",
+        "flood_s": "from the start of the unmatched threads until all had stopped; it covers the release loop",
+        "unmatched_sent": "claim_response calls refused as response_unmatched, by all unmatched threads, in flood_s",
+        "unmatched_recorded": "response_unmatched docket entries acknowledged in flood_s",
+        "unmatched_sent_per_s": "unmatched_sent over flood_s: the rate reached, where unmatched_rate_per_s is the aim",
+        "unmatched_unrecorded_share": "one minus unmatched_recorded over unmatched_sent",
         "unmatched_record_limit": custodian_module.UNMATCHED_RECORD_LIMIT,
         "settings": settings,
     }
