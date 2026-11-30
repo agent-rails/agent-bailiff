@@ -6,8 +6,9 @@ import http.client
 import json
 import queue
 import ssl
+import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -31,6 +32,10 @@ class KubernetesUnavailable(Exception):
 
 
 class StaleConnection(KubernetesUnavailable):
+    pass
+
+
+class TokenExpired(KubernetesUnavailable):
     pass
 
 
@@ -158,9 +163,12 @@ class PooledTransport:
 
 
 class KubernetesClient:
-    def __init__(self, transport: Transport, token_file: Path) -> None:
+    def __init__(
+        self, transport: Transport, token_file: Path, clock: Callable[[], int] = lambda: int(time.time())
+    ) -> None:
         self._transport = transport
         self._token_file = token_file
+        self._clock = clock
 
     def call(
         self,
@@ -173,6 +181,7 @@ class KubernetesClient:
         release_token: str | None = None,
     ) -> KubernetesResult:
         token = read_token(self._token_file)
+        times = token_times(token)
         call = operation.call
         headers = {
             "Authorization": f"Bearer {token}",
@@ -193,6 +202,8 @@ class KubernetesClient:
                 "application/apply-patch+yaml" if call.restarts else "application/merge-patch+json"
             )
         method = {"list": "GET", "get": "GET", "patch": "PATCH"}[call.verb]
+        if times is None or self._clock() >= times[1]:
+            raise TokenExpired(f"the token in {self._token_file} has expired")
         status, data = self._transport.request(method, request_path(operation, arguments), headers, payload)
         if not 200 <= status < 300:
             return KubernetesResult(status, None)
@@ -215,8 +226,8 @@ def read_token(path: Path) -> str:
         token = read_owned(path, TOKEN_LABEL, MAX_TOKEN_BYTES).decode("ascii").strip()
     except (OSError, ValueError) as exc:
         raise KubernetesUnavailable(f"cannot read the token file {path}: {exc}") from None
-    lifetime = token_lifetime(token)
-    if lifetime is None or not 0 < lifetime <= MAX_TOKEN_LIFETIME_SECONDS:
+    times = token_times(token)
+    if times is None or not 0 < times[1] - times[0] <= MAX_TOKEN_LIFETIME_SECONDS:
         raise KubernetesUnavailable(
             f"the token in {path} must be a service account token with a lifetime of at most"
             f" {MAX_TOKEN_LIFETIME_SECONDS} seconds"
@@ -224,7 +235,7 @@ def read_token(path: Path) -> str:
     return token
 
 
-def token_lifetime(token: str) -> int | None:
+def token_times(token: str) -> tuple[int, int] | None:
     parts = token.split(".")
     if len(parts) != 3:
         return None
@@ -242,7 +253,7 @@ def token_lifetime(token: str) -> int | None:
         or isinstance(expires, bool)
     ):
         return None
-    return expires - issued
+    return issued, expires
 
 
 def request_path(operation: CatalogOperation, arguments: Mapping[str, Any]) -> str:

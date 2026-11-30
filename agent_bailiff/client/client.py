@@ -75,6 +75,7 @@ EFFECTOR_ERROR_ACTIONS: Mapping[str, Action] = MappingProxyType(
         "effector_rbac_unverified": "retry_later",
         "effector_restart_unverified": "retry_later",
         "effector_webhook_unverified": "retry_later",
+        "effector_token_expired": "retry_later",
         "effector_kubernetes_429": "retry_later",
     }
 )

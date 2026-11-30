@@ -35,7 +35,7 @@ Cloud Scheduler (every 2 min) --> Cloud Run job "bailiff-minter" --TokenRequest 
 
 - The minter's Google service account can create tokens only for `effector` and `effector-audit` in `bailiff-system`. It cannot read the secret.
 - The host can read the secret and nothing else; it cannot mint. Its `secretAccessor` grant is standing, so whoever takes the host's Google identity reads every new token the minter publishes until that grant is revoked (Stop). Each token expires 600 s after it is minted, and on the tested cluster (1.36.4-gke.2377000) the API server accepted it for about 65 s more.
-- If the minter or the fetcher stops, the effector answers calls until the API server rejects the installed tokens, about 665 s after they were minted on the tested cluster. The effector's next RBAC check, up to 60 s later, then fails and it refuses every call. What a call returns between the two was not tested.
+- If the minter or the fetcher stops, the effector refuses released calls with `effector_token_expired` from the installed effector token's `exp`, 600 s after it was minted, by the host's clock (`EFFECTOR.md`). The tested runs predate that rule: in them the effector answered calls until the API server rejected the token, about 665 s after minting. The drift check does not apply the rule; it fails once the API server rejects its token, and the effector then refuses every call with `effector_rbac_unverified`. The rule has not been run against GKE.
 
 ## 1. Variables
 
@@ -138,7 +138,7 @@ gcloud scheduler jobs create http bailiff-minter --location $REGION --schedule '
 
 Each run checks that both tokens name the right account and live at most 600 s (GKE issued exactly 600 s), adds one version, and destroys only versions numbered below its own, so a late run never destroys a newer one. A run that fails before adding its version destroys nothing; one that fails while destroying leaves older versions enabled until the next run. Each socket operation times out after 10 s, and the job's `--task-timeout 120s` bounds the whole run.
 
-The effector uses an installed token until the API server rejects it. Its `exp` is 600 s after minting, and the tested API server accepted it about 65 s longer; the fetcher refuses to install one with under 60 s left. The rest of this paragraph counts only the 600 s, which leaves that 65 s as slack and does not rely on it. At every 2 minutes, three runs in a row can fail and the effector keeps working if the fourth publishes within about 60 s of its schedule tick; a slower fourth run (up to the 120 s task timeout) can leave a gap. At every 5 minutes, one failed run stops the effector. Alert on the job's failed executions and on the age of the installed tokens (for example, over 360 s); the fetcher also exits non-zero once the newest published token has under 60 s left.
+The effector uses an installed token for released calls until its `exp`, 600 s after minting; the fetcher refuses to install one with under 60 s left. The tested API server accepted a token about 65 s longer, which the effector does not use. At every 2 minutes, three runs in a row can fail and the effector keeps working if the fourth publishes within about 60 s of its schedule tick; a slower fourth run (up to the 120 s task timeout) can leave a gap. At every 5 minutes, one failed run stops the effector. Alert on the job's failed executions and on the age of the installed tokens (for example, over 360 s); the fetcher also exits non-zero once the newest published token has under 60 s left.
 
 The fetcher never replaces an installed token with one issued earlier, so a run that minted first but published last cannot shorten the effector's tokens.
 
@@ -163,7 +163,7 @@ It refuses a secret unless each token names its own service account, lives at mo
 
 ## Stop
 
-- Stop minting: pause the schedule, then cancel executions until `executions list` shows none running. On the tested cluster no call was answered later than about 665 s after the last published tokens were minted: their 600 s lifetime plus the API server's expiry leeway. The effector refuses calls from its next RBAC check, up to 60 s after that.
+- Stop minting: pause the schedule, then cancel executions until `executions list` shows none running. The effector refuses released calls once the installed effector token's `exp` has passed, 600 s after it was minted. In the tested runs, which predate that rule, no call was answered later than about 665 s after the last published tokens were minted: their 600 s lifetime plus the API server's expiry leeway.
 
   ```sh
   gcloud scheduler jobs pause bailiff-minter --location $REGION --project $PROJECT

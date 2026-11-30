@@ -149,14 +149,22 @@ def token_file(tmp_path):
     return path
 
 
-def effector(token_file, transport=None, docket=None, suspended=False, rbac_healthy=True, started_at=NOW - 1):
+def effector(
+    token_file,
+    transport=None,
+    docket=None,
+    suspended=False,
+    rbac_healthy=True,
+    started_at=NOW - 1,
+    clock=lambda: NOW + 2,
+):
     transport = transport or FakeTransport()
     docket = docket or RecordingDocket()
     instance = Effector(
         EffectorConfig("effector.homelab", "effector.homelab"),
         CATALOG,
         ReleaseCheck(CONFIG, CATALOG, started_at),
-        KubernetesClient(transport, token_file),
+        KubernetesClient(transport, token_file, clock),
         Suspended(suspended),
         docket,
         Verified(rbac_healthy),
@@ -468,6 +476,48 @@ def test_an_unreadable_token_file_is_recorded_as_outcome_unknown(token_file):
     assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_outcome_unknown"
     assert transport.requests == []
     assert docket.entries[-1].outcome == "outcome_unknown"
+
+
+@pytest.mark.parametrize("age", [600, 601, 660])
+def test_a_call_at_or_after_the_token_expiry_is_refused_and_not_sent(token_file, age):
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - age) + "\n")
+    instance, transport, docket = effector(token_file)
+    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_token_expired"
+    assert transport.requests == []
+    assert [(entry.decision, entry.outcome, entry.reason, entry.performed) for entry in docket.entries] == [
+        ("attempt", None, None, False),
+        ("outcome", "refused", "token_expired", False),
+    ]
+
+
+def test_a_call_one_second_before_the_token_expiry_is_sent(token_file):
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 599) + "\n")
+    instance, transport, _ = effector(token_file)
+    assert instance.call(scale_params(), release_for(), NOW + 2)["isError"] is False
+    assert len(transport.requests) == 1
+
+
+class SlowDocket(RecordingDocket):
+    def __init__(self, clock, seconds):
+        super().__init__()
+        self.clock = clock
+        self.seconds = seconds
+
+    def append(self, entry):
+        self.clock[0] += self.seconds
+        return super().append(entry)
+
+
+def test_a_token_that_expires_while_the_attempt_is_recorded_is_not_sent(token_file):
+    clock = [NOW + 2]
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 599) + "\n")
+    instance, transport, docket = effector(token_file, docket=SlowDocket(clock, 1), clock=lambda: clock[0])
+    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_token_expired"
+    assert transport.requests == []
+    assert [(entry.decision, entry.outcome, entry.reason) for entry in docket.entries] == [
+        ("attempt", None, None),
+        ("outcome", "refused", "token_expired"),
+    ]
 
 
 def test_an_unexpected_client_failure_is_recorded_as_outcome_unknown(token_file):
