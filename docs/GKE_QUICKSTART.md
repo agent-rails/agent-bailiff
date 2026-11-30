@@ -2,7 +2,15 @@
 
 Run the effector read-only against a GKE Standard cluster, with its tokens minted off the bailiff host. Read `MANAGED_CLUSTERS.md` first for what `platform: gke` changes and the cloud IAM check; this page is only the setup order.
 
-Tested on 2026-11-23 against 1.36.4-gke.2377000 in europe-west1-b, with a laptop as the bailiff host. Steps 2, 4 and 5 and the fetcher ran as written with the values filled in, except that the image was built from a directory holding only the two files the Dockerfile copies. Not run: the `services enable` list (the APIs were already on except Cloud Scheduler), and the host `secretAccessor` binding (the host ran as a project owner).
+Tested on 2026-11-30 at 825d593 against 1.36.4-gke.2377000 in europe-west1-b, with a Compute Engine VM (Debian 13) as the bailiff host, running as its own service account. Every command on this page ran as written with the values filled in, except that the cluster was created with one e2-medium node (`--num-nodes 1 --machine-type e2-medium`) and the fetcher ran from a shell loop every 60 s, not a systemd timer. The `services enable` list turned Cloud Scheduler on; the other APIs were already on. The host's service account held only the `secretAccessor` binding from step 6.
+
+What that run showed:
+
+- The schedule ran the minter 12 times, 2 minutes apart, and every execution succeeded.
+- The effector, started with `--platform gke` on the two files the fetcher wrote, passed its RBAC check every 60 s for 19 minutes (20 checks, 383 requests each, none throttled), while the fetcher replaced the tokens. Each token lived 600 s.
+- With the fetcher stopped, the check 1 s after the installed tokens expired still passed, and the next three failed with `GET /version returned 401` and `the effector refuses calls until its RBAC matches the generated set`. The effector process kept running. After one more fetch the next check passed without a restart.
+
+No released call was sent to that effector, so the refusal of a call during the failed checks was not observed there; the read-only agent run in `examples/live-run/README.md` (Results on GKE) covers released calls and refusal under drift, with tokens minted by its harness. An earlier run (2026-11-23) used a laptop as the host, signed in as a project owner.
 
 ## Shape
 
@@ -166,6 +174,8 @@ It refuses a secret unless each token names its own service account, lives at mo
 
 ## Not tested
 
-- The effector reading the tokens written by `fetch_tokens.py`; the 2026-11-23 run checked them with `kubectl auth whoami`, and the agent run used tokens minted by the live-run harness.
+- A released call through an effector that uses the tokens written by `fetch_tokens.py`; the 2026-11-30 run exercised those tokens through the RBAC check only, and the agent run used tokens minted by the live-run harness.
+- The fetcher under a systemd timer or cron with `flock`.
+- The Stop steps other than pausing the schedule: cancelling an execution, removing the host's read grant and deleting the RoleBinding.
 - The minter on a private cluster or with VPC Service Controls.
-- A host principal other than a user account.
+- A host outside Google Cloud, or a host principal other than a user account or a Compute Engine service account.
