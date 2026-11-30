@@ -102,7 +102,6 @@ class Effector:
                 checked.release.op_id,
                 checked.clearance.trace_id,
                 checked.release.iat,
-                now,
                 release_token if isinstance(release_token, str) else None,
             )
         except TokenExpired:

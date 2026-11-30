@@ -6,8 +6,9 @@ import http.client
 import json
 import queue
 import ssl
+import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -162,9 +163,12 @@ class PooledTransport:
 
 
 class KubernetesClient:
-    def __init__(self, transport: Transport, token_file: Path) -> None:
+    def __init__(
+        self, transport: Transport, token_file: Path, clock: Callable[[], int] = lambda: int(time.time())
+    ) -> None:
         self._transport = transport
         self._token_file = token_file
+        self._clock = clock
 
     def call(
         self,
@@ -174,13 +178,10 @@ class KubernetesClient:
         op_id: str,
         trace_id: str,
         issued_at: int,
-        now: int,
         release_token: str | None = None,
     ) -> KubernetesResult:
         token = read_token(self._token_file)
         times = token_times(token)
-        if times is None or now >= times[1]:
-            raise TokenExpired(f"the token in {self._token_file} has expired")
         call = operation.call
         headers = {
             "Authorization": f"Bearer {token}",
@@ -201,6 +202,8 @@ class KubernetesClient:
                 "application/apply-patch+yaml" if call.restarts else "application/merge-patch+json"
             )
         method = {"list": "GET", "get": "GET", "patch": "PATCH"}[call.verb]
+        if times is None or self._clock() >= times[1]:
+            raise TokenExpired(f"the token in {self._token_file} has expired")
         status, data = self._transport.request(method, request_path(operation, arguments), headers, payload)
         if not 200 <= status < 300:
             return KubernetesResult(status, None)
