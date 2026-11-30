@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 import test_quickstart_stack
@@ -18,7 +19,8 @@ AUTHORIZATION_SCRIPT = """
 import http.client, json, ssl, sys
 context = ssl.create_default_context(cafile="/v/certs-public/current/ca.pem")
 body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": sys.argv[1], "params": {
-    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"}}})
+    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"},
+    "name": "list_issues", "arguments": {"owner": "agent-rails", "repo": "agent-bailiff"}}})
 statuses = []
 for authorization in sys.argv[2:]:
     headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
@@ -38,10 +40,21 @@ def answers(stack, method, *authorizations):
     return stack.probe(AUTHORIZATION_SCRIPT, user="65534:65534", arguments=arguments, network=network)
 
 
-def test_the_sidecar_answers_initialize_and_tools_list_without_a_credential(stack):
-    assert test_quickstart_stack.initialize(stack, "github-mcp-tls", 8443, attempts=60) == [200, True]
-    [[status, _]] = answers(stack, "tools/list", "")
-    assert status == 200
+@pytest.fixture(autouse=True, scope="module")
+def answering(stack):
+    for _ in range(60):
+        if test_quickstart_stack.initialize(stack, "github-mcp-tls", 8443, attempts=60) == [200, True]:
+            return
+        time.sleep(0.5)
+    pytest.fail("github-mcp did not answer initialize through its sidecar")
+
+
+def test_the_sidecar_answers_the_session_methods_without_a_credential(stack):
+    assert [answers(stack, method, "")[0][0] for method in ("initialize", "tools/list", "ping")] == [200, 200, 200]
+
+
+def test_the_sidecar_gives_a_tool_call_without_a_credential_no_placeholder(stack):
+    assert answers(stack, "tools/call", "") == [[401, "Unauthorized"]]
 
 
 def test_the_sidecar_leaves_a_request_that_carries_an_authorization_header_unchanged(stack):
@@ -56,10 +69,12 @@ def task_arguments(stack, tmp_path):
     context = subprocess.run(
         ["docker", "context", "show"], env=stack.env, capture_output=True, text=True, timeout=30, check=True
     ).stdout.strip()
+    docker = shutil.which("docker")
+    assert docker is not None
     command = [
         sys.executable, str(QUICKSTART / "github_task.py"), "--agent", "main", "--owner", "agent-rails",
         "--repository", "agent-bailiff", "--key-root", str(tmp_path / "keys"), "--task-root", str(tmp_path / "tasks"),
-        "--docker", str(shutil.which("docker")), "--docker-context", context,
+        "--docker", docker, "--docker-context", context,
     ]  # fmt: skip
     try:
         issued = subprocess.run(

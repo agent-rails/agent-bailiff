@@ -25,7 +25,7 @@
                 "transformations": {
                   "conditional": [
                     {
-                      "condition": "!has(request.headers.authorization)",
+                      "condition": "!has(request.headers.authorization) && json(request.body).method in ['initialize', 'notifications/initialized', 'ping', 'tools/list']",
                       "request": {
                         "set": {
                           "authorization": "'Bearer ghs_placeholder'"
