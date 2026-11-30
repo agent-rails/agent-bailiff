@@ -26,7 +26,7 @@ flowchart LR
     C -->|"signed entries"| K
     E -->|"signed entries"| K
     O["control CLI"] -->|"signed entries"| K
-    D ---|"writes"| L[("ledger + suspension")]
+    D ---|"writes ledger, reads suspension"| L[("ledger + suspension")]
     C -.->|"reads"| L
     E -.->|"reads suspension"| L
     O ---|"writes"| L
@@ -86,7 +86,7 @@ sequenceDiagram
     G-->>A: result
 ```
 
-The diagram shows an allowed call. A refusal at decide or at the custodian ends the call there.
+The diagram shows an allowed gateway-bound call. For the effector tier, see [EFFECTOR.md](EFFECTOR.md). A refusal at decide or at the custodian ends the call there.
 
 ### 1. The agent sends the call
 
@@ -147,11 +147,11 @@ Decide and custodian refusals before verification are logged, not docketed. Deci
 
 | Store | Format | Written by | Read by |
 |---|---|---|---|
-| Ledger | agent-warrant's `TaskLedger` (SQLite) | decide, and control running as decide's uid | the custodian, read-only through the shared group |
-| Suspension | `<ledger>.suspension`, a directory | decide, its owner, and control | decide, the custodian and the effector |
+| Ledger | agent-warrant's `TaskLedger` (SQLite) | decide, and control running as decide's uid | decide and control; the custodian, read-only through the shared group |
+| Suspension | `<ledger>.suspension`, a directory | control, running as decide's uid | decide, the custodian and the effector |
 | Credential store | SQLite, mode 0600 | the custodian only | the custodian only |
 | Claims | SQLite | the custodian only | the custodian only |
-| Docket | segments of signed records | the docket | see [DOCKET.md](DOCKET.md) |
+| Docket | segments of signed records | the docket, appending records its pinned writers signed | see [DOCKET.md](DOCKET.md) |
 
 - Ledger: holds reservations, issued and outcome state, and revocations (binding, task, tenant).
 - Suspension: the directory is owned by decide, group the ledger group, mode 0750. A `suspended` file in it means suspended. Decide and the custodian both treat anything they cannot verify as suspended.
