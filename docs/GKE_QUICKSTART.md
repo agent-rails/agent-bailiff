@@ -2,16 +2,23 @@
 
 Run the effector read-only against a GKE Standard cluster, with its tokens minted off the bailiff host. Read `MANAGED_CLUSTERS.md` first for what `platform: gke` changes and the cloud IAM check; this page is only the setup order.
 
-Tested on 2026-11-30 at 825d593 against 1.36.4-gke.2377000 in europe-west1-b, with a Compute Engine VM (Debian 13) as the bailiff host, running as its own service account. The commands in steps 1 to 6 ran as written with the values filled in, except that the cluster was created with one e2-medium node (`--num-nodes 1 --machine-type e2-medium`) and the fetcher ran from a shell loop (fetch, then sleep 60 s, with a failed fetch ignored), not a systemd timer. Of the Stop steps only pausing the schedule ran. The `services enable` list turned Cloud Scheduler on; the other APIs were already on. The host's service account was created for the run and granted only the `secretAccessor` binding from step 6.
+Tested twice on 2026-11-30 at 825d593 against 1.36.4-gke.2377000 in europe-west1-b, each time on a new cluster with a Compute Engine VM (Debian 13) as the bailiff host, running as its own service account. The commands in steps 1 to 6 ran as written with the values filled in, except that the cluster was created with one e2-medium node (`--num-nodes 1 --machine-type e2-medium`). The host's service account was created for the run and granted only the `secretAccessor` binding from step 6. The first run's `services enable` list turned Cloud Scheduler on; the other APIs were already on.
 
-What that run showed:
+In the first run the fetcher ran from a shell loop and the effector ran alone, with no released call. It showed the RBAC check passing across five token replacements, failing with `GET /version returned 401` once the installed tokens had expired, and passing again after one more fetch, without a restart.
 
-- Cloud Run listed 13 executions, all succeeded: the manual one from step 5 and 12 after the schedule was created.
-- The effector, started with `--platform gke` on the two files the fetcher wrote, passed its RBAC check every 60 s for 19 minutes (20 checks, 383 requests each, none throttled). In the first 9 minutes the fetcher replaced both tokens five times; it was then stopped. The last installed effector token had a lifetime of 600 s.
-- The check that finished 1 s after the last installed tokens expired still passed. The next three, 60 s apart, failed with `GET /version returned 401` and `the effector refuses calls until its RBAC matches the generated set`; the first of them came 660 s after the tokens were minted. So the checks closed the effector one check interval after the 600 s the Shape and Stop sections give. Whether a call is answered between expiry and that check was not tested.
-- The effector process kept running through the failed checks. After one more fetch, run by hand, the next check passed without a restart.
+In the second run the fetcher ran from a systemd timer (a oneshot service as the effector's uid, `OnUnitActiveSec=60`), and the host ran the docket, decide, the custodian, the effector with `--platform gke` and agentgateway v1.7.0, set up by the classes of the live-run harness. A scripted client, with no model, sent one released `list_pods` call every 3 s for 34 minutes through the gateway: 682 calls, 558 answered with the pod list, 123 refused with `effector_rbac_unverified` after a failed RBAC check, and the first refused with `effector_release_predates_start`. The docket it wrote was not verified. What that run showed:
 
-No valid release was sent to that effector. One call with a malformed release, sent during the failed checks, was refused with `release_malformed`; the effector verifies the release before it looks at the RBAC state, so a refusal for unverified RBAC was not observed there. The read-only agent run in `examples/live-run/README.md` (Results on GKE) covers released calls and refusal under drift, with tokens minted by its harness. An earlier run (2026-11-23) used a laptop as the host, signed in as a project owner.
+- Released calls were answered on the tokens the fetcher wrote, across six installed tokens, each with a lifetime of 600 s.
+- The API server accepted a token for about 65 s after its `exp`. With the fetcher stopped, 22 released calls sent after the expiry were answered, the last one 63 s after it. A `GET /version` with the same token every second, in a second expiry later in the run, got 200 until 64.7 s after the expiry and 401 from 65.7 s on. Kubernetes release-1.36 validates `exp` with go-jose's default leeway of one minute (`pkg/serviceaccount/claims.go`; `jwt/validation.go` in go-jose v2.6.3); the rest of the 65 s was not traced.
+- Both times the effector's next RBAC check ran 65 s to 66 s after the expiry and failed with `GET /version returned 401`, and every released call after it was refused with `effector_rbac_unverified` (first refusal 66 s after the expiry, 666 s after the token was minted). No call fell between the API server's first rejection and that check, so what a released call returns there was not observed.
+- After the timer was started again the next check passed and calls were answered, without a restart.
+- The fetcher refused, with exit 1 and nothing written: an existing token file with mode 0644, a directory with mode 0777, a token naming another account, and a secret it could not read.
+- Stop, cancelling: an execution started by hand and cancelled ended as `Cancelled by user`.
+- Stop, the host's read grant: after the binding was removed, fetches 9 s and 70 s later still succeeded and the second installed new tokens; the fetch 131 s later and every later one failed with `PERMISSION_DENIED`. The effector then closed as above, 666 s after the last installed token was minted.
+- Stop, the RoleBinding: after it was deleted, the next two executions (one already started by the schedule, one by hand) failed with `the token request for bailiff-system/effector answered 403`. No secret version was added and the newest one stayed enabled.
+- Cloud Run listed 19 executions: 16 succeeded, the two above failed and one was cancelled.
+
+The read-only agent run in `examples/live-run/README.md` (Results on GKE) covers a model as the client and refusal under RBAC drift, with tokens minted by its harness. An earlier run (2026-11-23) used a laptop as the host, signed in as a project owner.
 
 ## Shape
 
@@ -27,8 +34,8 @@ Cloud Scheduler (every 2 min) --> Cloud Run job "bailiff-minter" --TokenRequest 
 ```
 
 - The minter's Google service account can create tokens only for `effector` and `effector-audit` in `bailiff-system`. It cannot read the secret.
-- The host can read the secret and nothing else; it cannot mint. Its `secretAccessor` grant is standing, so whoever takes the host's Google identity reads every new token the minter publishes until that grant is revoked (Stop). Each token expires within 600 s of being minted.
-- If the minter or the fetcher stops, the tokens expire within 600 s and the effector refuses every call.
+- The host can read the secret and nothing else; it cannot mint. Its `secretAccessor` grant is standing, so whoever takes the host's Google identity reads every new token the minter publishes until that grant is revoked (Stop). Each token expires 600 s after it is minted, and the API server accepts it for about 65 s more (Tested).
+- If the minter or the fetcher stops, the effector answers calls until the API server rejects the installed tokens, about 665 s after they were minted, and then refuses every call.
 
 ## 1. Variables
 
@@ -156,7 +163,7 @@ It refuses a secret unless each token names its own service account, lives at mo
 
 ## Stop
 
-- Stop minting: pause the schedule, then cancel executions until `executions list` shows none running. The effector stops within 600 s of the last publish.
+- Stop minting: pause the schedule, then cancel executions until `executions list` shows none running. The effector stops about 665 s after the last published tokens were minted: their 600 s lifetime plus the API server's expiry leeway.
 
   ```sh
   gcloud scheduler jobs pause bailiff-minter --location $REGION --project $PROJECT
@@ -164,7 +171,7 @@ It refuses a secret unless each token names its own service account, lives at mo
   gcloud run jobs executions cancel <execution> --region $REGION --project $PROJECT
   ```
 
-- Host lost or suspected: remove its read grant, then stop minting as above. IAM changes are not immediate, and tokens already fetched stay valid until they expire, at most 600 s after minting.
+- Host lost or suspected: remove its read grant, then stop minting as above. IAM changes are not immediate (in the tested run the host could still read the secret 70 s after the removal), and tokens already fetched stay usable for about 665 s after minting.
 
   ```sh
   gcloud secrets remove-iam-policy-binding bailiff-tokens --member <host principal> \
@@ -175,10 +182,9 @@ It refuses a secret unless each token names its own service account, lives at mo
 
 ## Not tested
 
-- A released call through an effector that uses the tokens written by `fetch_tokens.py`; the 2026-11-30 run exercised those tokens through the RBAC check only, and the agent run used tokens minted by the live-run harness.
-- A call sent between the expiry of the installed tokens and the next RBAC check.
-- The fetcher under a systemd timer or cron with `flock`, its refusals, and its non-zero exit near expiry.
-- A failed or late minter run, and the alerts step 5 recommends.
-- The Stop steps other than pausing the schedule: cancelling an execution, removing the host's read grant and deleting the RoleBinding.
+- A model as the client of an effector that uses the tokens written by `fetch_tokens.py`; the 2026-11-30 run used a scripted client, and the agent run used tokens minted by the live-run harness.
+- A released call that reaches the API server after it rejects the token and before the effector's next RBAC check fails.
+- The fetcher under cron with `flock`, two fetches at once, and its refusals for a token issued in the future, living over 600 s or with under 60 s left.
+- A late minter run, a run that fails while destroying versions, and the alerts step 5 recommends.
 - The minter on a private cluster or with VPC Service Controls.
 - A host outside Google Cloud, or a host principal other than a user account or a Compute Engine service account.
