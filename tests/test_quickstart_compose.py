@@ -492,11 +492,25 @@ def test_the_gitea_upstream_names_the_sidecar_on_its_bound_port():
     assert url == f"https://gitea-mcp-tls:{json.loads(SIDECAR_CONFIG.read_text())['binds'][0]['port']}/mcp"
 
 
-def test_the_github_sidecar_config_is_the_gitea_one_with_its_own_leaf_and_backend():
-    gitea = SIDECAR_CONFIG.read_text()
-    assert GITHUB_SIDECAR_CONFIG.read_text() == gitea.replace("gitea-mcp-tls", "github-mcp-tls").replace(
-        "127.0.0.1:8080", "127.0.0.1:8082"
+def test_the_github_sidecar_config_is_the_gitea_one_with_its_own_leaf_backend_and_placeholder():
+    gitea = (
+        SIDECAR_CONFIG.read_text()
+        .replace("gitea-mcp-tls", "github-mcp-tls")
+        .replace("127.0.0.1:8080", "127.0.0.1:8082")
     )
+    github = json.loads(GITHUB_SIDECAR_CONFIG.read_text())
+    transformations = github["binds"][0]["listeners"][0]["routes"][0]["policies"].pop("transformations")
+    assert github == json.loads(gitea)
+    assert transformations == {
+        "conditional": [
+            {
+                "condition": "!has(request.headers.authorization) && json(request.body).method in "
+                "['initialize', 'notifications/initialized', 'ping', 'tools/list']",
+                "request": {"set": {"authorization": "'Bearer ghs_placeholder'"}},
+            }
+        ]
+    }
+    assert b.load_upstream(b.QUICKSTART_UPSTREAMS / "github.json").credential_header.lower() == "authorization"
     assert certs_module.SERVICES["github-mcp-tls"].names == ("github-mcp-tls",)
 
 

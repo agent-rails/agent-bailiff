@@ -21,6 +21,18 @@
                   "authority": {
                     "full": "127.0.0.1:8082"
                   }
+                },
+                "transformations": {
+                  "conditional": [
+                    {
+                      "condition": "!has(request.headers.authorization) && json(request.body).method in ['initialize', 'notifications/initialized', 'ping', 'tools/list']",
+                      "request": {
+                        "set": {
+                          "authorization": "'Bearer ghs_placeholder'"
+                        }
+                      }
+                    }
+                  ]
                 }
               },
               "backends": [
