@@ -167,7 +167,7 @@ def test_release_reaches_real_https_admission_and_enforce_blocks_token_only(clus
             pytest.fail(f"webhook rollout failed:\n{rollout.stdout}\nPods:\n{pods}\nEvents:\n{events}")
         users = [f"bailiff:{tenant}:{identity}" for tenant in ("ta", "tb") for identity in ("read", "scale", "restart")]
         audit = WebhookAudit(
-            cluster["transport"],
+            cluster["review_transport"],
             (cluster["directory"] / "audit").read_text(),
             manifests,
             cluster["names"]["sys"],
@@ -243,7 +243,7 @@ def test_release_reaches_real_https_admission_and_enforce_blocks_token_only(clus
             deployment = next(item for item in enforce_target["items"] if item["kind"] == "Deployment")
             deployment["spec"]["template"]["spec"]["containers"][0]["image"] = LOCAL_IMAGE
         target_audit = WebhookAudit(
-            cluster["transport"],
+            cluster["review_transport"],
             (cluster["directory"] / "audit").read_text(),
             enforce_target,
             cluster["names"]["sys"],

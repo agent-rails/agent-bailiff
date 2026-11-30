@@ -366,6 +366,10 @@ def _path(item: Mapping[str, Any]) -> str:
     raise ValueError(f"unexpected webhook object kind {kind}")
 
 
+class ReviewNotStarted(Exception):
+    pass
+
+
 def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
     if retry_after is None:
         return random.uniform(0, min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2**attempt))
@@ -666,12 +670,12 @@ class WebhookAudit:
     def _access_reviews(self) -> list[str]:
         requests = self._access_requests()
         stop = threading.Event()
-        failed = threading.Event()
+        failures: list[BaseException] = []
         executor = ThreadPoolExecutor(max_workers=self._review_workers, thread_name_prefix="webhook-audit-review")
         try:
             denied = list(
                 executor.map(
-                    functools.partial(self._denied, stop=stop, failed=failed),
+                    functools.partial(self._denied, stop=stop, failures=failures),
                     [review for _, review in requests],
                     timeout=self._review_deadline,
                 )
@@ -681,19 +685,20 @@ class WebhookAudit:
                 f"access reviews did not finish within {self._review_deadline} seconds; "
                 "check API server latency, then rerun audit"
             ) from None
+        except ReviewNotStarted:
+            raise failures[0] from None
         finally:
             stop.set()
             executor.shutdown(wait=False, cancel_futures=True)
         return [problem for (problem, _), refused in zip(requests, denied, strict=True) if not refused]
 
-    def _denied(self, review: Mapping[str, Any], stop: threading.Event, failed: threading.Event) -> bool:
-        path = "/apis/authorization.k8s.io/v1/subjectaccessreviews"
-        if failed.is_set():
-            raise RuntimeError(f"webhook audit stopped before {path}; the audit has already failed")
+    def _denied(self, review: Mapping[str, Any], stop: threading.Event, failures: list[BaseException]) -> bool:
+        if failures:
+            raise ReviewNotStarted
         try:
-            result = self._request("POST", path, review, stop)
-        except BaseException:
-            failed.set()
+            result = self._request("POST", "/apis/authorization.k8s.io/v1/subjectaccessreviews", review, stop)
+        except BaseException as exc:
+            failures.append(exc)
             raise
         status = result.get("status")
         return isinstance(status, dict) and status.get("allowed") is False
