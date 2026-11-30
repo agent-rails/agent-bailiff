@@ -871,6 +871,29 @@ def test_a_failed_review_keeps_its_error_and_starts_no_later_review(fast_retries
         assert attempts <= api.throttles <= 8 * attempts
 
 
+def test_a_review_that_did_not_start_never_replaces_the_failure_that_stopped_it(monkeypatch):
+    calls = []
+    lock = threading.Lock()
+    denied = WebhookAudit._denied
+
+    def held(self, review, stop, failures):
+        with lock:
+            calls.append(review)
+            first = len(calls) == 1
+        finish = time.monotonic() + 5
+        while first and not failures and time.monotonic() < finish:
+            time.sleep(0.001)
+        return denied(self, review, stop, failures)
+
+    monkeypatch.setattr(WebhookAudit, "_denied", held)
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        FailingReviews(manifests), "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2
+    )
+    with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
+        audit.check()
+
+
 def test_a_retry_waits_at_least_the_retry_after_the_api_gave(monkeypatch):
     waits = []
     delay = audit_module._retry_delay
