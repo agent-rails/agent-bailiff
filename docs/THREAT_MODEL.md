@@ -59,17 +59,18 @@ Root on the host is trusted. It can read every key and every file.
 
 ```mermaid
 flowchart LR
-    A["agent (untrusted)"] -->|"MCP over TLS, verified with the install CA"| G["agentgateway"]
+    A["agent (untrusted)"] -->|"MCP, over TLS in the quickstart, verified with the install CA"| G["agentgateway"]
     G -->|"Unix sockets, 0750 directory, peer uid check"| D["decide"]
     G -->|"Unix sockets, 0750 directory, peer uid check"| C["custodian"]
-    D -->|"clearance, carried by the gateway as processor metadata"| C
+    D -.->|"clearance, carried by the gateway as processor metadata"| C
     D -->|"signed entries, Unix socket"| K["docket"]
     C -->|"signed entries, Unix socket"| K
     E["effector"] -->|"signed entries, Unix socket"| K
+    I["issuer"] -->|"grants only"| K
     D -->|"decide and control write, as decide's uid"| L[("ledger and suspension directory")]
     C -.->|"reads through the ledger group"| L
     G -->|"https, or http on loopback only"| U["upstream MCP server"]
-    C -->|"release, carried by the gateway over 127.0.0.1"| E
+    C -.->|"release, carried by the gateway over 127.0.0.1"| E
     E -->|"HTTPS with a pinned CA"| KA["Kubernetes API"]
 ```
 
@@ -286,8 +287,7 @@ These are known and accepted for the current release:
   - One exception: when the custodian verifies decide's clearance, checks that the request is the one the clearance names and then refuses the chain, it records `chain_refused` with the handles from the clearance, and the caller sees `release_refused`. A forged clearance, or a request that does not match the clearance (`clearance_mismatch`), records nothing.
   - The redactor records `response_*` refusals only for a call whose release it holds or whose clearance verifies; a missing or unverified clearance, and an append the docket does not take, are logged only. It records `response_unmatched` once per operation in the same way as `chain_refused`.
   - The custodian records each operation's `chain_refused` once while it holds that operation among its last 65,536 recorded refusals, in memory, so a restart or eviction within the clearance lifetime can record it again. It also tries again after an append the docket did not acknowledge, which can record it twice; once the sink acknowledged the entry it does not try again, even if the client then fails to save its head.
-  - The custodian records `already_issued` and `task_denied` once per operation in the same way. For all three, an identical refusal that arrives while the first one's append is still in flight is not appended. If the docket then refuses that append outright (for example `overloaded` at its connection cap or `docket_full` at its free-space floor), neither is recorded until a later identical refusal arrives.
-  - The first one logs a `was not written` warning naming the tenant, task, op and reason; the second logs only the gateway processor's `custodian processor refused a release` line with the caller-facing reason (`chain_invalid` for `chain_refused`) and, for `chain_refused`, the custodian's `custodian refused the chain` line with the library reason. Neither names the tenant, task or op. Nothing is released either way.
+  - The custodian records `already_issued` and `task_denied` once per operation in the same way. For all three, an identical refusal that arrives while the first one's append is still in flight is not appended. If the docket then refuses that append outright (for example `overloaded` at its connection cap or `docket_full` at its free-space floor), neither is recorded until a later identical refusal arrives. The first one logs a `was not written` warning naming the tenant, task, op and reason; the second logs only the gateway processor's `custodian processor refused a release` line with the caller-facing reason (`chain_invalid` for `chain_refused`) and, for `chain_refused`, the custodian's `custodian refused the chain` line with the library reason. Neither names the tenant, task or op. Nothing is released either way.
   - The agent holding the clearance can send its own request with a broken leaf proof, so a `chain_refused` entry does not show that the operation was never released. `chain_invalid` includes calls on a revoked or expired task, so a revoked agent's later attempts leave only log lines.
   - Decide keeps two refusal budgets per task root in a 60 s monotonic window: one for reasons the agent's request causes (`out_of_scope`, `unknown_cost`, `cost_over_call_cap`, `no_binding`, `policy_denied`, `needs_approval`) and one for every other verified reason (suspension, ledger, docket, internal errors, `already_*` replays). Each records 16 refusals, then one marker with the task's handles (`refusals_capped` or `operational_refusals_capped`), then only logs. Padding with refusals of either class cannot hide an agent-caused refusal: either it is recorded or `refusals_capped` is, and the quickstart rule revokes on `refusals_capped` only, so a suspension, an outage or a replayed request does not revoke a task.
   - `no_binding` and `unknown_cost` can also come from an operator's binding or cost table gap, so an agent that retries such a call 17 times in 60 s is revoked. A refusal counts unless the docket client reports that it was not written (the sink was unreachable or refused it); a lost or mismatched acknowledgement, or a failed sink write, counts.
@@ -322,8 +322,7 @@ These are known and accepted for the current release:
 - **Control trusts a grant writer for revocation after checking the root.** It revokes from a grant only when the grant's writer is a pinned grant writer, the root verifies against an issuer key in control's `issuers` and that issuer's allowance covers the root's tenant, principal, budget and depth.
   - It does not check the root's expiry.
   - Control's `issuers` is a copy of decide's that the operator keeps in step; an issuer left in it after decide drops it can still revoke from its grants.
-  - A holder of the issuer's keys can sign a root that reuses another task's id, record its grant and revoke that task, or revoke a whole tenant, within the tenants the issuer may issue for.
-  - That is denial of service, not a widening of access; the same holder can already issue tasks there.
+  - A holder of the issuer's keys can sign a root that reuses another task's id, record its grant and revoke that task, or revoke a whole tenant, within the tenants the issuer may issue for. That is denial of service, not a widening of access; the same holder can already issue tasks there.
 - **A grant can name a root no agent holds.** If the acknowledgement of the append is lost, or the process dies between the append and the rename of `task.json`, the grant can be recorded with no `task.json` written. The root stays in `task.json.pending` and is valid until it expires. `task issue` names the `grant_id` when the outcome is unknown; find the root with `docket grants`, where every pair shows unused, and revoke it from its grant.
 - **`task issue` needs the docket.** It records the grant before it writes `task.json`, so with the sink down, refusing or full, no task is issued. The issuer must reach the sink's Unix socket from the sink host; issuing from another host is not supported.
 - **`task issue --out-dir` checks only the final directory.** It opens it with `O_DIRECTORY` and `O_NOFOLLOW`, and requires the operator's euid as owner and no group or other write bit. `O_NOFOLLOW` covers only the last component, so a symlink or rename in an ancestor that another uid can write redirects the task file. Place the task directory under a path no other uid can rewrite, with every ancestor owned by the operator or root.
@@ -353,17 +352,15 @@ These are known and accepted for the current release:
 - **The gateway's published port is reachable by every local user.** The quickstart publishes it on `127.0.0.1` only, so no other host reaches it, but any process or user on the host can connect. The task root and the per-task key gate calls, not the port. The gateway also joins a non-internal `egress` network to reach https upstreams, so the gateway container has outbound network access.
 - **Gateway egress has no destination filter.** The `egress` network lets the gateway reach any address its host can reach.
   - Its config names one upstream, and it does not follow redirects.
-  - Bootstrap refuses an upstream URL that names one of the stack's own components, `localhost`, or a loopback, link-local, unspecified or multicast IP address written in standard form.
-  - It does not refuse private ranges, other spellings of an IPv4 address such as `2130706433` or `0x7f000001`, which Python's `ipaddress` treats as hostnames, or a hostname that resolves to such an address, now or after a DNS change.
+  - Bootstrap refuses an upstream URL that names one of the stack's own components, `localhost`, or a loopback, link-local, unspecified or multicast IP address written in standard form. It does not refuse private ranges, other spellings of an IPv4 address such as `2130706433` or `0x7f000001`, which Python's `ipaddress` treats as hostnames, or a hostname that resolves to such an address, now or after a DNS change.
   - The upstream config is the operator's; an agent cannot change it.
+- **The GitHub sidecar and github-mcp have the same unfiltered egress.** On the `github` profile, `github-mcp-tls` joins `egress` and github-mcp shares its network namespace, so both can reach any address the host can reach, and github-mcp holds each credential the custodian releases for a call.
+  - The sidecar forwards every path to github-mcp, not only `/mcp`, and any container on `upstream` can connect to its port 8443; a call made that way carries no credential unless the caller supplies one.
+  - The sidecar gives an `initialize`, `notifications/initialized`, `ping` or `tools/list` request that has no `Authorization` header a fixed placeholder, which is not a credential, so that github-mcp answers it. A `tools/call` gets none.
 - **The gateway runs without a session key.** agentgateway v1.7.0 logs `no session key configured; MCP session IDs are not encrypted` at start, because its config file is read-only and it cannot write the key it generates. check-config requires `statefulMode: stateless`. What an unencrypted session ID exposes in stateless mode has not been assessed.
 
 ### Channel authentication and the quickstart stack
 
-- **The GitHub sidecar and github-mcp have the same unfiltered egress.** On the `github` profile, `github-mcp-tls` joins `egress` and github-mcp shares its network namespace, so both can reach any address the host can reach, and github-mcp holds each credential the custodian releases for a call.
-  - The sidecar forwards every path to github-mcp, not only `/mcp`, and any container on `upstream` can connect to its port 8443; a call made that way carries no credential unless the caller supplies one.
-  - The sidecar gives an `initialize`, `notifications/initialized`, `ping` or `tools/list` request that has no `Authorization` header a fixed placeholder, which is not a credential, so that github-mcp answers it.
-  - A `tools/call` gets none.
 - **`ca_file` replaces the gateway's system roots for the upstream.** With `ca_file`, bootstrap sets agentgateway's `backendTLS.root`, so the gateway trusts only those certificates for the upstream.
   - Whoever holds that CA's key can issue a certificate for the upstream's name, and a server presenting it on a path the gateway reaches receives every released credential.
   - For `ca_file: install` no process keeps the key: `certs` discards it after signing.
@@ -396,8 +393,7 @@ These are known and accepted for the current release:
 ### Release webhook and admission
 
 - **A captured live effector release can be replayed at admission until the webhook's clock reaches its expiry, at most 10 s after issue.** The skew bound (0 to 2 s) only admits a release issued that far ahead of the webhook's clock, so the window is never longer than 12 s; a webhook clock behind the custodian's moves it later by the lag without lengthening it, so a captured release stays replayable until that long after its expiry.
-  - It can undo an intervening write, and suspension does not invalidate an already issued release at admission.
-  - This requires access to a live release and an effector-capable token (host compromise is one route).
+  - It can undo an intervening write, and suspension does not invalidate an already issued release at admission. This requires access to a live release and an effector-capable token (host compromise is one route).
   - A stolen effector token alone cannot construct a valid release.
   - Reduce the exposure through the short lifetime and synchronised clocks; do not represent this as cluster-side single-use.
 - **In Audit mode, or when the release webhook is absent, a stolen effector token can restart and scale any Deployment in tenant namespaces, repeatedly.** The effector itself refuses writes until its drift check sees the webhook registered fail-closed with a Service that selects only Enforce-mode pods (whether such pods serve, and with which CA, is the webhook audit's check), but the token works without the effector.
