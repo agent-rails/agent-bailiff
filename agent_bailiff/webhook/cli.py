@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bailiff.effector.catalog import OperationCatalog
-from agent_bailiff.effector.kubernetes import HttpsTransport, read_token
+from agent_bailiff.effector.kubernetes import PooledTransport, read_token
 from agent_bailiff.effector.rbac import parse_tenants
 from agent_bailiff.effector.release import ReleaseCheckConfig
 from agent_bailiff.keys import parse_pinned_keys
@@ -130,8 +130,9 @@ def main(argv: list[str] | None = None) -> int:
         manifest = _pins(args.manifest)
         tenants = parse_tenants(args.tenant)
         users = [f"bailiff:{tenant}:{identity}" for tenant in tenants for identity in ("read", "scale", "restart")]
+        transport = PooledTransport(args.kube_host, args.kube_port, args.kube_ca, args.review_workers)
         audit_check = WebhookAudit(
-            HttpsTransport(args.kube_host, args.kube_port, args.kube_ca),
+            transport,
             read_token(args.token_file),
             manifest,
             args.effector_namespace,
@@ -141,7 +142,10 @@ def main(argv: list[str] | None = None) -> int:
             review_workers=args.review_workers,
             review_deadline=args.review_deadline,
         )
-        problems = audit_check.check()
+        try:
+            problems = audit_check.check()
+        finally:
+            transport.close()
         for problem in problems:
             print(problem)
         return 1 if problems else 0
