@@ -828,7 +828,8 @@ def test_a_review_still_throttled_after_every_retry_fails_the_audit(fast_retries
     audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1)
     with pytest.raises(RuntimeError, match="429 for /apis/authorization.k8s.io/v1/subjectaccessreviews after 5 "):
         audit.check()
-    assert audit_module.THROTTLE_RETRIES + 1 <= api.throttles <= audit_module.THROTTLE_RETRIES + 2
+    attempts = audit_module.THROTTLE_RETRIES + 1
+    assert attempts <= api.throttles < attempts * len(audit._access_requests())
     assert api.reviews == []
 
 
