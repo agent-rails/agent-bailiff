@@ -8,6 +8,7 @@ import statistics
 import subprocess
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,16 +17,20 @@ import grpc
 import pytest
 import test_custodian
 from google.protobuf import __version__ as protobuf_version
-from test_custodian import DEPLOY_SECRET, NOW, Released
-from test_decide import make_root
+from test_custodian import CUSTODIAN_KEY, DEPLOY_SECRET, NOW, Released, clearance_for, sign_clearance
+from test_decide import make_request, make_root
 
+from agent_bailiff.adapters.agentgateway import server as server_module
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.adapters.agentgateway.processors import CLEARANCE_KEY, RedactorProcessor
 from agent_bailiff.adapters.agentgateway.server import (
     RESPONSE_GRPC_THREADS,
     RESPONSE_MAX_CONCURRENT_RPCS,
+    ResponseAdmission,
     response_server,
 )
+from agent_bailiff.custodian import ResponseRefused
+from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian.echo import MARKER
 from agent_bailiff.signing import token_hash
 
@@ -65,6 +70,27 @@ CLAIMERS = (0, 8, RESPONSE_GRPC_THREADS)
 RELEASES_PER_SETTING = 100
 CLAIM_PAUSE_SECONDS = 0.001
 CLAIMERS_START_SECONDS = 5
+UNMATCHED_CLIENTS = 8
+UNMATCHED_RATES = (0, 115, 1150)
+UNMATCHED_POOL_SECONDS = 30
+FLOOD_TASKS = 10
+UNMATCHED_RESULT_BYTES = 64 * 1024
+RESPONSE_SHED_DETAIL = "response check limit reached"
+INFLIGHT_LIMIT = 4096
+SOLO_SECONDS = 15
+CONTENDED_SECONDS = 45
+VICTIM_PAUSE_SECONDS = 0.05
+VICTIM_TENANT = "tenant-a"
+NOISY_TENANT = "tenant-b"
+VICTIM = {
+    "name": "victim",
+    "tenant": VICTIM_TENANT,
+    "clients": 2,
+    "shape": "text",
+    "size": 64 * 1024,
+    "pause": VICTIM_PAUSE_SECONDS,
+}
+NOISY = {"name": "noisy", "tenant": NOISY_TENANT, "clients": 64, "shape": "records", "size": 2 * MIB - 4096, "pause": 0}
 
 
 def calls_per_client(concurrency):
@@ -139,6 +165,79 @@ def _verdict(answer, match):
     return "OK" if good else f"WRONG_{kind}"
 
 
+def drive_tenants(connection):
+    while (setting := connection.recv()) is not None:
+        connection.send(_drive_tenants(setting))
+
+
+def _drive_tenants(setting):
+    groups = setting["groups"]
+    results = {group["name"]: make_result(group["shape"], group["size"], False) for group in groups}
+    options = [("grpc.max_receive_message_length", -1), ("grpc.max_send_message_length", -1)]
+    calls = {group["name"]: [] for group in groups}
+    details = {group["name"]: Counter() for group in groups}
+    failures = []
+    lock = threading.Lock()
+    deadline = []
+    ready = threading.Barrier(
+        sum(group["clients"] for group in groups) + 1,
+        action=lambda: deadline.append(time.monotonic() + setting["seconds"]),
+    )
+    with grpc.insecure_channel(f"unix:{setting['socket']}", options=options) as channel:
+        stub = channel.unary_unary(
+            CHECK_RESPONSE,
+            request_serializer=ext_mcp_pb2.McpResponse.SerializeToString,
+            response_deserializer=ext_mcp_pb2.McpResponseResult.FromString,
+        )
+
+        def client(group, index):
+            name = group["name"]
+            try:
+                ready.wait()
+                number = 0
+                while time.monotonic() < deadline[0]:
+                    message = ext_mcp_pb2.McpResponse(method="tools/call", mcp_response=results[name])
+                    clearance = f"{group['tenant']}/{name}-{setting['tag']}-{index}-{number}"
+                    message.metadata_context.update({CLEARANCE_KEY: clearance})
+                    started = time.perf_counter_ns()
+                    detail = None
+                    try:
+                        label = _verdict(stub(message, timeout=GATEWAY_TIMEOUT_SECONDS), False)
+                    except grpc.RpcError as error:
+                        label, detail = _refusal(error)
+                    elapsed = (time.perf_counter_ns() - started) / 1e6
+                    with lock:
+                        calls[name].append((label, elapsed))
+                        if detail is not None:
+                            details[name][detail] += 1
+                    number += 1
+                    time.sleep(group["pause"])
+            except BaseException as error:
+                with lock:
+                    failures.append(repr(error))
+
+        threads = [
+            threading.Thread(target=client, args=(group, index))
+            for group in groups
+            for index in range(group["clients"])
+        ]
+        for thread in threads:
+            thread.start()
+        ready.wait()
+        for thread in threads:
+            thread.join()
+    assert not failures, failures
+    return {"calls": calls, "details": {name: dict(counts) for name, counts in details.items()}}
+
+
+def _refusal(error):
+    code = error.code()
+    if code != grpc.StatusCode.RESOURCE_EXHAUSTED:
+        return code.name, None
+    detail = error.details()
+    return ("shed_by_handler" if detail == RESPONSE_SHED_DETAIL else "refused_before_handler"), detail
+
+
 class CountingRedactor:
     def __init__(self, inner):
         self.inner = inner
@@ -156,6 +255,113 @@ class CountingRedactor:
         finally:
             with self.lock:
                 self.active -= 1
+
+
+def clearance_tenant(message):
+    value = message.metadata_context.fields.get(CLEARANCE_KEY)
+    return "none" if value is None else value.string_value.partition("/")[0]
+
+
+class SeedingRedactor(CountingRedactor):
+    def __init__(self, inner, custodian, held):
+        super().__init__(inner)
+        self.custodian = custodian
+        self.held = held
+
+    def claim_response(self, message):
+        name = message.metadata_context.fields[CLEARANCE_KEY].string_value
+        reservation = self.custodian._inflight.reserve(
+            token_hash(name), clearance_tenant(message), self.held.header_value
+        )
+        self.custodian._inflight.commit(reservation, self.held.release_entry_id, self.held.entry)
+        return super().claim_response(message)
+
+
+class AbortRecorder:
+    def __init__(self, context, record):
+        self.context = context
+        self.record = record
+
+    def __getattr__(self, name):
+        return getattr(self.context, name)
+
+    def abort(self, code, details):
+        self.record(f"{code.name}: {details}")
+        self.context.abort(code, details)
+
+
+class TenantAdmission(ResponseAdmission):
+    def __init__(self, processor, workers, limit):
+        super().__init__(processor, workers, limit)
+        self.lock = threading.Lock()
+        self.inside = Counter()
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.reached = Counter()
+            self.aborted = {}
+            self.peak_inside = Counter()
+
+    def take(self):
+        with self.lock:
+            taken = {
+                "reached": dict(self.reached),
+                "aborted": {tenant: dict(counts) for tenant, counts in self.aborted.items()},
+                "peak_inside": dict(self.peak_inside),
+            }
+        self.reset()
+        return taken
+
+    def wait_idle(self):
+        deadline = time.monotonic() + DRAIN_SECONDS
+        while sum(self.inside.values()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not sum(self.inside.values())
+
+    def check_response(self, message, context):
+        tenant = clearance_tenant(message)
+        with self.lock:
+            self.reached[tenant] += 1
+            self.inside[tenant] += 1
+            self.peak_inside[tenant] = max(self.peak_inside[tenant], self.inside[tenant])
+        try:
+            return super().check_response(message, AbortRecorder(context, lambda label: self.abort(tenant, label)))
+        finally:
+            with self.lock:
+                self.inside[tenant] -= 1
+
+    def abort(self, tenant, label):
+        with self.lock:
+            self.aborted.setdefault(tenant, Counter())[label] += 1
+
+
+def summarize_group(group, calls, details, admission):
+    tenant = group["tenant"]
+    labels = Counter(label for label, _elapsed in calls)
+    latencies = [elapsed for label, elapsed in calls if label == "OK"]
+    aborts = admission["aborted"].get(tenant, {})
+    reached = admission["reached"].get(tenant, 0)
+    return {
+        "tenant": tenant,
+        "clients": group["clients"],
+        "shape": group["shape"],
+        "result_bytes": group["size"],
+        "sent": len(calls),
+        "answered": labels["OK"],
+        "refused_before_handler": labels["refused_before_handler"],
+        "shed_by_handler": labels["shed_by_handler"],
+        "abandoned": sum(count for label, count in aborts.items() if label.startswith("CANCELLED")),
+        "outcomes": dict(sorted(labels.items())),
+        "resource_exhausted_details": details,
+        "reached_handler": reached,
+        "not_reached_handler": len(calls) - reached,
+        "handler_aborts": aborts,
+        "peak_inside_handler": admission["peak_inside"].get(tenant, 0),
+        "p50_ms": percentile(latencies, 50),
+        "p99_ms": percentile(latencies, 99),
+        "max_ms": round(max(latencies), 2) if latencies else None,
+    }
 
 
 class Probe:
@@ -388,6 +594,95 @@ def test_redactor_load(make_custodian, issue, workdir, private, workers):
     path.write_text(json.dumps(baseline, indent=2) + "\n")
 
 
+@bench
+def test_a_noisy_tenant_beside_a_victim_over_grpc(make_custodian, issue, workdir, private, monkeypatch):
+    custodian = make_custodian(inflight_max=INFLIGHT_LIMIT, inflight_per_tenant=INFLIGHT_LIMIT)
+    request, token = issue()
+    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    held = custodian._inflight.take(token_hash(token))
+    admissions = []
+
+    def admit(processor, workers, limit):
+        admissions.append(TenantAdmission(processor, workers, limit))
+        return admissions[0]
+
+    monkeypatch.setattr(server_module, "ResponseAdmission", admit)
+    redactor = SeedingRedactor(RedactorProcessor(custodian, clock=lambda: NOW + 2), custodian, held)
+    socket_path = workdir / "s" / "redactor.sock"
+    server = response_server(redactor, socket_path, private("redactor-grpc"), gateway_uid=os.geteuid(), workers=1)
+    (admission,) = admissions
+    connection = driver = None
+    phases = {}
+    try:
+        server.start()
+        recorded = host()
+        connection, driver = start_driver(drive_tenants)
+        for phase, seconds, groups in (
+            ("solo", SOLO_SECONDS, [VICTIM]),
+            ("contended", CONTENDED_SECONDS, [VICTIM, NOISY]),
+        ):
+            admission.take()
+            connection.send({"socket": str(socket_path), "tag": phase, "seconds": seconds, "groups": groups})
+            measured = receive(connection, driver, DRIVER_REPLY_SECONDS)
+            wait_drained(redactor)
+            admission.wait_idle()
+            counted = admission.take()
+            phases[phase] = {
+                "seconds": seconds,
+                "inflight_left": len(custodian._inflight._slots),
+                "tenants": {
+                    group["name"]: summarize_group(
+                        group, measured["calls"][group["name"]], measured["details"][group["name"]], counted
+                    )
+                    for group in groups
+                },
+            }
+        connection.send(None)
+        driver.join(DRIVER_EXIT_SECONDS)
+        assert driver.exitcode == 0
+    finally:
+        if driver is not None:
+            stop_driver(connection, driver)
+        server.close()
+    now = datetime.now(UTC)
+    baseline = {
+        "recorded_at": now.isoformat(timespec="seconds"),
+        "host": recorded,
+        "measured_at": (
+            "two tenants calling CheckResponse on the redactor socket through the relay from one gRPC channel in a "
+            "separate process, without agentgateway; RedactorProcessor over a real Custodian and docket sink thread; "
+            "in-flight entries are committed by the redactor process as each call enters the handler"
+        ),
+        "workers": 1,
+        "admission_limit": RESPONSE_MAX_CONCURRENT_RPCS,
+        "grpc_threads": RESPONSE_GRPC_THREADS,
+        "deadline_s": GATEWAY_TIMEOUT_SECONDS,
+        "victim_pause_s": VICTIM_PAUSE_SECONDS,
+        "sent": "calls the client started in the phase",
+        "answered": "calls that returned a pass or a mutated result",
+        "refused_before_handler": (
+            f"calls refused RESOURCE_EXHAUSTED with a detail other than {RESPONSE_SHED_DETAIL!r}: the gRPC server's "
+            "concurrent call limit, before the handler ran"
+        ),
+        "shed_by_handler": f"calls refused RESOURCE_EXHAUSTED with the detail {RESPONSE_SHED_DETAIL!r}",
+        "abandoned": "calls the handler aborted as CANCELLED because the caller had left while the call was queued",
+        "not_reached_handler": "sent minus reached_handler",
+        "handler_aborts": "calls the admission handler aborted, by status and detail",
+        "peak_inside_handler": "most calls of the tenant inside the admission handler at once, queued or scanning",
+        "phases": phases,
+    }
+    BENCHMARKS.mkdir(exist_ok=True)
+    path = BENCHMARKS / f"redactor-two-tenant-grpc-{now:%Y-%m-%d}.local.json"
+    path.write_text(json.dumps(baseline, indent=2) + "\n")
+    assert not [
+        tenant
+        for phase in phases.values()
+        for tenant in phase["tenants"].values()
+        if any(key.startswith("WRONG") for key in tenant["outcomes"])
+    ]
+    assert phases["contended"]["tenants"]["victim"]["refused_before_handler"] == 0
+
+
 class Claimers:
     def __init__(self, custodian, held, count):
         self.custodian = custodian
@@ -475,4 +770,136 @@ def test_release_latency_under_claim_contention(make_custodian, issue):
     }
     BENCHMARKS.mkdir(exist_ok=True)
     path = BENCHMARKS / f"release-under-claims-{now:%Y-%m-%d}.local.json"
+    path.write_text(json.dumps(baseline, indent=2) + "\n")
+
+
+class CountingDocket:
+    def __init__(self, inner):
+        self.inner = inner
+        self.lock = threading.Lock()
+        self.entries = Counter()
+
+    def append(self, entry):
+        record = self.inner.append(entry)
+        with self.lock:
+            self.entries[f"{entry.decision}:{entry.reason}"] += 1
+        return record
+
+    def count(self, label):
+        with self.lock:
+            return self.entries[label]
+
+
+def unmatched_tokens(request, root, label, count):
+    return [sign_clearance(clearance_for(request, root, op_id=f"{label}-{number}")) for number in range(count)]
+
+
+class UnmatchedFlood:
+    def __init__(self, custodian, docket, tokens, clients, rate):
+        self.custodian = custodian
+        self.docket = docket
+        self.pools = [iter(tokens[index::clients]) for index in range(clients)]
+        self.interval = clients / rate if rate else 0
+        self.calls = [0] * clients
+        self.errors = []
+        self.stopping = threading.Event()
+        self.threads = [threading.Thread(target=self.run, args=(index,), daemon=True) for index in range(clients)]
+
+    def run(self, index):
+        due = time.perf_counter()
+        try:
+            while not self.stopping.wait(max(0, due - time.perf_counter())):
+                token = next(self.pools[index], None)
+                if token is None:
+                    raise AssertionError("the unmatched token pool ran out")
+                outcome = self.custodian.claim_response(token, UNMATCHED_RESULT_BYTES, NOW + 2)
+                if not (isinstance(outcome, ResponseRefused) and outcome.reason == "response_unmatched"):
+                    raise AssertionError(f"unmatched call got {outcome!r}")
+                self.calls[index] += 1
+                due = max(due + self.interval, time.perf_counter())
+        except BaseException as error:
+            self.errors.append(error)
+
+    def __enter__(self):
+        for thread in self.threads:
+            thread.start()
+        deadline = time.monotonic() + CLAIMERS_START_SECONDS
+        while self.threads and not all(self.calls) and not self.errors:
+            assert time.monotonic() < deadline, "unmatched clients did not all call before the deadline"
+            time.sleep(CLAIM_PAUSE_SECONDS)
+        self.warmup = sum(self.calls)
+        self.recorded_before = self.docket.count("refuse:response_unmatched")
+        return self
+
+    def __exit__(self, *exc):
+        self.measured = sum(self.calls) - self.warmup
+        self.stopping.set()
+        for thread in self.threads:
+            thread.join()
+        self.recorded = self.docket.count("refuse:response_unmatched") - self.recorded_before
+        if self.errors:
+            raise self.errors[0]
+
+
+@bench
+def test_release_latency_under_an_unmatched_flood(make_custodian, issue, open_docket):
+    docket = CountingDocket(open_docket("custodian", "custodian-1", CUSTODIAN_KEY))
+    custodian = make_custodian(
+        docket=docket, rate_limit=RELEASES_PER_SETTING, inflight_max=INFLIGHT_LIMIT, inflight_per_tenant=INFLIGHT_LIMIT
+    )
+    flood_root = make_root(task_id="unmatched-flood")
+    flood_request = make_request(flood_root)
+    recorded = host()
+    settings = []
+    for rate in UNMATCHED_RATES:
+        clients = UNMATCHED_CLIENTS if rate else 0
+        roots = [
+            make_root(budget=RELEASES_PER_SETTING, task_id=f"unmatched-flood-{rate}-{task}")
+            for task in range(FLOOD_TASKS)
+        ]
+        issued = [issue(root, nonce=f"n-{number}") for root in roots for number in range(RELEASES_PER_SETTING)]
+        tokens = unmatched_tokens(flood_request, flood_root, f"flood-{rate}", rate * UNMATCHED_POOL_SECONDS)
+        latencies = []
+        with UnmatchedFlood(custodian, docket, tokens, clients, rate) as flood:
+            started = time.perf_counter()
+            for request, token in issued:
+                began = time.perf_counter_ns()
+                released = custodian.release(token, request, NOW + 1)
+                latencies.append((time.perf_counter_ns() - began) / 1e6)
+                assert isinstance(released, Released), released
+                assert custodian._inflight.take(token_hash(token)) is not None
+            wall = time.perf_counter() - started
+        assert rate == 0 or flood.measured > 0
+        settings.append(
+            {
+                "unmatched_clients": clients,
+                "unmatched_rate_per_s": rate,
+                "releases": len(latencies),
+                "release_p50_ms": percentile(latencies, 50),
+                "release_p99_ms": percentile(latencies, 99),
+                "release_max_ms": round(max(latencies), 2),
+                "wall_s": round(wall, 2),
+                "unmatched_sent_per_s": round(flood.measured / wall, 1),
+                "unmatched_recorded_per_s": round(flood.recorded / wall, 1),
+                "unmatched_recorded_share": round(flood.recorded / flood.measured, 3) if flood.measured else None,
+            }
+        )
+    now = datetime.now(UTC)
+    baseline = {
+        "recorded_at": now.isoformat(timespec="seconds"),
+        "host": recorded,
+        "measured_at": (
+            "Custodian.release called in process by one thread, without gRPC or agentgateway, over a real credential "
+            "store, in-flight map and docket sink thread, while unmatched-result threads call "
+            "Custodian.claim_response with distinct validly signed clearances that match no in-flight entry; the "
+            "custodian records at most 4 of them at once and releases share its docket client"
+        ),
+        "release": "wall time of one Custodian.release that returned a credential",
+        "unmatched_sent_per_s": "claim_response calls by all unmatched threads per second of the release loop",
+        "unmatched_recorded_per_s": "response_unmatched docket entries acknowledged per second of the release loop",
+        "unmatched_record_limit": custodian_module.UNMATCHED_RECORD_LIMIT,
+        "settings": settings,
+    }
+    BENCHMARKS.mkdir(exist_ok=True)
+    path = BENCHMARKS / f"release-under-unmatched-flood-{now:%Y-%m-%d}.local.json"
     path.write_text(json.dumps(baseline, indent=2) + "\n")
