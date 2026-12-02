@@ -71,6 +71,7 @@ class Effector:
             return _error("suspended")
         try:
             checked = self._check.verify(params.get("name"), params.get("arguments", {}), release_token, now)
+            self._check.unclaimed(checked, now)
             if self._client.token_expired():
                 event = {
                     "event": "effector_token_expired",

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from agent_bailiff.custodian.files import OwnedFileError, read_owned
+from agent_bailiff.custodian.files import read_owned
 from agent_bailiff.effector.catalog import CatalogOperation
 
 TIMEOUT_SECONDS = 10
@@ -177,9 +177,9 @@ class KubernetesClient:
     def token_expired(self) -> bool:
         try:
             times = token_times(read_token(self._token_file))
-        except (KubernetesUnavailable, OwnedFileError):
+            return times is None or self._clock() >= times[1]
+        except Exception:
             return False
-        return times is None or self._clock() >= times[1]
 
     def call(
         self,

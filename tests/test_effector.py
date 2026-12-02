@@ -495,6 +495,26 @@ def test_a_call_at_or_after_the_token_expiry_is_refused_before_the_claim_and_not
     assert len(transport.requests) == 1
 
 
+def test_a_used_or_early_release_keeps_its_reason_while_the_token_is_expired(token_file):
+    instance, _, _ = effector(token_file)
+    release = release_for()
+    assert instance.call(scale_params(), release, NOW + 2)["isError"] is False
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 600) + "\n")
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_release_replayed"
+    late, _, _ = effector(token_file, started_at=NOW + 1)
+    assert late.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_release_predates_start"
+
+
+def test_a_token_check_that_fails_before_the_claim_ends_as_outcome_unknown(token_file):
+    def broken_clock():
+        raise RuntimeError("clock")
+
+    instance, transport, docket = effector(token_file, clock=broken_clock)
+    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_outcome_unknown"
+    assert transport.requests == []
+    assert docket.entries[-1].outcome == "outcome_unknown"
+
+
 def test_an_unverified_call_is_not_told_that_the_token_expired(token_file):
     token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 600) + "\n")
     instance, _, _ = effector(token_file)
