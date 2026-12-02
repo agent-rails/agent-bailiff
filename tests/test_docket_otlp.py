@@ -21,7 +21,7 @@ from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.trace import SpanContext, SpanKind, StatusCode, TraceFlags
 from test_docket import make_entry
 from test_docket_report import GRANT_WRITERS, PINS, WRITERS, Docket
-from test_effector import EFFECTOR_TOKEN, NOW, effector, release_for, scale_params
+from test_effector import EFFECTOR_TOKEN, NOW, FakeTransport, effector, release_for, scale_params
 
 from agent_bailiff import cli
 from agent_bailiff.docket import DocketCorrupt, Grant
@@ -246,6 +246,21 @@ def test_an_effector_refusal_is_an_error_span_under_its_release(tmp_path):
     assert span.attributes["error.type"] == "rbac_unverified"
     assert span.attributes["bailiff.handle.task"] == "task-1"
     assert span.parent.span_id == span_id_for("f" * 32)
+
+
+def test_a_refused_effector_outcome_is_an_error_span_with_its_reason(tmp_path):
+    token_file = tmp_path / "token"
+    token_file.write_text(EFFECTOR_TOKEN)
+    os.chmod(token_file, 0o600)
+    instance, _, effector_docket = effector(token_file, FakeTransport(status=403))
+    instance.call(scale_params(), release_for(), NOW + 2)
+    attempt, outcome = effector_docket.entries
+    span = to_span(verified(Record("effector.homelab", 2, None, outcome, "k", "t")))
+    assert (outcome.decision, outcome.outcome) == ("outcome", "refused")
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes["error.type"] == "403"
+    attempt_span = to_span(verified(Record("effector.homelab", 1, None, attempt, "k", "t")))
+    assert attempt_span.status.status_code is StatusCode.UNSET
 
 
 def test_export_ships_every_record_in_batches_and_checkpoints(docket, checkpoint):

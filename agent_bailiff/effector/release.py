@@ -52,9 +52,15 @@ class ReleaseCheck:
     def verify(self, name: object, arguments: object, token: object, now: int) -> CheckedCall:
         return verify_operation(self._config, self._catalog, name, arguments, token, now)
 
-    def claim(self, checked: CheckedCall, now: int) -> None:
+    def unclaimed(self, checked: CheckedCall, now: int) -> None:
         if checked.release.iat <= self._started_at:
             raise ReleaseRefused("release_predates_start")
+        with self._lock:
+            if self._seen.get(checked.release.op_id, now) > now:
+                raise ReleaseRefused("release_replayed")
+
+    def claim(self, checked: CheckedCall, now: int) -> None:
+        self.unclaimed(checked, now)
         self._claim(checked.release, now)
 
     def _claim(self, release: Release, now: int) -> None:

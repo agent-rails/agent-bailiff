@@ -109,7 +109,7 @@ def to_span(verified: VerifiedLine) -> ReadableSpan:
         attributes["gen_ai.operation.name"] = "execute_tool"
         attributes["gen_ai.tool.name"] = entry.tool
     status = Status(StatusCode.UNSET)
-    if entry.decision == "refuse":
+    if entry.decision == "refuse" or entry.outcome == "refused":
         attributes["error.type"] = entry.reason or "refused"
         status = Status(StatusCode.ERROR, entry.reason)
     end = entry.at * 1_000_000_000
