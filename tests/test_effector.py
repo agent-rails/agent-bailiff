@@ -1,6 +1,7 @@
 import base64
 import errno
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -479,15 +480,25 @@ def test_an_unreadable_token_file_is_recorded_as_outcome_unknown(token_file):
 
 
 @pytest.mark.parametrize("age", [600, 601, 660])
-def test_a_call_at_or_after_the_token_expiry_is_refused_and_not_sent(token_file, age):
+def test_a_call_at_or_after_the_token_expiry_is_refused_before_the_claim_and_not_sent(token_file, age, caplog):
     token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - age) + "\n")
     instance, transport, docket = effector(token_file)
-    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_token_expired"
+    release = release_for()
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_expired"
     assert transport.requests == []
-    assert [(entry.decision, entry.outcome, entry.reason, entry.performed) for entry in docket.entries] == [
-        ("attempt", None, None, False),
-        ("outcome", "refused", "token_expired", False),
-    ]
+    assert docket.entries == []
+    events = [json.loads(record.getMessage()) for record in caplog.records]
+    assert [(event["event"], event["tenant"]) for event in events] == [("effector_token_expired", "tenant-a")]
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2) + "\n")
+    assert instance.call(scale_params(), release, NOW + 2)["isError"] is False
+    assert len(transport.requests) == 1
+
+
+def test_an_unverified_call_is_not_told_that_the_token_expired(token_file):
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 600) + "\n")
+    instance, _, _ = effector(token_file)
+    assert instance.call(scale_params(), "forged", NOW + 2)["content"][0]["text"] == "effector_release_malformed"
 
 
 def test_a_call_one_second_before_the_token_expiry_is_sent(token_file):

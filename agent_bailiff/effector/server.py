@@ -71,6 +71,15 @@ class Effector:
             return _error("suspended")
         try:
             checked = self._check.verify(params.get("name"), params.get("arguments", {}), release_token, now)
+            if self._client.token_expired():
+                event = {
+                    "event": "effector_token_expired",
+                    "op_id": checked.release.op_id,
+                    "tenant": checked.release.tenant,
+                    "task": checked.release.task,
+                }
+                logger.warning("%s", json.dumps(event, sort_keys=True))
+                return _error("token_expired")
             self._check.claim(checked, now)
         except ReleaseRefused as refusal:
             logger.warning("effector refused a call: %s", refusal.reason)
