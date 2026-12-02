@@ -1028,8 +1028,8 @@ def test_release_latency_under_an_unmatched_flood(make_custodian, issue, open_do
         ),
         "arrival": (
             "each unmatched thread sends one call per interval of unmatched_clients over the rate; together: all "
-            "threads send at the same moment, so the calls arrive in groups of unmatched_clients; spread: the "
-            "threads start one after another, evenly across the interval"
+            "threads are scheduled to send at the same moment; spread: the threads are scheduled one after "
+            "another, evenly across the interval; arrival times are not recorded"
         ),
         "releases": (
             f"{FLOOD_TASKS * RELEASES_PER_SETTING} back-to-back releases during the flood, or 0 where the flood ran "
