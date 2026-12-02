@@ -515,6 +515,30 @@ def test_a_token_check_that_fails_before_the_claim_ends_as_outcome_unknown(token
     assert docket.entries[-1].outcome == "outcome_unknown"
 
 
+class FailsOnce:
+    def __init__(self):
+        self.reads = 0
+
+    def __call__(self):
+        self.reads += 1
+        if self.reads == 1:
+            raise RuntimeError("clock")
+        return NOW + 2
+
+
+@pytest.mark.parametrize("age, text, sent", [(599, None, 1), (600, "effector_token_expired", 0)])
+def test_a_token_check_that_fails_once_is_logged_and_leaves_the_send_check_in_force(
+    token_file, caplog, age, text, sent
+):
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - age) + "\n")
+    instance, transport, _ = effector(token_file, clock=FailsOnce())
+    with caplog.at_level(logging.ERROR, logger="agent_bailiff.effector.kubernetes"):
+        result = instance.call(scale_params(), release_for(), NOW + 2)
+    assert (result["isError"], len(transport.requests)) == (text is not None, sent)
+    assert text is None or result["content"][0]["text"] == text
+    assert ["could not be checked" in record.getMessage() for record in caplog.records] == [True]
+
+
 def test_an_unverified_call_is_not_told_that_the_token_expired(token_file):
     token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 600) + "\n")
     instance, _, _ = effector(token_file)

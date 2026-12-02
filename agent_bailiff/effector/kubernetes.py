@@ -4,6 +4,7 @@ import base64
 import binascii
 import http.client
 import json
+import logging
 import queue
 import ssl
 import time
@@ -25,6 +26,8 @@ OP_ID_EXTRA = "bailiff.dev/op-id"
 TRACE_EXTRA = "bailiff.dev/trace-id"
 RELEASE_EXTRA = "bailiff.dev/release"
 FIELD_MANAGER = "bailiff-effector"
+
+logger = logging.getLogger(__name__)
 
 
 class KubernetesUnavailable(Exception):
@@ -179,6 +182,7 @@ class KubernetesClient:
             times = token_times(read_token(self._token_file))
             return times is None or self._clock() >= times[1]
         except Exception:
+            logger.exception("the effector token could not be checked before the claim")
             return False
 
     def call(
