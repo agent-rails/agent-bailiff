@@ -10,6 +10,7 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -71,8 +72,15 @@ RELEASES_PER_SETTING = 100
 CLAIM_PAUSE_SECONDS = 0.001
 CLAIMERS_START_SECONDS = 5
 UNMATCHED_CLIENTS = 8
-UNMATCHED_RATES = (0, 115, 1150)
 UNMATCHED_POOL_SECONDS = 30
+FLOOD_ALONE_SECONDS = 10
+FLOODS = [(0, "in_process", "together", True)] + [
+    (rate, transport, arrival, releases)
+    for rate in (115, 1150)
+    for transport in ("in_process", "socket")
+    for arrival in ("together", "spread")
+    for releases in (True, False)
+]
 FLOOD_TASKS = 10
 UNMATCHED_RESULT_BYTES = 64 * 1024
 RESPONSE_SHED_DETAIL = "response check limit reached"
@@ -816,33 +824,30 @@ def unmatched_tokens(request, root, label, count):
 
 
 class UnmatchedFlood:
-    def __init__(self, custodian, docket, tokens, clients, rate):
-        self.custodian = custodian
-        self.docket = docket
+    def __init__(self, send, tokens, clients, rate, arrival):
+        self.send = send
         self.pools = [iter(tokens[index::clients]) for index in range(clients)]
         self.interval = clients / rate if rate else 0
+        self.offset = self.interval / clients if arrival == "spread" else 0
         self.calls = [0] * clients
         self.errors = []
         self.stopping = threading.Event()
         self.threads = [threading.Thread(target=self.run, args=(index,), daemon=True) for index in range(clients)]
 
     def run(self, index):
-        due = time.perf_counter()
+        due = self.started + index * self.offset
         try:
             while not self.stopping.wait(max(0, due - time.perf_counter())):
                 token = next(self.pools[index], None)
                 if token is None:
                     raise AssertionError("the unmatched token pool ran out")
-                outcome = self.custodian.claim_response(token, UNMATCHED_RESULT_BYTES, NOW + 2)
-                if not (isinstance(outcome, ResponseRefused) and outcome.reason == "response_unmatched"):
-                    raise AssertionError(f"unmatched call got {outcome!r}")
+                self.send(token)
                 self.calls[index] += 1
                 due = max(due + self.interval, time.perf_counter())
         except BaseException as error:
             self.errors.append(error)
 
     def __enter__(self):
-        self.recorded_before = self.docket.count("refuse:response_unmatched")
         self.started = time.perf_counter()
         for thread in self.threads:
             thread.start()
@@ -862,7 +867,6 @@ class UnmatchedFlood:
             thread.join()
         self.wall = time.perf_counter() - self.started
         self.sent = sum(self.calls)
-        self.recorded = self.docket.count("refuse:response_unmatched") - self.recorded_before
 
     def __exit__(self, *exc):
         self.stop()
@@ -870,65 +874,171 @@ class UnmatchedFlood:
             raise self.errors[0]
 
 
+def claim_unmatched(custodian):
+    def send(token):
+        outcome = custodian.claim_response(token, UNMATCHED_RESULT_BYTES, NOW + 2)
+        if not (isinstance(outcome, ResponseRefused) and outcome.reason == "response_unmatched"):
+            raise AssertionError(f"unmatched call got {outcome!r}")
+
+    return send
+
+
+def check_unmatched(stub):
+    result = make_result("text", UNMATCHED_RESULT_BYTES, False)
+
+    def send(token):
+        message = ext_mcp_pb2.McpResponse(method="tools/call", mcp_response=result)
+        message.metadata_context.update({CLEARANCE_KEY: token})
+        answer = stub(message, timeout=GATEWAY_TIMEOUT_SECONDS)
+        if answer.WhichOneof("result") != "error" or answer.error.reason != "response_unmatched":
+            raise AssertionError(f"unmatched call got {answer!r}")
+
+    return send
+
+
+def drive_unmatched(connection):
+    while (setting := connection.recv()) is not None:
+        with grpc.insecure_channel(f"unix:{setting['socket']}") as channel:
+            stub = channel.unary_unary(
+                CHECK_RESPONSE,
+                request_serializer=ext_mcp_pb2.McpResponse.SerializeToString,
+                response_deserializer=ext_mcp_pb2.McpResponseResult.FromString,
+            )
+            flood = UnmatchedFlood(
+                check_unmatched(stub), setting["tokens"], setting["clients"], setting["rate"], setting["arrival"]
+            )
+            with flood:
+                connection.send("started")
+                connection.recv()
+        connection.send({"sent": flood.sent, "wall": flood.wall})
+
+
+@contextmanager
+def in_process_flood(custodian, tokens, clients, rate, arrival):
+    flood = UnmatchedFlood(claim_unmatched(custodian), tokens, clients, rate, arrival)
+    measured = {}
+    with flood:
+        yield measured
+    measured.update(sent=flood.sent, wall=flood.wall)
+
+
+@contextmanager
+def socket_flood(connection, driver, socket_path, tokens, clients, rate, arrival):
+    connection.send(
+        {"socket": str(socket_path), "tokens": tokens, "clients": clients, "rate": rate, "arrival": arrival}
+    )
+    assert receive(connection, driver, DRIVER_REPLY_SECONDS) == "started"
+    measured = {}
+    yield measured
+    connection.send("stop")
+    measured.update(receive(connection, driver, DRIVER_REPLY_SECONDS))
+
+
 @bench
-def test_release_latency_under_an_unmatched_flood(make_custodian, issue, open_docket):
+def test_release_latency_under_an_unmatched_flood(make_custodian, issue, open_docket, workdir, private):
     docket = CountingDocket(open_docket("custodian", "custodian-1", CUSTODIAN_KEY))
     custodian = make_custodian(
         docket=docket, rate_limit=RELEASES_PER_SETTING, inflight_max=INFLIGHT_LIMIT, inflight_per_tenant=INFLIGHT_LIMIT
     )
     flood_root = make_root(task_id="unmatched-flood")
     flood_request = make_request(flood_root)
-    recorded = host()
+    socket_path = workdir / "s" / "redactor.sock"
+    server = response_server(
+        RedactorProcessor(custodian, clock=lambda: NOW + 2),
+        socket_path,
+        private("redactor-grpc"),
+        gateway_uid=os.geteuid(),
+        workers=1,
+    )
+    connection = driver = None
     settings = []
-    for rate in UNMATCHED_RATES:
-        clients = UNMATCHED_CLIENTS if rate else 0
-        roots = [
-            make_root(budget=RELEASES_PER_SETTING, task_id=f"unmatched-flood-{rate}-{task}")
-            for task in range(FLOOD_TASKS)
-        ]
-        issued = [issue(root, nonce=f"n-{number}") for root in roots for number in range(RELEASES_PER_SETTING)]
-        tokens = unmatched_tokens(flood_request, flood_root, f"flood-{rate}", rate * UNMATCHED_POOL_SECONDS)
-        latencies = []
-        with UnmatchedFlood(custodian, docket, tokens, clients, rate) as flood:
-            started = time.perf_counter()
-            for request, token in issued:
-                began = time.perf_counter_ns()
-                released = custodian.release(token, request, NOW + 1)
-                latencies.append((time.perf_counter_ns() - began) / 1e6)
-                assert isinstance(released, Released), released
-                assert custodian._inflight.take(token_hash(token)) is not None
-            wall = time.perf_counter() - started
-        assert rate == 0 or flood.sent > 0
-        settings.append(
-            {
-                "unmatched_clients": clients,
-                "unmatched_rate_per_s": rate,
-                "releases": len(latencies),
-                "release_p50_ms": percentile(latencies, 50),
-                "release_p99_ms": percentile(latencies, 99),
-                "release_max_ms": round(max(latencies), 2),
-                "wall_s": round(wall, 2),
-                "flood_s": round(flood.wall, 2),
-                "unmatched_sent": flood.sent,
-                "unmatched_recorded": flood.recorded,
-                "unmatched_sent_per_s": round(flood.sent / flood.wall, 1),
-                "unmatched_unrecorded_share": round(1 - flood.recorded / flood.sent, 3) if flood.sent else None,
-            }
-        )
+    try:
+        server.start()
+        recorded = host()
+        connection, driver = start_driver(drive_unmatched)
+        for rate, transport, arrival, releases in FLOODS:
+            clients = UNMATCHED_CLIENTS if rate else 0
+            label = f"{rate}-{transport}-{arrival}-{'releases' if releases else 'alone'}"
+            roots = [
+                make_root(budget=RELEASES_PER_SETTING, task_id=f"unmatched-flood-{label}-{task}")
+                for task in range(FLOOD_TASKS if releases else 0)
+            ]
+            issued = [issue(root, nonce=f"n-{number}") for root in roots for number in range(RELEASES_PER_SETTING)]
+            tokens = unmatched_tokens(flood_request, flood_root, f"flood-{label}", rate * UNMATCHED_POOL_SECONDS)
+            latencies = []
+            recorded_before = docket.count("refuse:response_unmatched")
+            flood = (
+                socket_flood(connection, driver, socket_path, tokens, clients, rate, arrival)
+                if transport == "socket"
+                else in_process_flood(custodian, tokens, clients, rate, arrival)
+            )
+            with flood as measured:
+                started = time.perf_counter()
+                for request, token in issued:
+                    began = time.perf_counter_ns()
+                    released = custodian.release(token, request, NOW + 1)
+                    latencies.append((time.perf_counter_ns() - began) / 1e6)
+                    assert isinstance(released, Released), released
+                    assert custodian._inflight.take(token_hash(token)) is not None
+                if not releases:
+                    time.sleep(FLOOD_ALONE_SECONDS)
+                wall = time.perf_counter() - started
+            unmatched_recorded = docket.count("refuse:response_unmatched") - recorded_before
+            sent = measured["sent"]
+            assert rate == 0 or sent > 0
+            settings.append(
+                {
+                    "unmatched_clients": clients,
+                    "unmatched_rate_per_s": rate,
+                    "transport": transport,
+                    "arrival": arrival,
+                    "releases": len(latencies),
+                    "release_p50_ms": percentile(latencies, 50),
+                    "release_p99_ms": percentile(latencies, 99),
+                    "release_max_ms": round(max(latencies), 2) if latencies else None,
+                    "wall_s": round(wall, 2),
+                    "flood_s": round(measured["wall"], 2),
+                    "unmatched_sent": sent,
+                    "unmatched_recorded": unmatched_recorded,
+                    "unmatched_sent_per_s": round(sent / measured["wall"], 1),
+                    "unmatched_unrecorded_share": round(1 - unmatched_recorded / sent, 4) if sent else None,
+                }
+            )
+        connection.send(None)
+        driver.join(DRIVER_EXIT_SECONDS)
+        assert driver.exitcode == 0
+    finally:
+        if driver is not None:
+            stop_driver(connection, driver)
+        server.close()
     now = datetime.now(UTC)
     baseline = {
         "recorded_at": now.isoformat(timespec="seconds"),
         "host": recorded,
         "measured_at": (
-            "Custodian.release called in process by one thread, without gRPC or agentgateway, over a real credential "
-            "store, in-flight map and docket sink thread, while unmatched-result threads call "
-            "Custodian.claim_response with distinct validly signed clearances that match no in-flight entry; the "
-            "custodian records at most 4 of them at once and releases share its docket client"
+            "Custodian.release called in process by one thread, without agentgateway, over a real credential store, "
+            "in-flight map and docket sink thread, while unmatched-result threads send distinct validly signed "
+            "clearances that match no in-flight entry; the custodian records at most 4 of them at once and releases "
+            "share its docket client"
+        ),
+        "transport": (
+            "in_process: the unmatched threads call Custodian.claim_response in the custodian's process; socket: "
+            "they call CheckResponse from a separate process on the redactor socket, through the relay and the "
+            f"gRPC server, with a {UNMATCHED_RESULT_BYTES} byte result"
+        ),
+        "arrival": (
+            "each unmatched thread sends one call per interval of unmatched_clients over the rate; together: all "
+            "threads are scheduled to send at the same moment; spread: the threads are scheduled one after "
+            "another, evenly across the interval; arrival times are not recorded"
+        ),
+        "releases": (
+            f"{FLOOD_TASKS * RELEASES_PER_SETTING} back-to-back releases during the flood, or 0 where the flood ran "
+            f"alone for {FLOOD_ALONE_SECONDS} s"
         ),
         "release": "wall time of one Custodian.release that returned a credential",
         "flood_s": "from the start of the unmatched threads until all had stopped; it covers the release loop",
-        "unmatched_sent": "claim_response calls refused as response_unmatched, by all unmatched threads, in flood_s",
-        "unmatched_recorded": "response_unmatched docket entries acknowledged in flood_s",
+        "unmatched_sent": "unmatched calls refused as response_unmatched, by all unmatched threads, in flood_s",
+        "unmatched_recorded": "response_unmatched docket entries acknowledged by the time the flood had stopped",
         "unmatched_sent_per_s": "unmatched_sent over flood_s: the rate reached, where unmatched_rate_per_s is the aim",
         "unmatched_unrecorded_share": "one minus unmatched_recorded over unmatched_sent",
         "unmatched_record_limit": custodian_module.UNMATCHED_RECORD_LIMIT,
