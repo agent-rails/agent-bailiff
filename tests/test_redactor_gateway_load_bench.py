@@ -1,6 +1,9 @@
 import json
 import os
+import re
+import statistics
 import subprocess
+import sys
 import threading
 import time
 from collections import Counter
@@ -50,8 +53,9 @@ from agent_bailiff.adapters.agentgateway.server import (
 )
 from agent_bailiff.client import BailiffClient, GatewayError, Holder, NeedsApproval, OutcomeUnknown, Refused, Result
 from agent_bailiff.custodian import CredentialBinding, CredentialStore, LocalBackend
+from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL
-from agent_bailiff.custodian.echo import MARKER
+from agent_bailiff.custodian.echo import MARKER, needles, redact
 from agent_bailiff.decide import TargetBinding
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 from agent_bailiff.signing import token_hash
@@ -104,6 +108,22 @@ NOISY = {
     "shape": "records",
     "size": GATEWAY_BODY_LIMIT - GATEWAY_BODY_HEADROOM,
 }
+ARMS = (
+    ("relay", "real"),
+    ("direct", "real"),
+    ("relay", "idle"),
+    ("relay", "idle_wide"),
+    ("direct", "idle_wide"),
+    ("relay", "short_switch"),
+)
+SHORT_SWITCH_SECONDS = 0.0005
+SOLO_SCAN_REPEATS = 5
+WAKE_SECONDS = 0.001
+GATEWAY_LOG_KINDS = 15
+GATEWAY_LOG_LINE_CHARACTERS = 1200
+VARYING = re.compile(r"(http\.status=|error\.code=-?)?(?:[0-9a-fA-F-]{8,}|\d+)")
+VICTIM_P50_BAR = 10
+RELEASE_P99_BAR = 10
 STAGES = (
     ("client_to_decide", "client_sent", "decide_in"),
     ("decide", "decide_in", "decide_out"),
@@ -524,6 +544,156 @@ class TenantAdmission(ResponseAdmission):
             self.aborted.setdefault(tenant, Counter())[label] += 1
 
 
+class RelayCounts:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sizes = []
+
+    def add(self, size):
+        with self.lock:
+            self.sizes.append(size)
+
+    def take(self):
+        with self.lock:
+            sizes, self.sizes = self.sizes, []
+        return sizes
+
+
+class CountingSocket:
+    def __init__(self, connection, counts):
+        self.connection = connection
+        self.counts = counts
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+    def recv(self, size):
+        chunk = self.connection.recv(size)
+        if chunk:
+            self.counts.add(len(chunk))
+        return chunk
+
+
+class CountingRelayServer(ProcessorServer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.received = RelayCounts()
+
+    def _relay(self, downstream, upstream):
+        super()._relay(CountingSocket(downstream, self.received), upstream)
+
+
+class WakeProbe:
+    def __init__(self, relays):
+        self.relays = relays
+        self.lock = threading.Lock()
+        self.late = []
+        self.peak_relays = 0
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        while not self.stopping.is_set():
+            began = time.perf_counter()
+            time.sleep(WAKE_SECONDS)
+            late = (time.perf_counter() - began - WAKE_SECONDS) * 1000
+            relays = self.relays()
+            with self.lock:
+                self.late.append(late)
+                self.peak_relays = max(self.peak_relays, relays)
+
+    def take(self):
+        with self.lock:
+            late, self.late = self.late, []
+            peak, self.peak_relays = self.peak_relays, 0
+        return {
+            "wake_late_p50_ms": percentile(late, 50),
+            "wake_late_p99_ms": percentile(late, 99),
+            "wake_late_max_ms": round(max(late), 2) if late else None,
+            "redactor_relay_peak_connections": peak,
+        }
+
+    def stop(self):
+        self.stopping.set()
+        self.thread.join()
+
+
+def kept_or_hash(found):
+    return found.group(0) if found.group(1) else "#"
+
+
+class GatewayLog:
+    def __init__(self, path):
+        self.path = path
+        self.offset = 0
+
+    def take(self):
+        with open(self.path, "rb") as log:
+            log.seek(self.offset)
+            added = log.read()
+        self.offset += len(added)
+        lines = added.decode(errors="replace").splitlines()
+        kinds = Counter(VARYING.sub(kept_or_hash, line)[:GATEWAY_LOG_LINE_CHARACTERS] for line in lines)
+        return {"lines": len(lines), "most_common": kinds.most_common(GATEWAY_LOG_KINDS)}
+
+
+def solo_scan_seconds(groups):
+    found = needles(SECRET)
+    solo = {}
+    for group in groups:
+        document = make_document(group["shape"], group["size"], False)
+        spans = []
+        for _repeat in range(SOLO_SCAN_REPEATS):
+            began = time.perf_counter()
+            redact(document, found)
+            spans.append(time.perf_counter() - began)
+        solo[len(document)] = statistics.median(spans)
+    return solo
+
+
+def idle_scan(solo):
+    def stand_in(result, _needles):
+        time.sleep(solo[min(solo, key=lambda size: abs(size - len(result)))])
+        return None
+
+    return stand_in
+
+
+def relay_received(sizes):
+    return {
+        "recv_calls": len(sizes),
+        "bytes": sum(sizes),
+        "chunk_p50_bytes": percentile(sizes, 50),
+        "chunk_max_bytes": max(sizes) if sizes else None,
+    }
+
+
+def ratio(contended, solo):
+    return None if contended is None or not solo else round(contended / solo, 1)
+
+
+def bar(phases):
+    solo = phases["solo"]
+    contended = phases["contended"]
+    victim = contended["tenants"]["victim"]
+    victim_p50 = ratio(victim["p50_ms"], solo["tenants"]["victim"]["p50_ms"])
+    release_p99 = ratio(contended["release_p99_ms"], solo["release_p99_ms"])
+    without_result = victim["calls"] - victim["outcomes"].get("result", 0)
+    return {
+        "victim_p50_times_solo": victim_p50,
+        "victim_calls_without_result": without_result,
+        "release_p99_times_solo": release_p99,
+        "met": (
+            victim_p50 is not None
+            and release_p99 is not None
+            and victim_p50 <= VICTIM_P50_BAR
+            and release_p99 <= RELEASE_P99_BAR
+            and without_result == 0
+        ),
+    }
+
+
 def stage_times(calls, marks):
     answered = [marks.get(ticket, {}) for ticket, label, _elapsed in calls if label == "result"]
     stages = {}
@@ -728,9 +898,9 @@ def test_redactor_load_through_agentgateway(binary, workdir, private, make_decid
 
 @bench
 @pytest.mark.parametrize("run", [1, 2, 3])
-@pytest.mark.parametrize("redactor_path", ["relay", "direct"])
+@pytest.mark.parametrize(("redactor_path", "scan"), ARMS)
 def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
-    binary, workdir, private, state, make_decider, make_custodian, monkeypatch, run, redactor_path
+    binary, workdir, private, state, make_decider, make_custodian, monkeypatch, run, redactor_path, scan
 ):
     allowance = IssuerAllowance(
         tenants={tenant: TenantAllowance(principals={PRINCIPAL}) for tenant in (TENANT, NOISY_TENANT)},
@@ -767,13 +937,19 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         return "unmatched" if slot is None else slot.reservation.tenant
 
     admissions = []
+    scan_workers = RESPONSE_MAX_CONCURRENT_RPCS if scan == "idle_wide" else None
 
     def admit(processor, workers, limit):
-        admissions.append(TenantAdmission(processor, workers, limit, tenant_of, timeline))
+        admissions.append(TenantAdmission(processor, scan_workers or workers, limit, tenant_of, timeline))
         return admissions[0]
 
     timeline = Timeline()
     monkeypatch.setattr(server_module, "ResponseAdmission", admit)
+    monkeypatch.setattr(server_module, "ProcessorServer", CountingRelayServer)
+    solo_scan = solo_scan_seconds((VICTIM, NOISY))
+    if scan in ("idle", "idle_wide"):
+        monkeypatch.setattr(custodian_module, "redact", idle_scan(solo_scan))
+    switch_interval = sys.getswitchinterval()
     decide = StagedProcessor(DecideProcessor(decider, ROUTES, clock=lambda: NOW), timeline, "decide")
     releases = TimedProcessor(
         StagedProcessor(
@@ -791,11 +967,14 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         response_server(redactor, sockets["redactor"], redactor_grpc, gateway_uid=os.geteuid(), workers=1),
     ]
     (admission,) = admissions
-    connection = driver = gateway = None
+    connection = driver = gateway = probe = None
     phases = {}
     try:
+        if scan == "short_switch":
+            sys.setswitchinterval(SHORT_SWITCH_SECONDS)
         for server in servers:
             server.start()
+        probe = WakeProbe(lambda: len(servers[2]._relays))
         recorded = host()
         connection, driver = start_driver(drive_tenants)
         upstream_url = receive(connection, driver, DRIVER_REPLY_SECONDS)
@@ -815,6 +994,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         assert validate_gateway_config(config, expected) == ()
         gateway = Gateway(binary, config, workdir)
         url = f"http://127.0.0.1:{gateway.port}/mcp"
+        gateway_log = GatewayLog(gateway.log_path)
         victim = dict(VICTIM, pause=VICTIM_PAUSE_SECONDS)
         noisy = dict(NOISY, pause=0)
         for phase, seconds, groups in (
@@ -824,6 +1004,9 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
             releases.take()
             admission.take()
             timeline.take()
+            probe.take()
+            servers[2].received.take()
+            gateway_log.take()
             connection.send({"url": url, "tag": f"{phase}{run}", "match": False, "seconds": seconds, "groups": groups})
             measured = receive(connection, driver, DRIVER_REPLY_SECONDS)
             wait_drained(redactor)
@@ -842,6 +1025,9 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
                 "inflight_left": len(custodian._inflight._slots),
                 "unmatched_reached_handler": counted["reached"].get("unmatched", 0),
                 "redactor_relay_connections": len(servers[2]._relays),
+                **probe.take(),
+                "redactor_relay_received": relay_received(servers[2].received.take()),
+                "gateway_log": gateway_log.take(),
                 "tenants": {
                     group["name"]: summarize_tenant(
                         group, measured["calls"][group["name"]], measured["executions"], counted, marks
@@ -853,6 +1039,9 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         driver.join(DRIVER_EXIT_SECONDS)
         assert driver.exitcode == 0
     finally:
+        sys.setswitchinterval(switch_interval)
+        if probe is not None:
+            probe.stop()
         if driver is not None:
             stop_driver(connection, driver)
         if gateway is not None:
@@ -876,7 +1065,30 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
             "the relay and its peer uid check and is not a supported deployment"
         ),
         "redactor_relay_connections": "connections the redactor's relay held when the phase had drained",
-        "workers": 1,
+        "scan": scan,
+        "scans": (
+            "real: the redactor's scan; idle: the scan replaced by a sleep of the real scan's median time alone for "
+            "the nearest result size, which releases the GIL and checks nothing; idle_wide: idle with as many scan "
+            "workers as admission slots, more than a deployment can set; short_switch: the real scan with "
+            "the interpreter's switch interval set to switch_interval_s for the processor process"
+        ),
+        "switch_interval_s": SHORT_SWITCH_SECONDS if scan == "short_switch" else switch_interval,
+        "solo_scan_ms": {str(size): round(seconds * 1000, 2) for size, seconds in solo_scan.items()},
+        "wake_late": (
+            "how much later than asked a thread in the processor process woke from a 1 ms sleep, taken through "
+            "the phase"
+        ),
+        "redactor_relay_peak_connections": "most connections the redactor's relay held at once, sampled each wake",
+        "redactor_relay_received": "recv calls of the redactor's relay on the gateway's side, and their bytes",
+        "gateway_log": (
+            "agentgateway log lines written in the phase, with digits and identifiers replaced by #, most common first"
+        ),
+        "bar": bar(phases),
+        "bar_is": (
+            f"victim p50 at most {VICTIM_P50_BAR} times its solo p50, no victim call without a result, release p99 "
+            f"at most {RELEASE_P99_BAR} times its solo p99"
+        ),
+        "workers": scan_workers or 1,
         "admission_limit": RESPONSE_MAX_CONCURRENT_RPCS,
         "grpc_threads": RESPONSE_GRPC_THREADS,
         "client_timeout_s": CLIENT_TIMEOUT_SECONDS,
@@ -901,7 +1113,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         "phases": phases,
     }
     BENCHMARKS.mkdir(exist_ok=True)
-    path = BENCHMARKS / f"redactor-gateway-two-tenant-{redactor_path}-run-{run}-{now:%Y-%m-%d}.local.json"
+    path = BENCHMARKS / f"redactor-gateway-two-tenant-{redactor_path}-{scan}-run-{run}-{now:%Y-%m-%d}.local.json"
     path.write_text(json.dumps(baseline, indent=2) + "\n")
     assert not [phase for phase in phases.values() if phase["duplicate_executions"]]
     assert not [
