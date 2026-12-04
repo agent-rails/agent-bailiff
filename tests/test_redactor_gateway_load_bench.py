@@ -632,8 +632,9 @@ class GatewayLog:
         with open(self.path, "rb") as log:
             log.seek(self.offset)
             added = log.read()
-        self.offset += len(added)
-        lines = added.decode(errors="replace").splitlines()
+        whole = added[: added.rfind(b"\n") + 1]
+        self.offset += len(whole)
+        lines = whole.decode(errors="replace").splitlines()
         kinds = Counter(VARYING.sub(kept_or_hash, line)[:GATEWAY_LOG_LINE_CHARACTERS] for line in lines)
         return {"lines": len(lines), "most_common": kinds.most_common(GATEWAY_LOG_KINDS)}
 
@@ -1067,13 +1068,19 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         "redactor_relay_connections": "connections the redactor's relay held when the phase had drained",
         "scan": scan,
         "scans": (
-            "real: the redactor's scan; idle: the scan replaced by a sleep of the real scan's median time alone for "
-            "the nearest result size, which releases the GIL and checks nothing; idle_wide: idle with as many scan "
+            "real: the redactor's scan; idle: redact, the parse and the search, replaced by a sleep of its median time "
+            "alone for the nearest result size, which releases the GIL and checks nothing, while the protobuf "
+            "decode, the claim and the relay's copy still run; idle_wide: idle with as many scan "
             "workers as admission slots, more than a deployment can set; short_switch: the real scan with "
             "the interpreter's switch interval set to switch_interval_s for the processor process"
         ),
         "switch_interval_s": SHORT_SWITCH_SECONDS if scan == "short_switch" else switch_interval,
         "solo_scan_ms": {str(size): round(seconds * 1000, 2) for size, seconds in solo_scan.items()},
+        "instrumented": (
+            "every arm runs a thread that wakes each millisecond and counts each recv of the redactor's relay, in "
+            "the processor process; their cost is not measured, so compare these records with each other and not "
+            "with records taken without them"
+        ),
         "wake_late": (
             "how much later than asked a thread in the processor process woke from a 1 ms sleep, taken through "
             "the phase"
@@ -1112,9 +1119,11 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         "failed_last_mark": "for calls that returned no result, the last mark before client_done that was recorded",
         "phases": phases,
     }
+    recorded_text = json.dumps(baseline, indent=2) + "\n"
+    assert SECRET not in recorded_text
     BENCHMARKS.mkdir(exist_ok=True)
     path = BENCHMARKS / f"redactor-gateway-two-tenant-{redactor_path}-{scan}-run-{run}-{now:%Y-%m-%d}.local.json"
-    path.write_text(json.dumps(baseline, indent=2) + "\n")
+    path.write_text(recorded_text)
     assert not [phase for phase in phases.values() if phase["duplicate_executions"]]
     assert not [
         tenant
