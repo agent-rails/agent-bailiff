@@ -634,7 +634,9 @@ class GatewayLog:
             added = log.read()
         whole = added[: added.rfind(b"\n") + 1]
         self.offset += len(whole)
-        lines = whole.decode(errors="replace").splitlines()
+        text = whole.decode(errors="replace")
+        assert not [form for form in needles(SECRET) if form in text]
+        lines = text.splitlines()
         kinds = Counter(VARYING.sub(kept_or_hash, line)[:GATEWAY_LOG_LINE_CHARACTERS] for line in lines)
         return {"lines": len(lines), "most_common": kinds.most_common(GATEWAY_LOG_KINDS)}
 
@@ -1070,7 +1072,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         "scans": (
             "real: the redactor's scan; idle: redact, the parse and the search, replaced by a sleep of its median time "
             "alone for the nearest result size, which releases the GIL and checks nothing, while the protobuf "
-            "decode, the claim and the relay's copy still run; idle_wide: idle with as many scan "
+            "decode, the claim and, on the relay path, the relay's copy still run; idle_wide: idle with as many scan "
             "workers as admission slots, more than a deployment can set; short_switch: the real scan with "
             "the interpreter's switch interval set to switch_interval_s for the processor process"
         ),
@@ -1088,7 +1090,8 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         "redactor_relay_peak_connections": "most connections the redactor's relay held at once, sampled each wake",
         "redactor_relay_received": "recv calls of the redactor's relay on the gateway's side, and their bytes",
         "gateway_log": (
-            "agentgateway log lines written in the phase, with digits and identifiers replaced by #, most common first"
+            "whole agentgateway log lines written in the phase, with digits and identifiers replaced by #, most common "
+            "first; a last line with no newline when the phase ends is not counted"
         ),
         "bar": bar(phases),
         "bar_is": (
@@ -1120,7 +1123,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         "phases": phases,
     }
     recorded_text = json.dumps(baseline, indent=2) + "\n"
-    assert SECRET not in recorded_text
+    assert not [form for form in needles(SECRET) if form in recorded_text]
     BENCHMARKS.mkdir(exist_ok=True)
     path = BENCHMARKS / f"redactor-gateway-two-tenant-{redactor_path}-{scan}-run-{run}-{now:%Y-%m-%d}.local.json"
     path.write_text(recorded_text)
