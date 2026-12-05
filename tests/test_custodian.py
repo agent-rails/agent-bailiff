@@ -57,6 +57,7 @@ from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian import store as credential_store
 from agent_bailiff.custodian.bindings import EffectorBinding
 from agent_bailiff.custodian.release import ReleaseSigner
+from agent_bailiff.custodian.scan_workers import ResultUnreadable
 from agent_bailiff.decide import (
     Clearance,
     CostTable,
@@ -72,6 +73,7 @@ from agent_bailiff.decide import (
 from agent_bailiff.docket import DocketClient, DocketSink, decode_record
 from agent_bailiff.docket.client import DocketError
 from agent_bailiff.docket.sink import build_kid_index
+from agent_bailiff.scan_worker import Unreadable, collect_strings
 from agent_bailiff.signing import Refused as SigningRefused
 from agent_bailiff.signing import token_hash
 
@@ -267,6 +269,14 @@ def make_decider(open_docket, sink, writer):
     return make
 
 
+class InProcessStrings:
+    def strings(self, result):
+        try:
+            return collect_strings(result)
+        except Unreadable as error:
+            raise ResultUnreadable("result is not a readable JSON object") from error
+
+
 @pytest.fixture
 def make_custodian(open_docket, sink, reader, state):
     opened = []
@@ -279,6 +289,7 @@ def make_custodian(open_docket, sink, reader, state):
         bindings=None,
         release_signer=None,
         monotonic_ns=None,
+        result_strings=None,
         **config,
     ):
         options = {
@@ -306,6 +317,7 @@ def make_custodian(open_docket, sink, reader, state):
             trust_policy=trust_policy(),
             docket=docket or open_docket("custodian", "custodian-1", CUSTODIAN_KEY),
             suspension=suspension or Suspension(),
+            result_strings=result_strings or InProcessStrings(),
             release_signer=release_signer,
             **({} if monotonic_ns is None else {"monotonic_ns": monotonic_ns}),
         )
