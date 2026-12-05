@@ -22,6 +22,8 @@ ADDRESS_SPACE_BYTES = 256 * 1024 * 1024
 MAX_READY_BYTES = 4096
 EXIT_WAIT = 0.2
 FAILURE_LOG_INTERVAL = 10.0
+START_PROBE = b'{"probe": ["start"]}'
+START_PROBE_STRINGS = b"probe\0start"
 BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_worker; "
     "sys.exit(scan_worker.main(sys.argv[1:]))"
@@ -81,11 +83,20 @@ class ScanWorker:
             raise self._failure("sent an unreadable ready frame") from error
         if limits != scan_worker.parse_limits():
             raise self._failure("resolved different code or parse limits than the custodian")
+        try:
+            strings = self._scan(START_PROBE, deadline)
+        except ResultUnreadable:
+            strings = None
+        if strings != START_PROBE_STRINGS:
+            raise self._failure("answered the start probe wrongly")
 
     def reusable(self) -> bool:
         return self._process.poll() is None and not self._readable.poll(0)
 
     def strings(self, result: bytes, deadline: float) -> bytes:
+        return self._scan(result, deadline)
+
+    def _scan(self, result: bytes, deadline: float) -> bytes:
         self._write(LENGTH.pack(len(result)), deadline)
         self._write(result, deadline)
         status, body = self._reply(deadline)

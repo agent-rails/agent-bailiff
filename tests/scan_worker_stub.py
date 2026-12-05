@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import sys
 import time
 
@@ -20,6 +21,29 @@ def note(text):
 
 def ready(**changed):
     scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits() | changed).encode())
+    if not changed:
+        probe = scan_worker.read_frame(sys.stdin.buffer, scan_worker.MAX_RESULT_BYTES)
+        scan_worker.write_frame(OUT, scan_worker.TEXT, scan_worker.collect_strings(probe))
+
+
+def dies_at_probe():
+    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    frame()
+    os.kill(os.getpid(), signal.SIGTRAP)
+
+
+def wrong_probe_answer():
+    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    frame()
+    scan_worker.write_frame(OUT, scan_worker.TEXT, b"other")
+    hang()
+
+
+def unreadable_probe():
+    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    frame()
+    scan_worker.write_frame(OUT, scan_worker.UNREADABLE, b"")
+    hang()
 
 
 def frame():
@@ -147,6 +171,9 @@ BEHAVIOURS = {
         unreadable_ready,
         text_at_start,
         late_ready,
+        dies_at_probe,
+        wrong_probe_answer,
+        unreadable_probe,
     )
 }
 
