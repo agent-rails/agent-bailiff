@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+import logging
+import math
+import os
+import queue
+import select
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Sequence
+
+from agent_bailiff import scan_worker
+from agent_bailiff.reported_count import ReportedCount
+from agent_bailiff.scan_worker import LENGTH, MAX_RESULT_BYTES, READY, REPLY_HEAD_BYTES, TEXT, UNREADABLE
+from agent_bailiff.strict_json import parse_strict_json
+
+SCAN_DEADLINE = 5.0
+START_DEADLINE = 2.0
+ADDRESS_SPACE_BYTES = 256 * 1024 * 1024
+MAX_READY_BYTES = 4096
+EXIT_WAIT = 0.2
+FAILURE_LOG_INTERVAL = 10.0
+BOOTSTRAP = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_worker; "
+    "sys.exit(scan_worker.main(sys.argv[1:]))"
+)
+
+logger = logging.getLogger(__name__)
+
+
+class ResultUnreadable(Exception):
+    pass
+
+
+class ScanWorkerFailed(Exception):
+    pass
+
+
+def worker_command(deadline: float, address_space_bytes: int = ADDRESS_SPACE_BYTES) -> tuple[str, ...]:
+    package_root = os.path.dirname(os.path.dirname(scan_worker.__file__))
+    return (sys.executable, "-I", "-c", BOOTSTRAP, package_root, str(address_space_bytes), str(deadline))
+
+
+class ScanWorker:
+    def __init__(self, command: Sequence[str]) -> None:
+        try:
+            self._process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env={},
+                cwd="/",
+                close_fds=True,
+                start_new_session=True,
+                bufsize=0,
+            )
+        except OSError as error:
+            raise ScanWorkerFailed(f"scan worker could not be started: {error.strerror}") from error
+        assert self._process.stdin is not None and self._process.stdout is not None
+        self._requests = self._process.stdin
+        self._replies = self._process.stdout
+        self._writable = select.poll()
+        self._readable = select.poll()
+        for stream, poller, event in (
+            (self._requests, self._writable, select.POLLOUT),
+            (self._replies, self._readable, select.POLLIN),
+        ):
+            os.set_blocking(stream.fileno(), False)
+            poller.register(stream.fileno(), event)
+
+    def await_ready(self, deadline: float) -> None:
+        status, body = self._reply(deadline)
+        if status != READY:
+            raise self._failure("did not start with a ready frame")
+        try:
+            limits = parse_strict_json(body)
+        except ValueError as error:
+            raise self._failure("sent an unreadable ready frame") from error
+        if limits != scan_worker.parse_limits():
+            raise self._failure("resolved different code or parse limits than the custodian")
+
+    def reusable(self) -> bool:
+        return self._process.poll() is None and not self._readable.poll(0)
+
+    def strings(self, result: bytes, deadline: float) -> bytes:
+        self._write(LENGTH.pack(len(result)), deadline)
+        self._write(result, deadline)
+        status, body = self._reply(deadline)
+        if self._readable.poll(0):
+            raise self._failure("sent bytes after its reply", exiting=True)
+        if status == UNREADABLE:
+            raise ResultUnreadable("result is not a readable JSON object")
+        if status != TEXT:
+            raise self._failure("answered a result with a ready frame")
+        return body
+
+    def exit(self) -> str:
+        code = self._process.poll()
+        if code is None:
+            return "was still running"
+        if code < 0:
+            return f"was killed by signal {-code}"
+        return f"exited with status {code}"
+
+    def terminate(self) -> None:
+        self._process.kill()
+
+    def reap(self) -> None:
+        self._process.wait()
+
+    def discard(self) -> None:
+        self._process.kill()
+        self._process.wait()
+        self._requests.close()
+        self._replies.close()
+
+    def _reply(self, deadline: float) -> tuple[bytes, bytes]:
+        head = self._read(REPLY_HEAD_BYTES, deadline)
+        status = head[:1]
+        (length,) = LENGTH.unpack(head[1:])
+        limit = {READY: MAX_READY_BYTES, TEXT: MAX_RESULT_BYTES, UNREADABLE: 0}.get(status)
+        if limit is None:
+            raise self._failure("sent an unknown status")
+        if length > limit:
+            raise self._failure("sent a reply over the size cap")
+        return status, self._read(length, deadline)
+
+    def _write(self, data: bytes, deadline: float) -> None:
+        view = memoryview(data)
+        while view:
+            self._wait(self._writable, deadline, "write")
+            try:
+                sent = os.write(self._requests.fileno(), view)
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                raise self._failure("stopped reading", exiting=True) from error
+            view = view[sent:]
+
+    def _read(self, count: int, deadline: float) -> bytes:
+        data = bytearray()
+        while len(data) < count:
+            self._wait(self._readable, deadline, "reply")
+            try:
+                chunk = os.read(self._replies.fileno(), count - len(data))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                raise self._failure("closed its output", exiting=True)
+            data += chunk
+        return bytes(data)
+
+    def _wait(self, poller: select.poll, deadline: float, step: str) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not poller.poll(math.ceil(remaining * 1000)):
+            raise self._failure(f"{step} passed the deadline")
+
+    def _failure(self, problem: str, exiting: bool = False) -> ScanWorkerFailed:
+        if exiting:
+            try:
+                self._process.wait(timeout=EXIT_WAIT)
+            except subprocess.TimeoutExpired:
+                pass
+        return ScanWorkerFailed(f"scan worker {problem}; the child {self.exit()}")
+
+
+class ScanWorkers:
+    def __init__(self, count: int, deadline: float = SCAN_DEADLINE, command: Sequence[str] | None = None) -> None:
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise ValueError("count must be an integer of at least 1")
+        self._count = count
+        self._deadline = deadline
+        self._command = worker_command(deadline) if command is None else tuple(command)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._tracked: set[ScanWorker] = set()
+        self._idle: queue.SimpleQueue[ScanWorker | None] = queue.SimpleQueue()
+        self._failures = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
+
+    def start(self) -> None:
+        try:
+            for _ in range(self._count):
+                self._idle.put(self._started(time.monotonic() + START_DEADLINE))
+        except BaseException:
+            self.close()
+            raise
+
+    def strings(self, result: bytes) -> bytes:
+        try:
+            return self._strings(result)
+        except ScanWorkerFailed as error:
+            self._report(str(error))
+            raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            tracked = list(self._tracked)
+        for worker in tracked:
+            worker.terminate()
+        while True:
+            try:
+                slot = self._idle.get_nowait()
+            except queue.Empty:
+                break
+            if slot is not None:
+                self._retire(slot)
+        for worker in tracked:
+            worker.reap()
+
+    def _strings(self, result: bytes) -> bytes:
+        deadline = time.monotonic() + self._deadline
+        slot = self._borrowed()
+        try:
+            if slot is not None and not slot.reusable():
+                stale, slot = slot, None
+                self._retire(stale)
+                self._report(f"idle scan worker was replaced before use; the child {stale.exit()}")
+            if slot is None:
+                slot = self._started(deadline)
+            worker = slot
+            try:
+                return worker.strings(result, deadline)
+            except ResultUnreadable:
+                raise
+            except BaseException:
+                slot = None
+                self._retire(worker)
+                slot = self._replacement()
+                raise
+        finally:
+            self._give_back(slot)
+
+    def _give_back(self, slot: ScanWorker | None) -> None:
+        if slot is not None and self._closed:
+            self._retire(slot)
+            slot = None
+        self._idle.put(slot)
+
+    def _borrowed(self) -> ScanWorker | None:
+        if self._closed:
+            raise ScanWorkerFailed("scan workers are closed")
+        try:
+            return self._idle.get(timeout=self._deadline)
+        except queue.Empty:
+            raise ScanWorkerFailed("no scan worker became idle before the deadline") from None
+
+    def _started(self, deadline: float) -> ScanWorker:
+        with self._lock:
+            if self._closed:
+                raise ScanWorkerFailed("scan workers are closed")
+            worker = ScanWorker(self._command)
+            self._tracked.add(worker)
+        try:
+            worker.await_ready(deadline)
+        except BaseException:
+            self._retire(worker)
+            raise
+        return worker
+
+    def _replacement(self) -> ScanWorker | None:
+        if self._closed:
+            return None
+        try:
+            return self._started(time.monotonic() + START_DEADLINE)
+        except ScanWorkerFailed as error:
+            logger.warning("a failed scan worker was not replaced; the next result starts one: %s", error)
+            return None
+
+    def _retire(self, worker: ScanWorker) -> None:
+        worker.discard()
+        with self._lock:
+            self._tracked.discard(worker)
+
+    def _report(self, problem: str) -> None:
+        due = self._failures.add()
+        if due is not None:
+            logger.warning("%d scan worker failures (%d since start), the last: %s", *due, problem)
