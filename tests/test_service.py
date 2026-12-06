@@ -701,7 +701,9 @@ def test_the_custodian_passes_a_clean_result_through_its_scan_workers(stack, liv
 
 
 def scan_worker_children():
-    listing = subprocess.run(["ps", "-A", "-o", "ppid=,command="], capture_output=True, text=True, check=True).stdout
+    listing = subprocess.run(
+        ["ps", "-A", "-ww", "-o", "ppid=,command="], capture_output=True, text=True, check=True
+    ).stdout
     children = [line.split(None, 1) for line in listing.splitlines()]
     return [command for parent, command in children if int(parent) == os.getpid() and "scan_worker.main" in command]
 
