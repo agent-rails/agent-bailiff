@@ -195,6 +195,20 @@ def test_a_setup_error_after_the_child_starts_leaves_no_child_or_descriptor(runs
     assert_no_child_is_left()
 
 
+def test_an_interrupt_right_after_a_worker_is_borrowed_gives_its_slot_back(stubbed, runs, monkeypatch):
+    workers = stubbed(deadline=STUCK_DEADLINE)
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(time, "monotonic", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            workers.strings(SMALL)
+    assert workers.strings(SMALL) == b"a\0b"
+    assert started(runs) == 1
+
+
 def test_a_result_that_waited_for_a_worker_still_gets_the_whole_scan_deadline(stubbed, runs, monkeypatch):
     workers = stubbed(deadline=STUCK_DEADLINE)
     scan = ScanWorker.strings

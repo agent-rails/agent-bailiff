@@ -61,10 +61,10 @@ class ScanWorker:
             )
         except OSError as error:
             raise ScanWorkerFailed(f"scan worker could not be started: {error.strerror}") from error
-        assert self._process.stdin is not None and self._process.stdout is not None
-        self._requests = self._process.stdin
-        self._replies = self._process.stdout
         try:
+            assert self._process.stdin is not None and self._process.stdout is not None
+            self._requests = self._process.stdin
+            self._replies = self._process.stdout
             self._writable = select.poll()
             self._readable = select.poll()
             for stream, poller, event in (
@@ -74,7 +74,11 @@ class ScanWorker:
                 os.set_blocking(stream.fileno(), False)
                 poller.register(stream.fileno(), event)
         except BaseException:
-            self.discard()
+            self._process.kill()
+            self._process.wait()
+            for pipe in (self._process.stdin, self._process.stdout):
+                if pipe is not None:
+                    pipe.close()
             raise
 
     def await_ready(self, deadline: float) -> None:
@@ -198,7 +202,7 @@ class ScanWorkers:
     def start(self) -> None:
         try:
             for _ in range(self._count):
-                self._idle.put(self._started(time.monotonic() + START_DEADLINE))
+                self._give_back(self._started(time.monotonic() + START_DEADLINE))
         except BaseException:
             self.close()
             raise
@@ -228,8 +232,8 @@ class ScanWorkers:
 
     def _strings(self, result: bytes) -> bytes:
         slot = self._borrowed()
-        deadline = time.monotonic() + self._deadline
         try:
+            deadline = time.monotonic() + self._deadline
             if slot is not None and not slot.reusable():
                 stale, slot = slot, None
                 self._retire(stale)
@@ -265,12 +269,14 @@ class ScanWorkers:
             raise ScanWorkerFailed("no scan worker became idle before the deadline") from None
 
     def _started(self, deadline: float) -> ScanWorker:
-        with self._lock:
-            if self._closed:
-                raise ScanWorkerFailed("scan workers are closed")
-            worker = ScanWorker(self._command)
-            self._tracked.add(worker)
+        if self._closed:
+            raise ScanWorkerFailed("scan workers are closed")
+        worker = ScanWorker(self._command)
         try:
+            with self._lock:
+                if self._closed:
+                    raise ScanWorkerFailed("scan workers are closed")
+                self._tracked.add(worker)
             worker.await_ready(deadline)
         except BaseException:
             self._retire(worker)
