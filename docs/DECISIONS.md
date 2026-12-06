@@ -517,7 +517,7 @@ If `store_busy` refusals become common, revisit write-ahead logging with those c
 
 ### Decision
 
-The redactor handles a `tools/call` result in a fixed order. It first takes the in-flight entry for the clearance (D20), which frees the entry on every later exit. The custodian then refuses a result over 2 MiB (`MAX_RESULT_BYTES`) as `response_oversize`. Only then does the call take one of 16 admission slots, or get shed with `RESOURCE_EXHAUSTED`, and wait for one of `response_workers` (1, at most 2) scan workers. A redacted result may be up to 4 MiB (`MAX_REDACTED_BYTES`).
+The redactor handles a `tools/call` result in a fixed order. It first takes the in-flight entry for the clearance (D20), which frees the entry on every later exit. The custodian then refuses a result over 2 MiB (`MAX_RESULT_BYTES`) as `response_oversize`. Only then does the call take one of 16 admission slots, or get shed with `RESOURCE_EXHAUSTED`, and wait for one of `response_workers` (default 4, at most 16) scan worker processes (D29). A redacted result may be up to 4 MiB (`MAX_REDACTED_BYTES`).
 
 A result with no entry is refused as `response_unmatched` before it takes a slot; at most 4 such refusals are recorded at once (`UNMATCHED_RECORD_LIMIT`), and one that arrives while 4 are being written is refused without a signature check or a docket entry and counted in a log line written at most once every 10 seconds.
 
@@ -537,11 +537,11 @@ The 0.2% was not reproduced for results sent in groups. `test_release_latency_un
 
 ### Memory bound
 
-The bound is not "16 slots times the body cap". The gRPC server deserializes each `McpResponse` (up to grpcio's 4 MiB receive limit) on one of 32 threads before the handler runs, so up to 32 bodies, 128 MiB, can be held whatever admission decides. On top of that each scan worker holds the parsed result while it scans, 54 MiB at the peak measured above, so at most 2 such scans at once.
+The bound is not "16 slots times the body cap". The gRPC server deserializes each `McpResponse` (up to grpcio's 4 MiB receive limit) on one of 32 threads before the handler runs, so up to 32 bodies, 128 MiB, can be held whatever admission decides. The parse now runs in scan worker processes (D29), each capped at 256 MiB of address space on Linux; the worst 2 MiB result measured peaked at 111 MiB in one worker, so the default 4 workers add up to about 444 MiB beside the custodian. A result with an echo is still parsed again in the custodian for the rewrite, 54 MiB at the peak measured above, once per such result in a scan.
 
 ### At 10 times the load
 
-Results beyond the 16 slots are shed after the upstream acted; each has already freed its entry, so releases are not refused for it. At 1150 unmatched results per second the planning estimate was 34% of records lost at limit 4. The 2026-12-02 runs above measured more over the socket: 47 to 49% left no record with the flood alone (it reached 1025 to 1080 a second) and 56 to 57% with 1000 back-to-back releases beside it (924 to 936 a second). Called in process, 22 to 27% left no record alone and 44 to 47% beside the releases. The ranges for the two thread schedules overlapped at this rate. The count line keeps the flood visible. Up to 4 unmatched appends at once share the docket client lock with releases: one release took 2.4 ms p50 and 3.3 to 3.6 ms p99 with no flood, 2.4 to 3.0 ms p50 and 4.3 to 9.6 ms p99 at 115 a second, and 9.5 to 9.7 ms p50 and 14.2 to 16.5 ms p99 at 1150 a second over the socket (6.2 to 6.5 and 9.7 to 12.0 ms in process). Unmatched results are refused at the claim and never scanned, so these runs say nothing about scan capacity. The fix for results shed at the 16 slots is a scanner that does not hold the request processor's GIL, which is not built.
+Results beyond the 16 slots are shed after the upstream acted; each has already freed its entry, so releases are not refused for it. At 1150 unmatched results per second the planning estimate was 34% of records lost at limit 4. The 2026-12-02 runs above measured more over the socket: 47 to 49% left no record with the flood alone (it reached 1025 to 1080 a second) and 56 to 57% with 1000 back-to-back releases beside it (924 to 936 a second). Called in process, 22 to 27% left no record alone and 44 to 47% beside the releases. The ranges for the two thread schedules overlapped at this rate. The count line keeps the flood visible. Up to 4 unmatched appends at once share the docket client lock with releases: one release took 2.4 ms p50 and 3.3 to 3.6 ms p99 with no flood, 2.4 to 3.0 ms p50 and 4.3 to 9.6 ms p99 at 115 a second, and 9.5 to 9.7 ms p50 and 14.2 to 16.5 ms p99 at 1150 a second over the socket (6.2 to 6.5 and 9.7 to 12.0 ms in process). Unmatched results are refused at the claim and never scanned, so these runs say nothing about scan capacity. D29 moves the scan off the request processor's GIL; in the two-tenant bench the worker arms shed at most 1 result at the 16 slots, while an upstream that echoes the credential in every large result still fills them (D29, Not goals).
 
 ### Not goals
 
@@ -585,6 +585,53 @@ agentgateway ships response processing for errors and side messages (#177); it a
 ### Rejected
 
 Client certificates on the agent listener today (the agent holds the key); a custodian-side call deadline (cannot undo an upstream action, and adds a refusal on calls that would have completed); our own patch to agentgateway (a collaborator's review of agentgateway#4345 on 2026-11-20 asks for an explicit error slot and per-method opt-in for notifications and server requests, the shape the redactor needs; no commit had followed it by 2026-11-29).
+
+## D29. Scan call results in worker processes
+
+### Decision
+
+The custodian no longer parses a call result in its own interpreter unless the result holds an echo. `response_workers` (default 4, at most 16) exec'd worker processes strict-parse each result and return its keys and strings joined by NUL; the custodian searches those bytes for the released credential's forms (D20) and runs the in-process rewrite only on a match. The forms never leave the custodian. A worker failure refuses the result as `response_internal_error`. Workers start with an empty environment, `cwd` `/`, no inherited descriptors, a 5 s deadline per result, and on Linux a 256 MiB address-space cap and `oom_score_adj` 1000; each scans a probe result before it takes one. [AGENTGATEWAY.md](AGENTGATEWAY.md#scan-worker-processes) has the operating details, upgrade and rollback.
+
+Workers share the custodian's trust domain: same uid, so a parser exploit can open the key file and the credential store, and every worker sees every tenant's results. The process boundary stops accidental inheritance only. A separate uid or sandbox is a later decision.
+
+### Why
+
+In the two-tenant bench (D27, [AGENTGATEWAY.md](AGENTGATEWAY.md#credential-echo-redaction)) the scan holding the request processor's GIL cost the victim tenant seconds before the redactor's handler and lost calls; with the scan replaced by a GIL-free sleep both mostly went away on emulated Linux. Measured on macOS, 2026-12-05, three runs per arm, through the relay (load average 4 to 10, results just under 2 MiB for the noisy tenant):
+
+| Arm | Victim calls with no result | Release p99, times solo | Upstream write to handler, p50 | Noisy results per run |
+|---|---|---|---|---|
+| in process, 1 slot | 22/48, 24/49, 28/55 | 25.0, 17.2, 21.8 | 2.68 to 2.85 s | 366 to 380 |
+| 4 workers | 21/60, 22/63, 6/50 | 13.7, 16.5, 11.3 | 1.61 to 1.67 s | 563 to 612 |
+| 16 workers | 25/65, 8/49, 28/69 | 13.6, 11.9, 11.8 | 1.65 to 1.69 s | 586 to 640 |
+| 4 workers, credential echoed in every noisy result | 27/37, 22/32, 15/27 | 59.9, 67.5, 68.7 | 4.93 to 5.13 s | 193 to 195 |
+
+On macOS no arm meets the bar set for this change (no victim call without a result, release p99 at most 10 times solo), and neither did the GIL-free stand-in of 2026-12-04 (12 to 18 lost victim calls, release p99 9.1 to 10.4 times solo), so the remaining macOS loss is not the scan's. The worker arms shed nothing at the 16 slots, where the stand-in shed 14 to 20. The custodian's own work per 2 MiB result with workers is about 5 to 6 ms (pipe I/O and the search).
+
+Measured in an amd64 `python:3.13-slim` container emulated on the same arm64 host (OrbStack, kernel 7.2.12, 2026-12-05, two runs per arm, load average 1.6 to 12, the worker address-space cap raised to 1 GiB inside the container because emulation needs more than 512 MiB; the 2 MiB scan alone takes about 270 ms against 152 ms native, so timings are not deployment figures):
+
+| Arm | Victim calls with no result | Release p99, times solo | Upstream write to handler, p50 | Noisy results per run |
+|---|---|---|---|---|
+| in process, 1 slot | 16/29, 20/33 | 24.3, 16.9 | 2.53 s, 2.64 s | 451, 446 |
+| 4 workers | 0/24, 0/24 | 5.3, 4.6 | 6.3 ms, 6.1 ms | 670 of 670, 668 of 668 |
+| 16 workers | 0/24, 0/25 | 4.1, 4.4 | 17.8 ms, 12.6 ms | 662 of 662, 661 of 662 |
+| 4 workers, credential echoed in every noisy result | 13/17, 14/18 | 35.0, 32.2 | 236 ms, 1.01 s | 143, 141; 306 and 284 shed or abandoned at the 16 slots |
+
+On emulated Linux both worker arms meet the bar, the four-worker default included; 16 workers gave no further gain. With an echo in every result the bar is missed (see Not goals).
+
+Victim p50 stays above 68 times solo in every arm on both hosts; the time lies before decide and is tracked on #216.
+
+### Not goals
+
+- Faster rewrite of an echoed result. The echo arm shows an upstream that echoes the credential in every large result still forces the in-process parse each time. Moving the rewrite into the worker, without sending it the credential forms, is the follow-up (#226).
+- Fairness between tenants (#150).
+
+### Rejected
+
+More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2026-11-27); an in-process early return that parses once and searches the strings (2.3 to 2.7 s before the handler on emulated Linux, a third to half of victim calls lost); a shorter switch interval (9 of 14 victim calls lost on emulated Linux, 2026-12-04); sending the credential forms to the worker (puts released credentials in a second process); `fork` of the custodian (inherits keys, the store handle and threads).
+
+### Revisit when
+
+A sandbox or separate uid for the workers is available in the deployment targets; or the echo follow-up lands.
 
 ## Deferred
 
