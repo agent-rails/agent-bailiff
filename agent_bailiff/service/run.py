@@ -26,6 +26,7 @@ from agent_bailiff.custodian.claims import ClaimsStore
 from agent_bailiff.custodian.config import CustodianConfig
 from agent_bailiff.custodian.custodian import Custodian
 from agent_bailiff.custodian.release import ReleaseSigner
+from agent_bailiff.custodian.scan_workers import ScanWorkers
 from agent_bailiff.custodian.store import CredentialCheck, CredentialStore
 from agent_bailiff.decide.config import DeciderConfig
 from agent_bailiff.decide.decider import Decider
@@ -164,6 +165,14 @@ def start_custodian(settings: CustodianSettings) -> RunningCustodian:
         opened.append(ledger)
         docket = docket_client(settings.docket, settings.name, key)
         opened.append(docket)
+        if settings.response_workers == 1:
+            logger.warning(
+                "response_workers is 1: one large call result holds every other result until its scan ends; "
+                "raise response_workers in the custodian config"
+            )
+        scan_workers = ScanWorkers(settings.response_workers)
+        scan_workers.start()
+        opened.append(scan_workers)
         custodian = Custodian(
             config=CustodianConfig(
                 custodian_id=settings.name,
@@ -189,6 +198,7 @@ def start_custodian(settings: CustodianSettings) -> RunningCustodian:
             trust_policy=settings.issuers.trust_policy,
             docket=docket,
             suspension=SuspensionView(settings.suspension_dir, settings.ledger.writer_uid, settings.ledger.group),
+            result_strings=scan_workers,
             release_signer=ReleaseSigner(settings.name, key, key_id(settings.name, key.public_key())),
         )
         redactor = response_server(

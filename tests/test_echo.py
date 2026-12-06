@@ -15,10 +15,12 @@ from agent_bailiff.custodian.echo import (
     Oversize,
     Redaction,
     UnreadableResult,
+    has_echo,
     needles,
     redact,
     redaction_problem,
 )
+from agent_bailiff.scan_worker import Unreadable, collect_strings
 
 TOKEN = "s3cr3t-T0ken/with+chars=="
 HEADER = f"Bearer {TOKEN}"
@@ -271,3 +273,128 @@ def test_a_basic_token_with_an_empty_user_or_password_can_be_redacted(pair):
     header = f"Basic {base64.b64encode(pair).decode()}"
     assert redaction_problem(header) is None
     assert pair.decode() in needles(header)
+
+
+def scanned(raw, found_needles):
+    try:
+        return redact(raw, found_needles)
+    except UnreadableResult:
+        return "unreadable"
+    except Oversize:
+        return "oversize"
+
+
+def scanned_through_strings(raw, found_needles):
+    try:
+        strings = collect_strings(raw)
+    except Unreadable:
+        return "unreadable"
+    if not has_echo(strings, found_needles):
+        return None
+    return scanned(raw, found_needles)
+
+
+def records(value):
+    rows = [{"id": index, "name": f"row-{index}", "note": value, "tags": ["a", "b"]} for index in range(50)]
+    return json.dumps({"content": [{"type": "text", "text": "50 rows"}], "structuredContent": {"records": rows}})
+
+
+BASE64_ECHO = base64.b64encode(f"Authorization: {HEADER}\n".encode()).decode()
+EQUIVALENCE_CASES = {
+    "text without an echo": result("nothing to see"),
+    "text with an echo": result(f"auth was {HEADER}."),
+    "records without an echo": records("plain").encode(),
+    "records with an echo": records(f"x {TOKEN}").encode(),
+    "echo in a key": json.dumps({"structuredContent": {TOKEN: 1}}).encode(),
+    "echo in a key under a list": json.dumps({"a": [[{"b": [{HEADER: None}]}]]}).encode(),
+    "base64 echo": result(BASE64_ECHO),
+    "percent echo": result(quote(TOKEN, safe="")),
+    "lower percent echo": result(quote(TOKEN, safe="").lower()),
+    "escaped slash echo": b'{"text": "' + TOKEN.replace("/", "\\/").encode() + b'"}',
+    "unicode escaped echo": b'{"text": "' + "".join(f"\\u{ord(letter):04x}" for letter in TOKEN).encode() + b'"}',
+    "echo beside a lone surrogate": b'{"text": "\\ud800 ' + TOKEN.replace("/", "\\/").encode() + b'"}',
+    "echo split across two strings": json.dumps({"a": TOKEN[:10], "b": TOKEN[10:]}).encode(),
+    "echo split across a key and its value": json.dumps({TOKEN[:10]: TOKEN[10:]}).encode(),
+    "echo cut one character short": result(TOKEN[:-1]),
+    "echo beside non-ascii text": json.dumps({"text": f"caf\u00e9 {TOKEN} \U0001f600"}, ensure_ascii=False).encode(),
+    "redacted keys collide": json.dumps({"structuredContent": {TOKEN: 1, MARKER: 2}}).encode(),
+    "echo and an infinite number": b'{"a": "' + TOKEN.encode() + b'", "b": 1e999}',
+    "infinite number in a list": b'{"a": [[1e999]]}',
+    "echo and a duplicate key": b'{"a": "' + TOKEN.encode() + b'", "a": 1}',
+    "echo and a constant": b'{"a": "' + TOKEN.encode() + b'", "b": NaN}',
+    "top-level list with an echo": json.dumps([TOKEN]).encode(),
+    "top-level string with an echo": json.dumps(TOKEN).encode(),
+    "not json": TOKEN.encode(),
+    "not utf-8": b'{"a": "\xff' + TOKEN.encode() + b'"}',
+    "nested past the recursion limit": b'{"a": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+    "echo in a redaction over the output cap": json.dumps(
+        {"text": "\u00e9" * 1_000_000 + TOKEN}, ensure_ascii=False
+    ).encode(),
+    "empty object": b"{}",
+}
+
+
+@pytest.mark.parametrize("raw", EQUIVALENCE_CASES.values(), ids=EQUIVALENCE_CASES.keys())
+def test_a_scan_through_collected_strings_gives_the_outcome_of_the_scan_alone(raw):
+    assert scanned_through_strings(raw, needles(HEADER)) == scanned(raw, needles(HEADER))
+
+
+def test_the_equivalence_cases_cover_every_outcome():
+    outcomes = [scanned(raw, needles(HEADER)) for raw in EQUIVALENCE_CASES.values()]
+    assert {"unreadable", "oversize", None} <= {outcome for outcome in outcomes if not isinstance(outcome, Redaction)}
+    assert any(isinstance(outcome, Redaction) for outcome in outcomes)
+
+
+def generated_text(chooser, found_needles):
+    kind = chooser.randrange(8)
+    filler = "".join(
+        chooser.choice(string.ascii_letters + " /+=%\u00e9\U0001f600") for _ in range(chooser.randrange(20))
+    )
+    if kind == 0:
+        return filler + chooser.choice(found_needles) + filler
+    if kind == 1:
+        needle = chooser.choice(found_needles)
+        return filler + needle[: chooser.randrange(1, len(needle))]
+    if kind == 2:
+        return base64.b64encode((filler + HEADER + filler).encode()).decode()
+    return filler
+
+
+def generated_json(chooser, found_needles, depth):
+    kind = chooser.randrange(100)
+    if kind < 2:
+        return chooser.choice(["NaN", "Infinity", "1e999", "-1e999", "9" * 5000])
+    if kind < 30 or depth > 4:
+        return chooser.choice(
+            [
+                json.dumps(generated_text(chooser, found_needles), ensure_ascii=chooser.random() < 0.5),
+                "1",
+                "1.5",
+                "null",
+            ]
+        )
+    if kind < 60:
+        return (
+            "[" + ",".join(generated_json(chooser, found_needles, depth + 1) for _ in range(chooser.randrange(4))) + "]"
+        )
+    return generated_object(chooser, found_needles, depth)
+
+
+def generated_object(chooser, found_needles, depth):
+    keys = [generated_text(chooser, found_needles) + str(index) for index in range(chooser.randrange(4))]
+    if keys and chooser.random() < 0.02:
+        keys.append(keys[0])
+    members = (f"{json.dumps(key)}:{generated_json(chooser, found_needles, depth + 1)}" for key in keys)
+    return "{" + ",".join(members) + "}"
+
+
+def test_generated_documents_scan_the_same_through_collected_strings():
+    chooser = random.Random(179)
+    found_needles = needles(HEADER)
+    outcomes = {"unreadable": 0, "passed": 0, "redacted": 0}
+    for _ in range(2000):
+        raw = generated_object(chooser, found_needles, 0).encode()
+        direct = scanned(raw, found_needles)
+        assert scanned_through_strings(raw, found_needles) == direct, raw
+        outcomes["redacted" if isinstance(direct, Redaction) else "passed" if direct is None else direct] += 1
+    assert min(outcomes.values()) >= 100, outcomes

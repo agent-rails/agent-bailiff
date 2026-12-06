@@ -389,7 +389,7 @@ BAD_CUSTODIAN = {
     "relative_response_socket": lambda doc: doc.update(response_socket="c/redactor.sock"),
     "response_socket_is_the_custodian_socket": lambda doc: doc.update(response_socket=doc["gateway"]["socket"]),
     "zero_response_workers": lambda doc: doc.update(response_workers=0),
-    "three_response_workers": lambda doc: doc.update(response_workers=3),
+    "seventeen_response_workers": lambda doc: doc.update(response_workers=17),
     "missing_response_workers": lambda doc: doc.pop("response_workers"),
     "ledger_without_writer": lambda doc: doc["ledger"].pop("writer_uid"),
     "decide_keys_not_an_object": lambda doc: doc.update(decide_keys=["x"]),
@@ -689,6 +689,55 @@ def test_the_custodian_redacts_an_echo_on_its_response_socket(stack, live, deplo
     with pytest.raises(grpc.RpcError) as caught:
         check_response(deployment.sockets["custodian"], response)
     assert caught.value.code() == grpc.StatusCode.UNIMPLEMENTED
+
+
+def test_the_custodian_passes_a_clean_result_through_its_scan_workers(stack, live, deployment):
+    decided, _ = stack.call(live())
+    clean = json.dumps({"content": [{"type": "text", "text": "deployed"}]}).encode()
+    response = ext_mcp_pb2.McpResponse(method="tools/call", mcp_response=clean)
+    response.metadata_context.CopyFrom(decided.metadata)
+    result = check_response(deployment.sockets["redactor"], response)
+    assert result.WhichOneof("result") == "pass", result
+
+
+def scan_worker_children():
+    listing = subprocess.run(
+        ["ps", "-A", "-ww", "-o", "ppid=,command="], capture_output=True, text=True, check=True
+    ).stdout
+    children = [line.split(None, 1) for line in listing.splitlines()]
+    return [command for parent, command in children if int(parent) == os.getpid() and "scan_worker.main" in command]
+
+
+def test_the_custodian_runs_response_workers_scan_workers_and_closing_ends_them(stack, deployment):
+    before = len(scan_worker_children())
+    stack.custodian.close()
+    assert before - len(scan_worker_children()) == 2
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+
+
+def test_a_custodian_that_fails_to_start_leaves_no_scan_worker(stack, deployment, monkeypatch):
+    stack.custodian.close()
+    before = len(scan_worker_children())
+
+    def explode(*arguments, **options):
+        raise RuntimeError("no redactor")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(run, "response_server", explode)
+        with pytest.raises(RuntimeError, match="no redactor"):
+            run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    assert len(scan_worker_children()) == before
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+
+
+@pytest.mark.parametrize(("workers", "warned"), [(1, True), (2, False)])
+def test_one_response_worker_is_warned_at_start(stack, deployment, caplog, workers, warned):
+    stack.custodian.close()
+    document = mutate(deployment.documents["custodian"], lambda doc: doc.update(response_workers=workers))
+    write_owned(deployment.paths["custodian"], document)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
+        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    assert ("response_workers is 1" in caplog.text) is warned
 
 
 def test_closing_the_custodian_removes_its_response_socket(stack, deployment):

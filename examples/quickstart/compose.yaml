@@ -493,6 +493,8 @@ services:
     user: "10003:10003"
     group_add: ["20000", "20001", "20002"]
     command: ["-m", "agent_bailiff.cli", "custodian", "run", "--config", "/var/lib/bailiff/custodian/config.json"]
+    mem_limit: 768m
+    memswap_limit: 768m
     volumes:
       - custodian-data:/var/lib/bailiff/custodian
       - ledger:/var/lib/bailiff/ledger

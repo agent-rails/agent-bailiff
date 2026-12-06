@@ -56,6 +56,10 @@ def redaction_problem(header_value: str) -> str | None:
     return None
 
 
+def has_echo(strings: bytes, needles: Sequence[str]) -> bool:
+    return any(needle.encode("utf-8", "surrogatepass") in strings for needle in needles)
+
+
 def redact(result: bytes, needles: Sequence[str]) -> Redaction | None:
     document = _parse(result)
     hits = _scrub_document(document, needles)

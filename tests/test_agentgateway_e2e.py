@@ -40,8 +40,9 @@ from agent_bailiff.adapters.agentgateway.processors import (
 )
 from agent_bailiff.adapters.agentgateway.server import ProcessorServer, request_handlers, response_server
 from agent_bailiff.control import Control, Suspension
-from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL
+from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL, DEFAULT_RESPONSE_WORKERS
 from agent_bailiff.custodian.echo import MARKER, MAX_RESULT_BYTES
+from agent_bailiff.custodian.scan_workers import ScanWorkers
 from agent_bailiff.docket import decode_record
 from agent_bailiff.docket.sink import build_kid_index
 from agent_bailiff.effector.catalog import Argument
@@ -348,7 +349,13 @@ def stack_options():
 @pytest.fixture
 def stack(binary, workdir, private, make_decider, make_custodian, stack_options):
     upstream = Upstream()
-    custodian = make_custodian(monotonic_ns=stack_options.get("monotonic_ns"), **stack_options.get("custodian", {}))
+    scan_workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS)
+    scan_workers.start()
+    custodian = make_custodian(
+        monotonic_ns=stack_options.get("monotonic_ns"),
+        result_strings=scan_workers,
+        **stack_options.get("custodian", {}),
+    )
     sockets = {
         "decide": workdir / "d" / "decide.sock",
         "custodian": workdir / "c" / "custodian.sock",
@@ -409,6 +416,7 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
         gateway.stop()
         for server in servers.values():
             server.close()
+        scan_workers.close()
         upstream.stop()
 
 
