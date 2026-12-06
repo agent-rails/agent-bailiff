@@ -357,6 +357,37 @@ def test_closing_during_a_scan_fails_it_and_starts_no_replacement(stubbed, runs,
         workers.strings(SMALL)
 
 
+def test_closing_while_a_worker_is_being_started_returns_after_that_child_is_reaped(
+    runs, monkeypatch, assert_no_child_is_left
+):
+    workers = ScanWorkers(1, 5.0, stub_command(runs, ()))
+    spawned = threading.Event()
+    release = threading.Event()
+    children = []
+    spawn = ScanWorker.__init__
+
+    def held(worker, command):
+        spawn(worker, command)
+        children.append(worker)
+        spawned.set()
+        release.wait(10)
+
+    monkeypatch.setattr(ScanWorker, "__init__", held)
+    starting = threading.Thread(target=lambda: pytest.raises(ScanWorkerFailed, workers.start))
+    starting.start()
+    assert spawned.wait(10)
+    closing = threading.Thread(target=workers.close)
+    closing.start()
+    closing.join(0.3)
+    assert closing.is_alive()
+    release.set()
+    closing.join(10)
+    assert not closing.is_alive()
+    assert children[0].exit() == "was killed by signal 9"
+    starting.join(10)
+    assert_no_child_is_left()
+
+
 def test_killing_and_replacing_workers_leaks_no_descriptor(stubbed, runs):
     cycles = 200
     workers = stubbed(*["exits_mid_reply"] * cycles)

@@ -131,10 +131,14 @@ class ScanWorker:
         self._process.wait()
 
     def discard(self) -> None:
-        self._process.kill()
-        self._process.wait()
-        self._requests.close()
-        self._replies.close()
+        try:
+            self._process.kill()
+            self._process.wait()
+        finally:
+            try:
+                self._requests.close()
+            finally:
+                self._replies.close()
 
     def _reply(self, deadline: float) -> tuple[bytes, bytes]:
         head = self._read(REPLY_HEAD_BYTES, deadline)
@@ -194,6 +198,8 @@ class ScanWorkers:
         self._deadline = deadline
         self._command = worker_command(deadline) if command is None else tuple(command)
         self._lock = threading.Lock()
+        self._started_all = threading.Condition(self._lock)
+        self._starting = 0
         self._closed = False
         self._tracked: set[ScanWorker] = set()
         self._idle: queue.SimpleQueue[ScanWorker | None] = queue.SimpleQueue()
@@ -217,6 +223,7 @@ class ScanWorkers:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._started_all.wait_for(lambda: self._starting == 0)
             tracked = list(self._tracked)
         for worker in tracked:
             worker.terminate()
@@ -269,14 +276,23 @@ class ScanWorkers:
             raise ScanWorkerFailed("no scan worker became idle before the deadline") from None
 
     def _started(self, deadline: float) -> ScanWorker:
-        if self._closed:
-            raise ScanWorkerFailed("scan workers are closed")
-        worker = ScanWorker(self._command)
+        with self._lock:
+            if self._closed:
+                raise ScanWorkerFailed("scan workers are closed")
+            self._starting += 1
+        worker = None
         try:
+            worker = ScanWorker(self._command)
+        finally:
             with self._lock:
-                if self._closed:
-                    raise ScanWorkerFailed("scan workers are closed")
-                self._tracked.add(worker)
+                self._starting -= 1
+                if worker is not None:
+                    self._tracked.add(worker)
+                closed = self._closed
+                self._started_all.notify_all()
+        try:
+            if closed:
+                raise ScanWorkerFailed("scan workers are closed")
             worker.await_ready(deadline)
         except BaseException:
             self._retire(worker)
@@ -284,9 +300,11 @@ class ScanWorkers:
         return worker
 
     def _retire(self, worker: ScanWorker) -> None:
-        worker.discard()
-        with self._lock:
-            self._tracked.discard(worker)
+        try:
+            worker.discard()
+        finally:
+            with self._lock:
+                self._tracked.discard(worker)
 
     def _report(self, problem: str) -> None:
         due = self._failures.add()
