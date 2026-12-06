@@ -29,6 +29,7 @@ def ready(**changed):
 def dies_at_probe():
     scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
     frame()
+    signal.signal(signal.SIGTRAP, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTRAP)
 
 
