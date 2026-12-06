@@ -147,7 +147,9 @@ def test_an_unreadable_result_keeps_its_worker(stubbed, runs):
         ("exits_mid_reply", "closed its output; the child exited with status 7"),
     ],
 )
-def test_a_worker_that_breaks_the_exchange_fails_the_scan_and_is_replaced(stubbed, runs, behaviour, problem):
+def test_a_worker_that_breaks_the_exchange_fails_the_scan_and_the_next_result_replaces_it(
+    stubbed, runs, behaviour, problem
+):
     workers = stubbed(behaviour, deadline=STUCK_DEADLINE)
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match=f"^scan worker {problem}$"):
@@ -155,7 +157,8 @@ def test_a_worker_that_breaks_the_exchange_fails_the_scan_and_is_replaced(stubbe
     assert time.monotonic() - began < STUCK_DEADLINE + SLACK
     with pytest.raises(ProcessLookupError):
         os.kill(pid(runs, 0), 0)
-    assert started(runs) == 2
+    assert started(runs) == 1
+    assert workers.strings(SMALL) == b"a\0b"
     assert workers.strings(SMALL) == b"a\0b"
     assert started(runs) == 2
 
@@ -166,7 +169,53 @@ def test_a_worker_that_does_not_read_fails_the_scan_at_the_deadline(stubbed, run
     with pytest.raises(ScanWorkerFailed, match="write passed the deadline; the child was still running"):
         workers.strings(NEARLY_FULL)
     assert STUCK_DEADLINE <= time.monotonic() - began < STUCK_DEADLINE + SLACK
-    assert started(runs) == 2
+    assert started(runs) == 1
+
+
+def test_a_failing_worker_returns_its_refusal_at_the_deadline_without_starting_another(stubbed, runs):
+    workers = stubbed("never_replies", "hang", deadline=STUCK_DEADLINE)
+    began = time.monotonic()
+    with pytest.raises(ScanWorkerFailed, match="reply passed the deadline"):
+        workers.strings(SMALL)
+    assert time.monotonic() - began < STUCK_DEADLINE + 0.3
+    assert started(runs) == 1
+
+
+def test_a_setup_error_after_the_child_starts_leaves_no_child_or_descriptor(runs, monkeypatch, assert_no_child_is_left):
+    before = len(os.listdir("/dev/fd"))
+
+    def refuse(fd, blocking):
+        raise OSError("setup refused")
+
+    monkeypatch.setattr(os, "set_blocking", refuse)
+    with pytest.raises(OSError, match="setup refused"):
+        ScanWorker(stub_command(runs, ()))
+    monkeypatch.undo()
+    assert len(os.listdir("/dev/fd")) == before
+    assert_no_child_is_left()
+
+
+def test_a_result_that_waited_for_a_worker_still_gets_the_whole_scan_deadline(stubbed, runs, monkeypatch):
+    workers = stubbed(deadline=STUCK_DEADLINE)
+    scan = ScanWorker.strings
+    held = threading.Event()
+    budgets = []
+
+    def hold_first(self, result, deadline):
+        budgets.append(deadline - time.monotonic())
+        if not held.is_set():
+            held.set()
+            time.sleep(STUCK_DEADLINE / 2)
+        return scan(self, result, deadline)
+
+    monkeypatch.setattr(ScanWorker, "strings", hold_first)
+    holder, failures = failures_of(workers, SMALL)
+    held.wait()
+    assert workers.strings(SMALL) == b"a\0b"
+    holder.join(timeout=10)
+    assert failures == []
+    assert min(budgets) > STUCK_DEADLINE * 0.9
+    assert started(runs) == 1
 
 
 def test_a_worker_killed_while_idle_is_replaced_before_the_next_result(stubbed, runs, caplog):
@@ -235,15 +284,14 @@ def test_a_worker_silent_at_start_fails_the_start_at_its_deadline(runs, assert_n
     assert_no_child_is_left()
 
 
-def test_a_failed_replacement_leaves_the_slot_for_the_next_result_to_fill(stubbed, runs, caplog):
-    workers = stubbed("exits_mid_reply", "exits_before_ready", "exits_before_ready")
+def test_a_replacement_that_fails_to_start_fails_its_result_and_leaves_the_slot_to_the_next(stubbed, runs):
+    workers = stubbed("exits_mid_reply", "exits_before_ready")
     with pytest.raises(ScanWorkerFailed, match="closed its output; the child exited with status 7"):
         workers.strings(SMALL)
-    assert "a failed scan worker was not replaced" in caplog.text
     with pytest.raises(ScanWorkerFailed, match="closed its output; the child exited with status 3"):
         workers.strings(SMALL)
     assert workers.strings(SMALL) == b"a\0b"
-    assert started(runs) == 4
+    assert started(runs) == 3
 
 
 def test_an_unexpected_error_in_a_scan_does_not_leak_the_worker(stubbed, runs, monkeypatch):
@@ -258,19 +306,31 @@ def test_an_unexpected_error_in_a_scan_does_not_leak_the_worker(stubbed, runs, m
     assert started(runs) == 2
 
 
-def test_a_result_with_every_worker_busy_fails_at_the_deadline(stubbed, runs):
-    workers = stubbed("never_replies", "late_ready", deadline=STUCK_DEADLINE)
+def test_a_result_with_every_worker_busy_fails_at_the_deadline(stubbed, runs, monkeypatch):
+    workers = stubbed(deadline=STUCK_DEADLINE)
+    scan = ScanWorker.strings
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_first(self, result, deadline):
+        if not held.is_set():
+            held.set()
+            release.wait()
+        return scan(self, result, deadline)
+
+    monkeypatch.setattr(ScanWorker, "strings", hold_first)
     holder, failures = failures_of(workers, SMALL)
-    wait_until_busy(runs, 0)
+    held.wait()
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="no scan worker became idle before the deadline"):
         workers.strings(SMALL)
     assert STUCK_DEADLINE <= time.monotonic() - began < STUCK_DEADLINE + SLACK
+    release.set()
     holder.join(timeout=10)
-    assert failures == ["scan worker reply passed the deadline; the child was still running"]
+    assert failures == ["scan worker write passed the deadline; the child was still running"]
 
 
-def test_closing_during_a_scan_fails_it_and_starts_no_replacement(stubbed, runs, caplog, assert_no_child_is_left):
+def test_closing_during_a_scan_fails_it_and_starts_no_replacement(stubbed, runs, assert_no_child_is_left):
     workers = stubbed("never_replies", count=2)
     scanning, failures = failures_of(workers, SMALL)
     wait_until_busy(runs, 0)
@@ -278,7 +338,6 @@ def test_closing_during_a_scan_fails_it_and_starts_no_replacement(stubbed, runs,
     scanning.join(timeout=10)
     assert failures == ["scan worker closed its output; the child was killed by signal 9"]
     assert started(runs) == 2
-    assert "was not replaced" not in caplog.text
     assert_no_child_is_left()
     with pytest.raises(ScanWorkerFailed, match="scan workers are closed"):
         workers.strings(SMALL)
@@ -291,8 +350,8 @@ def test_killing_and_replacing_workers_leaks_no_descriptor(stubbed, runs):
     for _ in range(cycles):
         with pytest.raises(ScanWorkerFailed):
             workers.strings(SMALL)
-    assert len(os.listdir("/dev/fd")) == before
     assert workers.strings(SMALL) == b"a\0b"
+    assert len(os.listdir("/dev/fd")) == before
     assert started(runs) == cycles + 1
 
 

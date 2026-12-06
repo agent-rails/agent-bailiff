@@ -64,14 +64,18 @@ class ScanWorker:
         assert self._process.stdin is not None and self._process.stdout is not None
         self._requests = self._process.stdin
         self._replies = self._process.stdout
-        self._writable = select.poll()
-        self._readable = select.poll()
-        for stream, poller, event in (
-            (self._requests, self._writable, select.POLLOUT),
-            (self._replies, self._readable, select.POLLIN),
-        ):
-            os.set_blocking(stream.fileno(), False)
-            poller.register(stream.fileno(), event)
+        try:
+            self._writable = select.poll()
+            self._readable = select.poll()
+            for stream, poller, event in (
+                (self._requests, self._writable, select.POLLOUT),
+                (self._replies, self._readable, select.POLLIN),
+            ):
+                os.set_blocking(stream.fileno(), False)
+                poller.register(stream.fileno(), event)
+        except BaseException:
+            self.discard()
+            raise
 
     def await_ready(self, deadline: float) -> None:
         status, body = self._reply(deadline)
@@ -223,8 +227,8 @@ class ScanWorkers:
             worker.reap()
 
     def _strings(self, result: bytes) -> bytes:
-        deadline = time.monotonic() + self._deadline
         slot = self._borrowed()
+        deadline = time.monotonic() + self._deadline
         try:
             if slot is not None and not slot.reusable():
                 stale, slot = slot, None
@@ -240,16 +244,17 @@ class ScanWorkers:
             except BaseException:
                 slot = None
                 self._retire(worker)
-                slot = self._replacement()
                 raise
         finally:
             self._give_back(slot)
 
     def _give_back(self, slot: ScanWorker | None) -> None:
-        if slot is not None and self._closed:
+        with self._lock:
+            if not self._closed:
+                self._idle.put(slot)
+                return
+        if slot is not None:
             self._retire(slot)
-            slot = None
-        self._idle.put(slot)
 
     def _borrowed(self) -> ScanWorker | None:
         if self._closed:
@@ -271,15 +276,6 @@ class ScanWorkers:
             self._retire(worker)
             raise
         return worker
-
-    def _replacement(self) -> ScanWorker | None:
-        if self._closed:
-            return None
-        try:
-            return self._started(time.monotonic() + START_DEADLINE)
-        except ScanWorkerFailed as error:
-            logger.warning("a failed scan worker was not replaced; the next result starts one: %s", error)
-            return None
 
     def _retire(self, worker: ScanWorker) -> None:
         worker.discard()
