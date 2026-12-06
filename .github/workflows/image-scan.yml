@@ -102,6 +102,7 @@ jobs:
     env:
       IMAGE: agent-bailiff-${{ matrix.image }}:scan
       LIBZSTD_FLOOR: 1.5.7+dfsg-1+deb13u1
+      OPENSSL_FLOOR: 3.5.10-1~deb13u1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -131,6 +132,15 @@ jobs:
           test "$(wc -l <<< "$status")" -eq 1
           test "${status:0:4}" = "ii  "
           dpkg --compare-versions "${status:4}" ge "$LIBZSTD_FLOOR"
+      - name: Check openssl
+        run: |
+          for package in libssl3t64 openssl openssl-provider-legacy; do
+            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
+            echo "$package $status"
+            test "$(wc -l <<< "$status")" -eq 1
+            test "${status:0:4}" = "ii  "
+            dpkg --compare-versions "${status:4}" ge "$OPENSSL_FLOOR"
+          done
       - name: Scan image
         run: >-
           "$RUNNER_TEMP/trivy" image --config /dev/null --secret-config "" --cache-dir "$RUNNER_TEMP/trivy-cache" --skip-db-update --skip-java-db-update

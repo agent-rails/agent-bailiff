@@ -19,11 +19,17 @@ SCAN_IGNORES = ROOT / ".trivyignore.yaml"
 IMAGE_SCAN = ROOT / ".github" / "workflows" / "image-scan.yml"
 MAX_IGNORE_DAYS = 31
 LIBZSTD_FLOOR = "1.5.7+dfsg-1+deb13u1"
-LIBZSTD_UPGRADE = (
+OPENSSL_FLOOR = "3.5.10-1~deb13u1"
+OPENSSL_PACKAGES = "libssl3t64 openssl openssl-provider-legacy"
+DEBIAN_UPGRADE = (
     "RUN apt-get update \\\n"
-    "    && apt-get install --yes --no-install-recommends --only-upgrade libzstd1 \\\n"
+    f"    && apt-get install --yes --no-install-recommends --only-upgrade libzstd1 {OPENSSL_PACKAGES} \\\n"
     "    && dpkg --compare-versions \"$(dpkg-query --show --showformat='${Version}' libzstd1)\" "
     f"ge {LIBZSTD_FLOOR} \\\n"
+    f"    && for package in {OPENSSL_PACKAGES}; do \\\n"
+    '        dpkg --compare-versions "$(dpkg-query --show --showformat=\'${Version}\' "$package")" '
+    f"ge {OPENSSL_FLOOR} || exit 1; \\\n"
+    "    done \\\n"
     "    && apt-get dist-clean\n"
 )
 PYTHON_STAGES = 4
@@ -361,7 +367,22 @@ def test_the_image_scan_checks_libzstd_in_the_built_image():
     ) in text
 
 
-def test_every_python_stage_installs_the_fixed_libzstd():
+def test_the_image_scan_checks_openssl_in_the_built_image():
+    text = IMAGE_SCAN.read_text()
+    assert f"OPENSSL_FLOOR: {OPENSSL_FLOOR}\n" in text
+    assert (
+        f"          for package in {OPENSSL_PACKAGES}; do\n"
+        '            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show '
+        '--showformat=\'${db:Status-Abbrev} ${Version}\\n\' "$package")"\n'
+        '            echo "$package $status"\n'
+        '            test "$(wc -l <<< "$status")" -eq 1\n'
+        '            test "${status:0:4}" = "ii  "\n'
+        '            dpkg --compare-versions "${status:4}" ge "$OPENSSL_FLOOR"\n'
+        "          done\n"
+    ) in text
+
+
+def test_every_python_stage_installs_the_fixed_debian_packages():
     tracked = tracked_image_files()
     stages = [
         stage
@@ -371,4 +392,4 @@ def test_every_python_stage_installs_the_fixed_libzstd():
     ]
     assert len(stages) >= PYTHON_STAGES
     for stage in stages:
-        assert re.search(r"^FROM \S.*\n\n" + re.escape(LIBZSTD_UPGRADE), stage, re.MULTILINE), stage
+        assert re.search(r"^FROM \S.*\n\n" + re.escape(DEBIAN_UPGRADE), stage, re.MULTILINE), stage
