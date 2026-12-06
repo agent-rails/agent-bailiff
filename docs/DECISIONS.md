@@ -368,11 +368,13 @@ A test requires the step directly after each python `FROM`, and the image scan r
 
 No image carries a JAR today. The scan runs with `--skip-java-db-update`, which makes trivy fail if one appears; then add the Java DB download to the database job (about 1 GB per cache entry, measured in run 45931977588).
 
-Remove a package from the step once the pinned python base ships its floor or later.
+The step upgrades only packages the image scan flags at HIGH or above; other pending Debian security updates in the base (for example `passwd` and `login.defs` as of 2026-12-06) are left to the base image.
+
+Remove a package from the step once every python stage pins a base digest whose installed version of it is at or above its floor, checked in the built image.
 
 ### Why
 
-The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the newest digest (`168d3a5d`, built 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`; Debian base images were rebuilt 8 to 26 days apart since May 2026, so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
+The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
 
 It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway` binaries carry their own zstd, which this does not change.
 
