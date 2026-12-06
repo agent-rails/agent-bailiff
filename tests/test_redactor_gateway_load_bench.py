@@ -53,9 +53,9 @@ from agent_bailiff.adapters.agentgateway.server import (
 )
 from agent_bailiff.client import BailiffClient, GatewayError, Holder, NeedsApproval, OutcomeUnknown, Refused, Result
 from agent_bailiff.custodian import CredentialBinding, CredentialStore, LocalBackend
-from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL
 from agent_bailiff.custodian.echo import MARKER, needles, redact
+from agent_bailiff.custodian.scan_workers import ScanWorkers
 from agent_bailiff.decide import TargetBinding
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 from agent_bailiff.signing import token_hash
@@ -100,13 +100,14 @@ TENANT_BUDGET = 100_000
 SOLO_SECONDS = 15
 CONTENDED_SECONDS = 45
 VICTIM_PAUSE_SECONDS = 0.05
-VICTIM = {"name": "victim", "tenant": TENANT, "clients": 2, "shape": "text", "size": 64 * 1024}
+VICTIM = {"name": "victim", "tenant": TENANT, "clients": 2, "shape": "text", "size": 64 * 1024, "match": False}
 NOISY = {
     "name": "noisy",
     "tenant": NOISY_TENANT,
     "clients": 64,
     "shape": "records",
     "size": GATEWAY_BODY_LIMIT - GATEWAY_BODY_HEADROOM,
+    "match": False,
 }
 ARMS = (
     ("relay", "real"),
@@ -115,7 +116,11 @@ ARMS = (
     ("relay", "idle_wide"),
     ("direct", "idle_wide"),
     ("relay", "short_switch"),
+    ("relay", "workers_4"),
+    ("relay", "workers_16"),
+    ("relay", "echo_4"),
 )
+WORKER_ARMS = {"workers_4": 4, "workers_16": 16, "echo_4": 4}
 SHORT_SWITCH_SECONDS = 0.0005
 SOLO_SCAN_REPEATS = 5
 WAKE_SECONDS = 0.001
@@ -324,7 +329,9 @@ def drive_tenants(connection):
 
 def _drive_tenants(upstream, setting):
     groups = setting["groups"]
-    upstream.reset_groups({group["name"]: make_document(group["shape"], group["size"], False) for group in groups})
+    upstream.reset_groups(
+        {group["name"]: make_document(group["shape"], group["size"], group["match"]) for group in groups}
+    )
     deadline = []
     ready = threading.Barrier(
         sum(group["clients"] for group in groups) + 1,
@@ -355,7 +362,7 @@ def _drive_tenants(upstream, setting):
             number = 0
             while time.monotonic() < deadline[0]:
                 began = time.time_ns()
-                outcome = _call(instance, setting, f"{name}-{number}")
+                outcome = _call(instance, group, f"{name}-{number}")
                 ended = time.time_ns()
                 with lock:
                     calls[group["name"]].append(outcome)
@@ -655,12 +662,28 @@ def solo_scan_seconds(groups):
     return solo
 
 
-def idle_scan(solo):
-    def stand_in(result, _needles):
-        time.sleep(solo[min(solo, key=lambda size: abs(size - len(result)))])
-        return None
+class IdleStrings:
+    def __init__(self, solo):
+        self.solo = solo
 
-    return stand_in
+    def strings(self, result):
+        time.sleep(self.solo[min(self.solo, key=lambda size: abs(size - len(result)))])
+        return b""
+
+
+@pytest.fixture
+def started_scan_workers():
+    started = []
+
+    def start(count):
+        workers = ScanWorkers(count)
+        started.append(workers)
+        workers.start()
+        return workers
+
+    yield start
+    for workers in started:
+        workers.close()
 
 
 def relay_received(sizes):
@@ -903,7 +926,17 @@ def test_redactor_load_through_agentgateway(binary, workdir, private, make_decid
 @pytest.mark.parametrize("run", [1, 2, 3])
 @pytest.mark.parametrize(("redactor_path", "scan"), ARMS)
 def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
-    binary, workdir, private, state, make_decider, make_custodian, monkeypatch, run, redactor_path, scan
+    binary,
+    workdir,
+    private,
+    state,
+    make_decider,
+    make_custodian,
+    started_scan_workers,
+    monkeypatch,
+    run,
+    redactor_path,
+    scan,
 ):
     allowance = IssuerAllowance(
         tenants={tenant: TenantAllowance(principals={PRINCIPAL}) for tenant in (TENANT, NOISY_TENANT)},
@@ -914,7 +947,15 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
     store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
     store.put(NOISY_TENANT, "deploy-api", "deploy.example", DEPLOY_SECRET)
     store.close()
+    solo_scan = solo_scan_seconds((VICTIM, NOISY))
+    worker_count = WORKER_ARMS.get(scan, 1)
+    result_strings = None
+    if scan in ("idle", "idle_wide"):
+        result_strings = IdleStrings(solo_scan)
+    if scan in WORKER_ARMS:
+        result_strings = started_scan_workers(worker_count)
     custodian = make_custodian(
+        result_strings=result_strings,
         rate_limit=TENANT_BUDGET,
         bindings=(
             *CUSTODIAN_BINDINGS,
@@ -949,9 +990,6 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
     timeline = Timeline()
     monkeypatch.setattr(server_module, "ResponseAdmission", admit)
     monkeypatch.setattr(server_module, "ProcessorServer", CountingRelayServer)
-    solo_scan = solo_scan_seconds((VICTIM, NOISY))
-    if scan in ("idle", "idle_wide"):
-        monkeypatch.setattr(custodian_module, "redact", idle_scan(solo_scan))
     switch_interval = sys.getswitchinterval()
     decide = StagedProcessor(DecideProcessor(decider, ROUTES, clock=lambda: NOW), timeline, "decide")
     releases = TimedProcessor(
@@ -967,7 +1005,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         ProcessorServer(
             request_handlers(releases), sockets["custodian"], private("custodian-grpc"), gateway_uid=os.geteuid()
         ),
-        response_server(redactor, sockets["redactor"], redactor_grpc, gateway_uid=os.geteuid(), workers=1),
+        response_server(redactor, sockets["redactor"], redactor_grpc, gateway_uid=os.geteuid(), workers=worker_count),
     ]
     (admission,) = admissions
     connection = driver = gateway = probe = None
@@ -999,7 +1037,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         url = f"http://127.0.0.1:{gateway.port}/mcp"
         gateway_log = GatewayLog(gateway.log_path)
         victim = dict(VICTIM, pause=VICTIM_PAUSE_SECONDS)
-        noisy = dict(NOISY, pause=0)
+        noisy = dict(NOISY, pause=0, match=scan.startswith("echo_"))
         for phase, seconds, groups in (
             ("solo", SOLO_SECONDS, [victim]),
             ("contended", CONTENDED_SECONDS, [victim, noisy]),
@@ -1010,7 +1048,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
             probe.take()
             servers[2].received.take()
             gateway_log.take()
-            connection.send({"url": url, "tag": f"{phase}{run}", "match": False, "seconds": seconds, "groups": groups})
+            connection.send({"url": url, "tag": f"{phase}{run}", "seconds": seconds, "groups": groups})
             measured = receive(connection, driver, DRIVER_REPLY_SECONDS)
             wait_drained(redactor)
             counted = admission.take()
@@ -1070,11 +1108,14 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         "redactor_relay_connections": "connections the redactor's relay held when the phase had drained",
         "scan": scan,
         "scans": (
-            "real: the redactor's scan; idle: redact, the parse and the search, replaced by a sleep of its median time "
-            "alone for the nearest result size, which releases the GIL and checks nothing, while the protobuf "
-            "decode, the claim and, on the relay path, the relay's copy still run; idle_wide: idle with as many scan "
-            "workers as admission slots, more than a deployment can set; short_switch: the real scan with "
-            "the interpreter's switch interval set to switch_interval_s for the processor process"
+            "real: the strings of each result collected in the processor process, then the full redaction on an "
+            "echo; idle: the collection replaced by a sleep of the median time of redact alone for the nearest "
+            "result size, which releases the GIL and checks nothing, while the protobuf decode, the claim and, on "
+            "the relay path, the relay's copy still run; idle_wide: idle with as many scan workers as admission "
+            "slots; short_switch: the real scan with the interpreter's switch interval set to switch_interval_s "
+            "for the processor process; workers_N: the strings collected by N scan worker processes, as deployed, "
+            "with N scan slots; echo_N: workers_N with the credential echoed in every noisy result, so each noisy "
+            "result also runs the full redaction in the processor process"
         ),
         "switch_interval_s": SHORT_SWITCH_SECONDS if scan == "short_switch" else switch_interval,
         "solo_scan_ms": {str(size): round(seconds * 1000, 2) for size, seconds in solo_scan.items()},
@@ -1098,7 +1139,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
             f"victim p50 at most {VICTIM_P50_BAR} times its solo p50, no victim call without a result, release p99 "
             f"at most {RELEASE_P99_BAR} times its solo p99"
         ),
-        "workers": scan_workers or 1,
+        "workers": scan_workers or worker_count,
         "admission_limit": RESPONSE_MAX_CONCURRENT_RPCS,
         "grpc_threads": RESPONSE_GRPC_THREADS,
         "client_timeout_s": CLIENT_TIMEOUT_SECONDS,

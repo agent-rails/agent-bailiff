@@ -178,6 +178,7 @@ def test_init_writes_private_keys_and_configs_that_load(root, ledger_dir, capsys
     )
     assert custodian.inflight_per_tenant == 512
     assert (custodian.response_socket, custodian.response_workers) == (sockets["redactor"], DEFAULT_RESPONSE_WORKERS)
+    assert DEFAULT_RESPONSE_WORKERS == 4
     assert set(docket.writers) == {"decide.example", "custodian.example", "control"}
     assert set(control.writers) == {"decide.example", "custodian.example"}
     assert control.decide_config == root / "decide" / "config.json"

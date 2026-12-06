@@ -21,6 +21,7 @@ from agent_bailiff.custodian.echo import (
     MAX_RESULT_BYTES,
     Oversize,
     UnreadableResult,
+    has_echo,
     needles,
     redact,
     redaction_problem,
@@ -29,6 +30,7 @@ from agent_bailiff.custodian.inflight import InflightFull, InflightRelease, Infl
 from agent_bailiff.custodian.inflight import Reservation as InflightReservation
 from agent_bailiff.custodian.ratelimit import TaskRateLimiter
 from agent_bailiff.custodian.release import RELEASE_HEADER, ReleaseSigner, ReleaseTooLarge
+from agent_bailiff.custodian.scan_workers import ResultUnreadable, ScanWorkerFailed
 from agent_bailiff.custodian.store import (
     UNREDACTABLE,
     CredentialStore,
@@ -149,6 +151,10 @@ class _UnacknowledgedRelease(_Refusal):
         super().__init__("docket_unavailable")
 
 
+class ResultStrings(Protocol):
+    def strings(self, result: bytes) -> bytes: ...
+
+
 class Custodian:
     def __init__(
         self,
@@ -161,6 +167,7 @@ class Custodian:
         trust_policy: IssuerTrustPolicy,
         docket: DocketWriter,
         suspension: SuspensionCheck,
+        result_strings: ResultStrings,
         release_signer: ReleaseSigner | None = None,
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
@@ -173,6 +180,7 @@ class Custodian:
         self._trust_policy = trust_policy
         self._docket = docket
         self._suspension = suspension
+        self._result_strings = result_strings
         self._release_signer = release_signer
         self._monotonic_ns = monotonic_ns
         self._limiter = TaskRateLimiter(config.rate_limit, config.rate_window)
@@ -237,8 +245,19 @@ class Custodian:
         if len(result) > MAX_RESULT_BYTES:
             logger.warning("call result for op %s is over the input size cap", op_id)
             return self._refuse_response(release, "response_oversize", now)
+        echoes = needles(release.header_value)
         try:
-            redaction = redact(result, needles(release.header_value))
+            strings = self._result_strings.strings(result)
+        except ResultUnreadable:
+            logger.warning("call result for op %s is not a readable JSON object", op_id)
+            return self._refuse_response(release, "response_unreadable", now)
+        except ScanWorkerFailed as failure:
+            logger.error("call result for op %s was not scanned: %s", op_id, failure)
+            return self._refuse_response(release, "response_internal_error", now)
+        if not has_echo(strings, echoes):
+            return ResponseChecked(None)
+        try:
+            redaction = redact(result, echoes)
         except UnreadableResult:
             logger.warning("call result for op %s is not a readable JSON object", op_id)
             return self._refuse_response(release, "response_unreadable", now)

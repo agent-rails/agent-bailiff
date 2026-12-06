@@ -406,7 +406,10 @@ Every service has a memory and process limit (`mem_limit`, `pids_limit`), with s
 | --- | --- | --- |
 | `gitea` and `gitea-admin` | 768 MiB | 256 |
 | gitea-mcp | 128 MiB | 64 |
+| custodian | 768 MiB | 128 |
 | every other service | 256 MiB | 128 |
+
+The custodian's limit is set by its scan workers, not by the load run: it runs four by default, each capped at 256 MiB of address space, and the worst 2 MiB result measured peaked at 111 MiB in one worker, so four such results at once need about 444 MiB beside the custodian itself. Raising `response_workers` needs a matching raise here.
 
 A runaway or forking process stops at its own container's limit instead of starving the host. There are no CPU limits, so one busy service can still slow the others.
 

@@ -9,6 +9,8 @@ from test_issue_certs import certs_module
 from test_quickstart_rule import rule_module
 from test_quickstart_stack import b
 
+from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS
+
 COMPOSE_FILE = Path(__file__).resolve().parents[1] / "examples" / "quickstart" / "compose.yaml"
 SIDECAR_CONFIG = COMPOSE_FILE.parent / "gitea-mcp-tls.json"
 GITHUB_SIDECAR_CONFIG = COMPOSE_FILE.parent / "github-mcp-tls.json"
@@ -272,6 +274,13 @@ def test_no_service_swaps_past_its_memory_limit(config):
         name for name, service in config["services"].items() if service.get("memswap_limit") != service.get("mem_limit")
     }
     assert swapping == set()
+
+
+def test_the_custodian_memory_limit_fits_its_default_scan_workers_at_their_worst_measured_peak(config):
+    worst_worker_peak = 111 * 1024 * 1024
+    custodian_alone = 256 * 1024 * 1024
+    needed = DEFAULT_RESPONSE_WORKERS * worst_worker_peak + custodian_alone
+    assert int(config["services"]["custodian"]["mem_limit"]) >= needed
 
 
 def test_the_gateway_check_names_every_processor_socket(config):

@@ -303,7 +303,7 @@ def test_request_and_response_servers_share_one_private_directory(running, respo
 def test_response_checks_run_one_at_a_time_and_shed_past_the_limit(responding, workdir, caplog):
     redactor = RecordingRedactor()
     redactor.release.clear()
-    responding(redactor)
+    responding(redactor, workers=1)
     socket_path = workdir / "s" / "redactor.sock"
     waiting = []
     for _ in range(RESPONSE_MAX_CONCURRENT_RPCS):
@@ -517,8 +517,12 @@ def test_sheds_are_logged_at_most_once_per_interval_with_the_count_since_the_las
     ]
 
 
-@pytest.mark.parametrize("workers", [0, 3])
-def test_response_workers_are_one_or_two(responding, workers):
+def test_sixteen_response_workers_are_accepted(responding):
+    responding(RecordingRedactor(), workers=16)
+
+
+@pytest.mark.parametrize("workers", [0, 17, True, 1.5])
+def test_response_workers_are_one_to_sixteen(responding, workers):
     with pytest.raises(ValueError):
         responding(RecordingRedactor(), workers=workers)
 
