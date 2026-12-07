@@ -16,8 +16,10 @@ from pathlib import Path
 
 import pytest
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
-from cryptography.x509.oid import ExtendedKeyUsageOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID
 
 QUICKSTART = Path(__file__).resolve().parents[1] / "examples" / "quickstart"
 _spec = importlib.util.spec_from_file_location("quickstart_issue_certs", QUICKSTART / "issue_certs.py")
@@ -240,6 +242,30 @@ def test_a_chain_valid_set_naming_other_hosts_is_refused_on_rerun(certs, capsys)
     assert "docker compose run --rm certs issue --reissue" in error
     assert snapshot(certs) == before
     assert run(certs, "check") == 1
+
+
+def test_a_leaf_with_an_empty_subject_alternative_name_is_reported_not_raised(certs):
+    assert run(certs, "issue") == 0
+    original = leaf(certs, "gateway")
+    key = ec.generate_private_key(ec.SECP256R1())
+    empty = x509.UnrecognizedExtension(ExtensionOID.SUBJECT_ALTERNATIVE_NAME, b"\x30\x00")
+    forged = (
+        x509.CertificateBuilder()
+        .subject_name(original.subject)
+        .issuer_name(original.issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(original.not_valid_before_utc)
+        .not_valid_after(original.not_valid_after_utc)
+        .add_extension(empty, critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    path = certs / "public" / "current" / "gateway.pem"
+    path.chmod(0o644)
+    path.write_bytes(forged.public_bytes(Encoding.PEM))
+    now = datetime.datetime.now(datetime.UTC)
+    problems = certs_module.check(certs, SERVICES, now, 0)
+    assert any("gateway.pem has an unreadable subject alternative name" in problem for problem in problems)
 
 
 def test_a_first_issue_killed_before_its_switch_is_replaced_on_rerun(certs):
