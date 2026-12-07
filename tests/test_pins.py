@@ -191,23 +191,68 @@ def release_jobs():
     return jobs
 
 
+RELEASE_HEADER = 'name: release\n\non:\n  push:\n    tags: ["v*"]\n\npermissions:\n  contents: read\n'
+RELEASE_CHECK = """\
+      - name: Check tag is on main, matches the package version and has a dated changelog entry
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          test "$TAG" = "v$version"
+          grep -Eq "^## \\[${version//./\\\\.}\\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md
+      - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --out-dir dist
+"""
+RELEASE_VERIFY = """\
+      - name: Check dist holds exactly this version's wheel and sdist
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          name=agent_bailiff-${TAG#v}
+          test "$(ls dist | sort)" = "$(printf '%s\\n' "$name-py3-none-any.whl" "$name.tar.gz")"
+      - run: |
+          python -m venv "$RUNNER_TEMP/release"
+          "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes -r requirements-ci.txt
+          "$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl
+          "$RUNNER_TEMP/release/bin/python" -m pip check
+          "$RUNNER_TEMP/release/bin/agent-bailiff" --help
+          "$RUNNER_TEMP/release/bin/agent-bailiff-webhook" --help
+"""
+RELEASE_PUBLISH = """\
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/agent-bailiff
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+"""
+
+
 def test_release_publishes_only_from_the_pypi_environment_after_building_within_the_ci_lock():
     text = RELEASE.read_text()
-    assert text.split("\njobs:\n", 1)[0].startswith('name: release\n\non:\n  push:\n    tags: ["v*"]\n')
+    assert text.split("\njobs:\n", 1)[0] == RELEASE_HEADER
     jobs = release_jobs()
     assert list(jobs) == ["build", "verify", "publish"]
-    assert text.count("id-token: write") == jobs["publish"].count("id-token: write") == 1
-    assert "    needs: verify\n" in jobs["publish"]
-    assert "      name: pypi\n" in jobs["publish"]
-    assert "    needs: build\n" in jobs["verify"]
-    assert 'git merge-base --is-ancestor "$GITHUB_SHA" origin/main' in jobs["build"]
-    build = "      - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --out-dir dist\n"
-    assert build in jobs["build"]
-    installs = [line.strip() for line in jobs["verify"].splitlines() if INSTALLER.search(line)]
+    assert jobs["publish"] == RELEASE_PUBLISH
+    assert text.count("id-token: write") == text.count("permissions:") - 1 == 1
+    assert RELEASE_CHECK in jobs["build"]
+    assert jobs["verify"].startswith("    needs: build\n")
+    assert jobs["verify"].endswith(RELEASE_VERIFY + "\n")
+    for word in ("if:", "continue-on-error", "|| true", "set +", "#  ", "concurrency"):
+        assert word not in text, word
+    installs = [line.strip() for line in text.split("\njobs:\n", 1)[1].splitlines() if INSTALLER.search(line)]
     assert installs == [
-        '"$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes -r requirements-ci.txt',
-        '"$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl',
-        '"$RUNNER_TEMP/release/bin/python" -m pip check',
+        f"- uses: {SETUP_UV} # v10.4.2",
+        "- run: uv build --no-python-downloads --build-constraints requirements-ci.txt --out-dir dist",
+        *(line.strip() for line in RELEASE_VERIFY.splitlines() if INSTALLER.search(line)),
     ]
 
 
