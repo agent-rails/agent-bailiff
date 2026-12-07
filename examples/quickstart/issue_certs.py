@@ -294,7 +294,7 @@ def issue(
 def load_certificate(path: Path) -> x509.Certificate:
     try:
         return x509.load_pem_x509_certificate(path.read_bytes())
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, x509.InvalidVersion) as error:
         raise CertError(f"{path} is missing or not a PEM certificate: {error}") from None
 
 
@@ -337,7 +337,7 @@ def check_leaf(
     leaf = load_certificate(certs / PUBLIC / CURRENT / f"{service}.pem")
     try:
         leaf.verify_directly_issued_by(ca)
-    except (ValueError, TypeError, InvalidSignature) as error:
+    except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm) as error:
         problems.append(f"{service}.pem is not signed by the install CA: {error}")
     try:
         named = sorted(subject_names(service, leaf))

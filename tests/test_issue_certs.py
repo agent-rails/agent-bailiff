@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import datetime
 import errno
@@ -325,6 +326,42 @@ def test_a_leaf_that_cannot_be_parsed_is_reported_not_raised(certs, capsys, exte
     assert "gateway.pem is not signed by the install CA" in error
     if reported != UNREADABLE_KEY or arguments != ("check",):
         assert reported in error
+
+
+VERSION_3 = b"\xa0\x03\x02\x01\x02"
+VERSION_4 = b"\xa0\x03\x02\x01\x03"
+
+
+@pytest.mark.parametrize(
+    ("name", "edit", "reported"),
+    [
+        ("gateway", (VERSION_3, VERSION_4), "gateway.pem is missing or not a PEM certificate"),
+        ("ca", (VERSION_3, VERSION_4), "ca.pem is missing or not a PEM certificate"),
+        ("ca", (EC_PUBLIC_KEY_OID, UNKNOWN_KEY_OID), "gateway.pem is not signed by the install CA"),
+    ],
+    ids=["leaf-version", "ca-version", "ca-unknown-key-algorithm"],
+)
+@pytest.mark.parametrize("arguments", [("check",), ("check", "--keys"), ("issue",)])
+def test_a_certificate_with_a_bad_version_or_ca_key_is_reported_not_raised(
+    certs, capsys, name, edit, reported, arguments
+):
+    assert run(certs, "issue") == 0
+    path = certs / "public" / "current" / f"{name}.pem"
+    der = x509.load_pem_x509_certificate(path.read_bytes()).public_bytes(Encoding.DER)
+    assert der.count(edit[0]) == 1
+    path.chmod(0o644)
+    path.write_bytes(pem_from_der(der.replace(*edit)))
+    capsys.readouterr()
+    assert run(certs, *arguments) == 1
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    assert reported in error
+
+
+def pem_from_der(der):
+    body = base64.encodebytes(der).decode().replace("\n", "")
+    lines = [body[start : start + 64] for start in range(0, len(body), 64)]
+    return ("-----BEGIN CERTIFICATE-----\n" + "\n".join(lines) + "\n-----END CERTIFICATE-----\n").encode()
 
 
 def test_a_first_issue_killed_before_its_switch_is_replaced_on_rerun(certs):
