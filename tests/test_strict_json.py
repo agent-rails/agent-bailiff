@@ -16,6 +16,31 @@ def test_duplicate_keys_and_non_finite_numbers_are_refused(raw):
         parse_strict_json(raw)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"a": "\xed\xa0\xbd"}',
+        b'{"a": "\xed\xb8\x80"}',
+        b'{"a": "\xed\xa0\xbd\\ude00"}',
+        b'{"a": "\\ud83d\xed\xb8\x80"}',
+        b'{"a": "\xed\xa0\xbd\xed\xb8\x80"}',
+    ],
+)
+@pytest.mark.parametrize("container", [bytes, bytearray])
+def test_a_surrogate_encoded_as_utf_8_is_refused(raw, container):
+    with pytest.raises(ValueError):
+        parse_strict_json(container(raw))
+
+
+def test_an_escaped_surrogate_pair_is_joined():
+    assert parse_strict_json(b'{"a": "\\ud83d\\ude00"}') == {"a": "\U0001f600"}
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16-le", "utf-16-be", "utf-32"])
+def test_a_document_in_another_json_encoding_still_parses(encoding):
+    assert parse_strict_json('{"a": "\U0001f600"}'.encode(encoding)) == {"a": "\U0001f600"}
+
+
 def test_the_binding_table_refuses_a_duplicate_key(tmp_path):
     path = tmp_path / "bindings.json"
     path.write_text('{"bindings": [], "bindings": []}')

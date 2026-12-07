@@ -51,7 +51,7 @@ The redactor handles one `tools/call` result in this order. Each refusal below h
 2. The redactor takes the in-flight entry for the clearance. No entry: `response_unmatched`, recorded unless 4 such records are already being written. From here the entry is freed, whatever happens next.
 3. The custodian checks the result size. Over 2 MiB: `response_oversize`, recorded under the release.
 4. The call takes one of 16 admission slots. None free: shed with `RESOURCE_EXHAUSTED`, which the agent sees as `-32603`.
-5. The call waits for a scan worker, then the result is scanned. Not strict JSON: `response_unreadable`.
+5. The call waits for a scan worker, then the result is scanned. Not strict JSON, including bytes that are not valid UTF-8 such as a surrogate code point encoded as UTF-8: `response_unreadable`.
 6. No echo: the result passes unchanged. An echo: the redacted result is returned if it is at most 4 MiB, and refused as `response_oversize` otherwise.
 
 ```mermaid
