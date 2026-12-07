@@ -273,7 +273,7 @@ def test_a_command_that_cannot_run_fails_the_start(assert_no_child_is_left):
         ("other_recursion_limit", DIFFERENT_LIMITS),
         ("unreadable_ready", "sent an unreadable ready frame"),
         ("text_at_start", "did not start with a ready frame"),
-        ("dies_at_probe", "closed its output; the child was killed by signal 5"),
+        ("dies_at_probe", "closed its output; the child was killed by signal 15"),
         ("wrong_probe_answer", "answered the start probe wrongly; the child was still running"),
         ("unreadable_probe", "answered the start probe wrongly; the child was still running"),
     ],
