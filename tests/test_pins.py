@@ -14,7 +14,7 @@ PINS = {
     "agent-warrant==0.4.1",
     "toolcall-authz==0.3.0",
     "cryptography==50.0.2",
-    "grpcio==1.85.4",
+    "grpcio==1.86.0",
     "protobuf==7.36.2",
 }
 PINNED_NAMES = ("agent-warrant", "toolcall-authz", "cryptography", "grpcio", "protobuf")
