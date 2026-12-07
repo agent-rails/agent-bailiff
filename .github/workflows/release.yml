@@ -7,10 +7,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -62,8 +58,8 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          version=${TAG#v}
-          test "$(ls dist | sort)" = "$(printf '%s\n' "agent_bailiff-$version-py3-none-any.whl" "agent_bailiff-$version.tar.gz")"
+          name=agent_bailiff-${TAG#v}
+          test "$(ls dist | sort)" = "$(printf '%s\n' "$name-py3-none-any.whl" "$name.tar.gz")"
       - run: |
           python -m venv "$RUNNER_TEMP/release"
           "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes -r requirements-ci.txt
