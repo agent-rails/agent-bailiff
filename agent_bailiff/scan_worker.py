@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import ctypes
 import json
 import math
-import os
 import resource
 import signal
 import struct
@@ -11,6 +9,7 @@ import sys
 from collections.abc import Iterable, Sequence
 from typing import Any, BinaryIO
 
+from agent_bailiff.core_dumps import turn_off_dumping
 from agent_bailiff.strict_json import parse_strict_json
 
 MAX_RESULT_BYTES = 2 * 1024 * 1024
@@ -21,7 +20,6 @@ LENGTH = struct.Struct(">I")
 REPLY_HEAD_BYTES = 1 + LENGTH.size
 OOM_SCORE_ADJ = "/proc/self/oom_score_adj"
 OOM_SCORE_FIRST_TO_DIE = "1000"
-PR_SET_DUMPABLE = 4
 
 
 class Unreadable(Exception):
@@ -105,13 +103,6 @@ def serve(requests: BinaryIO, replies: BinaryIO, deadline: float) -> int:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def turn_off_dumping() -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, f"prctl(PR_SET_DUMPABLE, 0): {os.strerror(error)}")
-
-
 def main(argv: Sequence[str]) -> int:
     address_space_bytes, deadline = int(argv[0]), float(argv[1])
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -119,5 +110,5 @@ def main(argv: Sequence[str]) -> int:
         resource.setrlimit(resource.RLIMIT_AS, (address_space_bytes, address_space_bytes))
         with open(OOM_SCORE_ADJ, "w", encoding="ascii") as score:
             score.write(OOM_SCORE_FIRST_TO_DIE)
-        turn_off_dumping()
+    turn_off_dumping()
     return serve(sys.stdin.buffer, sys.stdout.buffer, deadline)

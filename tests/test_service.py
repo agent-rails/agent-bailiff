@@ -1084,6 +1084,15 @@ def test_the_docket_command_runs_until_sigterm(deployment):
     assert not deployment.sockets["docket"].exists()
 
 
+PROVES_NOT_DUMPABLE = sys.platform == "linux" and os.geteuid() != 0
+
+
+def memory_owner(process):
+    if not PROVES_NOT_DUMPABLE:
+        return None
+    return os.stat(f"/proc/{process.pid}/mem").st_uid
+
+
 def test_the_decide_and_custodian_commands_run_until_sigterm(deployment, docket):
     create_writer(deployment.ledger, GID).close()
     CredentialStore.create(
@@ -1096,6 +1105,8 @@ def test_the_decide_and_custodian_commands_run_until_sigterm(deployment, docket)
         custodian = service_process("custodian", "run", "--config", str(deployment.paths["custodian"]))
         try:
             wait_for(deployment.sockets["custodian"], custodian)
+            owners = (memory_owner(decide), memory_owner(custodian))
+            assert owners == ((0, 0) if PROVES_NOT_DUMPABLE else (None, None))
             custodian.send_signal(signal.SIGINT)
             assert custodian.wait(10) == 0, custodian.communicate()
         finally:
@@ -1107,6 +1118,19 @@ def test_the_decide_and_custodian_commands_run_until_sigterm(deployment, docket)
         if decide.poll() is None:
             decide.kill()
     assert not deployment.sockets["decide"].exists() and not deployment.sockets["custodian"].exists()
+
+
+@pytest.mark.parametrize("component", ["decide", "custodian", "effector"])
+def test_a_service_that_cannot_turn_off_dumping_is_refused_before_it_starts(component, monkeypatch, capsys):
+    def refuse():
+        raise OSError(1, "prctl(PR_SET_DUMPABLE, 0): Operation not permitted")
+
+    started = []
+    monkeypatch.setattr(cli, "turn_off_dumping", refuse)
+    monkeypatch.setattr(run, f"start_{component}", started.append)
+    assert cli.main([component, "run", "--config", "/nonexistent"]) == cli.EXIT_REFUSED
+    assert "PR_SET_DUMPABLE" in capsys.readouterr().err
+    assert started == []
 
 
 def test_a_service_with_a_bad_config_exits_refused(deployment, capsys):

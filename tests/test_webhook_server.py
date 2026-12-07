@@ -11,11 +11,25 @@ from test_effector import CATALOG, CONFIG, NOW
 from test_webhook_admission import review
 from test_webhook_cluster import _pins
 
+from agent_bailiff.webhook import cli as webhook_cli
 from agent_bailiff.webhook.admission import Admission
 from agent_bailiff.webhook.certs import issue_serving_certificate
 from agent_bailiff.webhook.cli import main as webhook_main
 from agent_bailiff.webhook.manifests import NAME, generate_manifests
 from agent_bailiff.webhook.server import WebhookServer
+
+
+def test_serve_that_cannot_turn_off_dumping_stops_before_it_reads_its_key(tmp_path, monkeypatch):
+    def refuse():
+        raise OSError(1, "prctl(PR_SET_DUMPABLE, 0): Operation not permitted")
+
+    started = []
+    monkeypatch.setattr(webhook_cli, "turn_off_dumping", refuse)
+    monkeypatch.setattr(webhook_cli, "WebhookServer", lambda *arguments: started.append(arguments))
+    missing = str(tmp_path / "missing")
+    with pytest.raises(OSError, match="PR_SET_DUMPABLE"):
+        webhook_main(["serve", "--config", missing, "--cert", missing, "--key", missing, "--mode", "audit"])
+    assert started == []
 
 
 def test_a_single_bundle_for_enforce_mode_is_refused(tmp_path, capsys):
