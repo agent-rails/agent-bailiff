@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -191,6 +192,22 @@ def test_the_worker_process_loads_no_custodian_or_grpc_module():
         [sys.executable, "-I", "-c", probe, PACKAGE_ROOT], capture_output=True, env={}, cwd="/", timeout=30, check=True
     )
     assert found.stdout.strip() == b"[]"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux workers turn off dumping")
+def test_a_worker_killed_by_a_core_dumping_signal_dumps_no_core():
+    worker = launched(LAUNCH, DEADLINE)
+    try:
+        head = worker.stdout.read(REPLY_HEAD_BYTES)
+        worker.stdout.read(LENGTH.unpack(head[1:])[0])
+        memory_owner = os.stat(f"/proc/{worker.pid}/mem").st_uid
+        os.kill(worker.pid, signal.SIGTRAP)
+        _pid, status = os.waitpid(worker.pid, 0)
+        worker.returncode = os.waitstatus_to_exitcode(status)
+    finally:
+        worker.kill()
+        worker.communicate(timeout=30)
+    assert (head[:1], memory_owner, os.WTERMSIG(status), os.WCOREDUMP(status)) == (READY, 0, signal.SIGTRAP, False)
 
 
 def test_a_worker_stuck_past_its_deadline_is_killed_by_its_alarm():
