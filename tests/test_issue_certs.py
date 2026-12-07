@@ -245,7 +245,7 @@ def test_a_chain_valid_set_naming_other_hosts_is_refused_on_rerun(certs, capsys)
 
 
 @pytest.mark.parametrize("oid", [ExtensionOID.SUBJECT_ALTERNATIVE_NAME, ExtensionOID.EXTENDED_KEY_USAGE])
-@pytest.mark.parametrize("arguments", [("check",), ("check", "--keys")])
+@pytest.mark.parametrize("arguments", [("check",), ("check", "--keys"), ("issue",)])
 def test_a_leaf_with_an_unreadable_extension_is_reported_with_its_other_problems(certs, capsys, oid, arguments):
     assert run(certs, "issue") == 0
     original = leaf(certs, "gateway")
@@ -258,7 +258,7 @@ def test_a_leaf_with_an_unreadable_extension_is_reported_with_its_other_problems
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(original.not_valid_before_utc)
-        .not_valid_after(original.not_valid_after_utc)
+        .not_valid_after(original.not_valid_before_utc + datetime.timedelta(seconds=1))
         .add_extension(empty, critical=False)
         .sign(key, hashes.SHA256())
     )
@@ -270,6 +270,9 @@ def test_a_leaf_with_an_unreadable_extension_is_reported_with_its_other_problems
     error = capsys.readouterr().err
     assert "gateway.pem has unreadable extensions" in error
     assert "gateway.pem is not signed by the install CA" in error
+    assert "gateway.pem expires at" in error
+    if arguments != ("check",):
+        assert "gateway.key does not match gateway.pem" in error
 
 
 def test_a_first_issue_killed_before_its_switch_is_replaced_on_rerun(certs):
