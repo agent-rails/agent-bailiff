@@ -1,10 +1,10 @@
-FROM --platform=linux/amd64 node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS claude
+FROM --platform=linux/amd64 node:26.14.0-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS claude
 
 WORKDIR /opt/claude
 COPY examples/live-run/package.json examples/live-run/package-lock.json ./
 RUN npm ci --no-audit --no-fund && ./node_modules/.bin/claude --version
 
-FROM --platform=linux/amd64 python:3.13.18-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
+FROM --platform=linux/amd64 python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends --only-upgrade libzstd1 libssl3t64 openssl openssl-provider-legacy \

@@ -16,8 +16,10 @@ from pathlib import Path
 
 import pytest
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
-from cryptography.x509.oid import ExtendedKeyUsageOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID
 
 QUICKSTART = Path(__file__).resolve().parents[1] / "examples" / "quickstart"
 _spec = importlib.util.spec_from_file_location("quickstart_issue_certs", QUICKSTART / "issue_certs.py")
@@ -240,6 +242,37 @@ def test_a_chain_valid_set_naming_other_hosts_is_refused_on_rerun(certs, capsys)
     assert "docker compose run --rm certs issue --reissue" in error
     assert snapshot(certs) == before
     assert run(certs, "check") == 1
+
+
+@pytest.mark.parametrize("oid", [ExtensionOID.SUBJECT_ALTERNATIVE_NAME, ExtensionOID.EXTENDED_KEY_USAGE])
+@pytest.mark.parametrize("arguments", [("check",), ("check", "--keys"), ("issue",)])
+def test_a_leaf_with_an_unreadable_extension_is_reported_with_its_other_problems(certs, capsys, oid, arguments):
+    assert run(certs, "issue") == 0
+    original = leaf(certs, "gateway")
+    key = ec.generate_private_key(ec.SECP256R1())
+    empty = x509.UnrecognizedExtension(oid, b"\x30\x00")
+    forged = (
+        x509.CertificateBuilder()
+        .subject_name(original.subject)
+        .issuer_name(original.issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(original.not_valid_before_utc)
+        .not_valid_after(original.not_valid_before_utc + datetime.timedelta(seconds=1))
+        .add_extension(empty, critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    path = certs / "public" / "current" / "gateway.pem"
+    path.chmod(0o644)
+    path.write_bytes(forged.public_bytes(Encoding.PEM))
+    capsys.readouterr()
+    assert run(certs, *arguments) == 1
+    error = capsys.readouterr().err
+    assert "gateway.pem has unreadable extensions" in error
+    assert "gateway.pem is not signed by the install CA" in error
+    assert "gateway.pem expires at" in error
+    if arguments != ("check",):
+        assert "gateway.key does not match gateway.pem" in error
 
 
 def test_a_first_issue_killed_before_its_switch_is_replaced_on_rerun(certs):
