@@ -30,6 +30,23 @@ jobs:
       - run: |
           python -m venv "$RUNNER_TEMP/aw030"
           "$RUNNER_TEMP/aw030/bin/python" -m pip install --require-hashes -r requirements-aw030.txt
+      - run: |
+          cat /proc/sys/kernel/core_pattern
+          ulimit -c
+          for name in TRAP TERM; do
+            python -c "
+          import signal, subprocess, sys, time
+          number = int(getattr(signal, 'SIG$name'))
+          times = []
+          for _ in range(30):
+              start = time.monotonic()
+              child = subprocess.Popen([sys.executable, '-c', f'import os, signal; signal.signal({number}, signal.SIG_DFL); os.kill(os.getpid(), {number})'])
+              child.wait()
+              times.append(time.monotonic() - start)
+          times.sort()
+          print('$name', child.returncode, round(times[0], 3), round(times[15], 3), round(times[-1], 3))
+          "
+          done
       - run: pytest -q
         env:
           AGENT_BAILIFF_TEST_OTHER_USER: bailiff-other
