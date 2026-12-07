@@ -26,7 +26,7 @@ EXPORTS = (
     "examples/quickstart/trace-requirements.txt",
 )
 UNEXPORTED = ("requirements-aw030.txt",)
-SETUP_UV = "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
+SETUP_UV = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
 
 
 def test_runtime_dependencies_are_exactly_the_pins():
@@ -153,9 +153,9 @@ def test_every_ci_job_installs_from_the_hash_lock_and_the_smoke_job_only_adds_uv
             assert current is not None, line
             current.append(line.strip().removeprefix("- run:").strip())
     assert set(jobs) == {"test", "lock-exports", "install-smoke", "quickstart-integration", "live-run-image"}
-    assert jobs.pop("lock-exports") == [f"- uses: {SETUP_UV} # v10.4.0"]
+    assert jobs.pop("lock-exports") == [f"- uses: {SETUP_UV} # v10.4.2"]
     assert jobs.pop("install-smoke") == [
-        f"- uses: {SETUP_UV} # v10.4.0",
+        f"- uses: {SETUP_UV} # v10.4.2",
         "python -m pip install --require-hashes -r requirements-ci.txt",
     ]
     locked = [
