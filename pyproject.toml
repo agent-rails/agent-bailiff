@@ -9,7 +9,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "voltagebots" }]
 dependencies = [
     "agent-warrant==0.4.1",
-    "cryptography==51.0.0",
+    "cryptography==51.0.1",
     "grpcio==1.86.0",
     "protobuf==7.36.2",
     "toolcall-authz==0.3.0",

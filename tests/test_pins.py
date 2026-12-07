@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PINS = {
     "agent-warrant==0.4.1",
     "toolcall-authz==0.3.0",
-    "cryptography==51.0.0",
+    "cryptography==51.0.1",
     "grpcio==1.86.0",
     "protobuf==7.36.2",
 }
