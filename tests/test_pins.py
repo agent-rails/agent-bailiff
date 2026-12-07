@@ -19,6 +19,8 @@ PINS = {
 }
 PINNED_NAMES = ("agent-warrant", "toolcall-authz", "cryptography", "grpcio", "protobuf")
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+RELEASE = ROOT / ".github" / "workflows" / "release.yml"
+SETUP_UV_STEPS = {"ci.yml": 2, "release.yml": 1}
 WORKFLOWS = sorted(path for path in (ROOT / ".github" / "workflows").iterdir() if path.suffix in {".yml", ".yaml"})
 EXPORTS = (
     "requirements-ci.txt",
@@ -41,7 +43,7 @@ def test_installed_versions_match_the_pins():
 
 
 def test_every_workflow_is_checked():
-    assert [path.name for path in WORKFLOWS] == ["ci.yml", "image-scan.yml"]
+    assert [path.name for path in WORKFLOWS] == ["ci.yml", "image-scan.yml", "release.yml"]
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
@@ -63,7 +65,7 @@ def test_workflow_token_is_read_only_and_credentials_are_not_persisted(workflow)
 def test_every_setup_uv_requires_a_checksum(workflow):
     text = workflow.read_text()
     steps = re.findall(rf"- uses: {re.escape(SETUP_UV)} # v[\d.]+\n        with:\n((?:          .*\n)+)", text)
-    assert len(steps) == text.count("astral-sh/setup-uv") == (2 if workflow == WORKFLOW else 0)
+    assert len(steps) == text.count("astral-sh/setup-uv") == SETUP_UV_STEPS.get(workflow.name, 0)
     for step in steps:
         assert 'version: "0.12.3"' in step
         assert "require-checksums: true" in step
@@ -175,6 +177,38 @@ def test_every_ci_job_installs_from_the_hash_lock_and_the_smoke_job_only_adds_uv
     ]
     for name, installs in jobs.items():
         assert installs == locked, name
+
+
+def release_jobs():
+    jobs: dict[str, str] = {}
+    current = None
+    for line in RELEASE.read_text().split("\njobs:\n", 1)[1].splitlines(keepends=True):
+        if JOB.match(line.rstrip("\n")):
+            current = line.strip().removesuffix(":")
+            jobs[current] = ""
+        elif current is not None:
+            jobs[current] += line
+    return jobs
+
+
+def test_release_publishes_only_from_the_pypi_environment_after_building_within_the_ci_lock():
+    text = RELEASE.read_text()
+    assert text.split("\njobs:\n", 1)[0].startswith('name: release\n\non:\n  push:\n    tags: ["v*"]\n')
+    jobs = release_jobs()
+    assert list(jobs) == ["build", "verify", "publish"]
+    assert text.count("id-token: write") == jobs["publish"].count("id-token: write") == 1
+    assert "    needs: verify\n" in jobs["publish"]
+    assert "      name: pypi\n" in jobs["publish"]
+    assert "    needs: build\n" in jobs["verify"]
+    assert 'git merge-base --is-ancestor "$GITHUB_SHA" origin/main' in jobs["build"]
+    build = "      - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --out-dir dist\n"
+    assert build in jobs["build"]
+    installs = [line.strip() for line in jobs["verify"].splitlines() if INSTALLER.search(line)]
+    assert installs == [
+        '"$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes -r requirements-ci.txt',
+        '"$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl',
+        '"$RUNNER_TEMP/release/bin/python" -m pip check',
+    ]
 
 
 def test_the_install_smoke_resolves_runtime_and_build_deps_within_the_ci_lock():
