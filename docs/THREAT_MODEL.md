@@ -181,6 +181,7 @@ Each entry names a threat and the mitigation for it. Short entries are in tables
 |---|---|
 | A local user connects to a processor or the sink | Peer uid checks on every socket; processor sockets sit in a 0750 directory with the gateway's group. |
 | Key or database file substitution | Key files and databases are opened with owner, mode, link and parent checks. The custodian re-checks its databases before each use. |
+| A crash dump or a same-uid process reads a service's memory (signing key, KEK, released credentials, call results) | On Linux `decide run`, `custodian run`, `effector run` and each scan worker set `PR_SET_DUMPABLE` 0 before they load a key or read a result, and refuse to start if it fails. A crash then writes no core, including to a helper that `core_pattern` pipes to, where `RLIMIT_CORE` does not apply; a same-uid process cannot `ptrace` the service or read its `/proc/<pid>/mem`. Debuggers such as `py-spy` must attach as root. Other commands, such as `put-credential` and `control`, stay dumpable. |
 
 ### Effector and Kubernetes
 
