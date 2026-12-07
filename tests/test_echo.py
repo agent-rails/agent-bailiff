@@ -214,6 +214,34 @@ def test_a_lone_surrogate_does_not_crash():
     assert redaction.result == b'{"text":"\\ud800 ' + MARKER.encode() + b'"}'
 
 
+NON_BMP_HEADER = "Basic " + base64.b64encode("deploy:pass-\U0001f600-secret-value".encode()).decode()
+NON_BMP_FORMS = {
+    "utf-8": "\U0001f600".encode(),
+    "raw cesu-8 pair": b"\xed\xa0\xbd\xed\xb8\x80",
+    "escaped pair": b"\\ud83d\\ude00",
+    "raw high and escaped low": b"\xed\xa0\xbd\\ude00",
+    "escaped high and raw low": b"\\ud83d\xed\xb8\x80",
+}
+
+
+def non_bmp_echo(form):
+    return b'{"text": "echo pass-' + NON_BMP_FORMS[form] + b'-secret-value"}'
+
+
+@pytest.mark.parametrize("form", ["utf-8", "escaped pair"])
+def test_a_non_bmp_credential_echo_is_redacted(form):
+    redaction = redact(non_bmp_echo(form), needles(NON_BMP_HEADER))
+    assert json.loads(redaction.result)["text"] == f"echo {MARKER}"
+
+
+@pytest.mark.parametrize("form", ["raw cesu-8 pair", "raw high and escaped low", "escaped high and raw low"])
+def test_a_non_bmp_credential_echo_with_a_raw_surrogate_is_unreadable(form):
+    with pytest.raises(UnreadableResult):
+        redact(non_bmp_echo(form), needles(NON_BMP_HEADER))
+    with pytest.raises(Unreadable):
+        collect_strings(non_bmp_echo(form))
+
+
 def test_json_escaped_slashes_are_matched_after_decoding():
     raw = b'{"text": "' + TOKEN.replace("/", "\\/").encode() + b'"}'
     assert json.loads(redact(raw, needles(HEADER)).result)["text"] == MARKER
@@ -326,6 +354,7 @@ EQUIVALENCE_CASES = {
     "top-level string with an echo": json.dumps(TOKEN).encode(),
     "not json": TOKEN.encode(),
     "not utf-8": b'{"a": "\xff' + TOKEN.encode() + b'"}',
+    "echo beside a surrogate encoded as utf-8": b'{"a": "\xed\xa0\xbd' + TOKEN.encode() + b'"}',
     "nested past the recursion limit": b'{"a": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
     "echo in a redaction over the output cap": json.dumps(
         {"text": "\u00e9" * 1_000_000 + TOKEN}, ensure_ascii=False

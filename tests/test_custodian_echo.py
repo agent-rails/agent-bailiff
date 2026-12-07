@@ -535,6 +535,12 @@ def test_an_unreadable_result_is_refused(make_custodian, issue):
     assert check_response(custodian, token, b'{"a": NaN}', NOW + 2) == ResponseRefused("response_unreadable")
 
 
+def test_a_result_with_a_surrogate_encoded_as_utf_8_is_refused(make_custodian, issue):
+    custodian, token, _ = released(make_custodian, issue)
+    raw = b'{"text": "\xed\xa0\xbd\\ude00 ' + SECRET.encode() + b'"}'
+    assert check_response(custodian, token, raw, NOW + 2) == ResponseRefused("response_unreadable")
+
+
 def test_an_oversize_redacted_result_is_refused(make_custodian, issue):
     custodian, token, _ = released(make_custodian, issue)
     raw = json.dumps({"text": "é" * 1_000_000 + SECRET}, ensure_ascii=False).encode()

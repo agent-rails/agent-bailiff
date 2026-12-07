@@ -5,7 +5,8 @@ from typing import Any
 
 
 def parse_strict_json(raw: bytes | str) -> Any:
-    return json.loads(raw, object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+    text = raw.decode(json.detect_encoding(raw)) if isinstance(raw, bytes) else raw
+    return json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_constant)
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
