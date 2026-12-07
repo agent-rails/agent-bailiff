@@ -9,7 +9,7 @@
 - [Permission scopes](#permission-scopes)
 - [Docket grants](#docket-grants)
 - [GitHub sidecar certificate](#github-sidecar-certificate)
-- [Strict UTF-8](#strict-utf-8)
+- [Strict JSON byte decoding](#strict-json-byte-decoding)
 
 ## Result size caps
 
@@ -263,13 +263,13 @@ A fresh install needs no step.
 
 An earlier release reads only the three leaves it knows and keeps the reissued set; the `certs-github-mcp-tls` volume is left unused.
 
-## Strict UTF-8
+## Strict JSON byte decoding
 
 Every JSON document bailiff parses from bytes must now be valid in the encoding JSON detects (UTF-8, or UTF-16 or UTF-32). A surrogate code point encoded as UTF-8 (bytes `ED A0 80` to `ED BF BF`) was accepted before and is now refused. A JSON-escaped surrogate such as `\ud83d` is still accepted, and an escaped pair still decodes to one character.
 
-- The redactor refuses such a `tools/call` result as `response_unreadable`. Before, an upstream could split the echo of a credential that holds a character outside the Basic Multilingual Plane (for example in a Basic password) into a raw high surrogate and an escaped low surrogate, and neither scan matched it (#215).
+- The redactor refuses such a `tools/call` result as `response_unreadable`. Before, an upstream could echo a credential that holds a character outside the Basic Multilingual Plane (for example in a Basic password) within one string, with that character written as a raw high surrogate and an escaped low surrogate, and neither scan matched it (#215).
 - Task files, bindings, settings and docket files with such bytes are refused as not valid JSON. bailiff never writes them.
 
 ### Rollback
 
-An earlier release accepts such results again, and scans them without matching a split echo.
+An earlier release accepts such results again, and scans them without matching such an echo.
