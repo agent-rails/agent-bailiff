@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from agent_bailiff.core_dumps import turn_off_dumping
 from agent_bailiff.effector.catalog import OperationCatalog
 from agent_bailiff.effector.kubernetes import PooledTransport, read_token
 from agent_bailiff.effector.rbac import parse_tenants
@@ -168,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
         print(json.dumps(generated, indent=2, sort_keys=True))
         return 0
+    turn_off_dumping()
     admission = _admission(_pins(args.config), catalog, enforce=args.mode == "enforce")
     with WebhookServer(admission, args.host, args.port, args.cert, args.key) as server:
         server.serve_forever()
