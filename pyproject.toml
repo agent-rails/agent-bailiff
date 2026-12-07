@@ -1,6 +1,6 @@
 [project]
 name = "agent-bailiff"
-version = "0.0.0"
+version = "0.1.0"
 description = "Separate enforcement layer for agent tool calls: verified single-operation clearances, credential custody and a signed end-to-end security trace."
 readme = "README.md"
 requires-python = ">=3.13"

@@ -77,7 +77,7 @@ Built on [agent-warrant](https://github.com/agent-rails/agent-warrant) (task roo
 
 ## Usage
 
-Not yet on PyPI. To put an agent host in front of one MCP server, follow [docs/ADOPT.md](docs/ADOPT.md), which installs from a git tag; to work on agent-bailiff itself, install from source (see Development).
+Install from PyPI with `uv tool install agent-bailiff==0.1.0`. To put an agent host in front of one MCP server, follow [docs/ADOPT.md](docs/ADOPT.md); to work on agent-bailiff itself, install from source (see Development).
 
 Check a gateway config before starting agentgateway. Run it as the custodian's user, because it reads the credential binding table:
 
