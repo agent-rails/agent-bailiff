@@ -1084,8 +1084,11 @@ def test_the_docket_command_runs_until_sigterm(deployment):
     assert not deployment.sockets["docket"].exists()
 
 
+PROVES_NOT_DUMPABLE = sys.platform == "linux" and os.geteuid() != 0
+
+
 def memory_owner(process):
-    if sys.platform != "linux":
+    if not PROVES_NOT_DUMPABLE:
         return None
     return os.stat(f"/proc/{process.pid}/mem").st_uid
 
@@ -1103,7 +1106,7 @@ def test_the_decide_and_custodian_commands_run_until_sigterm(deployment, docket)
         try:
             wait_for(deployment.sockets["custodian"], custodian)
             owners = (memory_owner(decide), memory_owner(custodian))
-            assert owners == ((0, 0) if sys.platform == "linux" else (None, None))
+            assert owners == ((0, 0) if PROVES_NOT_DUMPABLE else (None, None))
             custodian.send_signal(signal.SIGINT)
             assert custodian.wait(10) == 0, custodian.communicate()
         finally:
