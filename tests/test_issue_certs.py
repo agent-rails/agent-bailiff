@@ -244,11 +244,13 @@ def test_a_chain_valid_set_naming_other_hosts_is_refused_on_rerun(certs, capsys)
     assert run(certs, "check") == 1
 
 
-def test_a_leaf_with_an_empty_subject_alternative_name_is_reported_not_raised(certs):
+@pytest.mark.parametrize("oid", [ExtensionOID.SUBJECT_ALTERNATIVE_NAME, ExtensionOID.EXTENDED_KEY_USAGE])
+@pytest.mark.parametrize("arguments", [("check",), ("check", "--keys")])
+def test_a_leaf_with_an_unreadable_extension_is_reported_with_its_other_problems(certs, capsys, oid, arguments):
     assert run(certs, "issue") == 0
     original = leaf(certs, "gateway")
     key = ec.generate_private_key(ec.SECP256R1())
-    empty = x509.UnrecognizedExtension(ExtensionOID.SUBJECT_ALTERNATIVE_NAME, b"\x30\x00")
+    empty = x509.UnrecognizedExtension(oid, b"\x30\x00")
     forged = (
         x509.CertificateBuilder()
         .subject_name(original.subject)
@@ -263,9 +265,11 @@ def test_a_leaf_with_an_empty_subject_alternative_name_is_reported_not_raised(ce
     path = certs / "public" / "current" / "gateway.pem"
     path.chmod(0o644)
     path.write_bytes(forged.public_bytes(Encoding.PEM))
-    now = datetime.datetime.now(datetime.UTC)
-    problems = certs_module.check(certs, SERVICES, now, 0)
-    assert any("gateway.pem has an unreadable subject alternative name" in problem for problem in problems)
+    capsys.readouterr()
+    assert run(certs, *arguments) == 1
+    error = capsys.readouterr().err
+    assert "gateway.pem has unreadable extensions" in error
+    assert "gateway.pem is not signed by the install CA" in error
 
 
 def test_a_first_issue_killed_before_its_switch_is_replaced_on_rerun(certs):
