@@ -31,6 +31,7 @@ from agent_bailiff.adapters.gitea.token_check import (
 )
 from agent_bailiff.client import BailiffClient, GatewayError
 from agent_bailiff.control.control import LEVELS, ControlRefused, ControlUnrecorded, Outcome
+from agent_bailiff.core_dumps import turn_off_dumping
 from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.files import OwnedFileError
 from agent_bailiff.custodian.store import CredentialUnavailable, UnredactableCredential
@@ -650,6 +651,7 @@ def _init_component(args: argparse.Namespace) -> PublicKeyRecord | None:
 def _run_decide(args: argparse.Namespace) -> int:
     stop = _stop_on_signals()
     try:
+        turn_off_dumping()
         service = run.start_decide(load_decide(args.config))
     except STARTUP_ERRORS as exc:
         return _refused("decide", exc)
@@ -663,6 +665,7 @@ def _run_decide(args: argparse.Namespace) -> int:
 def _run_custodian(args: argparse.Namespace) -> int:
     stop = _stop_on_signals()
     try:
+        turn_off_dumping()
         service = run.start_custodian(load_custodian(args.config))
     except STARTUP_ERRORS as exc:
         return _refused("custodian", exc)
@@ -676,6 +679,7 @@ def _run_custodian(args: argparse.Namespace) -> int:
 def _run_effector(args: argparse.Namespace) -> int:
     stop = _stop_on_signals()
     try:
+        turn_off_dumping()
         service = run.start_effector(load_effector(args.config))
     except STARTUP_ERRORS as exc:
         return _refused("effector", exc)
