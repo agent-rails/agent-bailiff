@@ -335,9 +335,13 @@ VERSION_4 = b"\xa0\x03\x02\x01\x03"
 @pytest.mark.parametrize(
     ("name", "edit", "reported"),
     [
-        ("gateway", (VERSION_3, VERSION_4), "gateway.pem is missing or not a PEM certificate"),
-        ("ca", (VERSION_3, VERSION_4), "ca.pem is missing or not a PEM certificate"),
-        ("ca", (EC_PUBLIC_KEY_OID, UNKNOWN_KEY_OID), "gateway.pem is not signed by the install CA"),
+        ("gateway", (VERSION_3, VERSION_4), ["gateway.pem is missing or not a PEM certificate"]),
+        ("ca", (VERSION_3, VERSION_4), ["ca.pem is missing or not a PEM certificate"]),
+        (
+            "ca",
+            (EC_PUBLIC_KEY_OID, UNKNOWN_KEY_OID),
+            [f"{service}.pem is not signed by the install CA" for service in SERVICES],
+        ),
     ],
     ids=["leaf-version", "ca-version", "ca-unknown-key-algorithm"],
 )
@@ -355,7 +359,8 @@ def test_a_certificate_with_a_bad_version_or_ca_key_is_reported_not_raised(
     assert run(certs, *arguments) == 1
     error = capsys.readouterr().err
     assert "Traceback" not in error
-    assert reported in error
+    for problem in reported:
+        assert problem in error
 
 
 def pem_from_der(der):
