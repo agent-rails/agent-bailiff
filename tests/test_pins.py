@@ -179,20 +179,32 @@ def test_every_ci_job_installs_from_the_hash_lock_and_the_smoke_job_only_adds_uv
         assert installs == locked, name
 
 
-def release_jobs():
-    jobs: dict[str, str] = {}
-    current = None
-    for line in RELEASE.read_text().split("\njobs:\n", 1)[1].splitlines(keepends=True):
-        if JOB.match(line.rstrip("\n")):
-            current = line.strip().removesuffix(":")
-            jobs[current] = ""
-        elif current is not None:
-            jobs[current] += line
-    return jobs
+RELEASE_YML = r"""name: release
 
+on:
+  push:
+    tags: ["v*"]
 
-RELEASE_HEADER = 'name: release\n\non:\n  push:\n    tags: ["v*"]\n\npermissions:\n  contents: read\n'
-RELEASE_CHECK = """\
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.3"
+          enable-cache: false
+          require-checksums: true
       - name: Check tag is on main, matches the package version and has a dated changelog entry
         env:
           TAG: ${{ github.ref_name }}
@@ -200,16 +212,35 @@ RELEASE_CHECK = """\
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           test "$TAG" = "v$version"
-          grep -Eq "^## \\[${version//./\\\\.}\\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md
+          grep -Eq "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md
       - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --out-dir dist
-"""
-RELEASE_VERIFY = """\
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
       - name: Check dist holds exactly this version's wheel and sdist
         env:
           TAG: ${{ github.ref_name }}
         run: |
           name=agent_bailiff-${TAG#v}
-          test "$(ls dist | sort)" = "$(printf '%s\\n' "$name-py3-none-any.whl" "$name.tar.gz")"
+          test "$(ls dist | sort)" = "$(printf '%s\n' "$name-py3-none-any.whl" "$name.tar.gz")"
       - run: |
           python -m venv "$RUNNER_TEMP/release"
           "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes -r requirements-ci.txt
@@ -217,8 +248,8 @@ RELEASE_VERIFY = """\
           "$RUNNER_TEMP/release/bin/python" -m pip check
           "$RUNNER_TEMP/release/bin/agent-bailiff" --help
           "$RUNNER_TEMP/release/bin/agent-bailiff-webhook" --help
-"""
-RELEASE_PUBLISH = """\
+
+  publish:
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -237,23 +268,7 @@ RELEASE_PUBLISH = """\
 
 
 def test_release_publishes_only_from_the_pypi_environment_after_building_within_the_ci_lock():
-    text = RELEASE.read_text()
-    assert text.split("\njobs:\n", 1)[0] == RELEASE_HEADER
-    jobs = release_jobs()
-    assert list(jobs) == ["build", "verify", "publish"]
-    assert jobs["publish"] == RELEASE_PUBLISH
-    assert text.count("id-token: write") == text.count("permissions:") - 1 == 1
-    assert RELEASE_CHECK in jobs["build"]
-    assert jobs["verify"].startswith("    needs: build\n")
-    assert jobs["verify"].endswith(RELEASE_VERIFY + "\n")
-    for word in ("if:", "continue-on-error", "|| true", "set +", "#  ", "concurrency"):
-        assert word not in text, word
-    installs = [line.strip() for line in text.split("\njobs:\n", 1)[1].splitlines() if INSTALLER.search(line)]
-    assert installs == [
-        f"- uses: {SETUP_UV} # v10.4.2",
-        "- run: uv build --no-python-downloads --build-constraints requirements-ci.txt --out-dir dist",
-        *(line.strip() for line in RELEASE_VERIFY.splitlines() if INSTALLER.search(line)),
-    ]
+    assert RELEASE.read_text() == RELEASE_YML
 
 
 def test_the_install_smoke_resolves_runtime_and_build_deps_within_the_ci_lock():
