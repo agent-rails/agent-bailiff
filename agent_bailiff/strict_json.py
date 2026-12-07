@@ -4,8 +4,8 @@ import json
 from typing import Any
 
 
-def parse_strict_json(raw: bytes | str) -> Any:
-    text = raw.decode(json.detect_encoding(raw)) if isinstance(raw, bytes) else raw
+def parse_strict_json(raw: bytes | bytearray | str) -> Any:
+    text = raw if isinstance(raw, str) else raw.decode(json.detect_encoding(raw))
     return json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_constant)
 
 

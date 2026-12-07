@@ -535,9 +535,12 @@ def test_an_unreadable_result_is_refused(make_custodian, issue):
     assert check_response(custodian, token, b'{"a": NaN}', NOW + 2) == ResponseRefused("response_unreadable")
 
 
-def test_a_result_with_a_surrogate_encoded_as_utf_8_is_refused(make_custodian, issue):
-    custodian, token, _ = released(make_custodian, issue)
-    raw = b'{"text": "\xed\xa0\xbd\\ude00 ' + SECRET.encode() + b'"}'
+def test_an_echo_of_a_non_bmp_password_split_into_raw_and_escaped_surrogates_is_refused(make_custodian, issue, state):
+    store_unchecked(state, b"Basic " + base64.b64encode("deploy:pass-\U0001f600-secret-value".encode()))
+    request, token = issue()
+    custodian = make_custodian(monotonic_ns=Clock())
+    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    raw = b'{"text": "echo pass-\xed\xa0\xbd\\ude00-secret-value"}'
     assert check_response(custodian, token, raw, NOW + 2) == ResponseRefused("response_unreadable")
 
 

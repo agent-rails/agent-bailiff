@@ -26,9 +26,10 @@ def test_duplicate_keys_and_non_finite_numbers_are_refused(raw):
         b'{"a": "\xed\xa0\xbd\xed\xb8\x80"}',
     ],
 )
-def test_a_surrogate_encoded_as_utf_8_is_refused(raw):
+@pytest.mark.parametrize("container", [bytes, bytearray])
+def test_a_surrogate_encoded_as_utf_8_is_refused(raw, container):
     with pytest.raises(ValueError):
-        parse_strict_json(raw)
+        parse_strict_json(container(raw))
 
 
 def test_an_escaped_surrogate_pair_is_joined():
