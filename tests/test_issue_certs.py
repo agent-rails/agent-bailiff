@@ -275,6 +275,58 @@ def test_a_leaf_with_an_unreadable_extension_is_reported_with_its_other_problems
         assert "gateway.key does not match gateway.pem" in error
 
 
+ISSUER_ALTERNATIVE_NAME_OID = b"\x06\x03\x55\x1d\x12"
+SUBJECT_ALTERNATIVE_NAME_OID = b"\x06\x03\x55\x1d\x11"
+EC_PUBLIC_KEY_OID = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01"
+UNKNOWN_KEY_OID = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x09"
+X400_ADDRESS = x509.UnrecognizedExtension(ExtensionOID.SUBJECT_ALTERNATIVE_NAME, b"\x30\x02\xa3\x00")
+SECOND_NAME = x509.IssuerAlternativeName([x509.DNSName("x.example")])
+UNREADABLE_EXTENSIONS = "gateway.pem has unreadable extensions"
+UNREADABLE_KEY = "gateway.pem has an unreadable public key"
+
+
+@pytest.mark.parametrize(
+    ("extensions", "edit", "reported"),
+    [
+        ([None, SECOND_NAME], (ISSUER_ALTERNATIVE_NAME_OID, SUBJECT_ALTERNATIVE_NAME_OID), UNREADABLE_EXTENSIONS),
+        ([X400_ADDRESS], None, UNREADABLE_EXTENSIONS),
+        ([None], (EC_PUBLIC_KEY_OID, UNKNOWN_KEY_OID), UNREADABLE_KEY),
+    ],
+    ids=["duplicate-subject-alternative-name", "x400-address", "unknown-key-algorithm"],
+)
+@pytest.mark.parametrize("arguments", [("check",), ("check", "--keys"), ("issue",)])
+def test_a_leaf_that_cannot_be_parsed_is_reported_not_raised(certs, capsys, extensions, edit, reported, arguments):
+    assert run(certs, "issue") == 0
+    original = leaf(certs, "gateway")
+    names = original.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    key = ec.generate_private_key(ec.SECP256R1())
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(original.subject)
+        .issuer_name(original.issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(original.not_valid_before_utc)
+        .not_valid_after(original.not_valid_after_utc)
+    )
+    for extension in extensions:
+        builder = builder.add_extension(extension or names, critical=False)
+    der = builder.sign(key, hashes.SHA256()).public_bytes(Encoding.DER)
+    if edit is not None:
+        assert der.count(edit[0]) == 1
+        der = der.replace(*edit)
+    path = certs / "public" / "current" / "gateway.pem"
+    path.chmod(0o644)
+    path.write_bytes(x509.load_der_x509_certificate(der).public_bytes(Encoding.PEM))
+    capsys.readouterr()
+    assert run(certs, *arguments) == 1
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    assert "gateway.pem is not signed by the install CA" in error
+    if reported != UNREADABLE_KEY or arguments != ("check",):
+        assert reported in error
+
+
 def test_a_first_issue_killed_before_its_switch_is_replaced_on_rerun(certs):
     (certs / "gateway" / "gen-0001").mkdir()
     assert run(certs, "issue") == 0
