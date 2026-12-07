@@ -339,9 +339,13 @@ def check_leaf(
         leaf.verify_directly_issued_by(ca)
     except (ValueError, TypeError, InvalidSignature) as error:
         problems.append(f"{service}.pem is not signed by the install CA: {error}")
-    named = sorted(subject_names(leaf))
-    if named != sorted(names):
-        problems.append(f"{service}.pem names {', '.join(named) or 'no host'}, not {', '.join(sorted(names))}")
+    try:
+        named = sorted(subject_names(service, leaf))
+    except CertError as error:
+        problems.append(str(error))
+    else:
+        if named != sorted(names):
+            problems.append(f"{service}.pem names {', '.join(named) or 'no host'}, not {', '.join(sorted(names))}")
     if leaf.not_valid_after_utc <= deadline:
         problems.append(f"{service}.pem expires at {leaf.not_valid_after_utc.isoformat()}")
     if keys:
@@ -357,11 +361,13 @@ def check_leaf(
     return problems
 
 
-def subject_names(leaf: x509.Certificate) -> list[str]:
+def subject_names(service: str, leaf: x509.Certificate) -> list[str]:
     try:
         names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     except x509.ExtensionNotFound:
         return []
+    except ValueError as error:
+        raise CertError(f"{service}.pem has unreadable extensions: {error}") from None
     return [*names.get_values_for_type(x509.DNSName), *map(str, names.get_values_for_type(x509.IPAddress))]
 
 
