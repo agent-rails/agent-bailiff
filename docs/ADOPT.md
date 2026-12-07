@@ -86,7 +86,7 @@ The agent user must still be able to search every one of those directories, or t
 As the agent user, and again as the operator, who runs `routes generate`:
 
 ```console
-$ uv tool install git+https://github.com/agent-rails/agent-bailiff@v0.1.0
+$ uv tool install agent-bailiff==0.1.0
 $ agent-bailiff proxy --help
 ```
 
