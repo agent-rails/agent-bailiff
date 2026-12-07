@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import (
@@ -294,7 +294,7 @@ def issue(
 def load_certificate(path: Path) -> x509.Certificate:
     try:
         return x509.load_pem_x509_certificate(path.read_bytes())
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, x509.InvalidVersion) as error:
         raise CertError(f"{path} is missing or not a PEM certificate: {error}") from None
 
 
@@ -337,7 +337,7 @@ def check_leaf(
     leaf = load_certificate(certs / PUBLIC / CURRENT / f"{service}.pem")
     try:
         leaf.verify_directly_issued_by(ca)
-    except (ValueError, TypeError, InvalidSignature) as error:
+    except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm) as error:
         problems.append(f"{service}.pem is not signed by the install CA: {error}")
     try:
         named = sorted(subject_names(service, leaf))
@@ -356,8 +356,13 @@ def check_leaf(
             key = load_pem_private_key((directory / f"{service}.key").read_bytes(), None)
         except (OSError, ValueError, TypeError) as error:
             raise CertError(f"{service}.key is missing or unreadable: {error}") from None
-        if public_bytes(key.public_key()) != public_bytes(leaf.public_key()):
-            problems.append(f"{service}.key does not match {service}.pem")
+        try:
+            leaf_key = leaf.public_key()
+        except (ValueError, UnsupportedAlgorithm) as error:
+            problems.append(f"{service}.pem has an unreadable public key: {error}")
+        else:
+            if public_bytes(key.public_key()) != public_bytes(leaf_key):
+                problems.append(f"{service}.key does not match {service}.pem")
     return problems
 
 
@@ -366,7 +371,7 @@ def subject_names(service: str, leaf: x509.Certificate) -> list[str]:
         names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     except x509.ExtensionNotFound:
         return []
-    except ValueError as error:
+    except (ValueError, x509.DuplicateExtension, x509.UnsupportedGeneralNameType) as error:
         raise CertError(f"{service}.pem has unreadable extensions: {error}") from None
     return [*names.get_values_for_type(x509.DNSName), *map(str, names.get_values_for_type(x509.IPAddress))]
 
