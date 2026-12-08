@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
+ATTEMPTS = 3
+TRANSIENT = re.compile(r"\b(?:429|5\d\d)\b")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 NAME = r"[a-z0-9][\w.-]*(?:/[\w.-]+)*"
 TAG = r"\w[\w.-]*"
@@ -262,7 +265,14 @@ def pins_at(root: Path, revision: str | None = None) -> tuple[set[Pin], list[str
 
 
 def run(*command: str) -> str:
-    return subprocess.run(list(command), stdout=subprocess.PIPE, text=True, timeout=TIMEOUT_SECONDS, check=True).stdout
+    for attempt in range(1, ATTEMPTS + 1):
+        result = subprocess.run(list(command), capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+        if result.returncode == 0:
+            return result.stdout
+        if attempt == ATTEMPTS or not TRANSIENT.search(result.stderr):
+            break
+        time.sleep(2 ** (attempt - 1))
+    raise RuntimeError(f"{' '.join(command)} failed: {result.stderr.strip()}")
 
 
 def image_digest(name: str, tag: str) -> str:
@@ -288,8 +298,18 @@ RESOLVERS: Mapping[str, Resolver] = {"image": image_digest, "action": tag_commit
 
 def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[str]:
     problems = []
+    lookups: dict[tuple[str, str, str], str | Exception] = {}
     for pin in sorted(pins):
-        upstream = resolvers[pin.kind](pin.name, pin.tag)
+        key = (pin.kind, pin.name, pin.tag)
+        if key not in lookups:
+            try:
+                lookups[key] = resolvers[pin.kind](pin.name, pin.tag)
+            except (subprocess.SubprocessError, OSError, RuntimeError, ValueError, KeyError) as error:
+                lookups[key] = error
+        upstream = lookups[key]
+        if isinstance(upstream, Exception):
+            problems.append(f"{pin}: cannot resolve {pin.tag}: {upstream}")
+            continue
         if upstream == pin.digest:
             print(f"ok {pin}")
             continue
@@ -301,13 +321,11 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[s
 def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> list[str]:
     pins, errors = pins_at(root)
     errors += site_errors(root)
-    if errors:
-        return errors
     if not pins:
-        return ["found no pins"]
+        return [*errors, "found no pins"]
     if base:
         pins -= pins_at(root, base)[0]
-    return mismatches(pins, resolvers)
+    return errors + mismatches(pins, resolvers)
 
 
 def main(argv: list[str] | None = None) -> int:

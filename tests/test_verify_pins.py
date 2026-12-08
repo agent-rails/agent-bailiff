@@ -306,9 +306,12 @@ def recorded(responses, monkeypatch):
 
     def run(command, **kwargs):
         commands.append(command)
-        assert kwargs["check"] is True
+        assert kwargs["check"] is False
+        assert kwargs["capture_output"] is True
         assert kwargs["timeout"] == verify_pins.TIMEOUT_SECONDS
-        return subprocess.CompletedProcess(command, 0, stdout=responses[tuple(command)])
+        response = responses[tuple(command)]
+        returncode, stdout, stderr = response.pop(0) if isinstance(response, list) else (0, response, "")
+        return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr=stderr)
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     return commands
@@ -367,6 +370,75 @@ def test_a_tag_that_does_not_point_to_a_commit_is_refused(monkeypatch):
     recorded({("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1"): json.dumps(ref)}, monkeypatch)
     with pytest.raises(ValueError, match="actions/checkout v7.0.1 points to a tree"):
         verify_pins.tag_commit("actions/checkout", "v7.0.1")
+
+
+CHECKOUT_REF = ("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: unexpected status from HEAD request: 429 Too Many Requests",
+        "gh: Server Error (HTTP 502)",
+        "HTTP 503: Service Unavailable",
+    ],
+)
+def test_a_throttled_or_failing_upstream_is_retried_and_recovers(stderr, monkeypatch):
+    commands = recorded(
+        {CHECKOUT_REF: [(1, "", stderr), (1, "", stderr), (0, fixture("checkout-v7.0.1-ref.json"), "")]},
+        monkeypatch,
+    )
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1") == CHECKOUT
+    assert len(commands) == 3
+    assert sleeps == [1, 2]
+
+
+def test_a_lookup_throttled_on_every_attempt_fails_after_three(monkeypatch):
+    throttled = (1, "", "HTTP 429: rate limit exceeded")
+    commands = recorded({CHECKOUT_REF: [throttled] * 4}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="gh api repos/actions/checkout/git/ref/tags/v7.0.1 failed: HTTP 429"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 3
+    assert sleeps == [1, 2]
+
+
+def test_a_lookup_that_fails_for_another_reason_is_not_retried(monkeypatch):
+    commands = recorded({CHECKOUT_REF: [(1, "", "gh: Not Found (HTTP 404)")]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 1
+    assert sleeps == []
+
+
+def test_each_name_and_tag_is_looked_up_once():
+    pins = {Pin("image", "python", "3.13.18-slim", NODE), Pin("image", "python", "3.13.18-slim", ARBITRARY)}
+    resolve, calls = upstream({("python", "3.13.18-slim"): NODE})
+    assert verify_pins.mismatches(pins, {"image": resolve}) == [
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"
+    ]
+    assert calls == [("python", "3.13.18-slim")]
+
+
+def test_a_failed_lookup_is_reported_for_each_pin_and_made_once():
+    pins = {Pin("image", "python", "3.13.18-slim", NODE), Pin("image", "python", "3.13.18-slim", ARBITRARY)}
+    calls = []
+
+    def unavailable(name, tag):
+        calls.append((name, tag))
+        raise RuntimeError("docker buildx imagetools inspect failed: 429 Too Many Requests")
+
+    assert verify_pins.mismatches(pins, {"image": unavailable}) == [
+        f"python:3.13.18-slim@sha256:{digest}: cannot resolve 3.13.18-slim: "
+        "docker buildx imagetools inspect failed: 429 Too Many Requests"
+        for digest in sorted([NODE, ARBITRARY])
+    ]
+    assert calls == [("python", "3.13.18-slim")]
 
 
 def git(repo, *args):
@@ -443,13 +515,29 @@ def test_every_pin_is_resolved_without_a_base(repository):
     assert len(calls) == 3
 
 
-def test_a_pin_without_a_tag_fails_before_anything_is_resolved(repository):
-    resolve, calls = upstream({})
-    problems = verify_pins.verify(repository, "HEAD", {"image": resolve, "action": resolve})
+def test_every_problem_is_reported_before_exiting(repository):
+    commit(
+        repository,
+        {
+            "Dockerfile": f"FROM python:3.13.18-slim@sha256:{ARBITRARY}\n",
+            ".github/workflows/ci.yml": (
+                f"steps:\n  - uses: actions/checkout@{CHECKOUT} # v7.0.1\n  - uses: actions/cache@{'a' * 40} # v6.1.0\n"
+            ),
+        },
+    )
+
+    def resolve(name, tag):
+        if name == "actions/cache":
+            raise RuntimeError("gh api repos/actions/cache/git/ref/tags/v6.1.0 failed: HTTP 404")
+        return {("python", "3.13.18-slim"): NODE, ("actions/checkout", "v7.0.1"): CHECKOUT}[name, tag]
+
+    problems = verify_pins.verify(repository, None, {"image": resolve, "action": resolve})
     assert problems == [
-        f'cannot check a digest without a name:tag: BUSYBOX = "docker.io/library/busybox@sha256:{NODE}"'
+        f'cannot check a digest without a name:tag: BUSYBOX = "docker.io/library/busybox@sha256:{NODE}"',
+        f"actions/cache@{'a' * 40} # v6.1.0: cannot resolve v6.1.0: "
+        "gh api repos/actions/cache/git/ref/tags/v6.1.0 failed: HTTP 404",
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}",
     ]
-    assert calls == []
 
 
 def test_every_workflow_line_with_a_uses_key_is_checked(repository):
@@ -467,7 +555,7 @@ def test_every_workflow_line_with_a_uses_key_is_checked(repository):
             ".github/workflows/evil.yml": "steps:\n" + "\n".join(hostile) + "\n",
         },
     )
-    resolve, calls = upstream({})
+    resolve, calls = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
     problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
     assert sorted(problems) == sorted(
         f"cannot check a uses: without owner/repo@<sha> # <tag>: {line.strip()}" for line in hostile
