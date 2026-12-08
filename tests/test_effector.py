@@ -989,6 +989,36 @@ def test_a_retry_after_is_read_as_seconds_or_any_http_date(header, seconds):
     assert retry_after_seconds(header, RETRY_NOW) == seconds
 
 
+def utc(*moment):
+    return datetime(*moment, tzinfo=UTC).timestamp()
+
+
+@pytest.mark.parametrize(
+    ("now", "header", "year"),
+    [
+        (RETRY_NOW, "Thursday, 31-Dec-76 00:00:00 GMT", 1976),
+        (RETRY_NOW, "Tuesday, 08-Dec-76 12:00:00 GMT", 2076),
+        (RETRY_NOW, "Wednesday, 08-Dec-76 12:00:01 GMT", 1976),
+        (utc(2075, 12, 8, 12), "Monday, 08-Dec-25 12:00:01 GMT", 2025),
+        (utc(2075, 12, 8, 12), "Saturday, 08-Dec-25 12:00:00 GMT", 2125),
+        (utc(2075, 12, 8, 12), "Wednesday, 01-Jan-10 00:00:00 GMT", 2110),
+        (utc(2099, 12, 8, 12), "Friday, 01-Jan-00 00:00:00 GMT", 2100),
+    ],
+)
+def test_a_two_digit_year_is_the_one_within_fifty_years_of_the_full_timestamp(now, header, year):
+    from agent_bailiff.effector.kubernetes import retry_after_seconds
+
+    moment = datetime.strptime(header.split(", ")[1], "%d-%b-%y %H:%M:%S GMT").replace(year=year, tzinfo=UTC)
+    assert retry_after_seconds(header, now) == max(0.0, moment.timestamp() - now)
+
+
+def test_a_two_digit_year_read_into_a_year_without_its_date_is_refused():
+    from agent_bailiff.effector.kubernetes import retry_after_seconds
+
+    with pytest.raises(KubernetesUnavailable, match="Retry-After that is neither seconds nor an HTTP date"):
+        retry_after_seconds("Monday, 29-Feb-00 00:00:00 GMT", utc(2099, 12, 8, 12))
+
+
 @pytest.mark.parametrize(
     "header",
     [

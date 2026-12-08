@@ -73,18 +73,27 @@ def retry_after_seconds(value: str | None, now: float) -> float | None:
     match = next((match for pattern in HTTP_DATES if (match := pattern.fullmatch(value))), None)
     if match is None or int(match["second"]) > 60:
         raise KubernetesUnavailable(RETRY_AFTER_REFUSED)
+    month = MONTHS.index(match["month"]) + 1
     year = int(match["year"])
     if len(match["year"]) == 2:
-        current = datetime.fromtimestamp(now, UTC).year
-        year += current - current % 100
-        if year > current + 50:
-            year -= 100
-    month = MONTHS.index(match["month"]) + 1
+        rest = (month, *(int(match[field]) for field in ("day", "hour", "minute", "second")))
+        year = _two_digit_year(year, rest, now)
     try:
         moment = datetime(year, month, int(match["day"]), int(match["hour"]), int(match["minute"]), tzinfo=UTC)
     except ValueError:
         raise KubernetesUnavailable(RETRY_AFTER_REFUSED) from None
     return max(0.0, moment.timestamp() + int(match["second"]) - now)
+
+
+def _two_digit_year(two_digits: int, rest: tuple[int, ...], now: float) -> int:
+    today = datetime.fromtimestamp(now, UTC)
+    present = (today.year, today.month, today.day, today.hour, today.minute, today.second + today.microsecond / 1e6)
+    year = today.year - today.year % 100 + two_digits
+    if (year - 50, *rest) > present:
+        return year - 100
+    if (year + 50, *rest) <= present:
+        return year + 100
+    return year
 
 
 @dataclass(frozen=True)
