@@ -623,7 +623,7 @@ The stub and Gitea upstream configs name `"ca_file": "install"`, so `gateway-ini
 `docker compose ps cert-watch` shows `unhealthy` once any of these holds:
 
 - the set is incomplete;
-- `ca.pem` holds other than one certificate, or the CA is not self-signed, or not a CA limited to path length 0;
+- `ca.pem` holds other than one PEM block or cannot be loaded by OpenSSL, or the CA is not self-signed, or not a CA limited to path length 0;
 - a leaf does not chain to the CA;
 - a certificate expires within 30 days;
 - a service serves an older certificate.

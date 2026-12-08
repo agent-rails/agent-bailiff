@@ -659,26 +659,48 @@ def test_a_ca_with_unreadable_extensions_still_reports_its_signature(certs, caps
     assert "ca.pem is not self-signed" in error
 
 
-@pytest.mark.parametrize("arguments", CHECKS)
-def test_a_ca_file_with_a_second_certificate_is_reported(certs, capsys, arguments):
-    assert run(certs, "issue") == 0
+def other_ca(certs):
     other = certs.parent / "other"
     for name in NAMES:
         (other / name).mkdir(parents=True)
     assert run(other, "issue") == 0
+    return (other / "public" / "current" / "ca.pem").read_bytes()
+
+
+def as_trusted_certificate(data):
+    return data.replace(b"BEGIN CERTIFICATE", b"BEGIN TRUSTED CERTIFICATE").replace(
+        b"END CERTIFICATE", b"END TRUSTED CERTIFICATE"
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        other_ca,
+        lambda certs: as_trusted_certificate(other_ca(certs)),
+        lambda certs: certs_module.private_pem(ec.generate_private_key(ec.SECP256R1())),
+        lambda certs: b"-----BEGIN CERTIFICATE-----\nMIIB\n",
+    ],
+    ids=["second-certificate", "trusted-certificate", "private-key", "truncated-block"],
+)
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_a_ca_file_with_a_second_pem_block_is_reported(certs, capsys, extra, arguments):
+    assert run(certs, "issue") == 0
     path = certs / "public" / "current" / "ca.pem"
-    write_public(path, path.read_bytes() + (other / "public" / "current" / "ca.pem").read_bytes())
+    write_public(path, path.read_bytes() + extra(certs))
     error = refused(certs, capsys, arguments)
-    assert "ca.pem holds 2 certificates, not 1" in error
+    assert "ca.pem holds 2 PEM blocks, not one certificate" in error
+    assert "fails TLS with the install CA" not in error
 
 
 @pytest.mark.parametrize("arguments", CHECKS)
-def test_a_ca_file_with_a_malformed_second_block_is_reported(certs, capsys, arguments):
+def test_a_ca_file_openssl_cannot_load_is_reported_once(certs, capsys, arguments):
     assert run(certs, "issue") == 0
     path = certs / "public" / "current" / "ca.pem"
-    write_public(path, path.read_bytes() + b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+    first, rest = path.read_bytes().split(b"\n", 1)
+    write_public(path, first + b"\nComment: x\n\n" + rest)
     error = refused(certs, capsys, arguments)
-    assert "ca.pem is missing or not a PEM certificate" in error
+    assert "ca.pem cannot be loaded by OpenSSL" in error
     assert "fails TLS with the install CA" not in error
 
 

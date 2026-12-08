@@ -5,12 +5,12 @@ A complete, valid set is kept on rerun; a partial or mixed set, or a directory l
 interrupted run, is refused. --reissue writes a new generation in every
 directory, switches each one's current symlink only after every file is on disk, then deletes every other
 generation and syncs each directory, so no earlier key stays on disk. check fails when the set is incomplete, has a
-ca.pem holding other than one certificate or a CA that is not self-signed or not limited to path length 0, does not
-chain, names other hosts, or expires within the margin. With --keys, which the kept-set check on rerun uses, it also
-matches each key to its leaf and runs an in-memory TLS handshake per service against a strict Python client trusting
-ca.pem, with no socket. check can probe each served certificate over TLS, including the configured upstream's when it
-is a server in the stack, all within one deadline below the healthcheck timeout; name resolution runs under that
-deadline too, and each address is tried with the time left."""
+ca.pem holding other than one PEM block or that OpenSSL cannot load, a CA that is not self-signed or not limited to
+path length 0, or a leaf that does not chain, names other hosts, or expires within the margin. With --keys, which the
+kept-set check on rerun uses, it also matches each key to its leaf and runs an in-memory TLS handshake per service
+against a strict Python client trusting ca.pem, with no socket. check can probe each served certificate over TLS,
+including the configured upstream's when it is a server in the stack, all within one deadline below the healthcheck
+timeout; name resolution runs under that deadline too, and each address is tried with the time left."""
 
 from __future__ import annotations
 
@@ -304,11 +304,17 @@ def load_certificate(path: Path) -> x509.Certificate:
 
 def load_ca(path: Path) -> x509.Certificate:
     try:
-        found = x509.load_pem_x509_certificates(path.read_bytes())
+        data = path.read_bytes()
+        found = x509.load_pem_x509_certificates(data)
     except (OSError, ValueError, x509.InvalidVersion) as error:
         raise CertError(f"{path} is missing or not a PEM certificate: {error}") from None
-    if len(found) != 1:
-        raise CertError(f"{path} holds {len(found)} certificates, not 1")
+    blocks = data.count(b"-----BEGIN ")
+    if blocks != 1 or len(found) != 1:
+        raise CertError(f"{path} holds {blocks} PEM blocks, not one certificate")
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=path)
+    except OSError as error:
+        raise CertError(f"{path} cannot be loaded by OpenSSL: {error}") from None
     return found[0]
 
 
