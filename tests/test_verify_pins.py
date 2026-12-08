@@ -158,6 +158,14 @@ def test_a_uses_without_a_sha_and_tag_comment_is_refused(line):
     assert errors == [f"cannot check a uses: without owner/repo@<sha> # <tag>: {line.strip()}"]
 
 
+def test_uses_text_inside_a_run_block_is_refused_rather_than_parsed():
+    lines = ["      - run: |", "          echo uses: nothing"]
+    assert verify_pins.action_pins(lines) == (
+        set(),
+        ["cannot check a uses: without owner/repo@<sha> # <tag>: echo uses: nothing"],
+    )
+
+
 def test_comment_lines_are_not_actions():
     assert verify_pins.action_pins(["# uses: nothing", "      # - uses: evil-org/commented@main"]) == (set(), [])
 
