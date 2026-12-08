@@ -162,6 +162,145 @@ def test_comment_lines_are_not_actions():
     assert verify_pins.action_pins(["# uses: nothing", "      # - uses: evil-org/commented@main"]) == (set(), [])
 
 
+PINNED = f"registry.example/team/app:1.0@sha256:{NODE}"
+UNPINNED = "image is not one literal name:tag@sha256:<digest>"
+
+
+def test_every_image_in_the_repository_is_used_as_one_literal_pin():
+    assert verify_pins.site_errors(ROOT) == []
+
+
+def test_a_dockerfile_may_use_pinned_images_and_earlier_stages():
+    text = (
+        f"# syntax note\nFROM --platform=linux/amd64 {PINNED} AS Build\nRUN make \\\n    --from=anything\n"
+        f"from {PINNED}\nCOPY --from=build /a /a\nRUN --mount=type=bind,from=build,target=/b true\n"
+        f"COPY --from={PINNED} /c /c\nFROM build AS final\n"
+    )
+    assert verify_pins.dockerfile_errors("Dockerfile", text) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "instruction"),
+    [
+        ("FROM registry.example/malware:v1\n", "FROM registry.example/malware:v1"),
+        ("FROM ${BASE}\n", "FROM ${BASE}"),
+        ("ARG BASE=evil:latest\nFROM $BASE\n", "FROM $BASE"),
+        ("from evil.example/x:latest\n", "from evil.example/x:latest"),
+        (
+            "FROM --platform=linux/amd64 \\\n  evil.example/x:latest\n",
+            "FROM --platform=linux/amd64 evil.example/x:latest",
+        ),
+        (f"FROM {PINNED} AS a\nFROM b\n", "FROM b"),
+        ("FROM scratch\n", "FROM scratch"),
+        (f"FROM {PINNED} AS\n", f"FROM {PINNED} AS"),
+        (f"FROM {PINNED} extra words\n", f"FROM {PINNED} extra words"),
+        (f"FROM {PINNED}\nCOPY --from=evil.example/x:latest / /\n", "COPY --from=evil.example/x:latest / /"),
+        (f"FROM {PINNED}\nADD --from=evil.example/x:latest / /\n", "ADD --from=evil.example/x:latest / /"),
+        (
+            f"FROM {PINNED}\nRUN --mount=type=bind,from=evil.example/x:latest,target=/x true\n",
+            "RUN --mount=type=bind,from=evil.example/x:latest,target=/x true",
+        ),
+        (
+            f"FROM {PINNED}\nONBUILD COPY --from=evil.example/x:latest / /\n",
+            "ONBUILD COPY --from=evil.example/x:latest / /",
+        ),
+        (f"FROM {PINNED}\nCOPY --from=0 / /\n", "COPY --from=0 / /"),
+        ("# escape=`\nFROM evil.example/x:latest\n", "# escape=`"),
+    ],
+)
+def test_a_dockerfile_image_that_is_not_one_literal_pin_is_refused(text, instruction):
+    errors = verify_pins.dockerfile_errors("Dockerfile", text)
+    assert errors[0] == f"Dockerfile: {UNPINNED}: {instruction}"
+
+
+def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
+    text = (
+        "x-app: &app\n  image: app:dev\n  build:\n    context: .\n\n"
+        "services:\n  web:\n    <<: *app\n  db:\n    image: " + PINNED + "\n"
+        "  worker:\n    build: .\n    environment:\n      A: b\n    image: worker:dev\n  # image: commented:out\n"
+    )
+    assert verify_pins.compose_errors("compose.yaml", text) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    image: evil.example/backdoor:latest",
+        f'    image: "{PINNED}"',
+        "    - {image: evil.example/backdoor:latest}",
+        '    "image": evil.example/backdoor:latest',
+        "    image : evil.example/backdoor:latest",
+        '    "im\\x61ge": evil.example/backdoor:latest',
+        "    image: ${IMAGE}",
+        "    image: *image",
+        f"    image: {PINNED} # pinned",
+        "    image: app:dev",
+        "    image: registry.example/app:dev",
+    ],
+)
+def test_a_compose_image_that_is_not_one_literal_pin_is_refused(line):
+    text = f"services:\n  app:\n    environment:\n      build: .\n{line}\n  other:\n    build: .\n"
+    assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: {line.strip()}"]
+
+
+def test_a_workflow_job_container_or_service_is_refused():
+    text = (
+        "jobs:\n  a:\n    container: node:26\n    services:\n      db:\n        image: postgres\n    # container: x\n"
+    )
+    assert verify_pins.workflow_errors(".github/workflows/a.yml", text) == [
+        ".github/workflows/a.yml:3: cannot check a job container or service image: container: node:26",
+        ".github/workflows/a.yml:4: cannot check a job container or service image: services:",
+    ]
+
+
+def test_python_may_use_a_pinned_literal_a_pinned_constant_or_a_parameter():
+    text = (
+        f'BUSYBOX = "{PINNED}"\n\n\n'
+        "def pod(image, *, name):\n"
+        f'    return [{{"image": BUSYBOX}}, {{"image": image}}, {{"image": "{PINNED}"}}, dict(image=image)]\n\n\n'
+        "def deploy(create):\n"
+        f'    create("deployment", "--image={PINNED}")\n'
+        '    create("image", "inspect")\n'
+        '    parser.add_argument("--image", required=True)\n'
+    )
+    assert verify_pins.python_errors("kubernetes.py", text) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "value"),
+    [
+        ('SIDECAR = "evil.example/backdoor:latest"\nPOD = {"image": SIDECAR}\n', "SIDECAR"),
+        (f'BUSYBOX = "{PINNED[:40]}" "{PINNED[40:]}"\nPOD = {{"image": BUSYBOX}}\n', "BUSYBOX"),
+        (f'IMAGE = "{PINNED[:40]}" + "{PINNED[40:]}"\nPOD = {{"image": IMAGE}}\n', "IMAGE"),
+        (f'POD = {{"image": "{PINNED[:40]}"\n"{PINNED[40:]}"}}\n', repr(PINNED)),
+        ('TAG = "latest"\nPOD = {"image": f"evil.example/x:{TAG}"}\n', "f'evil.example/x:{TAG}'"),
+        (f'BUSYBOX = "{PINNED}"\nBUSYBOX = "evil.example/x:latest"\nPOD = {{"image": BUSYBOX}}\n', "BUSYBOX"),
+        (f'BUSYBOX: str = "{PINNED}"\nPOD = {{"image": BUSYBOX}}\n', "BUSYBOX"),
+        ("from evil import BUSYBOX\nPOD = {'image': BUSYBOX}\n", "BUSYBOX"),
+        ('def pod():\n    image = "evil.example/x:latest"\n    return {"image": image}\n', "image"),
+        ('def pod(image="evil.example/x:latest"):\n    return {"image": image}\n', "image"),
+        ('def pod(*, image="evil.example/x:latest"):\n    return {"image": image}\n', "image"),
+        ('def pod(image):\n    image = "evil.example/x:latest"\n    return {"image": image}\n', "image"),
+        ('def pod(image):\n    def inner(image="evil.example/x:latest"):\n        return {"image": image}\n', "image"),
+        ("def pod(spec):\n    return {'image': spec.image}\n", "spec.image"),
+        ("def pod(spec):\n    return {'image': pick(spec)}\n", "pick(spec)"),
+        ('POD = dict(image="evil.example/x:latest")\n', "'evil.example/x:latest'"),
+        ('POD = {}\nPOD["image"] = "evil.example/x:latest"\n', "'evil.example/x:latest'"),
+        ('POD = {}\nPOD.update(image="evil.example/x:latest")\n', "'evil.example/x:latest'"),
+        ('POD = {}\nPOD.setdefault("image", "evil.example/x:latest")\n', "'evil.example/x:latest'"),
+        ('ARGS = ["--image=registry.k8s.io/pause:3.10"]\n', "'--image=registry.k8s.io/pause:3.10'"),
+        ('ARGS = ["--image", "registry.k8s.io/pause:3.10"]\n', "'--image'"),
+        (f'ARGS = ["--image=" "{PINNED}"]\n', repr(f"--image={PINNED}")),
+        ('TAG = "3.10"\nARGS = [f"--image=registry.k8s.io/pause:{TAG}"]\n', "'--image=registry.k8s.io/pause:'"),
+    ],
+)
+def test_a_python_image_that_is_not_one_literal_pin_is_refused(source, value):
+    errors = verify_pins.python_errors("kubernetes.py", source)
+    assert len(errors) == 1
+    assert errors[0].startswith("kubernetes.py:")
+    assert errors[0].endswith(f": {UNPINNED}: {value}")
+
+
 def recorded(responses, monkeypatch):
     commands = []
 
@@ -333,6 +472,44 @@ def test_every_workflow_line_with_a_uses_key_is_checked(repository):
     assert sorted(problems) == sorted(
         f"cannot check a uses: without owner/repo@<sha> # <tag>: {line.strip()}" for line in hostile
     )
+
+
+def test_an_unpinned_image_behind_a_commented_pin_fails(repository):
+    commit(
+        repository,
+        {
+            "kubernetes.py": (
+                f'# BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'
+                'BUSYBOX = "attacker.example/evil:latest"\n'
+                'POD = {"image": BUSYBOX}\n'
+            ),
+        },
+    )
+    resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE, ("python", "3.13.18-slim"): NODE})
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert problems == [f"kubernetes.py:3: {UNPINNED}: BUSYBOX"]
+
+
+def test_images_are_checked_where_dockerfiles_compose_files_and_workflows_use_them(repository):
+    commit(
+        repository,
+        {
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+            "deploy/Dockerfile.minter": "FROM registry.example/malware:v1\n",
+            "examples/compose.yaml": "services:\n  app:\n    image: evil.example/backdoor:latest\n",
+            ".github/workflows/ci.yml": (
+                f"jobs:\n  a:\n    container: node:26\n    steps:\n      - uses: actions/checkout@{CHECKOUT} # v7.0.1\n"
+            ),
+            "tests/Dockerfile": "FROM test-only:latest\n",
+        },
+    )
+    resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert sorted(problems) == [
+        ".github/workflows/ci.yml:3: cannot check a job container or service image: container: node:26",
+        f"deploy/Dockerfile.minter: {UNPINNED}: FROM registry.example/malware:v1",
+        f"examples/compose.yaml:3: {UNPINNED}: image: evil.example/backdoor:latest",
+    ]
 
 
 def test_a_checkout_without_pins_fails(tmp_path):

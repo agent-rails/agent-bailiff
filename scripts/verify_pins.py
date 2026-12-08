@@ -1,16 +1,29 @@
 import argparse
+import ast
 import json
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
-IMAGE = re.compile(r"(?<![\w./:@-])([a-z0-9][\w.-]*(?:/[\w.-]+)*):(\w[\w.-]*)@sha256:([0-9a-f]{64})")
+NAME = r"[a-z0-9][\w.-]*(?:/[\w.-]+)*"
+TAG = r"\w[\w.-]*"
+IMAGE = re.compile(rf"(?<![\w./:@-])({NAME}):({TAG})@sha256:([0-9a-f]{{64}})")
+PINNED = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
+PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
+BUILT_IMAGE_LINE = re.compile(rf"( +)image: [a-z0-9][\w.-]*:{TAG}")
+IMAGE_KEY = re.compile(r"""\bimage["']?\s*:|"[^"]*\\[^"]*"\s*:""")
+JOB_IMAGE_KEY = re.compile(r"""\b(?:container|services)["']?\s*:""")
+CONTINUATION = re.compile(r"\\[ \t]*\n")
+ESCAPE_DIRECTIVE = re.compile(r"#\s*escape\s*=.*", re.IGNORECASE)
+IMAGE_FLAG = "--image="
+UNPINNED = "image is not one literal name:tag@sha256:<digest>"
 USES = re.compile(r"""\buses["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 COMMENT = re.compile(r"\s*#.*")
 OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
@@ -58,6 +71,173 @@ def action_pins(lines: Iterable[str]) -> tuple[set[Pin], list[str]]:
         repository, sha, tag = match.groups()
         pins.add(Pin("action", repository, tag, sha))
     return pins, errors
+
+
+def stage_references(instruction: str, options: list[str], arguments: list[str]) -> list[str]:
+    if instruction == "FROM":
+        named = len(arguments) == 3 and arguments[1].upper() == "AS"
+        return arguments[:1] if len(arguments) == 1 or named else [""]
+    references = [option.removeprefix("--from=") for option in options if option.startswith("--from=")]
+    mounts = [option.removeprefix("--mount=").split(",") for option in options if option.startswith("--mount=")]
+    return references + [part.removeprefix("from=") for mount in mounts for part in mount if part.startswith("from=")]
+
+
+def dockerfile_errors(path: str, text: str) -> list[str]:
+    stages: set[str] = set()
+    errors = []
+    for line in CONTINUATION.sub(" ", text).splitlines():
+        words = line.split()
+        if ESCAPE_DIRECTIVE.fullmatch(line.strip()):
+            errors.append(f"{path}: {UNPINNED}: {' '.join(words)}")
+            continue
+        while words and words[0].upper() == "ONBUILD":
+            words = words[1:]
+        if not words or words[0].startswith("#"):
+            continue
+        instruction = words[0].upper()
+        options = []
+        for word in words[1:]:
+            if not word.startswith("--"):
+                break
+            options.append(word)
+        arguments = words[1 + len(options) :]
+        references = stage_references(instruction, options, arguments)
+        if any(reference.lower() not in stages and not PINNED.fullmatch(reference) for reference in references):
+            errors.append(f"{path}: {UNPINNED}: {' '.join(line.split())}")
+        if instruction == "FROM" and len(arguments) == 3:
+            stages.add(arguments[2].lower())
+    return errors
+
+
+def built_locally(lines: list[str], number: int) -> bool:
+    match = BUILT_IMAGE_LINE.fullmatch(lines[number])
+    if match is None:
+        return False
+    indent = match.group(1)
+    start = number
+    while start > 0 and (not lines[start - 1].strip() or lines[start - 1].startswith(indent)):
+        start -= 1
+    end = number
+    while end + 1 < len(lines) and (not lines[end + 1].strip() or lines[end + 1].startswith(indent)):
+        end += 1
+    return any(line.startswith(f"{indent}build:") for line in lines[start : end + 1])
+
+
+def compose_errors(path: str, text: str) -> list[str]:
+    lines = text.splitlines()
+    return [
+        f"{path}:{number + 1}: {UNPINNED}: {line.strip()}"
+        for number, line in enumerate(lines)
+        if not COMMENT.fullmatch(line)
+        and IMAGE_KEY.search(line)
+        and not PINNED_IMAGE_LINE.fullmatch(line)
+        and not built_locally(lines, number)
+    ]
+
+
+def workflow_errors(path: str, text: str) -> list[str]:
+    return [
+        f"{path}:{number}: cannot check a job container or service image: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), 1)
+        if not COMMENT.fullmatch(line) and JOB_IMAGE_KEY.search(line)
+    ]
+
+
+def is_image_key(node: ast.expr | None) -> bool:
+    return isinstance(node, ast.Constant) and node.value == "image"
+
+
+def required_parameters(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda, outer: frozenset[str]
+) -> frozenset[str]:
+    signature = node.args
+    positional = signature.posonlyargs + signature.args
+    required = positional[: len(positional) - len(signature.defaults)]
+    required += [
+        arg for arg, default in zip(signature.kwonlyargs, signature.kw_defaults, strict=True) if default is None
+    ]
+    declared = [*positional, *signature.kwonlyargs, signature.vararg, signature.kwarg]
+    return outer - {arg.arg for arg in declared if arg} | {arg.arg for arg in required}
+
+
+def image_values(node: ast.AST, parameters: frozenset[str]) -> Iterator[tuple[ast.expr, frozenset[str], str]]:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        parameters = required_parameters(node, parameters)
+    if isinstance(node, ast.Dict):
+        yield from (
+            (value, parameters, "") for key, value in zip(node.keys, node.values, strict=True) if is_image_key(key)
+        )
+    if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and node.value is not None:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if any(isinstance(target, ast.Subscript) and is_image_key(target.slice) for target in targets):
+            yield node.value, parameters, ""
+    if isinstance(node, ast.Call):
+        method = node.func.attr if isinstance(node.func, ast.Attribute) else None
+        if (isinstance(node.func, ast.Name) and node.func.id == "dict") or method == "update":
+            yield from ((keyword.value, parameters, "") for keyword in node.keywords if keyword.arg == "image")
+        if method == "setdefault" and len(node.args) == 2 and is_image_key(node.args[0]):
+            yield node.args[1], parameters, ""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("--image"):
+        yield node, parameters, IMAGE_FLAG
+    option = isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"
+    names = node.args if option and isinstance(node, ast.Call) else []
+    for child in ast.iter_child_nodes(node):
+        if child not in names:
+            yield from image_values(child, parameters)
+
+
+def one_literal(node: ast.expr | None, text: str, prefix: str) -> bool:
+    if not isinstance(node, ast.Constant) or not isinstance(node.value, str) or not node.value.startswith(prefix):
+        return False
+    single = ast.get_source_segment(text, node) in (f'"{node.value}"', f"'{node.value}'")
+    return single and PINNED.fullmatch(node.value.removeprefix(prefix)) is not None
+
+
+def python_errors(path: str, text: str) -> list[str]:
+    tree = ast.parse(text, path)
+    stores = Counter(
+        node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
+    constants = {
+        statement.targets[0].id: statement.value
+        for statement in tree.body
+        if isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+    }
+    errors = []
+    for value, parameters, prefix in image_values(tree, frozenset()):
+        if isinstance(value, ast.Name) and value.id in parameters and stores[value.id] == 0:
+            continue
+        literal = constants.get(value.id) if isinstance(value, ast.Name) and stores[value.id] == 1 else value
+        if not one_literal(literal, text, prefix):
+            errors.append(f"{path}:{value.lineno}: {UNPINNED}: {ast.unparse(value)}")
+    return errors
+
+
+def tracked(root: Path, *paths: str) -> list[str]:
+    result = subprocess.run(
+        ["git", "ls-files", "-z", "--", *paths],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_SECONDS,
+        check=True,
+    )
+    return [path for path in result.stdout.split("\0") if path]
+
+
+def site_errors(root: Path) -> list[str]:
+    errors = []
+    for path in tracked(root, ":(icase)*dockerfile*", ":(icase)*containerfile*", ":(exclude)tests"):
+        errors += dockerfile_errors(path, (root / path).read_text())
+    for path in tracked(root, "*.yml", "*.yaml", ":(exclude)tests", ":(exclude).github"):
+        errors += compose_errors(path, (root / path).read_text())
+    for path in tracked(root, ".github/workflows"):
+        errors += workflow_errors(path, (root / path).read_text())
+    for path in tracked(root, "*.py", ":(exclude)tests", ":(exclude)scripts/verify_pins.py"):
+        errors += python_errors(path, (root / path).read_text())
+    return errors
 
 
 def grep(root: Path, revision: str | None, pattern: str, *paths: str) -> list[str]:
@@ -120,6 +300,7 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[s
 
 def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> list[str]:
     pins, errors = pins_at(root)
+    errors += site_errors(root)
     if errors:
         return errors
     if not pins:
