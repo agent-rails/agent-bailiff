@@ -10,8 +10,9 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 - `check` and the `issue` keep path report a `ca.pem` that holds other than one PEM block or that OpenSSL cannot load, and a CA that is not self-signed, has an unreadable public key or extensions, or is not a CA limited to path length 0.
 - Under `check --keys`, and when `issue` keeps a set, each service completes an in-memory TLS handshake with its own certificate and key against a Python client that trusts `ca.pem` with default verification. A set that client rejects is reported. agentgateway verifies with its own TLS stack, which this handshake does not exercise.
 - Effector: a refused outcome after an attempt (suspension, an expired token at send time, or a Kubernetes 4xx) whose docket entry is not confirmed now logs an `effector_refusal_unrecorded` event with its op_id, tenant, task and reason, as a `refuse` entry already did.
-- Effector drift check: it checks the effector and audit tokens' `exp` by the host's clock before each request and fails instead of sending an expired token, so the RBAC gate closes at the first check after `exp`.
-- `agent-bailiff-webhook audit`: it refuses a token without `iat` and `exp` claims and fails before any request that would carry an expired token.
+- Effector drift check: it checks the effector and audit tokens' `exp` by the host's clock before each request and fails instead of sending an expired token, so the RBAC gate closes at the first check after `exp`. It reads the token again before each throttle retry, so a token rotated during a backoff is the one sent.
+- `agent-bailiff-webhook audit`: it refuses a token without `iat` and `exp` claims and fails before any request that would carry an expired token. A token or manifest the audit cannot start with is reported as a usage error, exit code 2, instead of a traceback.
+- A service account token whose payload is nested past the JSON decoder's recursion limit is refused as unreadable instead of raising `RecursionError`.
 
 ### Changed
 
