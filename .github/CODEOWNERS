@@ -3,6 +3,7 @@
 /.github/CODEOWNERS @voltagebots
 **/Dockerfile* @voltagebots
 /examples/quickstart/compose.yaml @voltagebots
+/examples/live-run/kubernetes.py @voltagebots
 /scripts/verify_pins.py @voltagebots
 /tests/test_pins.py @voltagebots
 /tests/test_proto_vendored.py @voltagebots
