@@ -4,7 +4,7 @@ import threading
 import time
 
 import pytest
-from test_effector import AUDIT_TOKEN, CATALOG, NOW, service_account_token
+from test_effector import AUDIT_TOKEN, CATALOG, NESTED_TOKEN, NOW, service_account_token
 
 from agent_bailiff.effector.kubernetes import Throttled
 from agent_bailiff.webhook import audit as audit_module
@@ -1222,7 +1222,7 @@ def test_a_token_one_second_before_its_expiry_is_sent():
     assert audit.check() == []
 
 
-@pytest.mark.parametrize("token", ["token", "a.b.c"])
+@pytest.mark.parametrize("token", ["token", "a.b.c", NESTED_TOKEN])
 def test_a_token_without_an_expiry_is_refused(token):
     manifests = manifests_in("webhook-ns")
     with pytest.raises(ValueError, match="the webhook audit token must be a service account token with iat and exp"):
