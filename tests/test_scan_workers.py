@@ -23,6 +23,7 @@ from agent_bailiff.scan_worker import MAX_RESULT_BYTES
 PACKAGE_ROOT = worker_command(5.0)[4]
 STUB = str(Path(__file__).with_name("scan_worker_stub.py"))
 STUCK_DEADLINE = 0.5
+UNHURRIED_START = 30.0
 SLACK = 2.5
 SMALL = b'{"a": "b"}'
 NEARLY_FULL = json.dumps({"text": "x" * (MAX_RESULT_BYTES - 100)}).encode()
@@ -62,7 +63,7 @@ def stubbed(runs):
     opened = []
 
     def start(*behaviours, count=1, deadline=5.0):
-        workers = ScanWorkers(count, deadline, stub_command(runs, behaviours))
+        workers = ScanWorkers(count, deadline, stub_command(runs, behaviours), start_deadline=UNHURRIED_START)
         opened.append(workers)
         workers.start()
         return workers
@@ -110,7 +111,7 @@ def test_the_worker_command_runs_this_package_in_isolated_mode():
 
 
 def test_real_workers_return_the_strings_of_a_result(assert_no_child_is_left):
-    workers = ScanWorkers(2)
+    workers = ScanWorkers(2, start_deadline=UNHURRIED_START)
     workers.start()
     try:
         answers = [workers.strings(b'{"a": "b"}'), workers.strings(b'{"c": ["d"]}'), workers.strings(b"{}")]
@@ -125,6 +126,13 @@ def test_real_workers_return_the_strings_of_a_result(assert_no_child_is_left):
 def test_a_worker_count_below_one_is_refused(count):
     with pytest.raises(ValueError):
         ScanWorkers(count)
+
+
+@pytest.mark.parametrize("argument", ["deadline", "start_deadline"])
+@pytest.mark.parametrize("seconds", [0, -1.0, True, float("nan"), float("inf"), "2"])
+def test_a_deadline_that_is_not_a_finite_positive_number_is_refused(argument, seconds):
+    with pytest.raises(ValueError, match=f"^{argument} must be a finite number of seconds above 0$"):
+        ScanWorkers(1, **{argument: seconds})
 
 
 def test_an_unreadable_result_keeps_its_worker(stubbed, runs):
@@ -175,7 +183,7 @@ def test_a_worker_that_does_not_read_fails_the_scan_at_the_deadline(stubbed, run
 def test_a_failing_worker_returns_its_refusal_at_the_deadline_without_starting_another(stubbed, runs):
     workers = stubbed("never_replies", "hang", deadline=STUCK_DEADLINE)
     began = time.monotonic()
-    with pytest.raises(ScanWorkerFailed, match="reply passed the deadline"):
+    with pytest.raises(ScanWorkerFailed, match="^scan worker reply passed the deadline"):
         workers.strings(SMALL)
     assert time.monotonic() - began < STUCK_DEADLINE + 0.3
     assert started(runs) == 1
@@ -281,20 +289,35 @@ def test_a_command_that_cannot_run_fails_the_start(assert_no_child_is_left):
 def test_a_worker_that_does_not_report_ready_fails_the_start_and_leaves_no_child(
     runs, behaviour, problem, assert_no_child_is_left
 ):
-    workers = ScanWorkers(3, command=stub_command(runs, ("idle", behaviour)))
+    workers = ScanWorkers(3, command=stub_command(runs, ("idle", behaviour)), start_deadline=UNHURRIED_START)
     with pytest.raises(ScanWorkerFailed, match=problem):
         workers.start()
     assert started(runs) == 2
     assert_no_child_is_left()
 
 
-def test_a_worker_silent_at_start_fails_the_start_at_its_deadline(runs, assert_no_child_is_left):
-    worker = ScanWorker(stub_command(runs, ("hang",)))
+@pytest.mark.parametrize(
+    ("behaviour", "step"),
+    [("hang", "ready frame"), ("silent_at_probe", "probe reply")],
+)
+def test_a_worker_silent_at_start_fails_the_start_at_its_deadline_and_names_the_step(
+    runs, behaviour, step, assert_no_child_is_left
+):
+    worker = ScanWorker(stub_command(runs, (behaviour,)))
     try:
-        with pytest.raises(ScanWorkerFailed, match="reply passed the deadline; the child was still running"):
+        with pytest.raises(ScanWorkerFailed, match=f"^scan worker {step} passed the deadline; the child was still"):
             worker.await_ready(time.monotonic() + STUCK_DEADLINE)
     finally:
         worker.discard()
+    assert_no_child_is_left()
+
+
+def test_starting_the_workers_fails_at_the_start_deadline(runs, assert_no_child_is_left):
+    workers = ScanWorkers(1, command=stub_command(runs, ("hang",)), start_deadline=STUCK_DEADLINE)
+    began = time.monotonic()
+    with pytest.raises(ScanWorkerFailed, match="^scan worker ready frame passed the deadline"):
+        workers.start()
+    assert STUCK_DEADLINE <= time.monotonic() - began < STUCK_DEADLINE + SLACK
     assert_no_child_is_left()
 
 

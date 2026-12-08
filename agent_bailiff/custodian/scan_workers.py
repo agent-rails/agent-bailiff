@@ -82,7 +82,7 @@ class ScanWorker:
             raise
 
     def await_ready(self, deadline: float) -> None:
-        status, body = self._reply(deadline)
+        status, body = self._reply(deadline, "ready frame")
         if status != READY:
             raise self._failure("did not start with a ready frame")
         try:
@@ -92,7 +92,7 @@ class ScanWorker:
         if limits != scan_worker.parse_limits():
             raise self._failure("resolved different code or parse limits than the custodian")
         try:
-            strings = self._scan(START_PROBE, deadline)
+            strings = self._scan(START_PROBE, deadline, "probe reply")
         except ResultUnreadable:
             strings = None
         if strings != START_PROBE_STRINGS:
@@ -102,12 +102,12 @@ class ScanWorker:
         return self._process.poll() is None and not self._readable.poll(0)
 
     def strings(self, result: bytes, deadline: float) -> bytes:
-        return self._scan(result, deadline)
+        return self._scan(result, deadline, "reply")
 
-    def _scan(self, result: bytes, deadline: float) -> bytes:
+    def _scan(self, result: bytes, deadline: float, step: str) -> bytes:
         self._write(LENGTH.pack(len(result)), deadline)
         self._write(result, deadline)
-        status, body = self._reply(deadline)
+        status, body = self._reply(deadline, step)
         if self._readable.poll(0):
             raise self._failure("sent bytes after its reply", exiting=True)
         if status == UNREADABLE:
@@ -140,8 +140,8 @@ class ScanWorker:
             finally:
                 self._replies.close()
 
-    def _reply(self, deadline: float) -> tuple[bytes, bytes]:
-        head = self._read(REPLY_HEAD_BYTES, deadline)
+    def _reply(self, deadline: float, step: str) -> tuple[bytes, bytes]:
+        head = self._read(REPLY_HEAD_BYTES, deadline, step)
         status = head[:1]
         (length,) = LENGTH.unpack(head[1:])
         limit = {READY: MAX_READY_BYTES, TEXT: MAX_RESULT_BYTES, UNREADABLE: 0}.get(status)
@@ -149,7 +149,7 @@ class ScanWorker:
             raise self._failure("sent an unknown status")
         if length > limit:
             raise self._failure("sent a reply over the size cap")
-        return status, self._read(length, deadline)
+        return status, self._read(length, deadline, step)
 
     def _write(self, data: bytes, deadline: float) -> None:
         view = memoryview(data)
@@ -163,10 +163,10 @@ class ScanWorker:
                 raise self._failure("stopped reading", exiting=True) from error
             view = view[sent:]
 
-    def _read(self, count: int, deadline: float) -> bytes:
+    def _read(self, count: int, deadline: float, step: str) -> bytes:
         data = bytearray()
         while len(data) < count:
-            self._wait(self._readable, deadline, "reply")
+            self._wait(self._readable, deadline, step)
             try:
                 chunk = os.read(self._replies.fileno(), count - len(data))
             except BlockingIOError:
@@ -191,11 +191,21 @@ class ScanWorker:
 
 
 class ScanWorkers:
-    def __init__(self, count: int, deadline: float = SCAN_DEADLINE, command: Sequence[str] | None = None) -> None:
+    def __init__(
+        self,
+        count: int,
+        deadline: float = SCAN_DEADLINE,
+        command: Sequence[str] | None = None,
+        start_deadline: float = START_DEADLINE,
+    ) -> None:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError("count must be an integer of at least 1")
+        for name, seconds in (("deadline", deadline), ("start_deadline", start_deadline)):
+            if isinstance(seconds, bool) or not isinstance(seconds, int | float) or not 0 < seconds < math.inf:
+                raise ValueError(f"{name} must be a finite number of seconds above 0")
         self._count = count
         self._deadline = deadline
+        self._start_deadline = start_deadline
         self._command = worker_command(deadline) if command is None else tuple(command)
         self._lock = threading.Lock()
         self._started_all = threading.Condition(self._lock)
@@ -208,7 +218,7 @@ class ScanWorkers:
     def start(self) -> None:
         try:
             for _ in range(self._count):
-                self._give_back(self._started(time.monotonic() + START_DEADLINE))
+                self._give_back(self._started(time.monotonic() + self._start_deadline))
         except BaseException:
             self.close()
             raise

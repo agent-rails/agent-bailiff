@@ -47,6 +47,12 @@ def unreadable_probe():
     hang()
 
 
+def silent_at_probe():
+    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    frame()
+    hang()
+
+
 def frame():
     result = scan_worker.read_frame(sys.stdin.buffer, scan_worker.MAX_RESULT_BYTES)
     note("busy")
@@ -175,6 +181,7 @@ BEHAVIOURS = {
         dies_at_probe,
         wrong_probe_answer,
         unreadable_probe,
+        silent_at_probe,
     )
 }
 
