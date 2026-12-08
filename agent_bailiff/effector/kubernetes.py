@@ -6,11 +6,13 @@ import http.client
 import json
 import logging
 import queue
+import re
 import ssl
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -26,6 +28,20 @@ OP_ID_EXTRA = "bailiff.dev/op-id"
 TRACE_EXTRA = "bailiff.dev/trace-id"
 RELEASE_EXTRA = "bailiff.dev/release"
 FIELD_MANAGER = "bailiff-effector"
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+DAY_NAME = "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+MONTH = f"(?P<month>{'|'.join(MONTHS)})"
+TIME_OF_DAY = "(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})"
+DELAY_SECONDS = re.compile("[0-9]+")
+HTTP_DATES = (
+    re.compile(f"{DAY_NAME}, (?P<day>[0-9]{{2}}) {MONTH} (?P<year>[0-9]{{4}}) {TIME_OF_DAY} GMT"),
+    re.compile(
+        f"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
+        f"(?P<day>[0-9]{{2}})-{MONTH}-(?P<year>[0-9]{{2}}) {TIME_OF_DAY} GMT"
+    ),
+    re.compile(f"{DAY_NAME} {MONTH} (?P<day>[0-9]{{2}}| [0-9]) {TIME_OF_DAY} (?P<year>[0-9]{{4}})"),
+)
+RETRY_AFTER_REFUSED = "the API server answered 429 with a Retry-After that is neither seconds nor an HTTP date"
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +64,27 @@ class Throttled(KubernetesUnavailable):
         self.retry_after = retry_after
 
 
-def retry_after_seconds(value: str | None) -> float | None:
-    if value is None or not value.isascii() or not value.isdigit():
+def retry_after_seconds(value: str | None, now: float) -> float | None:
+    if value is None:
         return None
-    return float(value)
+    value = value.strip(" \t")
+    if DELAY_SECONDS.fullmatch(value):
+        return float(value)
+    match = next((match for pattern in HTTP_DATES if (match := pattern.fullmatch(value))), None)
+    if match is None or int(match["second"]) > 60:
+        raise KubernetesUnavailable(RETRY_AFTER_REFUSED)
+    year = int(match["year"])
+    if len(match["year"]) == 2:
+        current = datetime.fromtimestamp(now, UTC).year
+        year += current - current % 100
+        if year > current + 50:
+            year -= 100
+    month = MONTHS.index(match["month"]) + 1
+    try:
+        moment = datetime(year, month, int(match["day"]), int(match["hour"]), int(match["minute"]), tzinfo=UTC)
+    except ValueError:
+        raise KubernetesUnavailable(RETRY_AFTER_REFUSED) from None
+    return max(0.0, moment.timestamp() + int(match["second"]) - now)
 
 
 @dataclass(frozen=True)
@@ -133,7 +166,7 @@ class PooledTransport:
         if oversized:
             raise KubernetesUnavailable("response larger than the limit")
         if status == 429:
-            raise Throttled(retry_after)
+            raise Throttled(retry_after_seconds(retry_after, time.time()))
         return status, data if 200 <= status < 300 else b""
 
     def close(self) -> None:
@@ -154,7 +187,7 @@ class PooledTransport:
         path: str,
         headers: Mapping[str, str],
         body: bytes | None,
-    ) -> tuple[int, bool, bytes, float | None]:
+    ) -> tuple[int, bool, bytes, str | None]:
         try:
             connection.request(method, path, body=body, headers=dict(headers))
             response = connection.getresponse()
@@ -166,7 +199,7 @@ class PooledTransport:
             connection.close()
             raise KubernetesUnavailable(str(exc)) from None
         will_close = not response.isclosed() or response.will_close
-        return response.status, will_close, data, retry_after_seconds(response.getheader("Retry-After"))
+        return response.status, will_close, data, response.getheader("Retry-After")
 
 
 class KubernetesClient:
