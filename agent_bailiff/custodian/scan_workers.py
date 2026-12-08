@@ -200,6 +200,9 @@ class ScanWorkers:
     ) -> None:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError("count must be an integer of at least 1")
+        for name, seconds in (("deadline", deadline), ("start_deadline", start_deadline)):
+            if isinstance(seconds, bool) or not isinstance(seconds, int | float) or not 0 < seconds < math.inf:
+                raise ValueError(f"{name} must be a finite number of seconds above 0")
         self._count = count
         self._deadline = deadline
         self._start_deadline = start_deadline

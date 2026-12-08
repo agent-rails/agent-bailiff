@@ -128,6 +128,13 @@ def test_a_worker_count_below_one_is_refused(count):
         ScanWorkers(count)
 
 
+@pytest.mark.parametrize("argument", ["deadline", "start_deadline"])
+@pytest.mark.parametrize("seconds", [0, -1.0, True, float("nan"), float("inf"), "2"])
+def test_a_deadline_that_is_not_a_finite_positive_number_is_refused(argument, seconds):
+    with pytest.raises(ValueError, match=f"^{argument} must be a finite number of seconds above 0$"):
+        ScanWorkers(1, **{argument: seconds})
+
+
 def test_an_unreadable_result_keeps_its_worker(stubbed, runs):
     workers = stubbed()
     with pytest.raises(ResultUnreadable):
@@ -176,7 +183,7 @@ def test_a_worker_that_does_not_read_fails_the_scan_at_the_deadline(stubbed, run
 def test_a_failing_worker_returns_its_refusal_at_the_deadline_without_starting_another(stubbed, runs):
     workers = stubbed("never_replies", "hang", deadline=STUCK_DEADLINE)
     began = time.monotonic()
-    with pytest.raises(ScanWorkerFailed, match="reply passed the deadline"):
+    with pytest.raises(ScanWorkerFailed, match="^scan worker reply passed the deadline"):
         workers.strings(SMALL)
     assert time.monotonic() - began < STUCK_DEADLINE + 0.3
     assert started(runs) == 1
