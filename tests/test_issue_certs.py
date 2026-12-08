@@ -660,6 +660,29 @@ def test_a_ca_with_unreadable_extensions_still_reports_its_signature(certs, caps
 
 
 @pytest.mark.parametrize("arguments", CHECKS)
+def test_a_ca_file_with_a_second_certificate_is_reported(certs, capsys, arguments):
+    assert run(certs, "issue") == 0
+    other = certs.parent / "other"
+    for name in NAMES:
+        (other / name).mkdir(parents=True)
+    assert run(other, "issue") == 0
+    path = certs / "public" / "current" / "ca.pem"
+    write_public(path, path.read_bytes() + (other / "public" / "current" / "ca.pem").read_bytes())
+    error = refused(certs, capsys, arguments)
+    assert "ca.pem holds 2 certificates, not 1" in error
+
+
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_a_ca_file_with_a_malformed_second_block_is_reported(certs, capsys, arguments):
+    assert run(certs, "issue") == 0
+    path = certs / "public" / "current" / "ca.pem"
+    write_public(path, path.read_bytes() + b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+    error = refused(certs, capsys, arguments)
+    assert "ca.pem is missing or not a PEM certificate" in error
+    assert "fails TLS with the install CA" not in error
+
+
+@pytest.mark.parametrize("arguments", CHECKS)
 def test_an_unknown_ca_key_algorithm_is_unreadable_not_unsigned(certs, capsys, arguments):
     assert run(certs, "issue") == 0
     path = certs / "public" / "current" / "ca.pem"
