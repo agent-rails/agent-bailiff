@@ -662,6 +662,38 @@ def test_a_refusal_the_docket_does_not_record_is_still_refused_and_logged(token_
     }
 
 
+@pytest.mark.parametrize(
+    "case, text, reason",
+    [
+        ("suspended", "effector_suspended", "suspended"),
+        ("token_expired", "effector_token_expired", "token_expired"),
+        ("kubernetes_403", "effector_kubernetes_403", "403"),
+    ],
+)
+def test_a_refused_outcome_the_docket_does_not_record_is_logged_with_its_op_id(token_file, caplog, case, text, reason):
+    docket = RecordingDocket(fail_on=("outcome",))
+    if case == "token_expired":
+        token_file.write_text(service_account_token("effector", issued_at=NOW + 3 - 600) + "\n")
+        reads = iter((NOW + 2, NOW + 3))
+        instance, transport, _ = effector(token_file, docket=docket, clock=lambda: next(reads))
+    else:
+        status = 403 if case == "kubernetes_403" else 200
+        instance, transport, _ = effector(token_file, FakeTransport(status=status, body=b"{}"), docket)
+    if case == "suspended":
+        instance._suspension = SuspendAfterChecks()
+    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == text
+    assert [entry.decision for entry in docket.entries] == ["attempt"]
+    [event] = refusal_events(caplog)
+    assert event == {
+        "event": "effector_refusal_unrecorded",
+        "docket": "unacknowledged",
+        "op_id": "op-scale_deployment-3",
+        "reason": reason,
+        "task": "task-1",
+        "tenant": "tenant-a",
+    }
+
+
 @pytest.fixture
 def docket_dir():
     path = Path(tempfile.mkdtemp(prefix="be-", dir="/tmp"))
