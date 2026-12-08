@@ -29,6 +29,9 @@ FLAG_METHODS = {"add_argument", "startswith", "removeprefix"}
 UNPINNED = "image is not one literal name:tag@sha256:<digest>"
 USES = re.compile(r"""\buses["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 COMMENT = re.compile(r"\s*#.*")
+UNREADABLE = re.compile(r"^\s*(?:-\s+)*[?:](?:\s|$)|[{\[,]\s*\?(?:\s|$)|\*[^\s,\[\]{}]+\s*:")
+QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'[^']*'""")
+UNREADABLE_KEY = "cannot check an explicit key, alias key or split flow key"
 OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 REPOSITORY = r"(?!\.\.?@)[A-Za-z0-9_.-]{1,100}"
 ACTION = re.compile(rf"\s*(?:- )?uses: ({OWNER}/{REPOSITORY})@([0-9a-f]{{40}}) # (\w[\w.-]*)")
@@ -155,7 +158,17 @@ def built_locally(lines: list[str], number: int) -> bool:
     end = number
     while end + 1 < len(lines) and (not lines[end + 1].strip() or lines[end + 1].startswith(indent)):
         end += 1
-    return any(line.startswith(f"{indent}build:") for line in lines[start : end + 1])
+    block = lines[start : end + 1]
+    pulled = any(line.startswith(f"{indent}pull_policy:") and line != f"{indent}pull_policy: build" for line in block)
+    return not pulled and any(line.startswith(f"{indent}build:") for line in block)
+
+
+def yaml_errors(path: str, text: str) -> list[str]:
+    return [
+        f"{path}:{number}: {UNREADABLE_KEY}: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), 1)
+        if not COMMENT.fullmatch(line) and UNREADABLE.search(QUOTED.sub('""', line))
+    ]
 
 
 def compose_errors(path: str, text: str) -> list[str]:
@@ -267,8 +280,10 @@ def site_errors(root: Path) -> list[str]:
     for path in tracked(root, ":(icase)*dockerfile*", ":(icase)*containerfile*", ":(exclude)tests"):
         errors += dockerfile_errors(path, (root / path).read_text())
     for path in tracked(root, "*.yml", "*.yaml", ":(exclude)tests", ":(exclude).github"):
+        errors += yaml_errors(path, (root / path).read_text())
         errors += compose_errors(path, (root / path).read_text())
     for path in tracked(root, ".github/workflows"):
+        errors += yaml_errors(path, (root / path).read_text())
         errors += workflow_errors(path, (root / path).read_text())
     for path in tracked(root, "*.py", ":(exclude)tests", ":(exclude)scripts/verify_pins.py"):
         errors += python_errors(path, (root / path).read_text())

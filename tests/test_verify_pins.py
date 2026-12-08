@@ -265,6 +265,35 @@ def test_a_compose_image_that_is_not_one_literal_pin_is_refused(line):
     assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: {line.strip()}"]
 
 
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ("services:\n  app:\n    ? image\n    : evil.example/x:latest\n", "? image"),
+        ("x-key: &k image\nservices:\n  app:\n    *k : evil.example/x:latest\n", "*k : evil.example/x:latest"),
+        ("services:\n  app: { image\n    : evil.example/x:latest }\n", ": evil.example/x:latest }"),
+        ("services:\n  app: {? image : evil.example/x:latest}\n", "app: {? image : evil.example/x:latest}"),
+        ("jobs:\n  a:\n    steps:\n      - ? uses\n        : evil/a@main\n", "- ? uses"),
+        ("x: &k uses\njobs:\n  a:\n    steps:\n      - *k : evil/a@main\n", "- *k : evil/a@main"),
+        ("jobs:\n  a:\n    ? container\n    : evil.example/x:latest\n", "? container"),
+    ],
+)
+def test_a_yaml_key_the_line_checks_cannot_read_is_refused(text, line):
+    assert line in [error.split(": ", 2)[2] for error in verify_pins.yaml_errors("a.yml", text)]
+
+
+def test_yaml_aliases_merges_and_comments_as_values_are_read():
+    text = (
+        "x: &app\n  image: app:dev\nservices:\n  a:\n    <<: *app\n    # ? image\n    command: [a, b]\n"
+        '    entrypoint: ["-c", "f = lambda *_: 0; d = {? 1}"]\n'
+    )
+    assert verify_pins.yaml_errors("a.yml", text) == []
+
+
+def test_an_image_built_locally_but_pulled_first_is_refused():
+    text = "services:\n  app:\n    build: .\n    pull_policy: always\n    image: app:dev\n"
+    assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: image: app:dev"]
+
+
 def test_a_workflow_job_container_or_service_is_refused():
     text = (
         "jobs:\n  a:\n    container: node:26\n    services:\n      db:\n        image: postgres\n    # container: x\n"
@@ -620,6 +649,24 @@ def test_images_are_checked_where_dockerfiles_compose_files_and_workflows_use_th
         ".github/workflows/ci.yml:3: cannot check a job container or service image: container: node:26",
         f"deploy/Dockerfile.minter: {UNPINNED}: FROM registry.example/malware:v1",
         f"examples/compose.yaml:3: {UNPINNED}: image: evil.example/backdoor:latest",
+    ]
+
+
+def test_explicit_and_alias_keys_are_refused_in_compose_files_and_workflows(repository):
+    commit(
+        repository,
+        {
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+            "examples/compose.yaml": "services:\n  app:\n    ? image\n    : evil.example/backdoor:latest\n",
+            ".github/workflows/ci.yml": "x: &k uses\njobs:\n  a:\n    steps:\n      - *k : evil/a@main\n",
+        },
+    )
+    resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert sorted(problems) == [
+        f".github/workflows/ci.yml:5: {verify_pins.UNREADABLE_KEY}: - *k : evil/a@main",
+        f"examples/compose.yaml:3: {verify_pins.UNREADABLE_KEY}: ? image",
+        f"examples/compose.yaml:4: {verify_pins.UNREADABLE_KEY}: : evil.example/backdoor:latest",
     ]
 
 
