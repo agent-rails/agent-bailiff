@@ -24,6 +24,7 @@ REPOSITORY_IMAGES = {
     "ghcr.io/github/github-mcp-server",
     "jaegertracing/jaeger",
     "docker.io/library/busybox",
+    "registry.k8s.io/pause",
 }
 REPOSITORY_ACTIONS = {
     "actions/checkout",

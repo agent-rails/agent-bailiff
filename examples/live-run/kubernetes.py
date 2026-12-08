@@ -205,7 +205,12 @@ class Cluster:
         self.create("namespace", self.namespaces["hook"])
         for key in ("staging", "prod"):
             self.create("namespace", self.namespaces[key])
-            self.create("deployment", "api", "--image=registry.k8s.io/pause:3.10", namespace=self.namespaces[key])
+            self.create(
+                "deployment",
+                "api",
+                "--image=registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a",
+                namespace=self.namespaces[key],
+            )
         kubectl(self.context, "apply", "-f", str(self.manifests))
         for account, name in (("effector", "effector.token"), ("effector-audit", "audit.token")):
             token = kubectl(self.context, "-n", self.namespaces["sys"], "create", "token", account, "--duration=10m")
