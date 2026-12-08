@@ -1054,6 +1054,20 @@ def test_a_retry_after_that_is_neither_seconds_nor_an_http_date_is_refused(heade
         retry_after_seconds(header, RETRY_NOW)
 
 
+@pytest.mark.parametrize(
+    ("header", "shown"),
+    [("1.5", "'1.5'"), (" soon\t", "' soon\\t'"), ("x" * 100, repr("x" * 64))],
+)
+def test_a_refused_retry_after_names_the_value_it_was_given(header, shown):
+    from agent_bailiff.effector.kubernetes import retry_after_seconds
+
+    with pytest.raises(KubernetesUnavailable) as raised:
+        retry_after_seconds(header, RETRY_NOW)
+    assert str(raised.value) == (
+        f"the API server answered 429 with a Retry-After that is neither seconds nor an HTTP date: {shown}"
+    )
+
+
 def test_closing_the_pooled_transport_closes_idle_connections(pooled):
     pooled.request("GET", "/api", {}, None)
     pooled.close()

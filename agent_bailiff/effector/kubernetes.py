@@ -42,6 +42,7 @@ HTTP_DATES = (
     re.compile(f"{DAY_NAME} {MONTH} (?P<day>[0-9]{{2}}| [0-9]) {TIME_OF_DAY} (?P<year>[0-9]{{4}})"),
 )
 RETRY_AFTER_REFUSED = "the API server answered 429 with a Retry-After that is neither seconds nor an HTTP date"
+RETRY_AFTER_SHOWN = 64
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +68,12 @@ class Throttled(KubernetesUnavailable):
 def retry_after_seconds(value: str | None, now: float) -> float | None:
     if value is None:
         return None
-    value = value.strip(" \t")
-    if DELAY_SECONDS.fullmatch(value):
-        return float(value)
-    match = next((match for pattern in HTTP_DATES if (match := pattern.fullmatch(value))), None)
+    stripped = value.strip(" \t")
+    if DELAY_SECONDS.fullmatch(stripped):
+        return float(stripped)
+    match = next((match for pattern in HTTP_DATES if (match := pattern.fullmatch(stripped))), None)
     if match is None or int(match["second"]) > 60:
-        raise KubernetesUnavailable(RETRY_AFTER_REFUSED)
+        raise _refused(value)
     month = MONTHS.index(match["month"]) + 1
     year = int(match["year"])
     if len(match["year"]) == 2:
@@ -81,8 +82,12 @@ def retry_after_seconds(value: str | None, now: float) -> float | None:
     try:
         moment = datetime(year, month, int(match["day"]), int(match["hour"]), int(match["minute"]), tzinfo=UTC)
     except ValueError:
-        raise KubernetesUnavailable(RETRY_AFTER_REFUSED) from None
+        raise _refused(value) from None
     return max(0.0, moment.timestamp() + int(match["second"]) - now)
+
+
+def _refused(value: str) -> KubernetesUnavailable:
+    return KubernetesUnavailable(f"{RETRY_AFTER_REFUSED}: {value[:RETRY_AFTER_SHOWN]!r}")
 
 
 def _two_digit_year(two_digits: int, rest: tuple[int, ...], now: float) -> int:
