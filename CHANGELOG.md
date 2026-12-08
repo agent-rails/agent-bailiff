@@ -2,6 +2,18 @@
 
 Notable changes. This project follows [Semantic Versioning](https://semver.org). While on `0.x`, minor versions may include breaking changes.
 
+## [Unreleased]
+
+### Fixed
+
+- Quickstart certificates: `examples/quickstart/issue_certs.py check` reports every problem it finds. A fault in one leaf's certificate or key, or a probe that cannot start, no longer hides the other problems, and a key with an unknown algorithm is reported instead of raising.
+- `check` and the `issue` keep path report a `ca.pem` that holds other than one PEM block or that OpenSSL cannot load, and a CA that is not self-signed, has an unreadable public key or extensions, or is not a CA limited to path length 0.
+- Under `check --keys`, and when `issue` keeps a set, each service completes an in-memory TLS handshake with its own certificate and key against a Python client that trusts `ca.pem` with default verification. A set that client rejects is reported. agentgateway verifies with its own TLS stack, which this handshake does not exercise.
+
+### Changed
+
+- The 0.1.0 known limit planned to pin the CA fingerprint outside the writable certificate tree. That pin is dropped. Only the `certs` service mounts the trees writable; anyone else who can write them (host root, the docker group) can write a pin as well, so a pin keeps out no writer. The checks above detect accidental damage, not a hostile writer; see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+
 ## [0.1.0] - 2026-12-07
 
 First release on PyPI. Pre-release: interfaces and wire formats may change, and it is not ready for production use.

@@ -18,8 +18,14 @@ from pathlib import Path
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+    load_pem_private_key,
+)
 from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID
 
 QUICKSTART = Path(__file__).resolve().parents[1] / "examples" / "quickstart"
@@ -369,6 +375,347 @@ def pem_from_der(der):
     return ("-----BEGIN CERTIFICATE-----\n" + "\n".join(lines) + "\n-----END CERTIFICATE-----\n").encode()
 
 
+def replace_gateway_file(certs, name, data):
+    path = certs / "gateway" / "current" / name
+    make_writable(path)
+    path.write_bytes(data)
+
+
+def drop_gateway_certificate(certs):
+    os.unlink(certs / "gateway" / "current" / "gateway.pem")
+
+
+def corrupt_gateway_certificate(certs):
+    replace_gateway_file(certs, "gateway.pem", b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+
+
+def lock_gateway_key(certs):
+    if os.geteuid() == 0:
+        pytest.skip("root reads a mode 000 file")
+    os.chmod(certs / "gateway" / "current" / "gateway.key", 0)
+
+
+def put_rsa_gateway_key(certs):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    replace_gateway_file(certs, "gateway.key", key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+
+
+def truncate_gateway_key(certs):
+    data = (certs / "gateway" / "current" / "gateway.key").read_bytes()
+    replace_gateway_file(certs, "gateway.key", data[: len(data) // 2])
+
+
+def put_unknown_algorithm_gateway_key(certs):
+    key = load_pem_private_key((certs / "gateway" / "current" / "gateway.key").read_bytes(), None)
+    der = key.private_bytes(Encoding.DER, PrivateFormat.PKCS8, NoEncryption())
+    assert der.count(EC_PUBLIC_KEY_OID) == 1
+    body = base64.encodebytes(der.replace(EC_PUBLIC_KEY_OID, UNKNOWN_KEY_OID)).decode()
+    replace_gateway_file(
+        certs, "gateway.key", f"-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n".encode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("damage", "reported"),
+    [
+        (drop_gateway_certificate, "gateway.pem is missing or not a PEM certificate"),
+        (corrupt_gateway_certificate, "gateway.pem is missing or not a PEM certificate"),
+        (drop_gateway_key, "gateway.key is missing or unreadable"),
+        (lock_gateway_key, "gateway.key is missing or unreadable"),
+        (put_rsa_gateway_key, "gateway.key is not an EC key"),
+        (truncate_gateway_key, "gateway.key is missing or unreadable"),
+        (put_unknown_algorithm_gateway_key, "gateway.key is missing or unreadable"),
+    ],
+)
+def test_a_leaf_fault_keeps_earlier_problems(certs, capsys, damage, reported):
+    assert run(certs, "issue") == 0
+    damage(certs)
+    capsys.readouterr()
+    assert run(certs, "check", "--keys", "--margin-days", "100000") == 1
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    assert reported in error
+    assert "gateway.pem expires at" in error
+    assert "stub-upstream.pem expires at" in error
+
+
+CA_USAGE = x509.KeyUsage(
+    digital_signature=False,
+    content_commitment=False,
+    key_encipherment=False,
+    data_encipherment=False,
+    key_agreement=False,
+    key_cert_sign=True,
+    crl_sign=True,
+    encipher_only=False,
+    decipher_only=False,
+)
+BASIC_CONSTRAINTS_OID = b"\x06\x03\x55\x1d\x13"
+CA_CONSTRAINTS = x509.BasicConstraints(ca=True, path_length=0)
+
+
+def ca_extensions(key, *, basic=CA_CONSTRAINTS):
+    extensions = [] if basic is None else [(basic, True)]
+    return [*extensions, (CA_USAGE, True), (x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)]
+
+
+def write_public(path, data):
+    path.chmod(0o644)
+    path.write_bytes(data)
+
+
+def install_ca(certs, extensions, *, signer=None, edit=None, not_before=None, leaf_aki=True):
+    key = ec.generate_private_key(ec.SECP256R1())
+    old = ca(certs)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(old.subject)
+        .issuer_name(old.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before or old.not_valid_before_utc)
+        .not_valid_after(old.not_valid_after_utc)
+    )
+    for extension, critical in extensions(key):
+        builder = builder.add_extension(extension, critical=critical)
+    der = builder.sign(signer or key, hashes.SHA256()).public_bytes(Encoding.DER)
+    if edit is not None:
+        assert der.count(edit[0]) == 1
+        der = der.replace(*edit)
+    write_public(certs / "public" / "current" / "ca.pem", pem_from_der(der))
+    for service in SERVICES:
+        original = leaf(certs, service)
+        leaf_builder = (
+            x509.CertificateBuilder()
+            .subject_name(original.subject)
+            .issuer_name(old.subject)
+            .public_key(original.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(original.not_valid_before_utc)
+            .not_valid_after(original.not_valid_after_utc)
+        )
+        for extension in original.extensions:
+            value = extension.value
+            if isinstance(value, x509.AuthorityKeyIdentifier):
+                if not leaf_aki:
+                    continue
+                value = x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key())
+            leaf_builder = leaf_builder.add_extension(value, critical=extension.critical)
+        data = leaf_builder.sign(key, hashes.SHA256()).public_bytes(Encoding.PEM)
+        write_public(certs / "public" / "current" / f"{service}.pem", data)
+        write_public(certs / service / "current" / f"{service}.pem", data)
+
+
+CHECKS = [("check",), ("check", "--keys"), ("issue",)]
+
+
+def refused(certs, capsys, arguments):
+    capsys.readouterr()
+    assert run(certs, *arguments) == 1
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    return error
+
+
+@pytest.mark.parametrize(
+    ("extensions", "signer", "reported"),
+    [
+        (lambda key: ca_extensions(key, basic=None), None, "ca.pem is not a CA limited to path length 0"),
+        (
+            lambda key: ca_extensions(key, basic=x509.BasicConstraints(ca=False, path_length=None)),
+            None,
+            "ca.pem is not a CA limited to path length 0",
+        ),
+        (
+            lambda key: ca_extensions(key, basic=x509.BasicConstraints(ca=True, path_length=None)),
+            None,
+            "ca.pem is not a CA limited to path length 0",
+        ),
+        (
+            lambda key: ca_extensions(key, basic=x509.BasicConstraints(ca=True, path_length=1)),
+            None,
+            "ca.pem is not a CA limited to path length 0",
+        ),
+        (ca_extensions, ec.generate_private_key(ec.SECP256R1()), "ca.pem is not self-signed"),
+    ],
+    ids=["no-basic-constraints", "not-a-ca", "unlimited-path", "path-length-1", "not-self-signed"],
+)
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_a_ca_with_a_bad_profile_is_reported(certs, capsys, extensions, signer, reported, arguments):
+    assert run(certs, "issue") == 0
+    install_ca(certs, extensions, signer=signer)
+    error = refused(certs, capsys, arguments)
+    assert reported in error
+    assert "is not signed by the install CA" not in error
+
+
+def strict_client_accepts(certs, service="gateway"):
+    context = ssl.create_default_context(cafile=certs / "public" / "current" / "ca.pem")
+    server = serve_leaf(certs, service)
+    try:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as raw:
+            with context.wrap_socket(raw, server_hostname=SERVICES[service].names[0]):
+                return True
+    except ssl.SSLCertVerificationError:
+        return False
+    finally:
+        server.close()
+
+
+def test_a_set_under_a_rebuilt_ca_with_the_issued_profile_passes(certs):
+    assert run(certs, "issue") == 0
+    install_ca(certs, ca_extensions)
+    assert strict_client_accepts(certs)
+    assert run(certs, "check", "--keys") == 0
+    assert run(certs, "issue") == 0
+
+
+def without(kind):
+    return lambda key: [entry for entry in ca_extensions(key) if not isinstance(entry[0], kind)]
+
+
+def non_critical_constraints(key):
+    return [
+        (value, False if isinstance(value, x509.BasicConstraints) else critical)
+        for value, critical in ca_extensions(key)
+    ]
+
+
+CRL_ONLY_USAGE = x509.KeyUsage(
+    digital_signature=False,
+    content_commitment=False,
+    key_encipherment=False,
+    data_encipherment=False,
+    key_agreement=False,
+    key_cert_sign=False,
+    crl_sign=True,
+    encipher_only=False,
+    decipher_only=False,
+)
+
+
+def usage_without_cert_sign(key):
+    return [
+        (CRL_ONLY_USAGE if isinstance(value, x509.KeyUsage) else value, critical)
+        for value, critical in ca_extensions(key)
+    ]
+
+
+UNKNOWN_CRITICAL = x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.6.1.4.1.55555.1"), b"\x05\x00")
+TOMORROW = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=1)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {"extensions": non_critical_constraints},
+        {"extensions": without(x509.SubjectKeyIdentifier)},
+        {"extensions": without(x509.KeyUsage)},
+        {"extensions": usage_without_cert_sign},
+        {"extensions": ca_extensions, "not_before": TOMORROW},
+        {"extensions": lambda key: [*ca_extensions(key), (UNKNOWN_CRITICAL, True)]},
+        {"extensions": ca_extensions, "leaf_aki": False},
+    ],
+    ids=[
+        "non-critical-basic-constraints",
+        "no-subject-key-identifier",
+        "no-key-usage",
+        "key-usage-without-cert-sign",
+        "not-yet-valid",
+        "unknown-critical-extension",
+        "leaf-without-authority-key-identifier",
+    ],
+)
+@pytest.mark.parametrize("arguments", [("check", "--keys"), ("issue",)])
+def test_the_handshake_matches_a_strict_client(certs, capsys, variant, arguments):
+    assert run(certs, "issue") == 0
+    install_ca(certs, **variant)
+    assert not strict_client_accepts(certs)
+    error = refused(certs, capsys, arguments)
+    for service in SERVICES:
+        assert f"{service} fails TLS with the install CA" in error
+
+
+def test_the_handshake_needs_no_network(certs, monkeypatch):
+    assert run(certs, "issue") == 0
+
+    def refuse(*arguments, **options):
+        raise OSError("the network is off")
+
+    monkeypatch.setattr(socket, "socket", refuse)
+    assert run(certs, "check", "--keys") == 0
+
+
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_a_ca_with_unreadable_extensions_still_reports_its_signature(certs, capsys, arguments):
+    assert run(certs, "issue") == 0
+
+    def duplicated(key):
+        return [*ca_extensions(key), (SECOND_NAME, False)]
+
+    install_ca(certs, duplicated, edit=(ISSUER_ALTERNATIVE_NAME_OID, BASIC_CONSTRAINTS_OID))
+    error = refused(certs, capsys, arguments)
+    assert "ca.pem has unreadable extensions" in error
+    assert "ca.pem is not self-signed" in error
+
+
+def other_ca(certs):
+    other = certs.parent / "other"
+    for name in NAMES:
+        (other / name).mkdir(parents=True)
+    assert run(other, "issue") == 0
+    return (other / "public" / "current" / "ca.pem").read_bytes()
+
+
+def as_trusted_certificate(data):
+    return data.replace(b"BEGIN CERTIFICATE", b"BEGIN TRUSTED CERTIFICATE").replace(
+        b"END CERTIFICATE", b"END TRUSTED CERTIFICATE"
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        other_ca,
+        lambda certs: as_trusted_certificate(other_ca(certs)),
+        lambda certs: certs_module.private_pem(ec.generate_private_key(ec.SECP256R1())),
+        lambda certs: b"-----BEGIN CERTIFICATE-----\nMIIB\n",
+    ],
+    ids=["second-certificate", "trusted-certificate", "private-key", "truncated-block"],
+)
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_a_ca_file_with_a_second_pem_block_is_reported(certs, capsys, extra, arguments):
+    assert run(certs, "issue") == 0
+    path = certs / "public" / "current" / "ca.pem"
+    write_public(path, path.read_bytes() + extra(certs))
+    error = refused(certs, capsys, arguments)
+    assert "ca.pem holds 2 PEM blocks, not one certificate" in error
+    assert "fails TLS with the install CA" not in error
+
+
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_a_ca_file_openssl_cannot_load_is_reported_once(certs, capsys, arguments):
+    assert run(certs, "issue") == 0
+    path = certs / "public" / "current" / "ca.pem"
+    first, rest = path.read_bytes().split(b"\n", 1)
+    write_public(path, first + b"\nComment: x\n\n" + rest)
+    error = refused(certs, capsys, arguments)
+    assert "ca.pem cannot be loaded by OpenSSL" in error
+    assert "fails TLS with the install CA" not in error
+
+
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_an_unknown_ca_key_algorithm_is_unreadable_not_unsigned(certs, capsys, arguments):
+    assert run(certs, "issue") == 0
+    path = certs / "public" / "current" / "ca.pem"
+    der = ca(certs).public_bytes(Encoding.DER)
+    assert der.count(EC_PUBLIC_KEY_OID) == 1
+    write_public(path, pem_from_der(der.replace(EC_PUBLIC_KEY_OID, UNKNOWN_KEY_OID)))
+    error = refused(certs, capsys, arguments)
+    assert "ca.pem has an unreadable public key" in error
+    assert "ca.pem is not self-signed" not in error
+
+
 def test_a_first_issue_killed_before_its_switch_is_replaced_on_rerun(certs):
     (certs / "gateway" / "gen-0001").mkdir()
     assert run(certs, "issue") == 0
@@ -600,6 +947,19 @@ def test_a_probe_of_a_certificate_the_ca_signed_for_another_service_names_it(cer
     finally:
         server.close()
     assert "serves a certificate other than the current one" in capsys.readouterr().err
+
+
+def test_a_probe_fault_keeps_check_problems(certs, capsys):
+    assert run(certs, "issue") == 0
+    os.unlink(certs / "public" / "current" / "gateway.pem")
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+    capsys.readouterr()
+    assert run(certs, "check", "--margin-days", "100000", "--probe", f"gateway=127.0.0.1:{port}") == 1
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    assert "stub-upstream.pem expires at" in error
+    assert f"gateway at 127.0.0.1:{port} cannot be probed" in error
 
 
 def test_probes_of_silent_servers_finish_within_one_check_deadline(certs, monkeypatch, capsys):
