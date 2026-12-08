@@ -297,6 +297,8 @@ PIN_CHECK_YML = r"""name: pins
 
 on:
   pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -326,7 +328,7 @@ jobs:
 """
 
 
-def test_pull_requests_check_the_pins_they_add_or_change_against_their_tags():
+def test_pull_requests_check_new_pins_and_a_weekly_run_checks_every_pin_against_its_tag():
     assert PIN_CHECK.read_text() == PIN_CHECK_YML
 
 
