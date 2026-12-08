@@ -464,7 +464,7 @@ def write_public(path, data):
     path.write_bytes(data)
 
 
-def install_ca(certs, extensions, *, signer=None, edit=None):
+def install_ca(certs, extensions, *, signer=None, edit=None, not_before=None, leaf_aki=True):
     key = ec.generate_private_key(ec.SECP256R1())
     old = ca(certs)
     builder = (
@@ -473,7 +473,7 @@ def install_ca(certs, extensions, *, signer=None, edit=None):
         .issuer_name(old.subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(old.not_valid_before_utc)
+        .not_valid_before(not_before or old.not_valid_before_utc)
         .not_valid_after(old.not_valid_after_utc)
     )
     for extension, critical in extensions(key):
@@ -497,6 +497,8 @@ def install_ca(certs, extensions, *, signer=None, edit=None):
         for extension in original.extensions:
             value = extension.value
             if isinstance(value, x509.AuthorityKeyIdentifier):
+                if not leaf_aki:
+                    continue
                 value = x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key())
             leaf_builder = leaf_builder.add_extension(value, critical=extension.critical)
         data = leaf_builder.sign(key, hashes.SHA256()).public_bytes(Encoding.PEM)
@@ -547,11 +549,101 @@ def test_a_ca_with_a_bad_profile_is_reported(certs, capsys, extensions, signer, 
     assert "is not signed by the install CA" not in error
 
 
+def strict_client_accepts(certs, service="gateway"):
+    context = ssl.create_default_context(cafile=certs / "public" / "current" / "ca.pem")
+    server = serve_leaf(certs, service)
+    try:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as raw:
+            with context.wrap_socket(raw, server_hostname=SERVICES[service].names[0]):
+                return True
+    except ssl.SSLCertVerificationError:
+        return False
+    finally:
+        server.close()
+
+
 def test_a_set_under_a_rebuilt_ca_with_the_issued_profile_passes(certs):
     assert run(certs, "issue") == 0
     install_ca(certs, ca_extensions)
+    assert strict_client_accepts(certs)
     assert run(certs, "check", "--keys") == 0
     assert run(certs, "issue") == 0
+
+
+def without(kind):
+    return lambda key: [entry for entry in ca_extensions(key) if not isinstance(entry[0], kind)]
+
+
+def non_critical_constraints(key):
+    return [
+        (value, False if isinstance(value, x509.BasicConstraints) else critical)
+        for value, critical in ca_extensions(key)
+    ]
+
+
+CRL_ONLY_USAGE = x509.KeyUsage(
+    digital_signature=False,
+    content_commitment=False,
+    key_encipherment=False,
+    data_encipherment=False,
+    key_agreement=False,
+    key_cert_sign=False,
+    crl_sign=True,
+    encipher_only=False,
+    decipher_only=False,
+)
+
+
+def usage_without_cert_sign(key):
+    return [
+        (CRL_ONLY_USAGE if isinstance(value, x509.KeyUsage) else value, critical)
+        for value, critical in ca_extensions(key)
+    ]
+
+
+UNKNOWN_CRITICAL = x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.6.1.4.1.55555.1"), b"\x05\x00")
+TOMORROW = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=1)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {"extensions": non_critical_constraints},
+        {"extensions": without(x509.SubjectKeyIdentifier)},
+        {"extensions": without(x509.KeyUsage)},
+        {"extensions": usage_without_cert_sign},
+        {"extensions": ca_extensions, "not_before": TOMORROW},
+        {"extensions": lambda key: [*ca_extensions(key), (UNKNOWN_CRITICAL, True)]},
+        {"extensions": ca_extensions, "leaf_aki": False},
+    ],
+    ids=[
+        "non-critical-basic-constraints",
+        "no-subject-key-identifier",
+        "no-key-usage",
+        "key-usage-without-cert-sign",
+        "not-yet-valid",
+        "unknown-critical-extension",
+        "leaf-without-authority-key-identifier",
+    ],
+)
+@pytest.mark.parametrize("arguments", [("check", "--keys"), ("issue",)])
+def test_the_handshake_matches_a_strict_client(certs, capsys, variant, arguments):
+    assert run(certs, "issue") == 0
+    install_ca(certs, **variant)
+    assert not strict_client_accepts(certs)
+    error = refused(certs, capsys, arguments)
+    for service in SERVICES:
+        assert f"{service} fails TLS with the install CA" in error
+
+
+def test_the_handshake_needs_no_network(certs, monkeypatch):
+    assert run(certs, "issue") == 0
+
+    def refuse(*arguments, **options):
+        raise OSError("the network is off")
+
+    monkeypatch.setattr(socket, "socket", refuse)
+    assert run(certs, "check", "--keys") == 0
 
 
 @pytest.mark.parametrize("arguments", CHECKS)

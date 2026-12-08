@@ -6,9 +6,11 @@ interrupted run, is refused. --reissue writes a new generation in every
 directory, switches each one's current symlink only after every file is on disk, then deletes every other
 generation and syncs each directory, so no earlier key stays on disk. check fails when the set is incomplete, has a
 CA that is not self-signed or not limited to path length 0, does not chain, names other hosts, or expires within the
-margin, and can probe each served certificate over TLS, including
-the configured upstream's when it is a server in the stack, all within one deadline below the healthcheck timeout;
-name resolution runs under that deadline too, and each address is tried with the time left."""
+margin. With --keys, which the kept-set check on rerun uses, it also matches each key to its leaf and runs an
+in-memory TLS handshake per service against a strict Python client trusting ca.pem, with no socket. check can probe
+each served certificate over TLS, including the configured upstream's when it is a server in the stack, all within
+one deadline below the healthcheck timeout; name resolution runs under that deadline too, and each address is tried
+with the time left."""
 
 from __future__ import annotations
 
@@ -52,6 +54,7 @@ DEFAULT_DAYS = 365
 MARGIN_DAYS = 30
 SKEW = datetime.timedelta(minutes=5)
 CHECK_DEADLINE_SECONDS = 8
+HANDSHAKE_ROUNDS = 8
 RUNBOOK = (
     "the certificate set is partial or mixed; reissue it with the stack stopped: "
     "docker compose stop && docker compose run --rm certs issue --reissue && docker compose up -d"
@@ -370,8 +373,37 @@ def check_leaf(
     if leaf.not_valid_after_utc <= deadline:
         problems.append(f"{service}.pem expires at {leaf.not_valid_after_utc.isoformat()}")
     if keys:
-        problems.extend(check_keys(certs, service, leaf))
+        problems.extend(check_keys(certs, service, leaf) or handshake(certs, service, names))
     return problems
+
+
+def handshake(certs: Path, service: str, names: Sequence[str]) -> list[str]:
+    directory = certs / service / CURRENT
+    client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
+    try:
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(directory / f"{service}.pem", directory / f"{service}.key")
+        client = ssl.create_default_context(cafile=certs / PUBLIC / CURRENT / "ca.pem")
+        client_side = client.wrap_bio(client_in, client_out, server_hostname=names[0])
+        server_side = server.wrap_bio(server_in, server_out, server_side=True)
+        for _ in range(HANDSHAKE_ROUNDS):
+            client_done = advance(client_side)
+            server_in.write(client_out.read())
+            server_done = advance(server_side)
+            client_in.write(server_out.read())
+            if client_done and server_done:
+                return []
+    except OSError as error:
+        return [f"{service} fails TLS with the install CA: {error}"]
+    return [f"{service} did not finish a TLS handshake within {HANDSHAKE_ROUNDS} rounds"]
+
+
+def advance(connection: ssl.SSLObject) -> bool:
+    try:
+        connection.do_handshake()
+    except ssl.SSLWantReadError:
+        return False
+    return True
 
 
 def check_keys(certs: Path, service: str, leaf: x509.Certificate | None) -> list[str]:
@@ -506,7 +538,7 @@ def main(argv: Sequence[str] | None = None, services: Mapping[str, Service] = SE
     issuing.add_argument("--reissue", action="store_true", help="issue a new CA and every leaf; stop the stack first")
     checking = commands.add_parser("check", help="exit 1 when the set is incomplete or expires within the margin")
     checking.add_argument("--margin-days", type=int, default=MARGIN_DAYS)
-    checking.add_argument("--keys", action="store_true", help="also check each key against its certificate")
+    checking.add_argument("--keys", action="store_true", help="also check each key and run an in-memory TLS handshake")
     checking.add_argument("--probe", type=parse_probe, action="append", default=[], help="SERVICE=HOST:PORT")
     checking.add_argument(
         "--probe-upstream", type=Path, help="upstream config; probe its url when a stack server serves it"
