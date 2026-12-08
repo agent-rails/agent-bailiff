@@ -672,6 +672,19 @@ def test_a_probe_of_a_certificate_the_ca_signed_for_another_service_names_it(cer
     assert "serves a certificate other than the current one" in capsys.readouterr().err
 
 
+def test_a_probe_fault_keeps_check_problems(certs, capsys):
+    assert run(certs, "issue") == 0
+    os.unlink(certs / "public" / "current" / "gateway.pem")
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+    capsys.readouterr()
+    assert run(certs, "check", "--margin-days", "100000", "--probe", f"gateway=127.0.0.1:{port}") == 1
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    assert "stub-upstream.pem expires at" in error
+    assert f"gateway at 127.0.0.1:{port} cannot be probed" in error
+
+
 def test_probes_of_silent_servers_finish_within_one_check_deadline(certs, monkeypatch, capsys):
     assert run(certs, "issue") == 0
     monkeypatch.setattr(certs_module, "CHECK_DEADLINE_SECONDS", 1, raising=False)

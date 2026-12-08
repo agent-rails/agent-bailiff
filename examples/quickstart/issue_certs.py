@@ -440,8 +440,11 @@ def probe(certs: Path, service: str, address: str, deadline: float) -> list[str]
     host, _, port = address.rpartition(":")
     if not host or not port.isdigit():
         return [f"probe {address!r} is not host:port"]
-    context = ssl.create_default_context(cafile=certs / PUBLIC / CURRENT / "ca.pem")
-    expected = load_certificate(certs / PUBLIC / CURRENT / f"{service}.pem").public_bytes(Encoding.DER)
+    try:
+        context = ssl.create_default_context(cafile=certs / PUBLIC / CURRENT / "ca.pem")
+        expected = load_certificate(certs / PUBLIC / CURRENT / f"{service}.pem").public_bytes(Encoding.DER)
+    except (CertError, OSError) as error:
+        return [f"{service} at {address} cannot be probed: {error}"]
     try:
         with connect(host, int(port), deadline) as raw:
             raw.settimeout(seconds_left(deadline))
