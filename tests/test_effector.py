@@ -692,8 +692,9 @@ def test_a_refused_outcome_the_docket_does_not_record_is_logged_with_its_op_id(t
     docket = RecordingDocket(fail_on=("outcome",))
     if case == "token_expired":
         token_file.write_text(service_account_token("effector", issued_at=NOW + 3 - 600) + "\n")
-        reads = iter((NOW + 2, NOW + 3))
-        instance, transport, _ = effector(token_file, docket=docket, clock=lambda: next(reads))
+        instance, transport, _ = effector(
+            token_file, docket=docket, clock=lambda: NOW + 3 if docket.entries else NOW + 2
+        )
     else:
         status = 403 if case == "kubernetes_403" else 200
         instance, transport, _ = effector(token_file, FakeTransport(status=status, body=b"{}"), docket)
