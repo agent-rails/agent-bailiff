@@ -520,14 +520,15 @@ class RbacAudit:
         raise KubernetesUnavailable(f"{path} has more than {MAX_PAGES} pages")
 
     def _request(self, token_file: Path, method: str, path: str, body: object) -> dict[str, Any]:
-        token = read_token(token_file)
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        headers = {"Accept": "application/json"}
         payload = None
         if body is not None:
             payload = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         for attempt in range(THROTTLE_RETRIES + 1):
             timeout = min(SOCKET_TIMEOUT_SECONDS, self._remaining())
+            token = read_token(token_file)
+            headers["Authorization"] = f"Bearer {token}"
             if expired(token, self._clock()):
                 raise TokenExpired(f"the token in {token_file} has expired")
             try:

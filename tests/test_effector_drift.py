@@ -242,8 +242,7 @@ def make_audit(api, tmp_path, platform, **options):
         TENANTS,
         CATALOG.operations,
         platform=platform,
-        sleep=SLEEPS.append,
-        **({"clock": lambda: NOW} | options),
+        **({"clock": lambda: NOW, "sleep": SLEEPS.append} | options),
     )
 
 
@@ -580,6 +579,28 @@ def test_a_token_that_expires_during_the_check_stops_it_at_the_next_request(api,
     with pytest.raises(TokenExpired):
         audit.check()
     assert [path for _, path, _ in api.requests] == [VERSION_PATH]
+
+
+def test_a_token_rotated_during_a_throttle_backoff_is_sent_on_the_retry(api, tmp_path, monkeypatch):
+    now = [NOW]
+    fresh = {
+        "effector": service_account_token("effector", issued_at=NOW + 300),
+        "audit": service_account_token("effector-audit", issued_at=NOW + 300),
+    }
+    monkeypatch.setitem(TOKENS, f"Bearer {fresh['effector']}", "effector")
+    monkeypatch.setitem(TOKENS, f"Bearer {fresh['audit']}", "effector-audit")
+
+    def rotate(delay):
+        for name, token in fresh.items():
+            (tmp_path / name).write_text(token)
+        now[0] = NOW + 600
+
+    audit = make_audit(api, tmp_path, "upstream", clock=lambda: now[0], sleep=rotate)
+    api.throttled = 1
+    assert audit.check() == []
+    sent = [authorization for _, _, authorization in api.requests]
+    assert sent[0] == f"Bearer {AUDIT_TOKEN}"
+    assert sent[1] == f"Bearer {fresh['audit']}"
 
 
 class Clock:
