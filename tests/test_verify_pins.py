@@ -125,6 +125,14 @@ def test_a_digest_without_a_name_and_tag_is_refused(line):
         f"      - uses: actions/checkout/sub@{CHECKOUT} # v7.0.1",
         "      - uses: ./.github/actions/local",
         f"      - uses: actions/checkout@{CHECKOUT} # ../../../users/octocat",
+        "      -  uses: evil-org/two-space@main",
+        "      - {uses: evil-org/flow@main}",
+        '      - "uses": evil-org/quoted@main',
+        "      - 'uses': evil-org/single-quoted@main",
+        f"        uses : actions/checkout@{CHECKOUT} # v7.0.1",
+        '      - "u\\x73es": evil-org/escaped@main',
+        "      - !!str uses: evil-org/tagged@main",
+        "        run: echo uses: nothing",
     ],
 )
 def test_a_uses_without_a_sha_and_tag_comment_is_refused(line):
@@ -133,8 +141,8 @@ def test_a_uses_without_a_sha_and_tag_comment_is_refused(line):
     assert errors == [f"cannot check a uses: without owner/repo@<sha> # <tag>: {line.strip()}"]
 
 
-def test_lines_that_only_mention_uses_are_not_actions():
-    assert verify_pins.action_pins(["        run: echo uses: nothing", "# uses: nothing"]) == (set(), [])
+def test_comment_lines_are_not_actions():
+    assert verify_pins.action_pins(["# uses: nothing", "      # - uses: evil-org/commented@main"]) == (set(), [])
 
 
 def recorded(responses, monkeypatch):
@@ -286,6 +294,28 @@ def test_a_pin_without_a_tag_fails_before_anything_is_resolved(repository):
         f'cannot check a digest without a name:tag: BUSYBOX = "docker.io/library/busybox@sha256:{NODE}"'
     ]
     assert calls == []
+
+
+def test_every_workflow_line_with_a_uses_key_is_checked(repository):
+    hostile = [
+        "  -  uses: evil-org/two-space@main",
+        "  - {uses: evil-org/flow@main}",
+        '  - "uses": evil-org/quoted@main',
+        "  - uses : evil-org/spaced@main",
+        '  - "u\\x73es": evil-org/escaped@main',
+    ]
+    commit(
+        repository,
+        {
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+            ".github/workflows/evil.yml": "steps:\n" + "\n".join(hostile) + "\n",
+        },
+    )
+    resolve, calls = upstream({})
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert sorted(problems) == sorted(
+        f"cannot check a uses: without owner/repo@<sha> # <tag>: {line.strip()}" for line in hostile
+    )
 
 
 def test_a_checkout_without_pins_fails(tmp_path):

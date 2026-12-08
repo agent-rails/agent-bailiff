@@ -47,12 +47,37 @@ def test_every_workflow_is_checked():
     assert [path.name for path in WORKFLOWS] == ["ci.yml", "image-scan.yml", "pins.yml", "release.yml"]
 
 
+def unpinned_uses(text):
+    keyed = [
+        line
+        for line in text.splitlines()
+        if re.search(r"""\buses["']?\s*:|"[^"]*\\[^"]*"\s*:""", line) and not re.fullmatch(r"\s*#.*", line)
+    ]
+    return [
+        line for line in keyed if not re.fullmatch(r"\s*(?:- )?uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v[\w.-]+", line)
+    ]
+
+
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
 def test_workflow_actions_are_pinned_to_commit_shas(workflow):
-    uses = re.findall(r"^\s*(?:- )?uses:\s*(\S+)", workflow.read_text(), re.MULTILINE)
-    assert uses
-    for reference in uses:
-        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", reference), reference
+    text = workflow.read_text()
+    assert "uses: " in text
+    assert unpinned_uses(text) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "      -  uses: evil-org/two-space@main",
+        "      - {uses: evil-org/flow@main}",
+        '      - "uses": evil-org/quoted@main',
+        "      - uses : evil-org/spaced@main",
+        '      - "u\\x73es": evil-org/escaped@main',
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    ],
+)
+def test_an_action_in_any_yaml_form_must_be_pinned(line):
+    assert unpinned_uses(f"    steps:\n{line}\n") == [line]
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
