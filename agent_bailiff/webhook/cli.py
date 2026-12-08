@@ -4,12 +4,13 @@ import argparse
 import json
 import logging
 import math
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from agent_bailiff.core_dumps import turn_off_dumping
 from agent_bailiff.effector.catalog import OperationCatalog
-from agent_bailiff.effector.kubernetes import PooledTransport, read_token
+from agent_bailiff.effector.kubernetes import KubernetesUnavailable, PooledTransport, read_token
 from agent_bailiff.effector.rbac import parse_tenants
 from agent_bailiff.effector.release import ReleaseCheckConfig
 from agent_bailiff.keys import parse_pinned_keys
@@ -131,22 +132,22 @@ def main(argv: list[str] | None = None) -> int:
         manifest = _pins(args.manifest)
         tenants = parse_tenants(args.tenant)
         users = [f"bailiff:{tenant}:{identity}" for tenant in tenants for identity in ("read", "scale", "restart")]
-        transport = PooledTransport(args.kube_host, args.kube_port, args.kube_ca, args.review_workers)
-        audit_check = WebhookAudit(
-            transport,
-            read_token(args.token_file),
-            manifest,
-            args.effector_namespace,
-            args.effector_account,
-            users,
-            sorted({namespace for namespaces in tenants.values() for namespace in namespaces}),
-            review_workers=args.review_workers,
-            review_deadline=args.review_deadline,
-        )
-        try:
+        with closing(PooledTransport(args.kube_host, args.kube_port, args.kube_ca, args.review_workers)) as transport:
+            try:
+                audit_check = WebhookAudit(
+                    transport,
+                    read_token(args.token_file),
+                    manifest,
+                    args.effector_namespace,
+                    args.effector_account,
+                    users,
+                    sorted({namespace for namespaces in tenants.values() for namespace in namespaces}),
+                    review_workers=args.review_workers,
+                    review_deadline=args.review_deadline,
+                )
+            except (KubernetesUnavailable, ValueError) as exc:
+                parser.error(str(exc))
             problems = audit_check.check()
-        finally:
-            transport.close()
         for problem in problems:
             print(problem)
         return 1 if problems else 0

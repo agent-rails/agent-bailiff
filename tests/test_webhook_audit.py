@@ -6,7 +6,7 @@ import time
 import pytest
 from test_effector import AUDIT_TOKEN, CATALOG, NESTED_TOKEN, NOW, service_account_token
 
-from agent_bailiff.effector.kubernetes import Throttled
+from agent_bailiff.effector.kubernetes import KubernetesUnavailable, Throttled
 from agent_bailiff.webhook import audit as audit_module
 from agent_bailiff.webhook import cli as webhook_cli
 from agent_bailiff.webhook.audit import (
@@ -1279,6 +1279,41 @@ def test_audit_cli_passes_review_workers_and_deadline(tmp_path, monkeypatch):
     assert seen == {"review_workers": 2, "review_deadline": 900.0}
     assert sizes == [8, 2]
     assert closed == [True, True]
+
+
+def unreadable_token_file(path):
+    raise KubernetesUnavailable(f"cannot read the token file {path}: missing")
+
+
+@pytest.mark.parametrize(
+    ("token", "manifest", "message"),
+    [
+        (lambda path: "token", {}, "the webhook audit token must be a service account token with iat and exp"),
+        (lambda path: NESTED_TOKEN, {}, "the webhook audit token must be a service account token with iat and exp"),
+        (unreadable_token_file, {}, "cannot read the token file"),
+        (lambda path: AUDIT_TOKEN, {"items": []}, "audit needs the full webhook manifest set"),
+    ],
+)
+def test_audit_cli_reports_an_audit_it_cannot_start_and_closes_the_transport(
+    tmp_path, monkeypatch, capsys, token, manifest, message
+):
+    closed = []
+
+    class RecordingTransport:
+        def __init__(self, host, port, ca, size):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(webhook_cli, "PooledTransport", RecordingTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", token)
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifest)
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path))
+    assert exited.value.code == 2
+    assert message in capsys.readouterr().err
+    assert closed == [True]
 
 
 @pytest.mark.parametrize(
