@@ -85,7 +85,12 @@ def test_pins_that_match_their_tags_pass():
         ]
     )
     actions, _ = verify_pins.action_pins(
-        [f"      - uses: actions/checkout@{CHECKOUT} # v7.0.1", f"        uses: actions/cache@{'a' * 40} # v6.1.0"]
+        [
+            f"      - uses: actions/checkout@{CHECKOUT} # v7.0.1",
+            f"        uses: actions/cache@{'a' * 40} # v6.1.0",
+            f"      - uses: {'a' * 39}/{'r' * 100}@{CHECKOUT} # v1",
+            f"      - uses: astral-sh/setup_uv.next@{CHECKOUT} # v10.4.2",
+        ]
     )
     assert images == {
         Pin("image", "python", "3.13.18-slim", NODE),
@@ -95,10 +100,12 @@ def test_pins_that_match_their_tags_pass():
     assert actions == {
         Pin("action", "actions/checkout", "v7.0.1", CHECKOUT),
         Pin("action", "actions/cache", "v6.1.0", "a" * 40),
+        Pin("action", f"{'a' * 39}/{'r' * 100}", "v1", CHECKOUT),
+        Pin("action", "astral-sh/setup_uv.next", "v10.4.2", CHECKOUT),
     }
     resolve, calls = upstream({(pin.name, pin.tag): pin.digest for pin in images | actions})
     assert verify_pins.mismatches(images | actions, {"image": resolve, "action": resolve}) == []
-    assert len(calls) == 5
+    assert len(calls) == 7
 
 
 @pytest.mark.parametrize(
@@ -133,6 +140,16 @@ def test_a_digest_without_a_name_and_tag_is_refused(line):
         '      - "u\\x73es": evil-org/escaped@main',
         "      - !!str uses: evil-org/tagged@main",
         "        run: echo uses: nothing",
+        f"      - uses: ../checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: ./checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: actions/..@{CHECKOUT} # v7.0.1",
+        f"      - uses: actions/.@{CHECKOUT} # v7.0.1",
+        f"      - uses: -actions/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: actions-/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: act_ions/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: act.ions/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: {'a' * 40}/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: actions/{'c' * 101}@{CHECKOUT} # v7.0.1",
     ],
 )
 def test_a_uses_without_a_sha_and_tag_comment_is_refused(line):

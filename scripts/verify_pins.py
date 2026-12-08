@@ -13,7 +13,9 @@ DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 IMAGE = re.compile(r"(?<![\w./:@-])([a-z0-9][\w.-]*(?:/[\w.-]+)*):(\w[\w.-]*)@sha256:([0-9a-f]{64})")
 USES = re.compile(r"""\buses["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 COMMENT = re.compile(r"\s*#.*")
-ACTION = re.compile(r"\s*(?:- )?uses: ([\w.-]+/[\w.-]+)@([0-9a-f]{40}) # (\w[\w.-]*)")
+OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
+REPOSITORY = r"(?!\.\.?@)[A-Za-z0-9_.-]{1,100}"
+ACTION = re.compile(rf"\s*(?:- )?uses: ({OWNER}/{REPOSITORY})@([0-9a-f]{{40}}) # (\w[\w.-]*)")
 
 Resolver = Callable[[str, str], str]
 
