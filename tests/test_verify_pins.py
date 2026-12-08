@@ -362,7 +362,10 @@ def recorded(responses, monkeypatch):
         assert kwargs["capture_output"] is True
         assert kwargs["timeout"] == verify_pins.TIMEOUT_SECONDS
         response = responses[tuple(command)]
-        returncode, stdout, stderr = response.pop(0) if isinstance(response, list) else (0, response, "")
+        outcome = response.pop(0) if isinstance(response, list) else (0, response, "")
+        if isinstance(outcome, Exception):
+            raise outcome
+        returncode, stdout, stderr = outcome
         return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr=stderr)
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
@@ -466,6 +469,83 @@ def test_a_lookup_that_fails_for_another_reason_is_not_retried(monkeypatch):
         verify_pins.tag_commit("actions/checkout", "v7.0.1")
     assert len(commands) == 1
     assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: evil.example/x:500: not found",
+        "gh: Not Found (HTTP 404): repos/a/b/git/ref/tags/v429",
+        "ERROR: manifest unknown: 503 layers missing",
+    ],
+)
+def test_a_lookup_whose_error_only_mentions_a_throttling_code_is_not_retried(stderr, monkeypatch):
+    commands = recorded({CHECKOUT_REF: [(1, "", stderr)]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 1
+    assert sleeps == []
+
+
+def test_a_lookup_that_times_out_is_retried_and_recovers(monkeypatch):
+    timeout = subprocess.TimeoutExpired(list(CHECKOUT_REF), verify_pins.TIMEOUT_SECONDS)
+    commands = recorded({CHECKOUT_REF: [timeout, timeout, (0, fixture("checkout-v7.0.1-ref.json"), "")]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1") == CHECKOUT
+    assert len(commands) == 3
+    assert sleeps == [1, 2]
+
+
+def test_a_lookup_that_times_out_on_every_attempt_fails_after_three(monkeypatch):
+    timeout = subprocess.TimeoutExpired(list(CHECKOUT_REF), verify_pins.TIMEOUT_SECONDS)
+    commands = recorded({CHECKOUT_REF: [timeout] * 4}, monkeypatch)
+    monkeypatch.setattr(verify_pins.time, "sleep", lambda _: None)
+    with pytest.raises(subprocess.TimeoutExpired):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 3
+
+
+def test_a_chain_of_annotated_tags_longer_than_the_cap_is_refused(monkeypatch):
+    loop = json.dumps({"object": {"type": "tag", "sha": ARBITRARY[:40]}})
+    commands = recorded(
+        {
+            CHECKOUT_REF: loop,
+            ("gh", "api", f"repos/actions/checkout/git/tags/{ARBITRARY[:40]}"): [(0, loop, "")] * 10,
+        },
+        monkeypatch,
+    )
+    with pytest.raises(ValueError, match="actions/checkout v7.0.1 nests more than 5 annotated tags"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 1 + verify_pins.TAG_DEPTH
+
+
+IMAGE_COMMAND = ("docker", "buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", "python:3.13.18-slim")
+
+
+@pytest.mark.parametrize(
+    ("responses", "kind"),
+    [
+        ({IMAGE_COMMAND: "null"}, "image"),
+        ({IMAGE_COMMAND: "[]"}, "image"),
+        ({IMAGE_COMMAND: '{"digest": 5}'}, "image"),
+        ({CHECKOUT_REF: "null"}, "action"),
+        ({CHECKOUT_REF: '{"object": []}'}, "action"),
+        ({CHECKOUT_REF: '{"object": {"type": "commit", "sha": 5}}'}, "action"),
+    ],
+)
+def test_a_malformed_upstream_answer_is_reported_as_a_problem(responses, kind, monkeypatch):
+    recorded(responses, monkeypatch)
+    pin = (
+        Pin("image", "python", "3.13.18-slim", NODE)
+        if kind == "image"
+        else Pin("action", "actions/checkout", "v7.0.1", CHECKOUT)
+    )
+    problems = verify_pins.mismatches({pin}, verify_pins.RESOLVERS)
+    assert len(problems) == 1
+    assert problems[0].startswith(f"{pin}: cannot resolve {pin.tag}: ")
 
 
 def test_each_name_and_tag_is_looked_up_once():

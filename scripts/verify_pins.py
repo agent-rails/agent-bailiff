@@ -13,7 +13,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
 ATTEMPTS = 3
-TRANSIENT = re.compile(r"\b(?:429|5\d\d)\b")
+TRANSIENT = re.compile(r"HTTP/?[\d.]* (?:429|5\d\d)\b|(?<![\w./:@-])(?:429|5\d\d) [A-Z][a-z]")
+TAG_DEPTH = 5
+DIGEST_SHAPES = {"image": re.compile(r"[0-9a-f]{64}"), "action": re.compile(r"[0-9a-f]{40}")}
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 NAME = r"[a-z0-9][\w.-]*(?:/[\w.-]+)*"
 TAG = r"\w[\w.-]*"
@@ -313,13 +315,19 @@ def pins_at(root: Path, revision: str | None = None) -> tuple[set[Pin], list[str
 
 def run(*command: str) -> str:
     for attempt in range(1, ATTEMPTS + 1):
-        result = subprocess.run(list(command), capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+        try:
+            result = subprocess.run(list(command), capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+        except subprocess.TimeoutExpired:
+            if attempt == ATTEMPTS:
+                raise
+            time.sleep(2 ** (attempt - 1))
+            continue
         if result.returncode == 0:
             return result.stdout
         if attempt == ATTEMPTS or not TRANSIENT.search(result.stderr):
-            break
+            raise RuntimeError(f"{' '.join(command)} failed: {result.stderr.strip()}")
         time.sleep(2 ** (attempt - 1))
-    raise RuntimeError(f"{' '.join(command)} failed: {result.stderr.strip()}")
+    raise RuntimeError(f"{' '.join(command)} made no attempt")
 
 
 def image_digest(name: str, tag: str) -> str:
@@ -332,8 +340,12 @@ def image_digest(name: str, tag: str) -> str:
 
 def tag_commit(repository: str, tag: str) -> str:
     target = json.loads(run("gh", "api", f"repos/{repository}/git/ref/tags/{tag}"))["object"]
+    depth = 0
     while target["type"] == "tag":
+        if depth == TAG_DEPTH:
+            raise ValueError(f"{repository} {tag} nests more than {TAG_DEPTH} annotated tags")
         target = json.loads(run("gh", "api", f"repos/{repository}/git/tags/{target['sha']}"))["object"]
+        depth += 1
     if target["type"] != "commit":
         raise ValueError(f"{repository} {tag} points to a {target['type']}, not a commit")
     sha: str = target["sha"]
@@ -350,8 +362,19 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[s
         key = (pin.kind, pin.name, pin.tag)
         if key not in lookups:
             try:
-                lookups[key] = resolvers[pin.kind](pin.name, pin.tag)
-            except (subprocess.SubprocessError, OSError, RuntimeError, ValueError, KeyError) as error:
+                answer = resolvers[pin.kind](pin.name, pin.tag)
+                if not (isinstance(answer, str) and DIGEST_SHAPES[pin.kind].fullmatch(answer)):
+                    raise ValueError(f"upstream answered {answer!r}, not a {pin.kind} digest")
+                lookups[key] = answer
+            except (
+                subprocess.SubprocessError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+            ) as error:
                 lookups[key] = error
         upstream = lookups[key]
         if isinstance(upstream, Exception):
