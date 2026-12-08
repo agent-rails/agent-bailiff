@@ -1099,3 +1099,59 @@ def test_kubectl_runs_without_proxy_variables(monkeypatch):
     assert kubernetes.kubectl("orbstack", "get", "ns") == "ok"
     assert not {name.lower() for name in calls[0]} & kubernetes.PROXY_VARIABLES
     assert calls[0]["KUBECONFIG"] == "/live/work/kubeconfig"
+
+
+def unpinned_pod():
+    pod = kubernetes.log_pod("worker", "ns", "true", "")
+    pod["spec"]["containers"][0]["image"] = "evil.example/pause:latest"
+    return pod
+
+
+def unreachable(command, **options):
+    raise AssertionError(f"kubectl ran: {command}")
+
+
+@pytest.mark.parametrize(
+    "args, stdin",
+    [
+        (("create", "deployment", "api", "--" + "image=evil.example/pause:latest"), None),
+        (("create", "deployment", "api", "--image", "evil.example/pause:latest"), None),
+        (("set", "image", "deployment/api", "api=evil.example/pause:latest"), None),
+        (("create", "-f", "-"), json.dumps(unpinned_pod())),
+        (("apply", "-f", "-"), json.dumps({"kind": "List", "items": [unpinned_pod()]})),
+    ],
+)
+def test_kubectl_refuses_an_image_not_pinned_by_digest(args, stdin, monkeypatch):
+    monkeypatch.setattr(kubernetes.subprocess, "run", unreachable)
+    with pytest.raises(RuntimeError, match="not pinned by sha256 digest"):
+        kubernetes.kubectl("orbstack", *args, stdin=stdin)
+
+
+def test_kubectl_refuses_a_manifest_file_with_an_image_not_pinned_by_digest(tmp_path, monkeypatch):
+    manifests = tmp_path / "manifests.json"
+    manifests.write_text(json.dumps({"kind": "List", "items": [unpinned_pod()]}))
+    monkeypatch.setattr(kubernetes.subprocess, "run", unreachable)
+    with pytest.raises(RuntimeError, match="'evil.example/pause:latest'"):
+        kubernetes.kubectl("orbstack", "apply", "-f", str(manifests))
+
+
+def test_a_cluster_deployment_built_from_an_unpinned_image_is_refused(monkeypatch):
+    cluster = object.__new__(kubernetes.Cluster)
+    cluster.context = "orbstack"
+    cluster.run_id = "run"
+    monkeypatch.setattr(kubernetes.subprocess, "run", unreachable)
+    with pytest.raises(RuntimeError, match="'evil.example/pause:latest'"):
+        cluster.create("deployment", "api", "--" + "image=evil.example/pause:latest", namespace="ns")
+
+
+def test_kubectl_sends_a_pod_pinned_by_digest(monkeypatch):
+    sent = []
+
+    def run(command, **options):
+        sent.append(options["input"])
+        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(kubernetes.subprocess, "run", run)
+    pod = json.dumps(kubernetes.log_pod("worker", "ns", "true", ""))
+    assert kubernetes.kubectl("orbstack", "create", "-f", "-", stdin=pod) == "ok"
+    assert sent == [pod]

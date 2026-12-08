@@ -26,6 +26,7 @@ JOB_IMAGE_KEY = re.compile(r"""\b(?:container|services)["']?\s*:""")
 CONTINUATION = re.compile(r"\\[ \t]*\n")
 ESCAPE_DIRECTIVE = re.compile(r"#\s*escape\s*=.*", re.IGNORECASE)
 IMAGE_FLAG = "--image="
+FLAG_METHODS = {"add_argument", "startswith", "removeprefix"}
 UNPINNED = "image is not one literal name:tag@sha256:<digest>"
 USES = re.compile(r"""\buses["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 COMMENT = re.compile(r"\s*#.*")
@@ -182,8 +183,8 @@ def image_values(node: ast.AST, parameters: frozenset[str]) -> Iterator[tuple[as
             yield node.args[1], parameters, ""
     if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("--image"):
         yield node, parameters, IMAGE_FLAG
-    option = isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"
-    names = node.args if option and isinstance(node, ast.Call) else []
+    flag_method = isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in FLAG_METHODS
+    names = node.args if flag_method and isinstance(node, ast.Call) else []
     for child in ast.iter_child_nodes(node):
         if child not in names:
             yield from image_values(child, parameters)

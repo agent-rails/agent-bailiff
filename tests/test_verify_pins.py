@@ -262,6 +262,7 @@ def test_python_may_use_a_pinned_literal_a_pinned_constant_or_a_parameter():
         f'    create("deployment", "--image={PINNED}")\n'
         '    create("image", "inspect")\n'
         '    parser.add_argument("--image", required=True)\n'
+        '    flags = [arg.removeprefix("--image=") for arg in args if arg.startswith("--image")]\n'
     )
     assert verify_pins.python_errors("kubernetes.py", text) == []
 
