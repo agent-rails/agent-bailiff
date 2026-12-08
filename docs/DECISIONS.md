@@ -396,6 +396,10 @@ The claude-code changelog for 2.1.325 lists "Fixed a security issue in how zstd-
 
 Bump agentgateway to a release whose locked `zstd-sys` vendors all 14 of the fix's code lines, as `2.2.0+zstd.1.6.0` does, and claude-code once its Bun is shown to carry libzstd with the full fix, or no libzstd. Recheck by 2026-12-26.
 
+Accepted until fixed: the repo owner accepted this exposure on 2026-12-08. CVE-2026-124851 (NVD; GHSA-8hpw-86q9-rgx9, severity low, not reviewed by GitHub) discloses up to 64 KiB of the decoder's internal buffer, which may hold uninitialized memory or literals from earlier decompressions with the same context, to an attacker who can both submit the compressed data and observe the output. At the gateway every MCP upstream is a local container named in static configuration the agent cannot change: `127.0.0.1` in live-run (`run.py:336`), and in quickstart the stub upstream or the `gitea-mcp-tls` and `github-mcp-tls` sidecars, which proxy to `gitea-mcp` on `127.0.0.1:8080` and the pinned `github-mcp-server` v2.3.0 on `127.0.0.1:8082`. Sending that gateway a crafted frame takes a compromised local MCP container or an operator misconfiguration. At `claude` the accepted path is its remote API endpoint, the default Anthropic one. One way an attacker could observe leaked bytes, not tested: they land in a tool result and injected text asks the agent to echo them back. Whether residue from other sessions is reachable is not tested, and no proof of concept was run. At the recheck, with #130 kept open, the owner bumps the pins if a fixed release exists and otherwise decides the acceptance again.
+
+No automated gate tracks this. trivy 0.74.0 finds no packages in the agentgateway binary, which has no cargo-auditable `.dep-v0` section (run locally on 2026-12-08; CI pins 0.76.2, not run on the binary), and the image scan checks only Debian's `libzstd1`. Tracking is #130 and the recheck date; a gate that fails when a pin drifts is a follow-up.
+
 ## D24. Channel authentication on the single host
 
 ### Decision
