@@ -623,13 +623,16 @@ The stub and Gitea upstream configs name `"ca_file": "install"`, so `gateway-ini
 `docker compose ps cert-watch` shows `unhealthy` once any of these holds:
 
 - the set is incomplete;
+- the CA is not self-signed, or not a CA limited to path length 0;
 - a leaf does not chain to the CA;
 - a certificate expires within 30 days;
 - a service serves an older certificate.
 
-The whole check, probes included, runs under one 8 second deadline, below the 10 second healthcheck timeout, so a silent service or a slow name lookup fails the check with its reason rather than the timeout.
+The probes run under one 8 second deadline, below the 10 second healthcheck timeout, so a silent service or a slow name lookup fails the check with its reason rather than the timeout. Reading the files on disk is not bounded by that deadline or by file size.
 
-`cert-watch` mounts no key, so it never checks that a key matches its certificate; `certs` checks that only when it runs, at `up` and at `docker compose restart certs`. The rest of the stack keeps running.
+`cert-watch` mounts no key, so it never checks that a key matches its certificate. `certs` checks that only when it runs, at `up` and at `docker compose restart certs`. For each service it also runs an in-memory TLS handshake, with the service's certificate and key, against a Python client that trusts `ca.pem` with default verification, and refuses a set that client rejects. The rest of the stack keeps running.
+
+These checks catch a damaged or incomplete set. They do not detect a writer who replaces the whole set consistently under another CA ([docs/THREAT_MODEL.md](../../docs/THREAT_MODEL.md)). A check that runs during a reissue can report problems that clear once the reissue finishes; reissue with the stack stopped.
 
 ### Reissue
 
