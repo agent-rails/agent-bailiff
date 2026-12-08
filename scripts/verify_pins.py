@@ -13,7 +13,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
 ATTEMPTS = 3
-TRANSIENT = re.compile(r"HTTP/?[\d.]* (?:429|5\d\d)\b|(?<![\w./:@-])(?:429|5\d\d) [A-Z][a-z]")
+STATUS = r"(?:429|5\d\d)"
+TRANSIENT = re.compile(
+    rf"^(?:gh: )?HTTP {STATUS}\b|\(HTTP {STATUS}\)$|unexpected (?:status from [A-Z]+ request to|[A-Z]+ status code)"
+    rf" \S+: {STATUS} [A-Z]",
+    re.MULTILINE,
+)
+HEREDOC = re.compile(r"\d*<<-?[^<]+")
 TAG_DEPTH = 5
 DIGEST_SHAPES = {"image": re.compile(r"[0-9a-f]{64}"), "action": re.compile(r"[0-9a-f]{40}")}
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
@@ -128,7 +134,7 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
             words = words[1:]
         if not words:
             continue
-        if any("<<" in word for word in words):
+        if any(HEREDOC.fullmatch(word) for word in words):
             errors.append(f"{path}: cannot check a heredoc: {' '.join(line.split())}")
             continue
         instruction = words[0].upper()
@@ -139,7 +145,8 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
             options.append(word)
         arguments = words[1 + len(options) :]
         references = stage_references(instruction, options, arguments)
-        earlier = stages | {str(index) for index in range(count - 1)}
+        indices = {str(index) for index in range(count - 1)} if instruction == "COPY" else set()
+        earlier = stages | indices
         if any(reference.lower() not in earlier and not PINNED.fullmatch(reference) for reference in references):
             errors.append(f"{path}: {UNPINNED}: {' '.join(line.split())}")
         if instruction == "FROM":

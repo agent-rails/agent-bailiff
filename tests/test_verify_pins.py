@@ -215,6 +215,12 @@ def test_a_dockerfile_may_use_pinned_images_and_earlier_stages():
         ),
         (f"FROM {PINNED}\nCOPY --from=0 / /\n", "COPY --from=0 / /"),
         (f"FROM {PINNED} AS a\nFROM {PINNED}\nCOPY --from=1 / /\n", "COPY --from=1 / /"),
+        (f"FROM {PINNED}\nFROM 0\n", "FROM 0"),
+        (f"FROM {PINNED}\nFROM {PINNED}\nFROM 0\n", "FROM 0"),
+        (
+            f"FROM {PINNED}\nFROM {PINNED}\nRUN --mount=type=bind,from=0,target=/x true\n",
+            "RUN --mount=type=bind,from=0,target=/x true",
+        ),
         ("# escape=`\nFROM evil.example/x:latest\n", "# escape=`"),
         (f"# syntax=evil.example/frontend:latest\nFROM {PINNED}\n", "# syntax=evil.example/frontend:latest"),
         (f"#Syntax = docker/dockerfile:1\nFROM {PINNED}\n", "#Syntax = docker/dockerfile:1"),
@@ -238,9 +244,18 @@ def test_a_dockerfile_image_that_is_not_one_literal_pin_is_refused(text, instruc
     assert errors[0] == f"Dockerfile: {UNPINNED}: {instruction}"
 
 
-def test_a_dockerfile_heredoc_is_refused():
-    text = f"FROM {PINNED}\nRUN <<EOT\nFROM evil.example/x:latest\nEOT\n"
-    assert verify_pins.dockerfile_errors("Dockerfile", text)[0] == "Dockerfile: cannot check a heredoc: RUN <<EOT"
+@pytest.mark.parametrize(
+    "instruction", ["RUN <<EOT", 'RUN cat <<-"EOT"', "RUN cat <<'EOT'", "COPY <<EOT /x", "RUN 3<<EOT cat"]
+)
+def test_a_dockerfile_heredoc_is_refused(instruction):
+    text = f"FROM {PINNED}\n{instruction}\nFROM evil.example/x:latest\nEOT\n"
+    error = f"Dockerfile: cannot check a heredoc: {instruction}"
+    assert verify_pins.dockerfile_errors("Dockerfile", text)[0] == error
+
+
+@pytest.mark.parametrize("instruction", ["RUN echo '<<'", 'RUN echo "<<"', "RUN echo x<<y", "RUN echo <<"])
+def test_a_dockerfile_word_that_only_contains_a_heredoc_marker_is_allowed(instruction):
+    assert verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED}\n{instruction}\n") == []
 
 
 def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
@@ -441,9 +456,12 @@ CHECKOUT_REF = ("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1")
 @pytest.mark.parametrize(
     "stderr",
     [
-        "ERROR: unexpected status from HEAD request: 429 Too Many Requests",
+        "ERROR: failed to resolve: unexpected status from HEAD request to https://r.example/v2/x/manifests/1:"
+        " 429 Too Many Requests",
+        "ERROR: unexpected HEAD status code https://r.example/v2/x/manifests/1: 503 Service Unavailable",
         "gh: Server Error (HTTP 502)",
-        "HTTP 503: Service Unavailable",
+        "gh: HTTP 504",
+        "HTTP 503: Service Unavailable (https://api.github.com/repos/a/b)",
     ],
 )
 def test_a_throttled_or_failing_upstream_is_retried_and_recovers(stderr, monkeypatch):
@@ -485,6 +503,8 @@ def test_a_lookup_that_fails_for_another_reason_is_not_retried(monkeypatch):
         "ERROR: evil.example/x:500: not found",
         "gh: Not Found (HTTP 404): repos/a/b/git/ref/tags/v429",
         "ERROR: manifest unknown: 503 layers missing",
+        "digest lookup failed: 500 Internal bytes missing",
+        "gh: Not Found (HTTP 404): body said (HTTP 503) earlier",
     ],
 )
 def test_a_lookup_whose_error_only_mentions_a_throttling_code_is_not_retried(stderr, monkeypatch):
