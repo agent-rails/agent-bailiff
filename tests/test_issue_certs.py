@@ -439,6 +439,146 @@ def test_a_leaf_fault_keeps_earlier_problems(certs, capsys, damage, reported):
     assert "stub-upstream.pem expires at" in error
 
 
+CA_USAGE = x509.KeyUsage(
+    digital_signature=False,
+    content_commitment=False,
+    key_encipherment=False,
+    data_encipherment=False,
+    key_agreement=False,
+    key_cert_sign=True,
+    crl_sign=True,
+    encipher_only=False,
+    decipher_only=False,
+)
+BASIC_CONSTRAINTS_OID = b"\x06\x03\x55\x1d\x13"
+CA_CONSTRAINTS = x509.BasicConstraints(ca=True, path_length=0)
+
+
+def ca_extensions(key, *, basic=CA_CONSTRAINTS):
+    extensions = [] if basic is None else [(basic, True)]
+    return [*extensions, (CA_USAGE, True), (x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)]
+
+
+def write_public(path, data):
+    path.chmod(0o644)
+    path.write_bytes(data)
+
+
+def install_ca(certs, extensions, *, signer=None, edit=None):
+    key = ec.generate_private_key(ec.SECP256R1())
+    old = ca(certs)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(old.subject)
+        .issuer_name(old.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(old.not_valid_before_utc)
+        .not_valid_after(old.not_valid_after_utc)
+    )
+    for extension, critical in extensions(key):
+        builder = builder.add_extension(extension, critical=critical)
+    der = builder.sign(signer or key, hashes.SHA256()).public_bytes(Encoding.DER)
+    if edit is not None:
+        assert der.count(edit[0]) == 1
+        der = der.replace(*edit)
+    write_public(certs / "public" / "current" / "ca.pem", pem_from_der(der))
+    for service in SERVICES:
+        original = leaf(certs, service)
+        leaf_builder = (
+            x509.CertificateBuilder()
+            .subject_name(original.subject)
+            .issuer_name(old.subject)
+            .public_key(original.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(original.not_valid_before_utc)
+            .not_valid_after(original.not_valid_after_utc)
+        )
+        for extension in original.extensions:
+            value = extension.value
+            if isinstance(value, x509.AuthorityKeyIdentifier):
+                value = x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key())
+            leaf_builder = leaf_builder.add_extension(value, critical=extension.critical)
+        data = leaf_builder.sign(key, hashes.SHA256()).public_bytes(Encoding.PEM)
+        write_public(certs / "public" / "current" / f"{service}.pem", data)
+        write_public(certs / service / "current" / f"{service}.pem", data)
+
+
+CHECKS = [("check",), ("check", "--keys"), ("issue",)]
+
+
+def refused(certs, capsys, arguments):
+    capsys.readouterr()
+    assert run(certs, *arguments) == 1
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    return error
+
+
+@pytest.mark.parametrize(
+    ("extensions", "signer", "reported"),
+    [
+        (lambda key: ca_extensions(key, basic=None), None, "ca.pem is not a CA limited to path length 0"),
+        (
+            lambda key: ca_extensions(key, basic=x509.BasicConstraints(ca=False, path_length=None)),
+            None,
+            "ca.pem is not a CA limited to path length 0",
+        ),
+        (
+            lambda key: ca_extensions(key, basic=x509.BasicConstraints(ca=True, path_length=None)),
+            None,
+            "ca.pem is not a CA limited to path length 0",
+        ),
+        (
+            lambda key: ca_extensions(key, basic=x509.BasicConstraints(ca=True, path_length=1)),
+            None,
+            "ca.pem is not a CA limited to path length 0",
+        ),
+        (ca_extensions, ec.generate_private_key(ec.SECP256R1()), "ca.pem is not self-signed"),
+    ],
+    ids=["no-basic-constraints", "not-a-ca", "unlimited-path", "path-length-1", "not-self-signed"],
+)
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_a_ca_with_a_bad_profile_is_reported(certs, capsys, extensions, signer, reported, arguments):
+    assert run(certs, "issue") == 0
+    install_ca(certs, extensions, signer=signer)
+    error = refused(certs, capsys, arguments)
+    assert reported in error
+    assert "is not signed by the install CA" not in error
+
+
+def test_a_set_under_a_rebuilt_ca_with_the_issued_profile_passes(certs):
+    assert run(certs, "issue") == 0
+    install_ca(certs, ca_extensions)
+    assert run(certs, "check", "--keys") == 0
+    assert run(certs, "issue") == 0
+
+
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_a_ca_with_unreadable_extensions_still_reports_its_signature(certs, capsys, arguments):
+    assert run(certs, "issue") == 0
+
+    def duplicated(key):
+        return [*ca_extensions(key), (SECOND_NAME, False)]
+
+    install_ca(certs, duplicated, edit=(ISSUER_ALTERNATIVE_NAME_OID, BASIC_CONSTRAINTS_OID))
+    error = refused(certs, capsys, arguments)
+    assert "ca.pem has unreadable extensions" in error
+    assert "ca.pem is not self-signed" in error
+
+
+@pytest.mark.parametrize("arguments", CHECKS)
+def test_an_unknown_ca_key_algorithm_is_unreadable_not_unsigned(certs, capsys, arguments):
+    assert run(certs, "issue") == 0
+    path = certs / "public" / "current" / "ca.pem"
+    der = ca(certs).public_bytes(Encoding.DER)
+    assert der.count(EC_PUBLIC_KEY_OID) == 1
+    write_public(path, pem_from_der(der.replace(EC_PUBLIC_KEY_OID, UNKNOWN_KEY_OID)))
+    error = refused(certs, capsys, arguments)
+    assert "ca.pem has an unreadable public key" in error
+    assert "ca.pem is not self-signed" not in error
+
+
 def test_a_first_issue_killed_before_its_switch_is_replaced_on_rerun(certs):
     (certs / "gateway" / "gen-0001").mkdir()
     assert run(certs, "issue") == 0

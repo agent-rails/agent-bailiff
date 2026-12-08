@@ -4,8 +4,9 @@ directory (one volume each), readable only by that service's group; the CA and t
 A complete, valid set is kept on rerun; a partial or mixed set, or a directory left with a second generation by an
 interrupted run, is refused. --reissue writes a new generation in every
 directory, switches each one's current symlink only after every file is on disk, then deletes every other
-generation and syncs each directory, so no earlier key stays on disk. check fails when the set is incomplete, does
-not chain, names other hosts, or expires within the margin, and can probe each served certificate over TLS, including
+generation and syncs each directory, so no earlier key stays on disk. check fails when the set is incomplete, has a
+CA that is not self-signed or not limited to path length 0, does not chain, names other hosts, or expires within the
+margin, and can probe each served certificate over TLS, including
 the configured upstream's when it is a server in the stack, all within one deadline below the healthcheck timeout;
 name resolution runs under that deadline too, and each address is tried with the time left."""
 
@@ -314,10 +315,30 @@ def check(
         ca = load_certificate(public / "ca.pem")
     except CertError as error:
         return [str(error)]
+    problems.extend(check_ca(ca))
     if ca.not_valid_after_utc <= deadline:
         problems.append(f"the CA expires at {ca.not_valid_after_utc.isoformat()}")
     for service, settings in services.items():
         problems.extend(check_leaf(certs, service, settings.names, ca, deadline, keys=keys))
+    return problems
+
+
+def check_ca(ca: x509.Certificate) -> list[str]:
+    problems = []
+    try:
+        ca.verify_directly_issued_by(ca)
+    except (ValueError, TypeError, InvalidSignature) as error:
+        problems.append(f"ca.pem is not self-signed: {error}")
+    except UnsupportedAlgorithm as error:
+        problems.append(f"ca.pem has an unreadable public key: {error}")
+    try:
+        constraints = ca.extensions.get_extension_for_class(x509.BasicConstraints).value
+    except x509.ExtensionNotFound:
+        constraints = None
+    except (ValueError, x509.DuplicateExtension, x509.UnsupportedGeneralNameType) as error:
+        return [*problems, f"ca.pem has unreadable extensions: {error}"]
+    if constraints is None or not constraints.ca or constraints.path_length != 0:
+        problems.append("ca.pem is not a CA limited to path length 0")
     return problems
 
 
