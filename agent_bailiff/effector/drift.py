@@ -15,7 +15,14 @@ from typing import Any, Protocol
 
 from agent_bailiff.effector.catalog import CatalogOperation
 from agent_bailiff.effector.kubernetes import TIMEOUT_SECONDS as SOCKET_TIMEOUT_SECONDS
-from agent_bailiff.effector.kubernetes import USER_PREFIX, KubernetesUnavailable, Throttled, read_token
+from agent_bailiff.effector.kubernetes import (
+    USER_PREFIX,
+    KubernetesUnavailable,
+    Throttled,
+    TokenExpired,
+    expired,
+    read_token,
+)
 from agent_bailiff.effector.platform import (
     DANGEROUS_ACTIONS,
     VERSION_PATH,
@@ -164,8 +171,10 @@ class RbacAudit:
         deadline_seconds: float = CHECK_INTERVAL_SECONDS,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
+        clock: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
         self._transport = transport
+        self._clock = clock
         self._platform = platform
         self._workers = workers
         self._deadline_seconds = deadline_seconds
@@ -511,13 +520,16 @@ class RbacAudit:
         raise KubernetesUnavailable(f"{path} has more than {MAX_PAGES} pages")
 
     def _request(self, token_file: Path, method: str, path: str, body: object) -> dict[str, Any]:
-        headers = {"Authorization": f"Bearer {read_token(token_file)}", "Accept": "application/json"}
+        token = read_token(token_file)
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         payload = None
         if body is not None:
             payload = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         for attempt in range(THROTTLE_RETRIES + 1):
             timeout = min(SOCKET_TIMEOUT_SECONDS, self._remaining())
+            if expired(token, self._clock()):
+                raise TokenExpired(f"the token in {token_file} has expired")
             try:
                 status, data = self._transport.request(method, path, headers, payload, timeout=timeout)
             except Throttled as exc:
