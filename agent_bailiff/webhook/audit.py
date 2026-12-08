@@ -6,12 +6,13 @@ import json
 import math
 import random
 import threading
+import time
 import urllib.parse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from agent_bailiff.effector.kubernetes import Throttled, Transport
+from agent_bailiff.effector.kubernetes import Throttled, Transport, expired, token_times
 from agent_bailiff.webhook.guard import (
     CONTROLLERS,
     NAMESPACE_GUARD,
@@ -393,8 +394,12 @@ class WebhookAudit:
         tenant_namespaces: Sequence[str],
         review_workers: int = REVIEW_WORKERS,
         review_deadline: float = REVIEW_DEADLINE_SECONDS,
+        clock: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
+        if token_times(token) is None:
+            raise ValueError("the webhook audit token must be a service account token with iat and exp claims")
         self._transport = transport
+        self._clock = clock
         self._token = token
         self._manifests = manifests
         self._namespace = effector_namespace
@@ -450,6 +455,10 @@ class WebhookAudit:
         for attempt in range(THROTTLE_RETRIES + 1):
             if stop.is_set():
                 raise RuntimeError(f"webhook audit stopped before {path}; the audit has already failed")
+            if expired(self._token, self._clock()):
+                raise RuntimeError(
+                    f"the webhook audit token expired before {method} {path}; install a fresh token, then rerun audit"
+                )
             try:
                 status, response = self._transport.request(method, path, headers, data)
             except Throttled as exc:
