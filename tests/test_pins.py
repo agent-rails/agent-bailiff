@@ -20,6 +20,7 @@ PINS = {
 PINNED_NAMES = ("agent-warrant", "toolcall-authz", "cryptography", "grpcio", "protobuf")
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
+PIN_CHECK = ROOT / ".github" / "workflows" / "pins.yml"
 SETUP_UV_STEPS = {"ci.yml": 2, "release.yml": 1}
 WORKFLOWS = sorted(path for path in (ROOT / ".github" / "workflows").iterdir() if path.suffix in {".yml", ".yaml"})
 EXPORTS = (
@@ -43,7 +44,7 @@ def test_installed_versions_match_the_pins():
 
 
 def test_every_workflow_is_checked():
-    assert [path.name for path in WORKFLOWS] == ["ci.yml", "image-scan.yml", "release.yml"]
+    assert [path.name for path in WORKFLOWS] == ["ci.yml", "image-scan.yml", "pins.yml", "release.yml"]
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
@@ -265,6 +266,43 @@ jobs:
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 """
+
+
+PIN_CHECK_YML = r"""name: pins
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream-tags:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: |
+          if [ "$EVENT" = pull_request ]; then
+            python scripts/verify_pins.py --base HEAD^1
+          else
+            python scripts/verify_pins.py
+          fi
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+"""
+
+
+def test_pull_requests_check_the_pins_they_add_or_change_against_their_tags():
+    assert PIN_CHECK.read_text() == PIN_CHECK_YML
 
 
 def test_release_publishes_only_from_the_pypi_environment_after_building_within_the_ci_lock():
