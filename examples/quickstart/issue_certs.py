@@ -298,9 +298,9 @@ def load_certificate(path: Path) -> x509.Certificate:
         raise CertError(f"{path} is missing or not a PEM certificate: {error}") from None
 
 
-def public_bytes(key: object) -> bytes:
+def public_bytes(key: object, label: str) -> bytes:
     if not isinstance(key, ec.EllipticCurvePublicKey):
-        raise CertError("the key is not an EC key")
+        raise CertError(f"{label} is not an EC key")
     return key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
 
 
@@ -317,10 +317,7 @@ def check(
     if ca.not_valid_after_utc <= deadline:
         problems.append(f"the CA expires at {ca.not_valid_after_utc.isoformat()}")
     for service, settings in services.items():
-        try:
-            problems.extend(check_leaf(certs, service, settings.names, ca, deadline, keys=keys))
-        except CertError as error:
-            problems.append(str(error))
+        problems.extend(check_leaf(certs, service, settings.names, ca, deadline, keys=keys))
     return problems
 
 
@@ -333,8 +330,11 @@ def check_leaf(
     *,
     keys: bool,
 ) -> list[str]:
+    try:
+        leaf = load_certificate(certs / PUBLIC / CURRENT / f"{service}.pem")
+    except CertError as error:
+        return [str(error), *(check_keys(certs, service, None) if keys else [])]
     problems = []
-    leaf = load_certificate(certs / PUBLIC / CURRENT / f"{service}.pem")
     try:
         leaf.verify_directly_issued_by(ca)
     except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm) as error:
@@ -349,20 +349,38 @@ def check_leaf(
     if leaf.not_valid_after_utc <= deadline:
         problems.append(f"{service}.pem expires at {leaf.not_valid_after_utc.isoformat()}")
     if keys:
-        directory = certs / service / CURRENT
-        if load_certificate(directory / f"{service}.pem") != leaf:
+        problems.extend(check_keys(certs, service, leaf))
+    return problems
+
+
+def check_keys(certs: Path, service: str, leaf: x509.Certificate | None) -> list[str]:
+    problems = []
+    directory = certs / service / CURRENT
+    try:
+        copy = load_certificate(directory / f"{service}.pem")
+    except CertError as error:
+        problems.append(str(error))
+    else:
+        if leaf is not None and copy != leaf:
             problems.append(f"{service}'s certificate differs from the public one")
-        try:
-            key = load_pem_private_key((directory / f"{service}.key").read_bytes(), None)
-        except (OSError, ValueError, TypeError) as error:
-            raise CertError(f"{service}.key is missing or unreadable: {error}") from None
-        try:
-            leaf_key = leaf.public_key()
-        except (ValueError, UnsupportedAlgorithm) as error:
-            problems.append(f"{service}.pem has an unreadable public key: {error}")
-        else:
-            if public_bytes(key.public_key()) != public_bytes(leaf_key):
-                problems.append(f"{service}.key does not match {service}.pem")
+    try:
+        key = load_pem_private_key((directory / f"{service}.key").read_bytes(), None)
+        key_bytes = public_bytes(key.public_key(), f"{service}.key")
+    except (OSError, ValueError, TypeError, UnsupportedAlgorithm) as error:
+        return [*problems, f"{service}.key is missing or unreadable: {error}"]
+    except CertError as error:
+        return [*problems, str(error)]
+    if leaf is None:
+        return problems
+    try:
+        leaf_bytes = public_bytes(leaf.public_key(), f"{service}.pem")
+    except (ValueError, UnsupportedAlgorithm) as error:
+        problems.append(f"{service}.pem has an unreadable public key: {error}")
+    except CertError as error:
+        problems.append(str(error))
+    else:
+        if key_bytes != leaf_bytes:
+            problems.append(f"{service}.key does not match {service}.pem")
     return problems
 
 

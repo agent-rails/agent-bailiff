@@ -18,8 +18,14 @@ from pathlib import Path
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+    load_pem_private_key,
+)
 from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID
 
 QUICKSTART = Path(__file__).resolve().parents[1] / "examples" / "quickstart"
@@ -367,6 +373,70 @@ def pem_from_der(der):
     body = base64.encodebytes(der).decode().replace("\n", "")
     lines = [body[start : start + 64] for start in range(0, len(body), 64)]
     return ("-----BEGIN CERTIFICATE-----\n" + "\n".join(lines) + "\n-----END CERTIFICATE-----\n").encode()
+
+
+def replace_gateway_file(certs, name, data):
+    path = certs / "gateway" / "current" / name
+    make_writable(path)
+    path.write_bytes(data)
+
+
+def drop_gateway_certificate(certs):
+    os.unlink(certs / "gateway" / "current" / "gateway.pem")
+
+
+def corrupt_gateway_certificate(certs):
+    replace_gateway_file(certs, "gateway.pem", b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+
+
+def lock_gateway_key(certs):
+    if os.geteuid() == 0:
+        pytest.skip("root reads a mode 000 file")
+    os.chmod(certs / "gateway" / "current" / "gateway.key", 0)
+
+
+def put_rsa_gateway_key(certs):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    replace_gateway_file(certs, "gateway.key", key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+
+
+def truncate_gateway_key(certs):
+    data = (certs / "gateway" / "current" / "gateway.key").read_bytes()
+    replace_gateway_file(certs, "gateway.key", data[: len(data) // 2])
+
+
+def put_unknown_algorithm_gateway_key(certs):
+    key = load_pem_private_key((certs / "gateway" / "current" / "gateway.key").read_bytes(), None)
+    der = key.private_bytes(Encoding.DER, PrivateFormat.PKCS8, NoEncryption())
+    assert der.count(EC_PUBLIC_KEY_OID) == 1
+    body = base64.encodebytes(der.replace(EC_PUBLIC_KEY_OID, UNKNOWN_KEY_OID)).decode()
+    replace_gateway_file(
+        certs, "gateway.key", f"-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n".encode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("damage", "reported"),
+    [
+        (drop_gateway_certificate, "gateway.pem is missing or not a PEM certificate"),
+        (corrupt_gateway_certificate, "gateway.pem is missing or not a PEM certificate"),
+        (drop_gateway_key, "gateway.key is missing or unreadable"),
+        (lock_gateway_key, "gateway.key is missing or unreadable"),
+        (put_rsa_gateway_key, "gateway.key is not an EC key"),
+        (truncate_gateway_key, "gateway.key is missing or unreadable"),
+        (put_unknown_algorithm_gateway_key, "gateway.key is missing or unreadable"),
+    ],
+)
+def test_a_leaf_fault_keeps_earlier_problems(certs, capsys, damage, reported):
+    assert run(certs, "issue") == 0
+    damage(certs)
+    capsys.readouterr()
+    assert run(certs, "check", "--keys", "--margin-days", "100000") == 1
+    error = capsys.readouterr().err
+    assert "Traceback" not in error
+    assert reported in error
+    assert "gateway.pem expires at" in error
+    assert "stub-upstream.pem expires at" in error
 
 
 def test_a_first_issue_killed_before_its_switch_is_replaced_on_rerun(certs):
