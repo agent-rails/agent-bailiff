@@ -23,8 +23,7 @@ PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
 BUILT_IMAGE_LINE = re.compile(rf"( +)image: [a-z0-9][\w.-]*:{TAG}")
 IMAGE_KEY = re.compile(r"""\bimage["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 JOB_IMAGE_KEY = re.compile(r"""\b(?:container|services)["']?\s*:""")
-CONTINUATION = re.compile(r"\\[ \t]*\n")
-ESCAPE_DIRECTIVE = re.compile(r"#\s*escape\s*=.*", re.IGNORECASE)
+DIRECTIVE = re.compile(r"\s*#\s*([a-z]+)\s*=\s*(.*?)\s*", re.IGNORECASE)
 IMAGE_FLAG = "--image="
 FLAG_METHODS = {"add_argument", "startswith", "removeprefix"}
 UNPINNED = "image is not one literal name:tag@sha256:<digest>"
@@ -86,17 +85,46 @@ def stage_references(instruction: str, options: list[str], arguments: list[str])
     return references + [part.removeprefix("from=") for mount in mounts for part in mount if part.startswith("from=")]
 
 
+def directive_errors(path: str, lines: list[str]) -> list[str]:
+    errors = []
+    for line in lines:
+        match = DIRECTIVE.fullmatch(line)
+        if match is None:
+            break
+        key, value = match.groups()
+        if key.lower() != "syntax" or not PINNED.fullmatch(value):
+            errors.append(f"{path}: {UNPINNED}: {' '.join(line.split())}")
+    return errors
+
+
+def instructions(lines: list[str]) -> list[str]:
+    joined = []
+    pending = ""
+    for line in lines:
+        if COMMENT.fullmatch(line) or (pending and not line.strip()):
+            continue
+        body = line.rstrip()
+        if body.endswith("\\"):
+            pending += body[:-1] + " "
+            continue
+        joined.append(pending + line)
+        pending = ""
+    return [*joined, pending] if pending else joined
+
+
 def dockerfile_errors(path: str, text: str) -> list[str]:
     stages: set[str] = set()
-    errors = []
-    for line in CONTINUATION.sub(" ", text).splitlines():
+    count = 0
+    lines = text.splitlines()
+    errors = directive_errors(path, lines)
+    for line in instructions(lines):
         words = line.split()
-        if ESCAPE_DIRECTIVE.fullmatch(line.strip()):
-            errors.append(f"{path}: {UNPINNED}: {' '.join(words)}")
-            continue
         while words and words[0].upper() == "ONBUILD":
             words = words[1:]
-        if not words or words[0].startswith("#"):
+        if not words:
+            continue
+        if any("<<" in word for word in words):
+            errors.append(f"{path}: cannot check a heredoc: {' '.join(line.split())}")
             continue
         instruction = words[0].upper()
         options = []
@@ -106,8 +134,11 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
             options.append(word)
         arguments = words[1 + len(options) :]
         references = stage_references(instruction, options, arguments)
-        if any(reference.lower() not in stages and not PINNED.fullmatch(reference) for reference in references):
+        earlier = stages | {str(index) for index in range(count - 1)}
+        if any(reference.lower() not in earlier and not PINNED.fullmatch(reference) for reference in references):
             errors.append(f"{path}: {UNPINNED}: {' '.join(line.split())}")
+        if instruction == "FROM":
+            count += 1
         if instruction == "FROM" and len(arguments) == 3:
             stages.add(arguments[2].lower())
     return errors

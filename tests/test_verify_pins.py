@@ -172,9 +172,10 @@ def test_every_image_in_the_repository_is_used_as_one_literal_pin():
 
 def test_a_dockerfile_may_use_pinned_images_and_earlier_stages():
     text = (
-        f"# syntax note\nFROM --platform=linux/amd64 {PINNED} AS Build\nRUN make \\\n    --from=anything\n"
+        f"# syntax={PINNED}\n# syntax note\n"
+        f"FROM --platform=linux/amd64 {PINNED} AS Build\nRUN make \\\n    --from=anything\n"
         f"from {PINNED}\nCOPY --from=build /a /a\nRUN --mount=type=bind,from=build,target=/b true\n"
-        f"COPY --from={PINNED} /c /c\nFROM build AS final\n"
+        f"COPY --from={PINNED} /c /c\nCOPY --from=0 /d /d\nFROM build AS final\n"
     )
     assert verify_pins.dockerfile_errors("Dockerfile", text) == []
 
@@ -205,12 +206,33 @@ def test_a_dockerfile_may_use_pinned_images_and_earlier_stages():
             "ONBUILD COPY --from=evil.example/x:latest / /",
         ),
         (f"FROM {PINNED}\nCOPY --from=0 / /\n", "COPY --from=0 / /"),
+        (f"FROM {PINNED} AS a\nFROM {PINNED}\nCOPY --from=1 / /\n", "COPY --from=1 / /"),
         ("# escape=`\nFROM evil.example/x:latest\n", "# escape=`"),
+        (f"# syntax=evil.example/frontend:latest\nFROM {PINNED}\n", "# syntax=evil.example/frontend:latest"),
+        (f"#Syntax = docker/dockerfile:1\nFROM {PINNED}\n", "#Syntax = docker/dockerfile:1"),
+        (f"# check=skip=all\nFROM {PINNED}\n", "# check=skip=all"),
+        (
+            f"FROM {PINNED}\nCOPY \\\n# c\n  --from=evil.example/x:latest /a /b\n",
+            "COPY --from=evil.example/x:latest /a /b",
+        ),
+        (
+            f"FROM {PINNED}\nCOPY \\\n\n  --from=evil.example/x:latest /a /b\n",
+            "COPY --from=evil.example/x:latest /a /b",
+        ),
+        (
+            f"FROM {PINNED}\r\nCOPY \\\r\n  --from=evil.example/x:latest /a /b\r\n",
+            "COPY --from=evil.example/x:latest /a /b",
+        ),
     ],
 )
 def test_a_dockerfile_image_that_is_not_one_literal_pin_is_refused(text, instruction):
     errors = verify_pins.dockerfile_errors("Dockerfile", text)
     assert errors[0] == f"Dockerfile: {UNPINNED}: {instruction}"
+
+
+def test_a_dockerfile_heredoc_is_refused():
+    text = f"FROM {PINNED}\nRUN <<EOT\nFROM evil.example/x:latest\nEOT\n"
+    assert verify_pins.dockerfile_errors("Dockerfile", text)[0] == "Dockerfile: cannot check a heredoc: RUN <<EOT"
 
 
 def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
