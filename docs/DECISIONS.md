@@ -380,21 +380,21 @@ It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway
 
 ### Bundled zstd
 
-Both binaries carry libzstd 1.5.7 without the CVE-2026-124851 fix, which is in zstd 1.6.0 (commit `0c9d297`, in `lib/decompress/zstd_decompress_block.c`); the CVE covers 1.5.1 through 1.5.7. For agentgateway this rests on the build inputs, and strings in the binary only corroborate it. For `claude` the exact build inputs are not public.
+agentgateway v1.7.0 carries libzstd 1.5.7 without the CVE-2026-124851 fix, which is in zstd 1.6.0 (commit `0c9d297`, the only file it changes being `lib/decompress/zstd_decompress_block.c`); the CVE covers 1.5.1 through 1.5.7. This rests on its `Cargo.lock` and the vendored source, and strings in the binary only corroborate it. For `claude` 2.1.301 the same is inferred, not established: its exact build inputs are not public, so its libzstd version, whether libzstd is what decodes its responses, and whether it has the fix are unconfirmed.
 
-`claude` 2.1.301 reports Bun v1.4.3 at revision `9ecafc1`, which oven-sh/bun does not have. The public `bun-v1.4.3` tag compiles zstd at commit `f8745da`, the v1.5.7 tag, with only a patch to its BMI2 probe; the binary contains that commit hash and strings matching libzstd's error messages.
+`claude` 2.1.301 reports Bun v1.4.3 at revision `9ecafc1`, which oven-sh/bun does not have. The public `bun-v1.4.3` tag compiles zstd at commit `f8745da`, the v1.5.7 tag, with only a patch to its BMI2 probe; the binary contains that commit hash and strings matching libzstd's error messages. That is the evidence for the inference.
 
-agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`, whose vendored source lacks 13 of the fix's 15 distinct added lines; `2.1.3+zstd.1.5.7` lacks them too, so the floor is `2.2.0+zstd.1.6.0`. Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd.
+agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`. Its vendored `zstd_decompress_block.c` is byte-identical to the one in `2.1.3+zstd.1.5.7`; it lacks `ZSTD_zeroLiteralsBufferPadding` and has 2 of the fix's 14 distinct added code lines (comment, blank and lone-brace lines excluded), while the one in `2.2.0+zstd.1.6.0` has all 14. Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd.
 
 agentgateway decodes zstd on LLM routes (`llm/mod.rs`), under the HTTP compression policy (`http/compression/mod.rs`), in OIDC session cookies after decryption (`http/oidc/session.rs`) and in MCP upstream responses (`mcp/upstream/streamablehttp.rs`, `mcp/upstream/sse.rs`, `mcp/session.rs`). Run on 2026-12-08, both the v1.7.0 linux-amd64 release binary and the arm64 variant of the pinned image decode an MCP upstream response sent with `Content-Encoding: zstd`, although the gateway asked for `identity`, and fail a malformed frame with libzstd's "Unsupported frame parameter". So an MCP upstream reaches the decoder: the loopback fake upstream in live-run, and the configured upstream of the quickstart `gateway`.
 
-`claude` 2.1.301 sends `Accept-Encoding: gzip, deflate, br, zstd` to its API base URL and decodes a zstd-encoded streaming response (run on 2026-12-08 against a fake API on loopback). So the API endpoint reaches its decoder. In live-run, `claude` reaches MCP only through the stdio shim.
+`claude` 2.1.301 sends `Accept-Encoding: gzip, deflate, br, zstd` to its API base URL and decodes a zstd-encoded streaming response (run on 2026-12-08 against a fake API on loopback). So the API endpoint reaches a zstd decoder, not shown to be libzstd. In live-run, `claude` reaches MCP only through the stdio shim.
 
 As of 2026-12-08 no pin bump is known to fix either. agentgateway v1.8.0 and v1.8.1 (2026-12-01) lock `zstd-sys 2.1.3+zstd.1.5.7`; its main branch locks `2.2.0+zstd.1.6.0` since `c565a5f` (2026-12-07), which no release contains yet. claude-code 2.1.337 (npm `latest`) and 2.1.339 (`next`) report Bun v1.4.6 at revisions `1ed812d` and `7fbdb33`, which oven-sh/bun does not have, and oven-sh/bun has no `bun-v1.4.6` tag. Both binaries contain strings matching libzstd's error messages but neither the v1.5.7, the v1.6.0 nor the fix commit hash, so their zstd is not established. Bun's main branch replaced libzstd with an in-tree Rust codec in `eaeb856` (2026-11-20), which `bun-v1.4.5` does not contain; that tag still builds zstd at `f8745da`.
 
 The claude-code changelog for 2.1.325 lists "Fixed a security issue in how zstd-compressed responses are decoded", with no CVE, zstd version or Bun version named; whether that is this fix is not established either. No later entry through 2.1.339 names zstd (read 2026-12-08).
 
-Bump agentgateway to a release that locks `zstd-sys` 2.2.0 or later, and claude-code once its Bun is shown to carry libzstd with the full fix, or no libzstd. Recheck by 2026-12-26.
+Bump agentgateway to a release whose locked `zstd-sys` vendors all 14 of the fix's code lines, as `2.2.0+zstd.1.6.0` does, and claude-code once its Bun is shown to carry libzstd with the full fix, or no libzstd. Recheck by 2026-12-26.
 
 ## D24. Channel authentication on the single host
 
