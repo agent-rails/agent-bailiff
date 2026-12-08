@@ -294,7 +294,8 @@ def site_errors(root: Path) -> list[str]:
     for path in tracked(root, ".github/workflows"):
         errors += yaml_errors(path, (root / path).read_text())
         errors += workflow_errors(path, (root / path).read_text())
-    for path in tracked(root, "*.py", ":(exclude)tests", ":(exclude)scripts/verify_pins.py"):
+    checkers = (":(exclude)scripts/verify_pins.py", ":(exclude)examples/live-run/kubectl_guard.py")
+    for path in tracked(root, "*.py", ":(exclude)tests", *checkers):
         errors += python_errors(path, (root / path).read_text())
     return errors
 

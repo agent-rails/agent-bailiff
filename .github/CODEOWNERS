@@ -5,6 +5,7 @@
 **/Containerfile* @voltagebots
 **/compose*.y*ml @voltagebots
 /examples/live-run/kubernetes.py @voltagebots
+/examples/live-run/kubectl_guard.py @voltagebots
 /scripts/verify_pins.py @voltagebots
 /tests/test_pins.py @voltagebots
 /tests/test_proto_vendored.py @voltagebots

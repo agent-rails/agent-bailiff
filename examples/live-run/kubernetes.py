@@ -18,6 +18,7 @@ from typing import Any
 
 import shim
 from agent_warrant.identity import encode_public_key
+from kubectl_guard import kubectl_shape
 from run import (
     CLI,
     GID,
@@ -95,35 +96,8 @@ def direct_environment() -> dict[str, str]:
     return {name: value for name, value in os.environ.items() if name.lower() not in PROXY_VARIABLES}
 
 
-def unpinned_images(document: Any) -> list[str]:
-    if isinstance(document, list):
-        return [image for item in document for image in unpinned_images(item)]
-    if not isinstance(document, dict):
-        return []
-    found = []
-    for key, value in document.items():
-        if key == "image" and not (isinstance(value, str) and IMAGE_DIGEST.fullmatch(value)):
-            found.append(repr(value))
-        else:
-            found += unpinned_images(value)
-    return found
-
-
-def refuse_unpinned_images(args: tuple[str, ...], stdin: str | None) -> None:
-    flags = [arg.removeprefix("--image=") for arg in args if arg.startswith("--image")]
-    found = [repr(image) for image in flags if IMAGE_DIGEST.fullmatch(image) is None]
-    found += ["kubectl set image" for pair in zip(args, args[1:], strict=False) if pair == ("set", "image")]
-    files = [Path(path).read_text() for flag, path in zip(args, args[1:], strict=False) if flag == "-f" and path != "-"]
-    for text in ([] if stdin is None else [stdin]) + files:
-        found += unpinned_images(json.loads(text))
-    if found:
-        raise RuntimeError(
-            f"kubectl {' '.join(args[:3])} refused, images not pinned by sha256 digest: {', '.join(found)}"
-        )
-
-
 def kubectl(context: str, *args: str, stdin: str | None = None, timeout: float = 120) -> str:
-    refuse_unpinned_images(args, stdin)
+    kubectl_shape(args, stdin)
     result = subprocess.run(
         ["kubectl", "--context", context, *args],
         input=stdin,

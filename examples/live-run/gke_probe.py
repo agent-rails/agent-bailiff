@@ -20,6 +20,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from kubectl_guard import kubectl_shape  # noqa: E402
 from launch import PROBE_CLUSTER, PROBE_LABEL  # noqa: E402
 
 from agent_bailiff.effector.drift import REVIEW_WORKERS  # noqa: E402
@@ -42,6 +43,7 @@ def gcloud(*args: str, project: str, timeout: int = 900) -> str:
 
 
 def kubectl(kubeconfig: Path, *args: str) -> str:
+    kubectl_shape(args)
     command = ["kubectl", "--kubeconfig", str(kubeconfig), *args]
     return subprocess.run(command, capture_output=True, text=True, check=True, timeout=120).stdout
 

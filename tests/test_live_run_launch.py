@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import errno
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "examples" / "live-run"))
+import kubectl_guard  # noqa: E402
 import launch  # noqa: E402
 import run  # noqa: E402
 
@@ -1430,3 +1432,29 @@ def test_a_result_nested_to_the_depth_limit_is_written_as_the_compact_line_it_ca
     launch.main()
     assert fake.out.read_bytes() == line.rstrip(b"\n")
     assert list(tmp_path.iterdir()) == [fake.out]
+
+
+def launch_kubectl_commands():
+    tree = ast.parse(Path(launch.__file__).read_text())
+    commands = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.List) and node.elts and getattr(node.elts[0], "value", None) == "kubectl"
+    ]
+    mentions = [node for node in ast.walk(tree) if isinstance(node, ast.Constant) and node.value == "kubectl"]
+    assert len(mentions) == len(commands) == 3
+    return commands
+
+
+def test_the_launcher_runs_kubectl_only_to_read():
+    for command in launch_kubectl_commands():
+        words = []
+        elements = iter(command.elts[1:])
+        for element in elements:
+            if isinstance(element, ast.Constant) and element.value == "--context":
+                assert isinstance(next(elements), ast.Name)
+                continue
+            words.append(element.value if isinstance(element, ast.Constant) else getattr(element, "id", None))
+        args = [launch.LOCK if word == "LOCK" else word for word in words]
+        assert all(isinstance(arg, str) for arg in args), args
+        assert kubectl_guard.kubectl_shape(args) in {("get",), ("config", "view")}
