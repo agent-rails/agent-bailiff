@@ -1,3 +1,10 @@
 /.trivyignore.yaml @voltagebots
 /.github/workflows/ @voltagebots
 /.github/CODEOWNERS @voltagebots
+**/Dockerfile* @voltagebots
+/examples/quickstart/compose.yaml @voltagebots
+/scripts/verify_pins.py @voltagebots
+/tests/test_pins.py @voltagebots
+/tests/test_proto_vendored.py @voltagebots
+/tests/test_verify_pins.py @voltagebots
+/tests/fixtures/pins/ @voltagebots
