@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from agent_bailiff.effector.kubernetes import Throttled, Transport
+from agent_bailiff.effector.kubernetes import KubernetesUnavailable, Throttled, Transport
 from agent_bailiff.webhook.guard import (
     CONTROLLERS,
     NAMESPACE_GUARD,
@@ -461,6 +461,8 @@ class WebhookAudit:
                 if stop.wait(_retry_delay(attempt, exc.retry_after, path)):
                     raise RuntimeError(f"webhook audit stopped retrying {path}; the audit has already failed") from None
                 continue
+            except KubernetesUnavailable as exc:
+                raise RuntimeError(f"webhook audit request for {path} failed: {exc}") from None
             break
         if status not in (200, 201):
             raise RuntimeError(f"webhook audit API returned {status} for {path}")

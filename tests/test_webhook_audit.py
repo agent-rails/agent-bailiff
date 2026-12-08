@@ -6,7 +6,7 @@ import time
 import pytest
 from test_effector import CATALOG
 
-from agent_bailiff.effector.kubernetes import Throttled
+from agent_bailiff.effector.kubernetes import Throttled, retry_after_seconds
 from agent_bailiff.webhook import audit as audit_module
 from agent_bailiff.webhook import cli as webhook_cli
 from agent_bailiff.webhook.audit import (
@@ -959,6 +959,64 @@ def test_a_retry_after_longer_than_the_audit_waits_fails_the_audit():
     with pytest.raises(RuntimeError, match="asked for 31 seconds before a retry of .*, more than the 30 the audit"):
         audit.check()
     assert api.throttles == 1
+
+
+class InvalidRetryAfterApi(FakeApi):
+    def __init__(self, manifests, method):
+        super().__init__(manifests)
+        self.method = method
+        self.refused = []
+
+    def request(self, method, path, headers, body):
+        if method == self.method and not self.refused:
+            self.refused.append(path)
+            raise Throttled(retry_after_seconds("1.5", time.time()))
+        return super().request(method, path, headers, body)
+
+
+REFUSED_RETRY_AFTER = "the API server answered 429 with a Retry-After that is neither seconds nor an HTTP date: '1.5'"
+
+
+def test_an_invalid_retry_after_on_a_live_object_is_reported_with_the_other_findings():
+    manifests = manifests_in("webhook-ns")
+    api = InvalidRetryAfterApi(manifests, "GET")
+    problems = WebhookAudit(api, "token", manifests, "webhook-ns", "effector", [], ["staging"]).check()
+    [path] = api.refused
+    assert problems == [
+        "namespace: webhook namespace webhook-ns is also the effector namespace; "
+        "move the webhook to a dedicated namespace, then rerun audit",
+        f"webhook audit request for {path} failed: {REFUSED_RETRY_AFTER}",
+    ]
+
+
+def test_an_invalid_retry_after_on_an_access_review_fails_the_audit_as_other_review_errors_do():
+    manifests = manifests_in("webhook-ns")
+    api = InvalidRetryAfterApi(manifests, "POST")
+    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1)
+    with pytest.raises(RuntimeError) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        f"webhook audit request for /apis/authorization.k8s.io/v1/subjectaccessreviews failed: {REFUSED_RETRY_AFTER}"
+    )
+
+
+def test_audit_cli_prints_an_invalid_retry_after_finding_and_exits_nonzero(tmp_path, monkeypatch, capsys):
+    manifests = manifests_in("webhook-ns")
+
+    class InvalidRetryAfterTransport(InvalidRetryAfterApi):
+        def __init__(self, host, port, ca, size):
+            super().__init__(manifests, "GET")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(webhook_cli, "PooledTransport", InvalidRetryAfterTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: "token")
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
+    assert webhook_cli.main(audit_argv(tmp_path)) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        f"webhook audit request for {_path(manifests['items'][0])} failed: {REFUSED_RETRY_AFTER}"
+    ]
 
 
 def test_the_review_deadline_stops_retries_that_are_waiting(monkeypatch):
