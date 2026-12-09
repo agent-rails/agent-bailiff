@@ -3,14 +3,16 @@ from __future__ import annotations
 import base64
 import binascii
 import http.client
+import io
 import json
 import logging
 import queue
 import re
+import socket
 import ssl
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Buffer, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,6 +58,10 @@ class StaleConnection(KubernetesUnavailable):
 
 
 class TokenExpired(KubernetesUnavailable):
+    pass
+
+
+class DeadlinePassed(KubernetesUnavailable):
     pass
 
 
@@ -152,21 +158,26 @@ class PooledTransport:
         body: bytes | None,
         *,
         timeout: float = TIMEOUT_SECONDS,
+        deadline: float | None = None,
     ) -> tuple[int, bytes]:
         try:
             connection = self._idle.get_nowait()
         except queue.Empty:
-            connection = self._connect(timeout)
-            status, will_close, data, retry_after = self._exchange(connection, method, path, headers, body)
+            connection = self._connect(timeout, deadline)
+            status, will_close, data, retry_after = self._exchange(connection, method, path, headers, body, deadline)
         else:
             connection.timeout = timeout
             if connection.sock is not None:
                 connection.sock.settimeout(timeout)
             try:
-                status, will_close, data, retry_after = self._exchange(connection, method, path, headers, body)
+                status, will_close, data, retry_after = self._exchange(
+                    connection, method, path, headers, body, deadline
+                )
             except StaleConnection:
-                connection = self._connect(timeout)
-                status, will_close, data, retry_after = self._exchange(connection, method, path, headers, body)
+                connection = self._connect(timeout, deadline)
+                status, will_close, data, retry_after = self._exchange(
+                    connection, method, path, headers, body, deadline
+                )
         oversized = len(data) > self._max
         if oversized or will_close:
             connection.close()
@@ -191,7 +202,12 @@ class PooledTransport:
             except queue.Empty:
                 return
 
-    def _connect(self, timeout: float) -> http.client.HTTPSConnection:
+    def _connect(self, timeout: float, deadline: float | None) -> http.client.HTTPSConnection:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise DeadlinePassed("the request passed its deadline before it connected")
+            timeout = min(timeout, left)
         return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._context)
 
     def _exchange(
@@ -201,7 +217,11 @@ class PooledTransport:
         path: str,
         headers: Mapping[str, str],
         body: bytes | None,
+        deadline: float | None,
     ) -> tuple[int, bool, bytes, str | None]:
+        connection.response_class = (
+            http.client.HTTPResponse if deadline is None else _deadline_response(deadline, connection.timeout)
+        )
         try:
             connection.request(method, path, body=body, headers=dict(headers))
             response = connection.getresponse()
@@ -209,11 +229,54 @@ class PooledTransport:
         except (BrokenPipeError, ConnectionResetError) as exc:
             connection.close()
             raise StaleConnection(str(exc)) from None
+        except DeadlinePassed:
+            connection.close()
+            raise
         except (OSError, http.client.HTTPException) as exc:
             connection.close()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise DeadlinePassed(f"the request passed its deadline: {exc}") from None
             raise KubernetesUnavailable(str(exc)) from None
         will_close = not response.isclosed() or response.will_close
         return response.status, will_close, data, response.getheader("Retry-After")
+
+
+class _DeadlineReader(io.RawIOBase):
+    def __init__(self, raw: io.RawIOBase, sock: socket.socket, deadline: float, timeout: float) -> None:
+        super().__init__()
+        self._raw = raw
+        self._sock = sock
+        self._deadline = deadline
+        self._timeout = timeout
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Buffer) -> int | None:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise DeadlinePassed("the request passed its deadline while reading the response")
+        self._sock.settimeout(min(self._timeout, left))
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            self._raw.close()
+        super().close()
+
+
+def _deadline_response(deadline: float, timeout: float | None) -> type[http.client.HTTPResponse]:
+    class DeadlineResponse(http.client.HTTPResponse):
+        def __init__(
+            self, sock: socket.socket, debuglevel: int = 0, method: str | None = None, url: str | None = None
+        ) -> None:
+            super().__init__(sock, debuglevel, method, url)
+            raw = self.fp.detach()
+            self.fp = io.BufferedReader(
+                _DeadlineReader(raw, sock, deadline, TIMEOUT_SECONDS if timeout is None else timeout)
+            )
+
+    return DeadlineResponse
 
 
 class KubernetesClient:
@@ -226,8 +289,7 @@ class KubernetesClient:
 
     def token_expired(self) -> bool:
         try:
-            times = token_times(read_token(self._token_file))
-            return times is None or self._clock() >= times[1]
+            return expired(read_token(self._token_file), self._clock())
         except Exception:
             logger.exception("the effector token could not be checked before the claim")
             return False
@@ -243,7 +305,6 @@ class KubernetesClient:
         release_token: str | None = None,
     ) -> KubernetesResult:
         token = read_token(self._token_file)
-        times = token_times(token)
         call = operation.call
         headers = {
             "Authorization": f"Bearer {token}",
@@ -264,7 +325,7 @@ class KubernetesClient:
                 "application/apply-patch+yaml" if call.restarts else "application/merge-patch+json"
             )
         method = {"list": "GET", "get": "GET", "patch": "PATCH"}[call.verb]
-        if times is None or self._clock() >= times[1]:
+        if expired(token, self._clock()):
             raise TokenExpired(f"the token in {self._token_file} has expired")
         status, data = self._transport.request(method, request_path(operation, arguments), headers, payload)
         if not 200 <= status < 300:
@@ -297,13 +358,18 @@ def read_token(path: Path) -> str:
     return token
 
 
+def expired(token: str, now: float) -> bool:
+    times = token_times(token)
+    return times is None or now >= times[1]
+
+
 def token_times(token: str) -> tuple[int, int] | None:
     parts = token.split(".")
     if len(parts) != 3:
         return None
     try:
         claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
-    except (binascii.Error, UnicodeDecodeError, ValueError):
+    except (binascii.Error, UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(claims, dict):
         return None

@@ -6,7 +6,7 @@ import time
 import urllib.parse
 
 import pytest
-from test_effector import AUDIT_TOKEN, EFFECTOR_TOKEN
+from test_effector import AUDIT_TOKEN, EFFECTOR_TOKEN, NOW, service_account_token
 
 from agent_bailiff.effector.catalog import OperationCatalog
 from agent_bailiff.effector.drift import (
@@ -25,6 +25,7 @@ from agent_bailiff.effector.kubernetes import (
     TIMEOUT_SECONDS,
     KubernetesUnavailable,
     Throttled,
+    TokenExpired,
     retry_after_seconds,
 )
 from agent_bailiff.effector.platform import DANGEROUS_ACTIONS, VERSION_PATH
@@ -247,8 +248,7 @@ def make_audit(api, tmp_path, platform, **options):
         TENANTS,
         CATALOG.operations,
         platform=platform,
-        sleep=SLEEPS.append,
-        **options,
+        **({"clock": lambda: NOW, "sleep": SLEEPS.append} | options),
     )
 
 
@@ -557,6 +557,58 @@ def test_an_api_error_fails_the_check(api, audit):
         audit.check()
 
 
+@pytest.mark.parametrize("name, account", [("audit", "effector-audit"), ("effector", "effector")])
+def test_an_expired_token_fails_the_check_and_is_not_sent(api, tmp_path, name, account):
+    expired = service_account_token(account, issued_at=NOW - 600)
+    audit = make_audit(api, tmp_path, "upstream", clock=lambda: NOW)
+    (tmp_path / name).write_text(expired)
+    with pytest.raises(TokenExpired, match=f"the token in {tmp_path / name} has expired"):
+        audit.check()
+    assert f"Bearer {expired}" not in [authorization for _, _, authorization in api.requests]
+
+
+def test_a_token_one_second_before_its_expiry_is_sent(api, tmp_path):
+    audit = make_audit(api, tmp_path, "upstream", clock=lambda: NOW + 599)
+    assert audit.check() == []
+
+
+def test_a_token_that_expires_during_the_check_stops_it_at_the_next_request(api, tmp_path):
+    now = [NOW]
+    audit = make_audit(api, tmp_path, "upstream", clock=lambda: now[0])
+    send = api.request
+
+    def expire_after(*args, **options):
+        now[0] = NOW + 600
+        return send(*args, **options)
+
+    api.request = expire_after
+    with pytest.raises(TokenExpired):
+        audit.check()
+    assert [path for _, path, _ in api.requests] == [VERSION_PATH]
+
+
+def test_a_token_rotated_during_a_throttle_backoff_is_sent_on_the_retry(api, tmp_path, monkeypatch):
+    now = [NOW]
+    fresh = {
+        "effector": service_account_token("effector", issued_at=NOW + 300),
+        "audit": service_account_token("effector-audit", issued_at=NOW + 300),
+    }
+    monkeypatch.setitem(TOKENS, f"Bearer {fresh['effector']}", "effector")
+    monkeypatch.setitem(TOKENS, f"Bearer {fresh['audit']}", "effector-audit")
+
+    def rotate(delay):
+        for name, token in fresh.items():
+            (tmp_path / name).write_text(token)
+        now[0] = NOW + 600
+
+    audit = make_audit(api, tmp_path, "upstream", clock=lambda: now[0], sleep=rotate)
+    api.throttled = 1
+    assert audit.check() == []
+    sent = [authorization for _, _, authorization in api.requests]
+    assert sent[0] == f"Bearer {AUDIT_TOKEN}"
+    assert sent[1] == f"Bearer {fresh['audit']}"
+
+
 class Clock:
     def __init__(self):
         self.now = 1000
@@ -725,6 +777,7 @@ def test_synthetic_users_are_reviewed_only_in_their_own_tenant_namespaces(api, t
         tenants,
         CATALOG.operations,
         platform="upstream",
+        clock=lambda: NOW,
     )
     assert wide.check() == []
     access = [path for _, path, _ in api.requests if path.endswith("/subjectaccessreviews")]

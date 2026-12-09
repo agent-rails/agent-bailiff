@@ -1,6 +1,10 @@
 x-tls-stub: &tls-stub
   image: localhost/agent-bailiff-quickstart:dev
   pull_policy: never
+  build:
+    context: ../..
+    dockerfile: examples/quickstart/Dockerfile
+    target: quickstart
   user: "10011:10011"
   read_only: true
   cap_drop: [ALL]
