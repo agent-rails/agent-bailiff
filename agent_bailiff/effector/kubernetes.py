@@ -14,9 +14,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
-from agent_bailiff.custodian.files import read_owned
+from agent_bailiff.custodian.files import OwnedFileError, read_owned
 from agent_bailiff.effector.catalog import CatalogOperation
 
 TIMEOUT_SECONDS = 10
@@ -224,12 +224,15 @@ class KubernetesClient:
         self._token_file = token_file
         self._clock = clock
 
-    def token_expired(self) -> bool:
+    def token_state(self) -> Literal["usable", "expired", "unusable", "unchecked"]:
         try:
-            return expired(read_token(self._token_file), self._clock())
+            return "expired" if expired(read_token(self._token_file), self._clock()) else "usable"
+        except (KubernetesUnavailable, OwnedFileError):
+            logger.exception("the effector token cannot be used")
+            return "unusable"
         except Exception:
             logger.exception("the effector token could not be checked before the claim")
-            return False
+            return "unchecked"
 
     def call(
         self,

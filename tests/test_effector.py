@@ -480,12 +480,31 @@ def test_a_suspension_set_after_the_checks_stops_the_call(token_file):
     ]
 
 
-def test_an_unreadable_token_file_is_recorded_as_outcome_unknown(token_file):
+def test_an_unreadable_token_file_is_refused_before_the_claim_and_not_sent(token_file, caplog):
     os.chmod(token_file, 0o644)
     instance, transport, docket = effector(token_file)
-    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_outcome_unknown"
+    release = release_for()
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unusable"
     assert transport.requests == []
-    assert docket.entries[-1].outcome == "outcome_unknown"
+    assert docket.entries == []
+    events = [json.loads(record.getMessage()) for record in caplog.records if record.name.endswith("server")]
+    assert [(event["event"], event["op_id"], event["tenant"]) for event in events] == [
+        ("effector_token_unusable", "op-scale_deployment-3", "tenant-a")
+    ]
+    assert set(events[0]) == {"event", "op_id", "tenant", "task"}
+    os.chmod(token_file, 0o600)
+    assert instance.call(scale_params(), release, NOW + 2)["isError"] is False
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("lifetime", [601, 3600, 0])
+def test_a_token_that_breaks_the_lifetime_rule_is_refused_before_the_claim(token_file, lifetime):
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2, lifetime=lifetime) + "\n")
+    instance, transport, docket = effector(token_file)
+    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_token_unusable"
+    assert transport.requests == []
+    assert docket.entries == []
 
 
 @pytest.mark.parametrize("age", [600, 601, 660])

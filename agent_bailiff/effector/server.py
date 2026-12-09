@@ -72,15 +72,13 @@ class Effector:
         try:
             checked = self._check.verify(params.get("name"), params.get("arguments", {}), release_token, now)
             self._check.unclaimed(checked, now)
-            if self._client.token_expired():
-                event = {
-                    "event": "effector_token_expired",
-                    "op_id": checked.release.op_id,
-                    "tenant": checked.release.tenant,
-                    "task": checked.release.task,
-                }
-                logger.warning("%s", json.dumps(event, sort_keys=True))
+            token_state = self._client.token_state()
+            if token_state == "expired":
+                _log_token_refusal("token_expired", checked)
                 return _error("token_expired")
+            if token_state == "unusable":
+                _log_token_refusal("token_unusable", checked)
+                return _error("token_unusable")
             self._check.claim(checked, now)
         except ReleaseRefused as refusal:
             logger.warning("effector refused a call: %s", refusal.reason)
@@ -199,6 +197,16 @@ class Effector:
         if isinstance(record, Record) and record.entry == entry and record.writer == self._config.docket_writer:
             return "recorded"
         return "unacknowledged"
+
+
+def _log_token_refusal(reason: str, checked: CheckedCall) -> None:
+    event = {
+        "event": f"effector_{reason}",
+        "op_id": checked.release.op_id,
+        "tenant": checked.release.tenant,
+        "task": checked.release.task,
+    }
+    logger.warning("%s", json.dumps(event, sort_keys=True))
 
 
 def _error(reason: str) -> dict[str, Any]:
