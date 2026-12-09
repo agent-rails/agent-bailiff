@@ -208,18 +208,18 @@ def test_a_setup_error_after_the_child_starts_leaves_no_child_or_descriptor(runs
 def test_an_interrupt_right_after_a_worker_is_borrowed_gives_its_slot_back(stubbed, runs, monkeypatch):
     workers = stubbed(deadline=STUCK_DEADLINE)
 
-    def interrupt():
+    def interrupt(self):
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patched:
-        patched.setattr(time, "monotonic", interrupt)
+        patched.setattr(ScanWorker, "reusable", interrupt)
         with pytest.raises(KeyboardInterrupt):
             workers.strings(SMALL)
     assert workers.strings(SMALL) == b"a\0b"
     assert started(runs) == 1
 
 
-def test_a_result_that_waited_for_a_worker_still_gets_the_whole_scan_deadline(stubbed, runs, monkeypatch):
+def test_a_result_that_waited_for_a_worker_scans_within_the_rest_of_its_deadline(stubbed, runs, monkeypatch):
     workers = stubbed(deadline=STUCK_DEADLINE)
     scan = ScanWorker.strings
     held = threading.Event()
@@ -238,7 +238,59 @@ def test_a_result_that_waited_for_a_worker_still_gets_the_whole_scan_deadline(st
     assert workers.strings(SMALL) == b"a\0b"
     holder.join(timeout=10)
     assert failures == []
-    assert min(budgets) > STUCK_DEADLINE * 0.9
+    assert budgets[0] > STUCK_DEADLINE * 0.9
+    assert budgets[1] < STUCK_DEADLINE * 0.6
+    assert started(runs) == 1
+
+
+def test_a_replacement_for_a_result_that_waited_starts_within_the_rest_of_its_deadline(stubbed, runs, monkeypatch):
+    budget, wait = 1.0, 0.6
+    workers = stubbed("exits_mid_reply", "hang", deadline=budget)
+    scan = ScanWorker.strings
+    ready = ScanWorker.await_ready
+    held = threading.Event()
+    start_deadlines = []
+
+    def hold_first(self, result, deadline):
+        if not held.is_set():
+            held.set()
+            time.sleep(wait)
+        return scan(self, result, deadline)
+
+    def recorded(self, deadline):
+        start_deadlines.append(deadline)
+        return ready(self, deadline)
+
+    monkeypatch.setattr(ScanWorker, "strings", hold_first)
+    monkeypatch.setattr(ScanWorker, "await_ready", recorded)
+    holder, failures = failures_of(workers, SMALL)
+    held.wait()
+    began = time.monotonic()
+    with pytest.raises(ScanWorkerFailed, match="^scan worker ready frame passed the deadline"):
+        workers.strings(SMALL)
+    elapsed = time.monotonic() - began
+    holder.join(timeout=10)
+    assert failures == ["scan worker closed its output; the child exited with status 7"]
+    assert len(start_deadlines) == 1
+    assert start_deadlines[0] - began < budget + wait / 2
+    assert budget <= elapsed < budget + wait / 2
+    assert started(runs) == 2
+
+
+def test_a_worker_borrowed_after_the_deadline_is_given_back_unused(stubbed, runs):
+    workers = stubbed(deadline=STUCK_DEADLINE)
+    idle = workers._idle
+
+    class Late:
+        def get(self, timeout):
+            time.sleep(STUCK_DEADLINE + 0.1)
+            workers._idle = idle
+            return idle.get(timeout=timeout)
+
+    workers._idle = Late()
+    with pytest.raises(ScanWorkerFailed, match="^no scan worker became idle before the deadline$"):
+        workers.strings(SMALL)
+    assert workers.strings(SMALL) == b"a\0b"
     assert started(runs) == 1
 
 

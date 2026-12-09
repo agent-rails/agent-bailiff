@@ -248,9 +248,9 @@ class ScanWorkers:
             worker.reap()
 
     def _strings(self, result: bytes) -> bytes:
-        slot = self._borrowed()
+        deadline = time.monotonic() + self._deadline
+        slot = self._borrowed(deadline)
         try:
-            deadline = time.monotonic() + self._deadline
             if slot is not None and not slot.reusable():
                 stale, slot = slot, None
                 self._retire(stale)
@@ -277,13 +277,17 @@ class ScanWorkers:
         if slot is not None:
             self._retire(slot)
 
-    def _borrowed(self) -> ScanWorker | None:
+    def _borrowed(self, deadline: float) -> ScanWorker | None:
         if self._closed:
             raise ScanWorkerFailed("scan workers are closed")
         try:
-            return self._idle.get(timeout=self._deadline)
+            slot = self._idle.get(timeout=max(0.0, deadline - time.monotonic()))
         except queue.Empty:
             raise ScanWorkerFailed("no scan worker became idle before the deadline") from None
+        if time.monotonic() < deadline:
+            return slot
+        self._give_back(slot)
+        raise ScanWorkerFailed("no scan worker became idle before the deadline")
 
     def _started(self, deadline: float) -> ScanWorker:
         with self._lock:

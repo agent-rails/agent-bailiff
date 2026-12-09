@@ -19,6 +19,7 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 - Effector drift check: it checks the effector and audit tokens' `exp` by the host's clock before each request and fails instead of sending an expired token, so the RBAC gate closes at the first check after `exp`. It reads the token again before each throttle retry, so a token rotated during a backoff is the one sent.
 - `agent-bailiff-webhook audit`: it refuses a token without `iat` and `exp` claims and fails before any request that would carry an expired token. A token or manifest the audit cannot start with is reported as a usage error, exit code 2, instead of a traceback.
 - A service account token whose payload is nested past the JSON decoder's recursion limit is refused as unreadable instead of raising `RecursionError`.
+- Scan workers: a call result has one 5 s deadline that covers the wait for an idle worker, any replacement start and the scan. Before, a result could wait 5 s for a worker and then get another 5 s, about 10 s in all, the gateway's processor timeout. A worker that becomes free only after a result's deadline goes back unused instead of being killed. docs/AGENTGATEWAY.md now gives the scan workers' worst-case start time, `response_workers` x 2 s.
 
 ### Changed
 
