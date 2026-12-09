@@ -21,14 +21,21 @@ MAX_IGNORE_DAYS = 31
 LIBZSTD_FLOOR = "1.5.7+dfsg-1+deb13u1"
 OPENSSL_FLOOR = "3.5.10-1~deb13u1"
 OPENSSL_PACKAGES = "libssl3t64 openssl openssl-provider-legacy"
+GLIBC_FLOOR = "2.41-12+deb13u6"
+GLIBC_PACKAGES = "libc6 libc-bin"
 DEBIAN_UPGRADE = (
     "RUN apt-get update \\\n"
-    f"    && apt-get install --yes --no-install-recommends --only-upgrade libzstd1 {OPENSSL_PACKAGES} \\\n"
+    "    && apt-get install --yes --no-install-recommends --only-upgrade "
+    f"libzstd1 {OPENSSL_PACKAGES} {GLIBC_PACKAGES} \\\n"
     "    && dpkg --compare-versions \"$(dpkg-query --show --showformat='${Version}' libzstd1)\" "
     f"ge {LIBZSTD_FLOOR} \\\n"
     f"    && for package in {OPENSSL_PACKAGES}; do \\\n"
     '        dpkg --compare-versions "$(dpkg-query --show --showformat=\'${Version}\' "$package")" '
     f"ge {OPENSSL_FLOOR} || exit 1; \\\n"
+    "    done \\\n"
+    f"    && for package in {GLIBC_PACKAGES}; do \\\n"
+    '        dpkg --compare-versions "$(dpkg-query --show --showformat=\'${Version}\' "$package")" '
+    f"ge {GLIBC_FLOOR} || exit 1; \\\n"
     "    done \\\n"
     "    && apt-get dist-clean\n"
 )
@@ -378,6 +385,21 @@ def test_the_image_scan_checks_openssl_in_the_built_image():
         '            test "$(wc -l <<< "$status")" -eq 1\n'
         '            test "${status:0:4}" = "ii  "\n'
         '            dpkg --compare-versions "${status:4}" ge "$OPENSSL_FLOOR"\n'
+        "          done\n"
+    ) in text
+
+
+def test_the_image_scan_checks_glibc_in_the_built_image():
+    text = IMAGE_SCAN.read_text()
+    assert f"GLIBC_FLOOR: {GLIBC_FLOOR}\n" in text
+    assert (
+        f"          for package in {GLIBC_PACKAGES}; do\n"
+        '            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show '
+        '--showformat=\'${db:Status-Abbrev} ${Version}\\n\' "$package")"\n'
+        '            echo "$package $status"\n'
+        '            test "$(wc -l <<< "$status")" -eq 1\n'
+        '            test "${status:0:4}" = "ii  "\n'
+        '            dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"\n'
         "          done\n"
     ) in text
 
