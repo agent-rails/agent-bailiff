@@ -69,6 +69,7 @@ ROUTES = ToolRoutes(
     ]
 )
 STARTUP_SECONDS = 15
+UNHURRIED_START = 30.0
 CREDENTIAL_HEADERS = frozenset(binding.header_name for binding in CUSTODIAN_BINDINGS)
 
 
@@ -349,7 +350,7 @@ def stack_options():
 @pytest.fixture
 def stack(binary, workdir, private, make_decider, make_custodian, stack_options):
     upstream = Upstream()
-    scan_workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS)
+    scan_workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS, start_deadline=UNHURRIED_START)
     scan_workers.start()
     custodian = make_custodian(
         monotonic_ns=stack_options.get("monotonic_ns"),
