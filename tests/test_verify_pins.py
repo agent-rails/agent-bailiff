@@ -80,7 +80,7 @@ def test_pins_that_match_their_tags_pass():
     images, _ = verify_pins.image_pins(
         [
             f"FROM python:3.13.18-slim@sha256:{NODE}",
-            f"    image: ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:{ARBITRARY}",
+            f"    image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:{ARBITRARY}",
             f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"',
         ]
     )
@@ -94,7 +94,7 @@ def test_pins_that_match_their_tags_pass():
     )
     assert images == {
         Pin("image", "python", "3.13.18-slim", NODE),
-        Pin("image", "ghcr.io/agentgateway/agentgateway", "v1.7.0", ARBITRARY),
+        Pin("image", "ghcr.io/agentgateway/agentgateway", "v1.8.1", ARBITRARY),
         Pin("image", "docker.io/library/busybox", "1.37.0", NODE),
     }
     assert actions == {
@@ -407,12 +407,12 @@ def test_the_image_digest_is_the_index_digest_for_the_tag(monkeypatch):
         "inspect",
         "--format",
         "{{json .Manifest}}",
-        "ghcr.io/agentgateway/agentgateway:v1.7.0",
+        "ghcr.io/agentgateway/agentgateway:v1.8.1",
     )
-    commands = recorded({command: fixture("agentgateway-v1.7.0-index.json")}, monkeypatch)
-    digest = verify_pins.image_digest("ghcr.io/agentgateway/agentgateway", "v1.7.0")
-    assert digest == "60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b"
-    children = json.loads(fixture("agentgateway-v1.7.0-index.json"))["manifests"]
+    commands = recorded({command: fixture("agentgateway-v1.8.1-index.json")}, monkeypatch)
+    digest = verify_pins.image_digest("ghcr.io/agentgateway/agentgateway", "v1.8.1")
+    assert digest == "d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695"
+    children = json.loads(fixture("agentgateway-v1.8.1-index.json"))["manifests"]
     assert f"sha256:{digest}" not in {child["digest"] for child in children}
     assert commands == [list(command)]
 

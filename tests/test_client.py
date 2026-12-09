@@ -1046,7 +1046,7 @@ def test_the_client_imports_without_the_gateway_adapter_grpc_or_protobuf():
     assert result.stdout.strip() == "1"
 
 
-live = pytest.mark.skipif(BINARY is None, reason="agentgateway v1.7.0 binary not cached; run fetch_gateway.sh")
+live = pytest.mark.skipif(BINARY is None, reason="agentgateway v1.8.1 binary not cached; run fetch_gateway.sh")
 
 
 @pytest.fixture
@@ -1060,7 +1060,7 @@ def gateway_client(stack):
 def test_the_client_calls_through_agentgateway(gateway_client, stack):
     assert [tool["name"] for tool in gateway_client.list_tools()][0] == "deploy_service"
     assert gateway_client.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
-    assert gateway_client.protocol_version in client_module.SUPPORTED_PROTOCOL_VERSIONS
+    assert gateway_client.protocol_version == client_module.PROTOCOL_VERSION == "2025-11-25"
     assert len(stack["upstream"].calls()) == 1
 
 

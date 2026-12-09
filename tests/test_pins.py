@@ -377,8 +377,8 @@ def test_the_live_run_image_pins_every_input_by_digest():
         assert re.fullmatch(r"[\w.-]+:[\w.-]+@sha256:[0-9a-f]{64}", image), image
     added = dict(re.findall(r"ADD --checksum=sha256:([0-9a-f]{64}) --chmod=0755 \\\n\s+(\S+)", dockerfile))
     assert len(added) == 2
-    pins = (ROOT / "adapters" / "agentgateway" / "agentgateway-v1.7.0.sha256").read_text()
+    pins = (ROOT / "adapters" / "agentgateway" / "agentgateway-v1.8.1.sha256").read_text()
     gateway = re.search(r"^([0-9a-f]{64})  agentgateway-linux-amd64$", pins, re.MULTILINE).group(1)
-    assert added[gateway].endswith("/v1.7.0/agentgateway-linux-amd64")
+    assert added[gateway].endswith("/v1.8.1/agentgateway-linux-amd64")
     assert "npm ci" in dockerfile and "npm install" not in dockerfile
     assert "--require-hashes -r /tmp/requirements-ci.txt" in dockerfile

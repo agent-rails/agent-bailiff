@@ -139,7 +139,7 @@ services:
 
   gitea-mcp-tls:
     profiles: [gitea]
-    image: ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b
+    image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
     user: "10013:10013"
     group_add: ["20007"]
     read_only: true
@@ -180,7 +180,7 @@ services:
 
   github-mcp-tls:
     profiles: [github]
-    image: ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b
+    image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
     user: "10016:10016"
     group_add: ["20008"]
     read_only: true
@@ -550,7 +550,7 @@ services:
         condition: service_completed_successfully
 
   gateway:
-    image: ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b
+    image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
     user: "10004:10004"
     group_add: ["20002", "20005"]
     read_only: true
