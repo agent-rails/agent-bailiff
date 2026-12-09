@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import resource
 import statistics
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import time
 from collections import Counter
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import test_agentgateway_e2e
@@ -53,9 +55,10 @@ from agent_bailiff.adapters.agentgateway.server import (
 )
 from agent_bailiff.client import BailiffClient, GatewayError, Holder, NeedsApproval, OutcomeUnknown, Refused, Result
 from agent_bailiff.custodian import CredentialBinding, CredentialStore, LocalBackend
+from agent_bailiff.custodian import scan_workers as scan_workers_module
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL
 from agent_bailiff.custodian.echo import MARKER, needles, redact
-from agent_bailiff.custodian.scan_workers import ScanWorkers
+from agent_bailiff.custodian.scan_workers import ADDRESS_SPACE_BYTES, SCAN_DEADLINE, ScanWorker, ScanWorkers
 from agent_bailiff.decide import TargetBinding
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 from agent_bailiff.signing import token_hash
@@ -119,8 +122,18 @@ ARMS = (
     ("relay", "workers_4"),
     ("relay", "workers_16"),
     ("relay", "echo_4"),
+    ("relay", "steady_1x"),
+    ("relay", "crash_1x"),
+    ("relay", "stall_1x"),
+    ("relay", "steady_10x"),
+    ("relay", "crash_10x"),
+    ("relay", "stall_10x"),
 )
-WORKER_ARMS = {"workers_4": 4, "workers_16": 16, "echo_4": 4}
+FAILING_WORKER = str(Path(__file__).with_name("scan_worker_failing.py"))
+FAILING_TRIGGERS = {"steady": b"", "crash": b"scan-worker-bench-crash", "stall": b"scan-worker-bench-stall"}
+FAILING_RATES = {"1x": 1, "10x": 10}
+FAILING_ARMS = {f"{kind}_{rate}" for kind in FAILING_TRIGGERS for rate in FAILING_RATES}
+WORKER_ARMS = {"workers_4": 4, "workers_16": 16, "echo_4": 4, **dict.fromkeys(FAILING_ARMS, 4)}
 SHORT_SWITCH_SECONDS = 0.0005
 SOLO_SCAN_REPEATS = 5
 WAKE_SECONDS = 0.001
@@ -329,9 +342,7 @@ def drive_tenants(connection):
 
 def _drive_tenants(upstream, setting):
     groups = setting["groups"]
-    upstream.reset_groups(
-        {group["name"]: make_document(group["shape"], group["size"], group["match"]) for group in groups}
-    )
+    upstream.reset_groups({group["name"]: tenant_document(group) for group in groups})
     deadline = []
     ready = threading.Barrier(
         sum(group["clients"] for group in groups) + 1,
@@ -386,6 +397,83 @@ def _drive_tenants(upstream, setting):
     assert not failures, failures
     executions = upstream.take()
     return {"calls": calls, "executions": executions, "client": sent, "upstream": upstream.take_times()}
+
+
+def tenant_document(group):
+    document = make_document(group["shape"], group["size"], group["match"])
+    trigger = group.get("trigger", b"")
+    if not trigger:
+        return document
+    assert group["shape"] == "text"
+    return document.replace(b"x" * len(trigger), trigger, 1)
+
+
+def failing_worker_command():
+    package_root = os.path.dirname(os.path.dirname(os.path.dirname(scan_workers_module.__file__)))
+    return (sys.executable, "-I", FAILING_WORKER, package_root, str(ADDRESS_SPACE_BYTES), str(SCAN_DEADLINE))
+
+
+def failing_noisy(scan):
+    kind, rate = scan.split("_")
+    return {
+        "name": "noisy",
+        "tenant": NOISY_TENANT,
+        "clients": VICTIM["clients"] * FAILING_RATES[rate],
+        "shape": VICTIM["shape"],
+        "size": VICTIM["size"],
+        "match": False,
+        "pause": VICTIM_PAUSE_SECONDS,
+        "trigger": FAILING_TRIGGERS[kind],
+    }
+
+
+class WorkerStarts:
+    def __init__(self):
+        self.count = 0
+        self.lock = threading.Lock()
+        self.began = time.monotonic()
+        self.usage = self.usages()
+
+    def worker(self):
+        starts = self
+
+        class CountedWorker(ScanWorker):
+            def __init__(self, command):
+                with starts.lock:
+                    starts.count += 1
+                super().__init__(command)
+
+        return CountedWorker
+
+    @staticmethod
+    def usages():
+        return {
+            who: resource.getrusage(scope)
+            for who, scope in (("processor", resource.RUSAGE_SELF), ("reaped", resource.RUSAGE_CHILDREN))
+        }
+
+    def take(self):
+        now = time.monotonic()
+        usage = self.usages()
+        with self.lock:
+            count, self.count = self.count, 0
+        seconds = now - self.began
+        cpu = {
+            who: round(
+                (usage[who].ru_utime + usage[who].ru_stime - self.usage[who].ru_utime - self.usage[who].ru_stime)
+                / seconds,
+                2,
+            )
+            for who in usage
+        }
+        self.began, self.usage = now, usage
+        return {
+            "worker_starts": count,
+            "worker_starts_per_s": round(count / seconds, 1),
+            "processor_cpu_cores": cpu["processor"],
+            "reaped_children_cpu_cores": cpu["reaped"],
+            "processor_rss_mib": rss_mib(os.getpid()),
+        }
 
 
 def _call(instance, setting, ticket):
@@ -675,8 +763,8 @@ class IdleStrings:
 def started_scan_workers():
     started = []
 
-    def start(count):
-        workers = ScanWorkers(count)
+    def start(count, command=None):
+        workers = ScanWorkers(count, command=command)
         started.append(workers)
         workers.start()
         return workers
@@ -952,8 +1040,10 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
     result_strings = None
     if scan in ("idle", "idle_wide"):
         result_strings = IdleStrings(solo_scan)
+    starts = WorkerStarts()
+    monkeypatch.setattr(scan_workers_module, "ScanWorker", starts.worker())
     if scan in WORKER_ARMS:
-        result_strings = started_scan_workers(worker_count)
+        result_strings = started_scan_workers(worker_count, failing_worker_command() if scan in FAILING_ARMS else None)
     custodian = make_custodian(
         result_strings=result_strings,
         rate_limit=TENANT_BUDGET,
@@ -1037,7 +1127,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         url = f"http://127.0.0.1:{gateway.port}/mcp"
         gateway_log = GatewayLog(gateway.log_path)
         victim = dict(VICTIM, pause=VICTIM_PAUSE_SECONDS)
-        noisy = dict(NOISY, pause=0, match=scan.startswith("echo_"))
+        noisy = failing_noisy(scan) if scan in FAILING_ARMS else dict(NOISY, pause=0, match=scan.startswith("echo_"))
         for phase, seconds, groups in (
             ("solo", SOLO_SECONDS, [victim]),
             ("contended", CONTENDED_SECONDS, [victim, noisy]),
@@ -1048,6 +1138,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
             probe.take()
             servers[2].received.take()
             gateway_log.take()
+            starts.take()
             connection.send({"url": url, "tag": f"{phase}{run}", "seconds": seconds, "groups": groups})
             measured = receive(connection, driver, DRIVER_REPLY_SECONDS)
             wait_drained(redactor)
@@ -1066,6 +1157,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
                 "inflight_left": len(custodian._inflight._slots),
                 "unmatched_reached_handler": counted["reached"].get("unmatched", 0),
                 "redactor_relay_connections": len(servers[2]._relays),
+                **starts.take(),
                 **probe.take(),
                 "redactor_relay_received": relay_received(servers[2].received.take()),
                 "gateway_log": gateway_log.take(),
@@ -1115,7 +1207,18 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
             "slots; short_switch: the real scan with the interpreter's switch interval set to switch_interval_s "
             "for the processor process; workers_N: the strings collected by N scan worker processes, as deployed, "
             "with N scan slots; echo_N: workers_N with the credential echoed in every noisy result, so each noisy "
-            "result also runs the full redaction in the processor process"
+            "result also runs the full redaction in the processor process; steady_R, crash_R, stall_R: four scan "
+            "worker processes running the production worker with a hook that kills the worker (crash) or sleeps "
+            "past the scan deadline (stall) on a marker in the noisy tenant's results, and does nothing on steady; "
+            "the noisy tenant sends 64 KiB text results like the victim's, with R times the victim's clients at "
+            "the victim's pause"
+        ),
+        "worker_starts": (
+            "scan worker processes started from the start of the phase until it drained, pool starts excluded; "
+            "processor_cpu_cores is the CPU time of the process that runs decide, the custodian and the redactor "
+            "over the same span, divided by the span; reaped_children_cpu_cores is the same for child processes "
+            "reaped in the span, which are the scan workers that were killed; processor_rss_mib is that process's "
+            "resident set when the phase drained"
         ),
         "switch_interval_s": SHORT_SWITCH_SECONDS if scan == "short_switch" else switch_interval,
         "solo_scan_ms": {str(size): round(seconds * 1000, 2) for size, seconds in solo_scan.items()},
