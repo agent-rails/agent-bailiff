@@ -324,7 +324,12 @@ jobs:
           python-version: "3.13"
       - run: |
           if [ "$EVENT" = pull_request ]; then
-            trusted=$(git -C pr rev-parse --verify HEAD^1)
+            set -- $(git -C pr rev-list --parents -n 1 HEAD)
+            if [ "$#" -ne 3 ]; then
+              echo "pull request HEAD $1 is not a merge commit with two parents" >&2
+              exit 1
+            fi
+            trusted=$2
             set -- --base "$trusted"
           else
             trusted=$(git -C pr rev-parse --verify HEAD)
@@ -422,23 +427,29 @@ def commit_verifier(repo, name):
     return pin_check_git(repo, "rev-parse", "HEAD")
 
 
-@pytest.mark.parametrize("event", ["pull_request", "schedule"])
-def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_against_that_parent(event, tmp_path):
-    text = PIN_CHECK.read_text()
-    assert text.count("actions/checkout@") == 1
-    script = textwrap.dedent(text.split("      - run: |\n", 1)[1].split("        env:\n", 1)[0])
+def pin_check_repository(tmp_path, *parents):
     repo = tmp_path / "pr"
     repo.mkdir()
     pin_check_git(repo, "init", "--quiet", "--initial-branch", "main")
     commit_verifier(repo, "merge-base")
     pin_check_git(repo, "checkout", "--quiet", "-b", "feature")
     commit_verifier(repo, "pull-request")
+    pin_check_git(repo, "checkout", "--quiet", "-b", "other", "main")
+    commit_verifier(repo, "other")
     pin_check_git(repo, "checkout", "--quiet", "main")
     tip = commit_verifier(repo, "base-tip")
     tree = pin_check_git(repo, "rev-parse", "feature^{tree}")
-    merge = pin_check_git(repo, "commit-tree", tree, "-p", "main", "-p", "feature", "-m", "merge")
+    flags = [flag for parent in parents for flag in ("-p", parent)]
+    merge = pin_check_git(repo, "commit-tree", tree, *flags, "-m", "merge")
     pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
-    result = subprocess.run(
+    return tip, merge
+
+
+def run_pin_check(tmp_path, event):
+    text = PIN_CHECK.read_text()
+    assert text.count("actions/checkout@") == 1
+    script = textwrap.dedent(text.split("      - run: |\n", 1)[1].split("        env:\n", 1)[0])
+    return subprocess.run(
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
         cwd=tmp_path,
         env={
@@ -452,6 +463,12 @@ def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_again
         timeout=60,
         check=False,
     )
+
+
+@pytest.mark.parametrize("event", ["pull_request", "schedule"])
+def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_against_that_parent(event, tmp_path):
+    tip, merge = pin_check_repository(tmp_path, "main", "feature")
+    result = run_pin_check(tmp_path, event)
     assert result.returncode == 0, result.stderr
     trusted, expected = (
         (tip, f"base-tip --root pr --base {tip}") if event == "pull_request" else (merge, "pull-request --root pr")
@@ -459,3 +476,13 @@ def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_again
     checked_out, ran = result.stdout.splitlines()
     assert checked_out.startswith(f"HEAD is now at {trusted[:7]}")
     assert ran == expected
+
+
+@pytest.mark.parametrize("parents", [("main",), ("main", "feature", "other")], ids=["one_parent", "three_parents"])
+def test_a_pull_request_head_without_exactly_two_parents_fails_before_any_verifier_runs(parents, tmp_path):
+    _, merge = pin_check_repository(tmp_path, *parents)
+    result = run_pin_check(tmp_path, "pull_request")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert f"pull request HEAD {merge} is not a merge commit with two parents" in result.stderr
+    assert not (tmp_path / "trusted").exists()

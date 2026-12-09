@@ -26,7 +26,12 @@ jobs:
           python-version: "3.13"
       - run: |
           if [ "$EVENT" = pull_request ]; then
-            trusted=$(git -C pr rev-parse --verify HEAD^1)
+            set -- $(git -C pr rev-list --parents -n 1 HEAD)
+            if [ "$#" -ne 3 ]; then
+              echo "pull request HEAD $1 is not a merge commit with two parents" >&2
+              exit 1
+            fi
+            trusted=$2
             set -- --base "$trusted"
           else
             trusted=$(git -C pr rev-parse --verify HEAD)
