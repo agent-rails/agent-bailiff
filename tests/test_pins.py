@@ -284,8 +284,8 @@ def test_package_imports():
 
 
 CLAUDE_CLI = "@anthropic-ai/claude-code"
-CLAUDE_CLI_VERSION = "2.1.301"
-CLAUDE_CLI_INTEGRITY = "sha512-sEqs0D9IIc6GwbdMvss5GHOjLjhaoqbrZWdickLRlG6v4kT946t4pq3zFAmQdUpRgdv1CvtSLyRrrdp+hDS9ww=="
+CLAUDE_CLI_VERSION = "2.1.332"
+CLAUDE_CLI_INTEGRITY = "sha512-tvSh6bLvEbd97APD31AnojOrRC3AmcRj5R8sF8QIQitu3x2ucOb1kKmTkGDw41kjva+CGJfpkt+wYouk6yv56Q=="
 
 
 def test_the_live_run_claude_cli_is_pinned_by_lockfile():
