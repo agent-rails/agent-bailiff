@@ -422,7 +422,7 @@ class WebhookAudit:
         tenant_namespaces: Sequence[str],
         review_workers: int = REVIEW_WORKERS,
         deadline: float = DEADLINE_SECONDS,
-        clock: Callable[[], int] = lambda: int(time.time()),
+        clock: Callable[[], float] = lambda: time.time(),
     ) -> None:
         times = token_times(token)
         if times is None:

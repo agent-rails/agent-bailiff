@@ -347,7 +347,7 @@ def read_token(path: Path) -> str:
     return token
 
 
-def expired(token: str, now: int) -> bool:
+def expired(token: str, now: float) -> bool:
     times = token_times(token)
     return times is None or now >= times[1]
 

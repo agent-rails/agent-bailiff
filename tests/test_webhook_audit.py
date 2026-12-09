@@ -1491,6 +1491,16 @@ def test_the_deadline_ends_five_seconds_before_the_token_expires():
     assert api.throttles == 1
 
 
+def test_the_token_deadline_counts_fractions_of_a_second_on_the_host_clock(monkeypatch):
+    manifests = manifests_in("webhook-ns")
+    api = ThrottledApi(manifests, throttled=1, methods=("GET",), retry_after=5.0)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"])
+    monkeypatch.setattr(audit_module.time, "time", lambda: NOW + 594.5)
+    with pytest.raises(audit_module.AuditDeadlineExceeded, match="passed its 0.5 s deadline, the token's exp less 5 s"):
+        audit.check()
+    assert api.throttles == 1
+
+
 def test_a_token_within_five_seconds_of_its_expiry_is_not_sent():
     manifests = manifests_in("webhook-ns")
     api = RecordingApi(manifests, [])
