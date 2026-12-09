@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import pytest
 from agent_warrant.identity import encode_public_key
-from agent_warrant.ledger import TaskLedger
+from agent_warrant.ledger import ReadOnlyLedger, TaskLedger
 from agent_warrant.task_root import issue_task_root
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_docket import AT, RunningSink, make_entry
@@ -1727,3 +1728,13 @@ def test_the_ledger_flags_are_given_together(docket, pin_files, ledger, ledger_p
     code, out, err = list_tasks(docket, pin_files, *flags(ledger_path), capsys=capsys)
     assert (code, out) == (cli.EXIT_REFUSED, [])
     assert "docket tasks refused: --ledger, --ledger-uid and --ledger-group must be given together" in err
+
+
+def test_the_private_ledger_read_the_report_uses_keeps_its_shape():
+    query = inspect.getattr_static(ReadOnlyLedger, "_query", None)
+    assert inspect.isfunction(query), "agent_warrant ReadOnlyLedger._query is gone; docket tasks --ledger needs it"
+    parameters = [(parameter.name, parameter.kind) for parameter in inspect.signature(query).parameters.values()]
+    assert parameters == [
+        ("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        ("read", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    ]

@@ -210,6 +210,8 @@ The table adds LEDGER, `revoked` or `-`, and CHECK, `mismatch` when STATE and LE
 
 Each read is linear in the table's rows, and memory grows only with the listed tasks. Measured on a macOS arm64 laptop, CPython 3.13.15: 0.20 s for 100,000 task and 10,000 tenant revocations, 1.42 s for 1,000,000 and 100,000, both against 10,000 rows with 1.1 MB peak allocation. The revocation tables are never pruned, so this time grows with the ledger's age.
 
+agent-warrant 0.4.1 has no public bulk read, so the report reads through the private `ReadOnlyLedger._query`, and agent-warrant is pinned to 0.4.1; a test fails if that method goes or changes shape. A public, indexed read is requested in [agent-rails/agent-warrant#23](https://github.com/agent-rails/agent-warrant/issues/23); it would make the read follow the listed tasks instead of the table's size.
+
 ### ROOT
 
 `--issuers` is required: a 0600 JSON file holding the `issuers` section of decide's config (issuer id to `public_key`, `tenants`, `max_budget` and `max_depth`), the same file `docket grants` takes. A file that cannot be read, is not 0600, is not valid JSON or names no issuer is refused, exit 1. Each grant's root is checked against it as control and `docket grants` check it: the issuer is known, its signature verifies, and its allowance covers the root's tenant, principal, budget and depth. Every grant is checked, not one per root. ROOT is:
