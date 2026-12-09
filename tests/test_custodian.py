@@ -73,7 +73,7 @@ from agent_bailiff.decide import (
 from agent_bailiff.docket import DocketClient, DocketSink, decode_record
 from agent_bailiff.docket.client import DocketError
 from agent_bailiff.docket.sink import build_kid_index
-from agent_bailiff.scan_worker import Unreadable, collect_strings
+from agent_bailiff.scan_worker import Unreadable, collect_strings, locate_strings
 from agent_bailiff.signing import Refused as SigningRefused
 from agent_bailiff.signing import token_hash
 
@@ -270,11 +270,12 @@ def make_decider(open_docket, sink, writer):
 
 
 class InProcessStrings:
-    def strings(self, result):
+    def scan(self, result, wanted):
         try:
-            return collect_strings(result)
+            strings = collect_strings(result)
         except Unreadable as error:
             raise ResultUnreadable("result is not a readable JSON object") from error
+        return strings, locate_strings(result) if wanted(strings) else None
 
 
 @pytest.fixture
