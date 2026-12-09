@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -603,3 +604,26 @@ def test_bootstrap_stops_within_a_grace_period_its_token_cleanup_fits(config):
     grace = config["services"]["bootstrap"]["stop_grace_period"]
     assert re.fullmatch(r"\d+s", grace), grace
     assert b.CLEANUP_SECONDS + b.HANDOFF_WRITE_SECONDS < int(grace[:-1])
+
+
+OVERLAYS = sorted((COMPOSE_FILE.parents[2] / "tests" / "fixtures").glob("quickstart-*.compose.yaml"))
+
+
+@pytest.mark.parametrize("overlay", [None, *OVERLAYS], ids=lambda path: path.name if path else "base")
+def test_no_service_with_an_unpinned_local_image_pulls_it(overlay):
+    files = [COMPOSE_FILE, *([overlay] if overlay else [])]
+    command = ["docker", "compose", *(arg for file in files for arg in ("--file", str(file)))]
+    result = subprocess.run(
+        [*command, "--profile", "*", "config", "--format", "json"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+        env={**os.environ, "BAILIFF_TEST_CERTS": "/certs"},
+    )
+    pulled = {
+        name
+        for name, service in json.loads(result.stdout)["services"].items()
+        if "@sha256:" not in service.get("image", "@sha256:") and service.get("pull_policy") != "never"
+    }
+    assert pulled == set()
