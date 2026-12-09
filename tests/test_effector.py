@@ -4,12 +4,15 @@ import json
 import logging
 import os
 import shutil
+import ssl
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -17,6 +20,7 @@ from agent_warrant.resolver import PinnedResolver
 from agent_warrant.trust import IssuerTrustPolicy
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_docket import RunningSink
+from test_quickstart_bootstrap import issue_certificate, pem, private_pem
 
 from agent_bailiff.client.client import REFUSAL_REASONS
 from agent_bailiff.custodian.release import ReleaseSigner
@@ -970,6 +974,100 @@ def test_the_pooled_transport_drops_a_connection_the_server_closes_or_that_overf
     with pytest.raises(KubernetesUnavailable, match="larger than the limit"):
         pooled.request("GET", "/api", {}, None)
     assert PooledConnection.opened[1].closed
+
+
+class SlowApiHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.reply(None)
+
+    def do_POST(self):
+        self.reply(self.rfile.read(int(self.headers["Content-Length"])))
+
+    def reply(self, body):
+        status, data, trickle = self.server.answer(self.command, self.path, body)
+        head = f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n"
+        try:
+            if trickle is None:
+                self.wfile.write(head.encode() + data)
+                return
+            slow = data if trickle == "body" else head.encode() + data
+            if trickle == "body":
+                self.wfile.write(head.encode())
+            for byte in slow:
+                if self.server.stopped.wait(self.server.interval):
+                    return
+                self.wfile.write(bytes([byte]))
+        except OSError:
+            self.close_connection = True
+
+
+class SlowApiServer(ThreadingHTTPServer):
+    def __init__(self, directory, answer, interval=0.2):
+        super().__init__(("127.0.0.1", 0), SlowApiHandler)
+        ca = issue_certificate("slow api test ca")
+        leaf, key = issue_certificate("apiserver", issuer=ca, ip_address="127.0.0.1")
+        self.ca_file = directory / "slow-api-ca.pem"
+        self.ca_file.write_bytes(pem(ca[0]))
+        (directory / "slow-api.pem").write_bytes(pem(leaf))
+        (directory / "slow-api.key").write_bytes(private_pem(key))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(directory / "slow-api.pem", directory / "slow-api.key")
+        self.socket = context.wrap_socket(self.socket, server_side=True)
+        self.answer = answer
+        self.interval = interval
+        self.stopped = threading.Event()
+        self.port = self.server_address[1]
+        self.thread = threading.Thread(target=self.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stopped.set()
+        self.shutdown()
+        self.server_close()
+
+
+@pytest.fixture
+def slow_api(tmp_path):
+    servers = []
+
+    def start(answer):
+        servers.append(SlowApiServer(tmp_path, answer))
+        return servers[-1]
+
+    yield start
+    for server in servers:
+        server.stop()
+
+
+@pytest.mark.parametrize("trickle", ["headers", "body"])
+def test_the_pooled_transport_stops_a_trickled_response_at_its_deadline(slow_api, trickle):
+    from agent_bailiff.effector import kubernetes
+
+    server = slow_api(lambda method, path, body: (200, b"{}" * 100, trickle))
+    transport = kubernetes.PooledTransport("127.0.0.1", server.port, server.ca_file, 1)
+    started = time.monotonic()
+    with pytest.raises(kubernetes.DeadlinePassed):
+        transport.request("GET", "/api", {}, None, timeout=5.0, deadline=started + 1.0)
+    assert time.monotonic() - started < 1.5
+    transport.close()
+
+
+def test_a_request_without_a_deadline_after_one_with_a_deadline_reads_a_slow_body_whole(slow_api):
+    from agent_bailiff.effector import kubernetes
+
+    server = slow_api(lambda method, path, body: (200, b'{"a": 1}', "body" if path == "/slow" else None))
+    transport = kubernetes.PooledTransport("127.0.0.1", server.port, server.ca_file, 1)
+    assert transport.request("GET", "/fast", {}, None, timeout=5.0, deadline=time.monotonic() + 0.5) == (
+        200,
+        b'{"a": 1}',
+    )
+    assert transport.request("GET", "/slow", {}, None, timeout=5.0) == (200, b'{"a": 1}')
+    transport.close()
 
 
 @pytest.mark.parametrize(
