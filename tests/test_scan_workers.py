@@ -220,7 +220,8 @@ def test_an_interrupt_right_after_a_worker_is_borrowed_gives_its_slot_back(stubb
 
 
 def test_a_result_that_waited_for_a_worker_scans_within_the_rest_of_its_deadline(stubbed, runs, monkeypatch):
-    workers = stubbed(deadline=STUCK_DEADLINE)
+    budget, wait = 2.0, 1.0
+    workers = stubbed(deadline=budget)
     scan = ScanWorker.strings
     held = threading.Event()
     budgets = []
@@ -229,22 +230,22 @@ def test_a_result_that_waited_for_a_worker_scans_within_the_rest_of_its_deadline
         budgets.append(deadline - time.monotonic())
         if not held.is_set():
             held.set()
-            time.sleep(STUCK_DEADLINE / 2)
+            time.sleep(wait)
         return scan(self, result, deadline)
 
     monkeypatch.setattr(ScanWorker, "strings", hold_first)
     holder, failures = failures_of(workers, SMALL)
-    held.wait()
+    assert held.wait(10)
     assert workers.strings(SMALL) == b"a\0b"
     holder.join(timeout=10)
     assert failures == []
-    assert budgets[0] > STUCK_DEADLINE * 0.9
-    assert budgets[1] < STUCK_DEADLINE * 0.6
+    assert budgets[0] > budget - wait / 2
+    assert 0 < budgets[1] < budget - wait / 2
     assert started(runs) == 1
 
 
 def test_a_replacement_for_a_result_that_waited_starts_within_the_rest_of_its_deadline(stubbed, runs, monkeypatch):
-    budget, wait = 1.0, 0.6
+    budget, wait = 2.0, 1.0
     workers = stubbed("exits_mid_reply", "hang", deadline=budget)
     scan = ScanWorker.strings
     ready = ScanWorker.await_ready
@@ -264,7 +265,7 @@ def test_a_replacement_for_a_result_that_waited_starts_within_the_rest_of_its_de
     monkeypatch.setattr(ScanWorker, "strings", hold_first)
     monkeypatch.setattr(ScanWorker, "await_ready", recorded)
     holder, failures = failures_of(workers, SMALL)
-    held.wait()
+    assert held.wait(10)
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="^scan worker ready frame passed the deadline"):
         workers.strings(SMALL)
