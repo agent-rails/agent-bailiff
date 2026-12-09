@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import random
 import string
 from urllib.parse import quote, quote_plus
@@ -633,3 +634,91 @@ def test_a_splice_refuses_a_needle_with_a_nul():
     raw = json.dumps({"k": ["aaaaaaaaaaaa pa", "S zzzzzzzzzz pa\0ssword-long1", "ssword-long1 bbbbbbbbbbbb"]}).encode()
     with pytest.raises(ValueError, match="NUL"):
         splice(raw, collect_strings(raw), located(*[raw.index(b'"aaa'), raw.index(b'"sswo')]), ("pa\0ssword-long1",))
+
+
+FUZZ_HEADERS = (
+    HEADER,
+    "Basic " + base64.b64encode(b'deploy-user:pass"word\\with/escapes').decode(),
+    "123456789012345",
+)
+FUZZ_ALPHABET = string.ascii_letters + ' /+=%"\\\0\n\té \U0001f600'
+FUZZ_DOCUMENTS = int(os.environ.get("AGENT_BAILIFF_TEST_SPLICE_FUZZ", "5000"))
+
+
+def fuzz_text(chooser, found_needles):
+    filler = "".join(chooser.choice(FUZZ_ALPHABET) for _ in range(chooser.randrange(16)))
+    needle = chooser.choice(found_needles)
+    kind = chooser.randrange(7)
+    if kind == 0:
+        return filler + needle + filler
+    if kind == 1:
+        return needle + needle[: chooser.randrange(len(needle))] + needle
+    if kind == 2:
+        cut = chooser.randrange(1, len(needle))
+        return filler + needle[:cut] + chooser.choice(["\0", '"', "\\"]) + needle[cut:]
+    if kind == 3:
+        return filler + needle[: chooser.randrange(1, len(needle))]
+    return filler
+
+
+def fuzz_literal(chooser, value):
+    pieces = ['"']
+    for character in value:
+        roll = chooser.random()
+        if character in '"\\' or character < " ":
+            pieces.append(json.dumps(character)[1:-1] if roll < 0.5 else f"\\u{ord(character):04x}")
+        elif character == "/" and roll < 0.5:
+            pieces.append("\\/")
+        elif roll < 0.1 and ord(character) < 0x10000:
+            pieces.append(f"\\u{ord(character):04X}")
+        else:
+            pieces.append(character)
+    pieces.append('"')
+    return "".join(pieces)
+
+
+def fuzz_json(chooser, found_needles, depth):
+    kind = chooser.randrange(100)
+    if kind < 2:
+        return chooser.choice(["NaN", "1e999", "123456789012345", "true"])
+    if kind < 40 or depth > 4:
+        return chooser.choice([fuzz_literal(chooser, fuzz_text(chooser, found_needles)), "1", "null"])
+    if kind < 65:
+        return "[" + ", ".join(fuzz_json(chooser, found_needles, depth + 1) for _ in range(chooser.randrange(4))) + "]"
+    return fuzz_object(chooser, found_needles, depth)
+
+
+def fuzz_object(chooser, found_needles, depth):
+    keys = [fuzz_text(chooser, found_needles) + str(index) for index in range(chooser.randrange(4))]
+    if keys and chooser.random() < 0.02:
+        keys.append(keys[0])
+    if keys and chooser.random() < 0.02:
+        keys.append(MARKER + str(len(keys) - 1))
+    members = (f"{fuzz_literal(chooser, key)} :{fuzz_json(chooser, found_needles, depth + 1)}" for key in keys)
+    return "{" + ",\n".join(members) + "}"
+
+
+@pytest.mark.parametrize("seed", [261, 2610, 26100])
+def test_fuzzed_documents_with_escapes_nuls_and_echoed_keys_splice_to_the_outcome_of_the_whole_document_scan(seed):
+    chooser = random.Random(seed)
+    outcomes = {"unreadable": 0, "passed": 0, "redacted": 0, "key echoed": 0}
+    for _ in range(FUZZ_DOCUMENTS):
+        found_needles = needles(chooser.choice(FUZZ_HEADERS))
+        document = fuzz_object(chooser, found_needles, 0)
+        raw = document.encode(chooser.choice(["utf-8", "utf-16-le", "utf-32-be"]), "surrogatepass")
+        direct = scanned(raw, found_needles)
+        assert parsed(spliced(raw, found_needles)) == parsed(direct), document
+        outcomes["redacted" if isinstance(direct, Redaction) else "passed" if direct is None else direct] += 1
+        if isinstance(direct, Redaction) and any(MARKER in key for key in keys_of(parse_strict_json(direct.result))):
+            outcomes["key echoed"] += 1
+    assert min(outcomes.values()) >= FUZZ_DOCUMENTS // 20, outcomes
+
+
+def keys_of(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from keys_of(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from keys_of(item)
