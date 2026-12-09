@@ -5,11 +5,13 @@ import binascii
 import json
 import math
 import re
+from bisect import bisect_right
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, quote_plus
 
+from agent_bailiff.scan_worker import LOCATED_OFFSET
 from agent_bailiff.strict_json import parse_strict_json
 
 MIN_NEEDLE_LENGTH = 12
@@ -19,6 +21,8 @@ MAX_REDACTED_BYTES = 4 * 1024 * 1024
 BASE64_ENCODERS = (base64.b64encode, base64.urlsafe_b64encode)
 PREFIX_CHARACTERS = (0, 2, 3)
 PERCENT_ESCAPE = re.compile(r"%[0-9A-F]{2}")
+KEY_END = re.compile(r"[ \t\n\r]*:")
+DECODER = json.JSONDecoder()
 
 
 class UnreadableResult(Exception):
@@ -26,6 +30,10 @@ class UnreadableResult(Exception):
 
 
 class Oversize(Exception):
+    pass
+
+
+class BadTable(Exception):
     pass
 
 
@@ -69,6 +77,86 @@ def redact(result: bytes, needles: Sequence[str]) -> Redaction | None:
     if len(mutated) > MAX_REDACTED_BYTES:
         raise Oversize("redacted result exceeds the size cap")
     return Redaction(mutated, hits)
+
+
+def splice(result: bytes, strings: bytes, located: bytes, needles: Sequence[str]) -> Redaction | None:
+    if len(located) % LOCATED_OFFSET.size:
+        raise BadTable("locate table ends inside an entry")
+    try:
+        text = result.decode(json.detect_encoding(result))
+    except UnicodeDecodeError as error:
+        raise BadTable("result does not decode as the scan read it") from error
+    spans, values = _located_strings(text, located)
+    joined = "\0".join(values)
+    starts = [0]
+    for value in values:
+        starts.append(starts[-1] + len(value) + 1)
+    echoed: set[int] = set()
+    for needle in needles:
+        index = joined.find(needle)
+        found = 0
+        while index != -1:
+            found += 1
+            echoed.add(bisect_right(starts, index) - 1)
+            index = joined.find(needle, index + len(needle))
+        if found != strings.count(needle.encode("utf-8", "surrogatepass")):
+            raise BadTable("locate table misses a string with an echo")
+    pieces: list[str] = []
+    cursor = 0
+    hits = 0
+    key_echoed = False
+    for index in sorted(echoed):
+        scrubbed, found = _scrub_text(values[index], needles)
+        if found == 0:
+            continue
+        start, end = spans[index]
+        pieces.extend((text[cursor:start], json.dumps(scrubbed)))
+        cursor = end
+        hits += found
+        key_echoed = key_echoed or KEY_END.match(text, end) is not None
+    if hits == 0:
+        return None
+    pieces.append(text[cursor:])
+    spliced = "".join(pieces)
+    if key_echoed:
+        _refuse_colliding_keys(spliced)
+    mutated = spliced.encode("utf-8")
+    if len(mutated) > MAX_REDACTED_BYTES:
+        raise Oversize("redacted result exceeds the size cap")
+    return Redaction(mutated, hits)
+
+
+def _located_strings(text: str, located: bytes) -> tuple[list[tuple[int, int]], list[str]]:
+    spans: list[tuple[int, int]] = []
+    values: list[str] = []
+    cursor = 0
+    for (offset,) in LOCATED_OFFSET.iter_unpack(located):
+        if not cursor <= offset < len(text) or text[offset] != '"':
+            raise BadTable("locate table has an entry out of order or off an opening quote")
+        try:
+            value, end = DECODER.raw_decode(text, offset)
+        except ValueError as error:
+            raise BadTable("locate table has an entry that is not a string") from error
+        spans.append((offset, end))
+        values.append(value)
+        cursor = end
+    return spans, values
+
+
+def _refuse_colliding_keys(spliced: str) -> None:
+    try:
+        json.loads(spliced, object_pairs_hook=_keys_kept_apart)
+    except UnreadableResult:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise BadTable("spliced result is not JSON") from error
+
+
+def _keys_kept_apart(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    kept = dict(pairs)
+    if len(kept) != len(pairs):
+        raise UnreadableResult("redacted keys collide")
+    return kept
 
 
 def _forms(header_value: str) -> list[str]:
