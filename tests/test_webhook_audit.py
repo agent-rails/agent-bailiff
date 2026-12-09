@@ -1606,3 +1606,59 @@ def test_audit_cli_refuses_bad_review_settings(tmp_path, capsys, extra, message)
         webhook_cli.main(audit_argv(tmp_path, *extra))
     assert exited.value.code == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("error", ["AuditIncomplete", "AuditDeadlineExceeded"])
+def test_audit_cli_prints_one_line_to_stderr_and_exits_2_when_the_audit_is_incomplete(
+    tmp_path, monkeypatch, capsys, error
+):
+    message = f"webhook audit incomplete, {error}"
+    closed = []
+
+    class IncompleteAudit:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def check(self):
+            raise getattr(audit_module, error)(message)
+
+    class RecordingTransport:
+        def __init__(self, host, port, ca, size):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(webhook_cli, "WebhookAudit", IncompleteAudit)
+    monkeypatch.setattr(webhook_cli, "PooledTransport", RecordingTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: "token")
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: {})
+    assert webhook_cli.main(audit_argv(tmp_path)) == 2
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", message + "\n")
+    assert closed == [True]
+
+
+def test_audit_cli_exits_2_on_a_failed_review_and_never_prints_the_token(tmp_path, monkeypatch, capsys):
+    manifests = manifests_in("webhook-ns")
+
+    class FailingTransport(FailingReviews):
+        def __init__(self, host, port, ca, size):
+            super().__init__(manifests)
+
+        def close(self):
+            pass
+
+    token = service_account_token("effector-audit", issued_at=int(time.time()))
+    monkeypatch.setattr(webhook_cli, "PooledTransport", FailingTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: token)
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
+    assert webhook_cli.main(audit_argv(tmp_path)) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        "webhook audit incomplete, an access review failed: webhook audit API returned 500 for "
+        "/apis/authorization.k8s.io/v1/subjectaccessreviews"
+    ]
+    assert token not in captured.out + captured.err
+    assert token.split(".")[1] not in captured.out + captured.err

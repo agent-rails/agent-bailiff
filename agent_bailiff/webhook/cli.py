@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import math
+import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from agent_bailiff.keys import parse_pinned_keys
 from agent_bailiff.service.init import DEFAULT_CATALOG
 from agent_bailiff.strict_json import parse_strict_json
 from agent_bailiff.webhook.admission import Admission
-from agent_bailiff.webhook.audit import DEADLINE_SECONDS, REVIEW_WORKERS, WebhookAudit
+from agent_bailiff.webhook.audit import DEADLINE_SECONDS, REVIEW_WORKERS, AuditIncomplete, WebhookAudit
 from agent_bailiff.webhook.certs import issue_serving_certificate
 from agent_bailiff.webhook.manifests import NAME, generate_manifests
 from agent_bailiff.webhook.server import WebhookServer
@@ -147,7 +148,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except (KubernetesUnavailable, ValueError) as exc:
                 parser.error(str(exc))
-            problems = audit_check.check()
+            try:
+                problems = audit_check.check()
+            except AuditIncomplete as exc:
+                print(exc, file=sys.stderr)
+                return 2
         for problem in problems:
             print(problem)
         return 1 if problems else 0
