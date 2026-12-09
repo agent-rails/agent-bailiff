@@ -6,8 +6,9 @@ import json
 import math
 import re
 from bisect import bisect_right
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from itertools import accumulate, groupby
 from typing import Any
 from urllib.parse import quote, quote_plus
 
@@ -24,6 +25,7 @@ PERCENT_ESCAPE = re.compile(r"%[0-9A-F]{2}")
 KEY_END = re.compile(r"[ \t\n\r]*:")
 OUTSIDE_STRINGS = re.compile(r'(?:[^"\\]++|"(?:[^"\\]++|\\.)*+")*+')
 DECODER = json.JSONDecoder()
+ENCODER = json.JSONEncoder()
 
 
 class UnreadableResult(Exception):
@@ -89,36 +91,29 @@ def splice(result: bytes, strings: bytes, located: bytes, needles: Sequence[str]
         raise BadTable("result does not decode as the scan read it") from error
     spans, values = _located_strings(text, located)
     joined = "\0".join(values)
-    starts = [0]
-    for value in values:
-        starts.append(starts[-1] + len(value) + 1)
-    echoed: set[int] = set()
     for needle in needles:
-        index = joined.find(needle)
-        found = 0
-        while index != -1:
-            found += 1
-            echoed.add(bisect_right(starts, index) - 1)
-            index = joined.find(needle, index + len(needle))
-        if found != strings.count(needle.encode("utf-8", "surrogatepass")):
+        if joined.count(needle) != strings.count(needle.encode("utf-8", "surrogatepass")):
             raise BadTable("locate table misses a string with an echo")
+    starts = list(accumulate((len(value) + 1 for value in values), initial=0))
+    occurrences = _occurrences(joined, needles)
+    if any("\0" in needle for needle in needles):
+        occurrences = (
+            (start, end) for start, end in occurrences if bisect_right(starts, start) == bisect_right(starts, end)
+        )
+    marked = _merged(occurrences)
+    if not marked:
+        return None
     pieces: list[str] = []
     cursor = 0
-    hits = 0
     key_echoed = False
-    for index in sorted(echoed):
-        scrubbed, found = _scrub_text(values[index], needles)
-        if found == 0:
-            continue
+    for index, intervals in groupby(marked, key=lambda interval: bisect_right(starts, interval[0]) - 1):
         start, end = spans[index]
         if OUTSIDE_STRINGS.fullmatch(text, cursor, start) is None:
             raise BadTable("locate table has an echoed entry that does not open a string")
-        pieces.extend((text[cursor:start], json.dumps(scrubbed)))
+        scrubbed = _marked(joined, intervals, starts[index], starts[index + 1] - 1)
+        pieces.extend((text[cursor:start], ENCODER.encode(scrubbed)))
         cursor = end
-        hits += found
         key_echoed = key_echoed or KEY_END.match(text, end) is not None
-    if hits == 0:
-        return None
     pieces.append(text[cursor:])
     spliced = "".join(pieces)
     if key_echoed:
@@ -126,7 +121,7 @@ def splice(result: bytes, strings: bytes, located: bytes, needles: Sequence[str]
     mutated = spliced.encode("utf-8")
     if len(mutated) > MAX_REDACTED_BYTES:
         raise Oversize("redacted result exceeds the size cap")
-    return Redaction(mutated, hits)
+    return Redaction(mutated, len(marked))
 
 
 def _located_strings(text: str, located: bytes) -> tuple[list[tuple[int, int]], list[str]]:
@@ -239,24 +234,30 @@ def _scrub_value(value: Any, needles: Sequence[str], pending: list[dict[str, Any
 
 
 def _scrub_text(text: str, needles: Sequence[str]) -> tuple[str, int]:
-    intervals = sorted(_occurrences(text, needles))
-    if not intervals:
+    merged = _merged(_occurrences(text, needles))
+    if not merged:
         return text, 0
-    merged = [intervals[0]]
-    for start, end in intervals[1:]:
-        last_start, last_end = merged[-1]
-        if start <= last_end:
-            merged[-1] = (last_start, max(last_end, end))
+    return _marked(text, merged, 0, len(text)), len(merged)
+
+
+def _merged(occurrences: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(occurrences):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
             merged.append((start, end))
-    parts: list[str] = []
-    cursor = 0
-    for start, end in merged:
-        parts.append(text[cursor:start])
-        parts.append(MARKER)
-        cursor = end
-    parts.append(text[cursor:])
-    return "".join(parts), len(merged)
+    return merged
+
+
+def _marked(text: str, merged: Iterable[tuple[int, int]], start: int, end: int) -> str:
+    kept: list[str] = []
+    cursor = start
+    for interval_start, interval_end in merged:
+        kept.append(text[cursor:interval_start])
+        cursor = interval_end
+    kept.append(text[cursor:end])
+    return MARKER.join(kept)
 
 
 def _occurrences(text: str, needles: Sequence[str]) -> Iterator[tuple[int, int]]:

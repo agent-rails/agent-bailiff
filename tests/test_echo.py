@@ -610,3 +610,11 @@ def test_a_table_with_entries_at_any_quotes_is_refused_or_splices_as_the_honest_
             assert outcome == expected, (text, offsets)
             outcomes["honest"] += 1
     assert min(outcomes.values()) >= 100, outcomes
+
+
+def test_a_needle_with_a_nul_matched_across_two_located_strings_does_not_hide_a_real_echo():
+    password = "pa\0ssword-long1"
+    header = "Basic " + base64.b64encode(f"user:{password}".encode()).decode()
+    raw = json.dumps({"k": ["aaaaaaaaaaaa pa", "ssword-long1" + password]}).encode()
+    assert redaction_problem(header) is None
+    assert json.loads(honest_splice(raw, needles(header)).result) == {"k": ["aaaaaaaaaaaa pa", "ssword-long1" + MARKER]}
