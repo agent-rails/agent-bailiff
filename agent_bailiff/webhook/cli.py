@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import math
@@ -127,6 +128,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "audit":
         if args.review_workers < 1:
             parser.error("--review-workers must be at least 1")
+        try:
+            ipaddress.ip_address(args.kube_host)
+        except ValueError:
+            parser.error("--kube-host must be an IP address: a host name is resolved without a deadline")
         if not math.isfinite(args.review_deadline) or args.review_deadline <= 0:
             parser.error("--review-deadline must be a positive number of seconds")
         manifest = _pins(args.manifest)

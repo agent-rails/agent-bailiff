@@ -1392,3 +1392,44 @@ def test_audit_cli_refuses_bad_review_settings(tmp_path, capsys, extra, message)
         webhook_cli.main(audit_argv(tmp_path, *extra))
     assert exited.value.code == 2
     assert message in capsys.readouterr().err
+
+
+class IdleAudit:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def check(self):
+        return []
+
+
+@pytest.fixture
+def idle_audit(monkeypatch):
+    opened = []
+
+    class RecordingTransport:
+        def __init__(self, host, port, ca, size):
+            opened.append(host)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(webhook_cli, "WebhookAudit", IdleAudit)
+    monkeypatch.setattr(webhook_cli, "PooledTransport", RecordingTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: "token")
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: {})
+    return opened
+
+
+@pytest.mark.parametrize("host", ["kubernetes.default.svc", "localhost", "10.0.0.1:443", "10.0.0.256", ""])
+def test_audit_cli_refuses_an_api_server_host_that_is_not_an_ip_address(tmp_path, capsys, idle_audit, host):
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path, "--kube-host", host))
+    assert exited.value.code == 2
+    assert "--kube-host must be an IP address" in capsys.readouterr().err
+    assert idle_audit == []
+
+
+@pytest.mark.parametrize("host", ["10.0.0.1", "::1"])
+def test_audit_cli_accepts_an_ip_address_api_server_host(tmp_path, idle_audit, host):
+    assert webhook_cli.main(audit_argv(tmp_path, "--kube-host", host)) == 0
+    assert idle_audit == [host]

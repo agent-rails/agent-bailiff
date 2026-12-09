@@ -16,6 +16,7 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- `agent-bailiff-webhook audit` refuses a `--kube-host` that is not an IP address, exit code 2, because resolving a host name has no deadline.
 - The 0.1.0 known limit planned to pin the CA fingerprint outside the writable certificate tree. That pin is dropped. Only the `certs` service mounts the trees writable; anyone else who can write them (host root, the docker group) can write a pin as well, so a pin keeps out no writer. The checks above detect accidental damage, not a hostile writer; see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
 ## [0.1.0] - 2026-12-07
