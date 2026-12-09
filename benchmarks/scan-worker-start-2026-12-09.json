@@ -1,0 +1,305 @@
+{
+  "measured": "one ScanWorker at a time: Popen of the production worker command to await_ready returning (ready frame, then the start probe answered); one warm-up start not counted",
+  "bench": "tests/test_scan_worker_start_bench.py",
+  "physical_host": "Apple M1 Max, 10 cores, macOS 26.6; Linux runs in Docker 29.8.2 containers (python:3.13-slim) on the same host; amd64 under emulation",
+  "note": "the macOS host carried other work (macOS load average 13 to 48 during the native runs, 67 right after the arm64 Linux runs); a container's load average is the Linux VM's; busy_processes adds that many busy-loop interpreters for the run; amd64 runs raise the address-space cap to 1 GiB because emulation fails at 256 MiB",
+  "runs": [
+    {
+      "recorded_at": "2026-12-09T01:23:44+00:00",
+      "label": "native",
+      "host": {
+        "machine": "arm64",
+        "system": "Darwin",
+        "release": "25.6.0",
+        "cpus": 10,
+        "python": "3.13.15",
+        "load_average_at_start": [
+          15.17,
+          34.19,
+          26.42
+        ],
+        "load_average_at_end": [
+          13.74,
+          33.26,
+          26.19
+        ]
+      },
+      "busy_processes": 0,
+      "address_space_bytes": 268435456,
+      "start_deadline_ms": 2000.0,
+      "starts": 200,
+      "start_ms": {
+        "min": 27.7,
+        "p50": 30.4,
+        "p90": 32.9,
+        "p99": 39.1,
+        "max": 48.1
+      },
+      "over_start_deadline": 0
+    },
+    {
+      "recorded_at": "2026-12-09T01:23:57+00:00",
+      "label": "native-busy10",
+      "host": {
+        "machine": "arm64",
+        "system": "Darwin",
+        "release": "25.6.0",
+        "cpus": 10,
+        "python": "3.13.15",
+        "load_average_at_start": [
+          13.52,
+          32.89,
+          26.1
+        ],
+        "load_average_at_end": [
+          30.06,
+          36.0,
+          27.23
+        ]
+      },
+      "busy_processes": 10,
+      "address_space_bytes": 268435456,
+      "start_deadline_ms": 2000.0,
+      "starts": 200,
+      "start_ms": {
+        "min": 29.4,
+        "p50": 36.5,
+        "p90": 46.5,
+        "p99": 91.1,
+        "max": 113.8
+      },
+      "over_start_deadline": 0
+    },
+    {
+      "recorded_at": "2026-12-09T01:24:06+00:00",
+      "label": "native-busy20",
+      "host": {
+        "machine": "arm64",
+        "system": "Darwin",
+        "release": "25.6.0",
+        "cpus": 10,
+        "python": "3.13.15",
+        "load_average_at_start": [
+          30.06,
+          36.0,
+          27.23
+        ],
+        "load_average_at_end": [
+          48.18,
+          39.66,
+          28.63
+        ]
+      },
+      "busy_processes": 20,
+      "address_space_bytes": 268435456,
+      "start_deadline_ms": 2000.0,
+      "starts": 200,
+      "start_ms": {
+        "min": 30.6,
+        "p50": 41.0,
+        "p90": 52.8,
+        "p99": 63.4,
+        "max": 69.6
+      },
+      "over_start_deadline": 0
+    },
+    {
+      "recorded_at": "2026-12-09T01:27:56+00:00",
+      "label": "linux-arm64-busy0",
+      "host": {
+        "machine": "aarch64",
+        "system": "Linux",
+        "release": "7.2.12-orbstack-00394-gbecdd6130068",
+        "cpus": 10,
+        "python": "3.13.18",
+        "load_average_at_start": [
+          11.37,
+          7.79,
+          4.46
+        ],
+        "load_average_at_end": [
+          10.54,
+          7.68,
+          4.44
+        ]
+      },
+      "busy_processes": 0,
+      "address_space_bytes": 268435456,
+      "start_deadline_ms": 2000.0,
+      "starts": 200,
+      "start_ms": {
+        "min": 15.2,
+        "p50": 16.5,
+        "p90": 18.8,
+        "p99": 24.6,
+        "max": 26.9
+      },
+      "over_start_deadline": 0
+    },
+    {
+      "recorded_at": "2026-12-09T01:28:03+00:00",
+      "label": "linux-arm64-busy10",
+      "host": {
+        "machine": "aarch64",
+        "system": "Linux",
+        "release": "7.2.12-orbstack-00394-gbecdd6130068",
+        "cpus": 10,
+        "python": "3.13.18",
+        "load_average_at_start": [
+          10.54,
+          7.68,
+          4.44
+        ],
+        "load_average_at_end": [
+          10.57,
+          7.74,
+          4.48
+        ]
+      },
+      "busy_processes": 10,
+      "address_space_bytes": 268435456,
+      "start_deadline_ms": 2000.0,
+      "starts": 200,
+      "start_ms": {
+        "min": 15.3,
+        "p50": 29.9,
+        "p90": 53.1,
+        "p99": 109.7,
+        "max": 116.1
+      },
+      "over_start_deadline": 0
+    },
+    {
+      "recorded_at": "2026-12-09T01:28:12+00:00",
+      "label": "linux-arm64-busy20",
+      "host": {
+        "machine": "aarch64",
+        "system": "Linux",
+        "release": "7.2.12-orbstack-00394-gbecdd6130068",
+        "cpus": 10,
+        "python": "3.13.18",
+        "load_average_at_start": [
+          10.57,
+          7.74,
+          4.48
+        ],
+        "load_average_at_end": [
+          13.71,
+          8.5,
+          4.76
+        ]
+      },
+      "busy_processes": 20,
+      "address_space_bytes": 268435456,
+      "start_deadline_ms": 2000.0,
+      "starts": 200,
+      "start_ms": {
+        "min": 15.4,
+        "p50": 39.9,
+        "p90": 60.9,
+        "p99": 108.2,
+        "max": 129.4
+      },
+      "over_start_deadline": 0
+    },
+    {
+      "recorded_at": "2026-12-09T01:25:22+00:00",
+      "label": "linux-amd64-emulated-busy0",
+      "host": {
+        "machine": "x86_64",
+        "system": "Linux",
+        "release": "7.2.12-orbstack-00394-gbecdd6130068",
+        "cpus": 10,
+        "python": "3.13.18",
+        "load_average_at_start": [
+          2.05,
+          3.04,
+          2.52
+        ],
+        "load_average_at_end": [
+          2.16,
+          2.97,
+          2.51
+        ]
+      },
+      "busy_processes": 0,
+      "address_space_bytes": 1073741824,
+      "start_deadline_ms": 2000.0,
+      "starts": 200,
+      "start_ms": {
+        "min": 131.4,
+        "p50": 137.7,
+        "p90": 152.8,
+        "p99": 213.0,
+        "max": 237.9
+      },
+      "over_start_deadline": 0
+    },
+    {
+      "recorded_at": "2026-12-09T01:26:07+00:00",
+      "label": "linux-amd64-emulated-busy10",
+      "host": {
+        "machine": "x86_64",
+        "system": "Linux",
+        "release": "7.2.12-orbstack-00394-gbecdd6130068",
+        "cpus": 10,
+        "python": "3.13.18",
+        "load_average_at_start": [
+          2.16,
+          2.97,
+          2.51
+        ],
+        "load_average_at_end": [
+          7.77,
+          4.38,
+          3.01
+        ]
+      },
+      "busy_processes": 10,
+      "address_space_bytes": 1073741824,
+      "start_deadline_ms": 2000.0,
+      "starts": 200,
+      "start_ms": {
+        "min": 131.9,
+        "p50": 185.0,
+        "p90": 324.7,
+        "p99": 425.2,
+        "max": 542.6
+      },
+      "over_start_deadline": 0
+    },
+    {
+      "recorded_at": "2026-12-09T01:27:16+00:00",
+      "label": "linux-amd64-emulated-busy20",
+      "host": {
+        "machine": "x86_64",
+        "system": "Linux",
+        "release": "7.2.12-orbstack-00394-gbecdd6130068",
+        "cpus": 10,
+        "python": "3.13.18",
+        "load_average_at_start": [
+          7.77,
+          4.38,
+          3.01
+        ],
+        "load_average_at_end": [
+          19.02,
+          8.52,
+          4.56
+        ]
+      },
+      "busy_processes": 20,
+      "address_space_bytes": 1073741824,
+      "start_deadline_ms": 2000.0,
+      "starts": 200,
+      "start_ms": {
+        "min": 137.8,
+        "p50": 332.3,
+        "p90": 501.8,
+        "p99": 653.6,
+        "max": 1212.4
+      },
+      "over_start_deadline": 0
+    }
+  ]
+}
