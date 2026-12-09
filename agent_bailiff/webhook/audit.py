@@ -404,9 +404,7 @@ def _shown_path(path: str) -> str:
     return f"{base} (next page)" if separator else base
 
 
-def _malformed_slice(endpoint_slice: object) -> str | None:
-    if not isinstance(endpoint_slice, dict):
-        return "an EndpointSlice that is not an object"
+def _malformed_slice(endpoint_slice: Mapping[str, Any]) -> str | None:
     metadata = endpoint_slice.get("metadata", {})
     if not isinstance(metadata, dict):
         return "an EndpointSlice whose metadata is not an object"
@@ -711,18 +709,18 @@ class WebhookAudit:
 
     def _serving_endpoints(self, template: Mapping[str, Any]) -> list[str]:
         try:
-            slices = self._request(
-                "GET",
+            slices = self._list(
                 f"/apis/discovery.k8s.io/v1/namespaces/{self._webhook_namespace}/endpointslices"
-                f"?labelSelector=kubernetes.io%2Fservice-name%3D{NAME}",
-            ).get("items")
+                f"?labelSelector=kubernetes.io%2Fservice-name%3D{NAME}&limit=500",
+                "EndpointSlices",
+            )
+        except ValueError as exc:
+            raise _incomplete("EndpointSlice", exc) from None
         except RuntimeError as exc:
             return [
                 f"endpoint: {exc}; grant the audit account list on EndpointSlices with "
                 "agent-bailiff effector manifests --webhook-namespace, then rerun audit"
             ]
-        if not isinstance(slices, list):
-            return ["endpoint: webhook audit API returned EndpointSlices without items; rerun audit"]
         for endpoint_slice in slices:
             malformed = _malformed_slice(endpoint_slice)
             if malformed:
