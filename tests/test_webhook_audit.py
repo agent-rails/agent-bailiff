@@ -4,6 +4,8 @@ import subprocess
 import sys
 import threading
 import time
+import types
+import weakref
 
 import pytest
 from test_effector import AUDIT_TOKEN, CATALOG, NESTED_TOKEN, NOW, SlowApiServer, service_account_token
@@ -1086,9 +1088,9 @@ def test_a_failed_review_is_reported_while_an_earlier_review_is_still_retrying(m
     requests = WebhookAudit._access_requests
 
     def captured(self):
-        result = requests(self)
+        result = list(requests(self))
         api.first = json.loads(json.dumps(result[0][1]))
-        return result
+        return iter(result)
 
     monkeypatch.setattr(WebhookAudit, "_access_requests", captured)
     audit = WebhookAudit(
@@ -2062,3 +2064,156 @@ def test_a_long_pod_name_in_a_finding_is_cut_to_253_characters():
 
 def test_an_escaped_string_stays_escaped_once():
     assert audit_module._escaped("a\\x0ab") == "a\\x0ab"
+
+
+class SizedLists(FakeApi):
+    def __init__(self, manifests, sizes):
+        super().__init__(manifests)
+        self.sizes = sizes
+        self.pages = 0
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        for prefix, total in self.sizes.items():
+            if method == "GET" and path.startswith(prefix):
+                self.pages += 1
+                page = int(path.partition("&continue=")[2].removeprefix("p") or 0)
+                start = page * 500
+                count = min(500, total - start)
+                names = range(start, start + count)
+                if prefix == NODES_PATH:
+                    items = [{"metadata": {"name": f"node-{index}"}} for index in names]
+                else:
+                    items = [{"metadata": {"name": f"binding-{index}"}} for index in names]
+                more = start + count < total
+                page_body = {"metadata": {"continue": f"p{page + 1}" if more else ""}, "items": items}
+                return 200, json.dumps(page_body).encode()
+        return super().request(method, path, headers, body)
+
+
+def audit_over(api, manifests, **kwargs):
+    return WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW, **kwargs
+    )
+
+
+def test_a_list_past_the_object_budget_fails_before_any_review():
+    manifests = manifests_in("webhook-ns")
+    api = SizedLists(manifests, {NODES_PATH: audit_module.MAX_LIST_OBJECTS + 1})
+    with pytest.raises(
+        audit_module.AuditIncomplete,
+        match=f"^{NODES} nodes with more than {audit_module.MAX_LIST_OBJECTS} objects; rerun audit$",
+    ):
+        audit_over(api, manifests).check()
+    assert api.reviews == []
+    assert api.pages == audit_module.MAX_LIST_OBJECTS // 500 + 1
+
+
+def test_lists_that_each_fit_but_together_pass_the_inventory_budget_fail_before_any_review():
+    manifests = manifests_in("webhook-ns")
+    api = SizedLists(
+        manifests,
+        {NODES_PATH: audit_module.MAX_LIST_OBJECTS, BINDING_PATHS[0]: 24_000, BINDING_PATHS[1]: 1_500},
+    )
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit_over(api, manifests).check()
+    assert str(raised.value) == (
+        "webhook audit incomplete, cannot read the role binding list: webhook audit API returned more than "
+        f"{audit_module.MAX_INVENTORY_OBJECTS} objects across its lists; rerun audit"
+    )
+    assert api.reviews == []
+
+
+def test_a_list_at_the_object_budget_is_read():
+    manifests = manifests_in("webhook-ns")
+    api = SizedLists(manifests, {NODES_PATH: audit_module.MAX_LIST_OBJECTS})
+    audit = audit_over(api, manifests)
+    audit.check()
+    assert len(audit._nodes) >= audit_module.MAX_LIST_OBJECTS
+    assert api.pages == audit_module.MAX_LIST_OBJECTS // 500
+
+
+class TrackedItem(dict):
+    pass
+
+
+def test_a_list_keeps_one_page_of_objects_at_a_time(monkeypatch):
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects[NODES_PATH] = {
+        "metadata": {"continue": "p1"},
+        "items": [{"metadata": {"name": f"a{index}"}} for index in range(3)],
+    }
+    api.objects[NODES_PATH + "&continue=p1"] = {
+        "metadata": {"continue": "p2"},
+        "items": [{"metadata": {"name": f"b{index}"}} for index in range(3)],
+    }
+    api.objects[NODES_PATH + "&continue=p2"] = {
+        "metadata": {},
+        "items": [{"metadata": {"name": f"c{index}"}} for index in range(3)],
+    }
+    tracked = []
+    alive = []
+    real_loads = json.loads
+
+    def loads(body):
+        alive.append(sum(ref() is not None for ref in tracked))
+        result = real_loads(body)
+        if (
+            isinstance(result, dict)
+            and isinstance(result.get("items"), list)
+            and all(isinstance(item, dict) for item in result["items"])
+        ):
+            result["items"] = [TrackedItem(item) for item in result["items"]]
+            tracked.extend(weakref.ref(item) for item in result["items"])
+        return result
+
+    monkeypatch.setattr(audit_module, "json", types.SimpleNamespace(loads=loads, dumps=json.dumps))
+    audit_over(api, manifests).check()
+    assert len(tracked) >= 9
+    assert max(alive) <= 3
+
+
+def test_access_reviews_are_generated_in_bounded_batches(monkeypatch):
+    manifests = manifests_in("webhook-ns")
+    api = SizedLists(manifests, {NODES_PATH: 1000})
+    generated = []
+    requests = WebhookAudit._access_requests
+
+    def counted(self):
+        for index, request in enumerate(requests(self), start=1):
+            generated.append(index - len(api.reviews))
+            yield request
+
+    monkeypatch.setattr(WebhookAudit, "_access_requests", counted)
+    audit_over(api, manifests, review_workers=4).check()
+    assert len(api.reviews) > 4 * audit_module.REVIEW_BATCH
+    assert max(generated) <= audit_module.REVIEW_BATCH
+
+
+class ThrottledOnceEach(FakeApi):
+    def __init__(self, manifests):
+        super().__init__(manifests)
+        self.seen = set()
+        self.lock = threading.Lock()
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if method == "POST":
+            with self.lock:
+                first = body not in self.seen
+                self.seen.add(body)
+            if first:
+                raise Throttled(None)
+        return super().request(method, path, headers, body)
+
+
+def test_throttle_retries_share_one_budget_across_workers(fast_retries):
+    manifests = manifests_in("webhook-ns")
+    api = ThrottledOnceEach(manifests)
+    with pytest.raises(
+        audit_module.AuditIncomplete,
+        match=f"an access review failed: webhook audit API returned 429 for /apis/authorization.k8s.io/v1/"
+        f"subjectaccessreviews after the audit used its {audit_module.TOTAL_THROTTLE_RETRIES} retries; "
+        "lower --review-workers, then rerun audit$",
+    ):
+        audit_over(api, manifests, review_workers=4).check()
+    assert len(api.seen) >= audit_module.TOTAL_THROTTLE_RETRIES
