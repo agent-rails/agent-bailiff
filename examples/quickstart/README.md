@@ -429,6 +429,8 @@ Each route builds its resource from the call's `owner` and `repo` arguments, for
 
 ### Start the stack
 
+The locally built services set `pull_policy: never`, so Compose never pulls their image names from a registry. This does not refresh a stale local image: a cached image with the same name runs without a rebuild. Use `docker compose up --build` to rebuild from the current tree.
+
 ```console
 $ docker compose up --build --detach --wait
 $ docker compose logs --no-log-prefix bootstrap
