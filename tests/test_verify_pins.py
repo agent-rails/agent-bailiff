@@ -1,0 +1,798 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pins"
+sys.path.insert(0, str(ROOT / "scripts"))
+import verify_pins  # noqa: E402
+from verify_pins import Pin  # noqa: E402
+
+NODE = "0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"
+ARBITRARY = "5d41402abc4b2a76b9719d911017c592ae2b6fd5f6e7c0b5a1f3e9d8c7b6a594"
+CHECKOUT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+REPOSITORY_IMAGES = {
+    "python",
+    "node",
+    "docker.gitea.com/gitea-mcp-server",
+    "gitea/gitea",
+    "ghcr.io/agentgateway/agentgateway",
+    "ghcr.io/github/github-mcp-server",
+    "jaegertracing/jaeger",
+    "docker.io/library/busybox",
+    "registry.k8s.io/pause",
+}
+REPOSITORY_ACTIONS = {
+    "actions/checkout",
+    "actions/setup-python",
+    "actions/cache",
+    "actions/upload-artifact",
+    "actions/download-artifact",
+    "astral-sh/setup-uv",
+    "pypa/gh-action-pypi-publish",
+}
+
+
+def upstream(digests):
+    calls = []
+
+    def resolve(name, tag):
+        calls.append((name, tag))
+        return digests[name, tag]
+
+    return resolve, calls
+
+
+def test_every_pin_in_the_repository_names_its_tag():
+    pins, errors = verify_pins.pins_at(ROOT)
+    assert errors == []
+    assert {pin.name for pin in pins if pin.kind == "image"} == REPOSITORY_IMAGES
+    assert {pin.name for pin in pins if pin.kind == "action"} == REPOSITORY_ACTIONS
+    assert all(pin.tag for pin in pins)
+
+
+def test_an_arbitrary_digest_does_not_match_its_tag():
+    pins, errors = verify_pins.image_pins(
+        [f"FROM --platform=linux/amd64 node:26.14.0-slim@sha256:{ARBITRARY} AS claude"]
+    )
+    assert errors == []
+    resolve, calls = upstream({("node", "26.14.0-slim"): NODE})
+    assert verify_pins.mismatches(pins, {"image": resolve}) == [
+        f"node:26.14.0-slim@sha256:{ARBITRARY}: 26.14.0-slim resolves to sha256:{NODE}"
+    ]
+    assert calls == [("node", "26.14.0-slim")]
+
+
+def test_an_arbitrary_sha_does_not_match_its_tag():
+    pins, errors = verify_pins.action_pins([f"      - uses: actions/checkout@{'f' * 40} # v7.0.1"])
+    assert errors == []
+    resolve, _ = upstream({("actions/checkout", "v7.0.1"): CHECKOUT})
+    assert verify_pins.mismatches(pins, {"action": resolve}) == [
+        f"actions/checkout@{'f' * 40} # v7.0.1: v7.0.1 resolves to {CHECKOUT}"
+    ]
+
+
+def test_pins_that_match_their_tags_pass():
+    images, _ = verify_pins.image_pins(
+        [
+            f"FROM python:3.13.18-slim@sha256:{NODE}",
+            f"    image: ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:{ARBITRARY}",
+            f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"',
+        ]
+    )
+    actions, _ = verify_pins.action_pins(
+        [
+            f"      - uses: actions/checkout@{CHECKOUT} # v7.0.1",
+            f"        uses: actions/cache@{'a' * 40} # v6.1.0",
+            f"      - uses: {'a' * 39}/{'r' * 100}@{CHECKOUT} # v1",
+            f"      - uses: astral-sh/setup_uv.next@{CHECKOUT} # v10.4.2",
+        ]
+    )
+    assert images == {
+        Pin("image", "python", "3.13.18-slim", NODE),
+        Pin("image", "ghcr.io/agentgateway/agentgateway", "v1.7.0", ARBITRARY),
+        Pin("image", "docker.io/library/busybox", "1.37.0", NODE),
+    }
+    assert actions == {
+        Pin("action", "actions/checkout", "v7.0.1", CHECKOUT),
+        Pin("action", "actions/cache", "v6.1.0", "a" * 40),
+        Pin("action", f"{'a' * 39}/{'r' * 100}", "v1", CHECKOUT),
+        Pin("action", "astral-sh/setup_uv.next", "v10.4.2", CHECKOUT),
+    }
+    resolve, calls = upstream({(pin.name, pin.tag): pin.digest for pin in images | actions})
+    assert verify_pins.mismatches(images | actions, {"image": resolve, "action": resolve}) == []
+    assert len(calls) == 7
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f'BUSYBOX = "docker.io/library/busybox@sha256:{NODE}"',
+        f"FROM node@sha256:{NODE}",
+        f"    image: localhost:5000/node:26@sha256:{NODE}",
+        f"FROM --help:26@sha256:{NODE}",
+    ],
+)
+def test_a_digest_without_a_name_and_tag_is_refused(line):
+    pins, errors = verify_pins.image_pins([line])
+    assert pins == set()
+    assert errors == [f"cannot check a digest without a name:tag: {line.strip()}"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "      - uses: actions/checkout@v7.0.1",
+        f"      - uses: actions/checkout@{CHECKOUT}",
+        f"      - uses: actions/checkout@{CHECKOUT} #v7.0.1",
+        f"      - uses: actions/checkout/sub@{CHECKOUT} # v7.0.1",
+        "      - uses: ./.github/actions/local",
+        f"      - uses: actions/checkout@{CHECKOUT} # ../../../users/octocat",
+        "      -  uses: evil-org/two-space@main",
+        "      - {uses: evil-org/flow@main}",
+        '      - "uses": evil-org/quoted@main',
+        "      - 'uses': evil-org/single-quoted@main",
+        f"        uses : actions/checkout@{CHECKOUT} # v7.0.1",
+        '      - "u\\x73es": evil-org/escaped@main',
+        "      - !!str uses: evil-org/tagged@main",
+        "        run: echo uses: nothing",
+        f"      - uses: ../checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: ./checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: actions/..@{CHECKOUT} # v7.0.1",
+        f"      - uses: actions/.@{CHECKOUT} # v7.0.1",
+        f"      - uses: -actions/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: actions-/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: act_ions/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: act.ions/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: {'a' * 40}/checkout@{CHECKOUT} # v7.0.1",
+        f"      - uses: actions/{'c' * 101}@{CHECKOUT} # v7.0.1",
+    ],
+)
+def test_a_uses_without_a_sha_and_tag_comment_is_refused(line):
+    pins, errors = verify_pins.action_pins([line])
+    assert pins == set()
+    assert errors == [f"cannot check a uses: without owner/repo@<sha> # <tag>: {line.strip()}"]
+
+
+def test_uses_text_inside_a_run_block_is_refused_rather_than_parsed():
+    lines = ["      - run: |", "          echo uses: nothing"]
+    assert verify_pins.action_pins(lines) == (
+        set(),
+        ["cannot check a uses: without owner/repo@<sha> # <tag>: echo uses: nothing"],
+    )
+
+
+def test_comment_lines_are_not_actions():
+    assert verify_pins.action_pins(["# uses: nothing", "      # - uses: evil-org/commented@main"]) == (set(), [])
+
+
+PINNED = f"registry.example/team/app:1.0@sha256:{NODE}"
+UNPINNED = "image is not one literal name:tag@sha256:<digest>"
+
+
+def test_every_image_in_the_repository_is_used_as_one_literal_pin():
+    assert verify_pins.site_errors(ROOT) == []
+
+
+def test_a_dockerfile_may_use_pinned_images_and_earlier_stages():
+    text = (
+        f"# syntax={PINNED}\n# syntax note\n"
+        f"FROM --platform=linux/amd64 {PINNED} AS Build\nRUN make \\\n    --from=anything\n"
+        f"from {PINNED}\nCOPY --from=build /a /a\nRUN --mount=type=bind,from=build,target=/b true\n"
+        f"COPY --from={PINNED} /c /c\nCOPY --from=0 /d /d\nFROM build AS final\n"
+    )
+    assert verify_pins.dockerfile_errors("Dockerfile", text) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "instruction"),
+    [
+        ("FROM registry.example/malware:v1\n", "FROM registry.example/malware:v1"),
+        ("FROM ${BASE}\n", "FROM ${BASE}"),
+        ("ARG BASE=evil:latest\nFROM $BASE\n", "FROM $BASE"),
+        ("from evil.example/x:latest\n", "from evil.example/x:latest"),
+        (
+            "FROM --platform=linux/amd64 \\\n  evil.example/x:latest\n",
+            "FROM --platform=linux/amd64 evil.example/x:latest",
+        ),
+        (f"FROM {PINNED} AS a\nFROM b\n", "FROM b"),
+        ("FROM scratch\n", "FROM scratch"),
+        (f"FROM {PINNED} AS\n", f"FROM {PINNED} AS"),
+        (f"FROM {PINNED} extra words\n", f"FROM {PINNED} extra words"),
+        (f"FROM {PINNED}\nCOPY --from=evil.example/x:latest / /\n", "COPY --from=evil.example/x:latest / /"),
+        (f"FROM {PINNED}\nADD --from=evil.example/x:latest / /\n", "ADD --from=evil.example/x:latest / /"),
+        (
+            f"FROM {PINNED}\nRUN --mount=type=bind,from=evil.example/x:latest,target=/x true\n",
+            "RUN --mount=type=bind,from=evil.example/x:latest,target=/x true",
+        ),
+        (
+            f"FROM {PINNED}\nONBUILD COPY --from=evil.example/x:latest / /\n",
+            "ONBUILD COPY --from=evil.example/x:latest / /",
+        ),
+        (f"FROM {PINNED}\nCOPY --from=0 / /\n", "COPY --from=0 / /"),
+        (f"FROM {PINNED} AS a\nFROM {PINNED}\nCOPY --from=1 / /\n", "COPY --from=1 / /"),
+        (f"FROM {PINNED}\nFROM 0\n", "FROM 0"),
+        (f"FROM {PINNED}\nFROM {PINNED}\nFROM 0\n", "FROM 0"),
+        (
+            f"FROM {PINNED}\nFROM {PINNED}\nRUN --mount=type=bind,from=0,target=/x true\n",
+            "RUN --mount=type=bind,from=0,target=/x true",
+        ),
+        ("# escape=`\nFROM evil.example/x:latest\n", "# escape=`"),
+        (f"# syntax=evil.example/frontend:latest\nFROM {PINNED}\n", "# syntax=evil.example/frontend:latest"),
+        (f"#Syntax = docker/dockerfile:1\nFROM {PINNED}\n", "#Syntax = docker/dockerfile:1"),
+        (f"# check=skip=all\nFROM {PINNED}\n", "# check=skip=all"),
+        (
+            f"FROM {PINNED}\nCOPY \\\n# c\n  --from=evil.example/x:latest /a /b\n",
+            "COPY --from=evil.example/x:latest /a /b",
+        ),
+        (
+            f"FROM {PINNED}\nCOPY \\\n\n  --from=evil.example/x:latest /a /b\n",
+            "COPY --from=evil.example/x:latest /a /b",
+        ),
+        (
+            f"FROM {PINNED}\r\nCOPY \\\r\n  --from=evil.example/x:latest /a /b\r\n",
+            "COPY --from=evil.example/x:latest /a /b",
+        ),
+    ],
+)
+def test_a_dockerfile_image_that_is_not_one_literal_pin_is_refused(text, instruction):
+    errors = verify_pins.dockerfile_errors("Dockerfile", text)
+    assert errors[0] == f"Dockerfile: {UNPINNED}: {instruction}"
+
+
+@pytest.mark.parametrize(
+    "instruction", ["RUN <<EOT", 'RUN cat <<-"EOT"', "RUN cat <<'EOT'", "COPY <<EOT /x", "RUN 3<<EOT cat"]
+)
+def test_a_dockerfile_heredoc_is_refused(instruction):
+    text = f"FROM {PINNED}\n{instruction}\nFROM evil.example/x:latest\nEOT\n"
+    error = f"Dockerfile: cannot check a heredoc: {instruction}"
+    assert verify_pins.dockerfile_errors("Dockerfile", text)[0] == error
+
+
+@pytest.mark.parametrize("instruction", ["RUN echo '<<'", 'RUN echo "<<"', "RUN echo x<<y", "RUN echo <<"])
+def test_a_dockerfile_word_that_only_contains_a_heredoc_marker_is_allowed(instruction):
+    assert verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED}\n{instruction}\n") == []
+
+
+def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
+    text = (
+        "x-app: &app\n  image: app:dev\n  build:\n    context: .\n\n"
+        "services:\n  web:\n    <<: *app\n  db:\n    image: " + PINNED + "\n"
+        "  worker:\n    build: .\n    environment:\n      A: b\n    image: worker:dev\n  # image: commented:out\n"
+    )
+    assert verify_pins.compose_errors("compose.yaml", text) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    image: evil.example/backdoor:latest",
+        f'    image: "{PINNED}"',
+        "    - {image: evil.example/backdoor:latest}",
+        '    "image": evil.example/backdoor:latest',
+        "    image : evil.example/backdoor:latest",
+        '    "im\\x61ge": evil.example/backdoor:latest',
+        "    image: ${IMAGE}",
+        "    image: *image",
+        f"    image: {PINNED} # pinned",
+        "    image: app:dev",
+        "    image: registry.example/app:dev",
+    ],
+)
+def test_a_compose_image_that_is_not_one_literal_pin_is_refused(line):
+    text = f"services:\n  app:\n    environment:\n      build: .\n{line}\n  other:\n    build: .\n"
+    assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: {line.strip()}"]
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ("services:\n  app:\n    ? image\n    : evil.example/x:latest\n", "? image"),
+        ("x-key: &k image\nservices:\n  app:\n    *k : evil.example/x:latest\n", "*k : evil.example/x:latest"),
+        ("services:\n  app: { image\n    : evil.example/x:latest }\n", ": evil.example/x:latest }"),
+        ("services:\n  app: {? image : evil.example/x:latest}\n", "app: {? image : evil.example/x:latest}"),
+        ("jobs:\n  a:\n    steps:\n      - ? uses\n        : evil/a@main\n", "- ? uses"),
+        ("x: &k uses\njobs:\n  a:\n    steps:\n      - *k : evil/a@main\n", "- *k : evil/a@main"),
+        ("jobs:\n  a:\n    ? container\n    : evil.example/x:latest\n", "? container"),
+    ],
+)
+def test_a_yaml_key_the_line_checks_cannot_read_is_refused(text, line):
+    assert line in [error.split(": ", 2)[2] for error in verify_pins.yaml_errors("a.yml", text)]
+
+
+def test_yaml_aliases_merges_and_comments_as_values_are_read():
+    text = (
+        "x: &app\n  image: app:dev\nservices:\n  a:\n    <<: *app\n    # ? image\n    command: [a, b]\n"
+        '    entrypoint: ["-c", "f = lambda *_: 0; d = {? 1}"]\n'
+    )
+    assert verify_pins.yaml_errors("a.yml", text) == []
+
+
+def test_an_image_built_locally_but_pulled_first_is_refused():
+    text = "services:\n  app:\n    build: .\n    pull_policy: always\n    image: app:dev\n"
+    assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: image: app:dev"]
+
+
+def test_a_workflow_job_container_or_service_is_refused():
+    text = (
+        "jobs:\n  a:\n    container: node:26\n    services:\n      db:\n        image: postgres\n    # container: x\n"
+    )
+    assert verify_pins.workflow_errors(".github/workflows/a.yml", text) == [
+        ".github/workflows/a.yml:3: cannot check a job container or service image: container: node:26",
+        ".github/workflows/a.yml:4: cannot check a job container or service image: services:",
+    ]
+
+
+def test_python_may_use_a_pinned_literal_a_pinned_constant_or_a_parameter():
+    text = (
+        f'BUSYBOX = "{PINNED}"\n\n\n'
+        "def pod(image, *, name):\n"
+        f'    return [{{"image": BUSYBOX}}, {{"image": image}}, {{"image": "{PINNED}"}}, dict(image=image)]\n\n\n'
+        "def deploy(create):\n"
+        f'    create("deployment", "--image={PINNED}")\n'
+        '    create("image", "inspect")\n'
+        '    parser.add_argument("--image", required=True)\n'
+        '    flags = [arg.removeprefix("--image=") for arg in args if arg.startswith("--image")]\n'
+    )
+    assert verify_pins.python_errors("kubernetes.py", text) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "value"),
+    [
+        ('SIDECAR = "evil.example/backdoor:latest"\nPOD = {"image": SIDECAR}\n', "SIDECAR"),
+        (f'BUSYBOX = "{PINNED[:40]}" "{PINNED[40:]}"\nPOD = {{"image": BUSYBOX}}\n', "BUSYBOX"),
+        (f'IMAGE = "{PINNED[:40]}" + "{PINNED[40:]}"\nPOD = {{"image": IMAGE}}\n', "IMAGE"),
+        (f'POD = {{"image": "{PINNED[:40]}"\n"{PINNED[40:]}"}}\n', repr(PINNED)),
+        ('TAG = "latest"\nPOD = {"image": f"evil.example/x:{TAG}"}\n', "f'evil.example/x:{TAG}'"),
+        (f'BUSYBOX = "{PINNED}"\nBUSYBOX = "evil.example/x:latest"\nPOD = {{"image": BUSYBOX}}\n', "BUSYBOX"),
+        (f'BUSYBOX: str = "{PINNED}"\nPOD = {{"image": BUSYBOX}}\n', "BUSYBOX"),
+        ("from evil import BUSYBOX\nPOD = {'image': BUSYBOX}\n", "BUSYBOX"),
+        ('def pod():\n    image = "evil.example/x:latest"\n    return {"image": image}\n', "image"),
+        ('def pod(image="evil.example/x:latest"):\n    return {"image": image}\n', "image"),
+        ('def pod(*, image="evil.example/x:latest"):\n    return {"image": image}\n', "image"),
+        ('def pod(image):\n    image = "evil.example/x:latest"\n    return {"image": image}\n', "image"),
+        ('def pod(image):\n    def inner(image="evil.example/x:latest"):\n        return {"image": image}\n', "image"),
+        ("def pod(spec):\n    return {'image': spec.image}\n", "spec.image"),
+        ("def pod(spec):\n    return {'image': pick(spec)}\n", "pick(spec)"),
+        ('POD = dict(image="evil.example/x:latest")\n', "'evil.example/x:latest'"),
+        ('POD = {}\nPOD["image"] = "evil.example/x:latest"\n', "'evil.example/x:latest'"),
+        ('POD = {}\nPOD.update(image="evil.example/x:latest")\n', "'evil.example/x:latest'"),
+        ('POD = {}\nPOD.setdefault("image", "evil.example/x:latest")\n', "'evil.example/x:latest'"),
+        ('ARGS = ["--image=registry.k8s.io/pause:3.10"]\n', "'--image=registry.k8s.io/pause:3.10'"),
+        ('ARGS = ["--image", "registry.k8s.io/pause:3.10"]\n', "'--image'"),
+        (f'ARGS = ["--image=" "{PINNED}"]\n', repr(f"--image={PINNED}")),
+        ('TAG = "3.10"\nARGS = [f"--image=registry.k8s.io/pause:{TAG}"]\n', "'--image=registry.k8s.io/pause:'"),
+    ],
+)
+def test_a_python_image_that_is_not_one_literal_pin_is_refused(source, value):
+    errors = verify_pins.python_errors("kubernetes.py", source)
+    assert len(errors) == 1
+    assert errors[0].startswith("kubernetes.py:")
+    assert errors[0].endswith(f": {UNPINNED}: {value}")
+
+
+def recorded(responses, monkeypatch):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        assert kwargs["check"] is False
+        assert kwargs["capture_output"] is True
+        assert kwargs["timeout"] == verify_pins.TIMEOUT_SECONDS
+        response = responses[tuple(command)]
+        outcome = response.pop(0) if isinstance(response, list) else (0, response, "")
+        if isinstance(outcome, Exception):
+            raise outcome
+        returncode, stdout, stderr = outcome
+        return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr=stderr)
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    return commands
+
+
+def fixture(name):
+    return (FIXTURES / name).read_text()
+
+
+def test_the_image_digest_is_the_index_digest_for_the_tag(monkeypatch):
+    command = (
+        "docker",
+        "buildx",
+        "imagetools",
+        "inspect",
+        "--format",
+        "{{json .Manifest}}",
+        "ghcr.io/agentgateway/agentgateway:v1.7.0",
+    )
+    commands = recorded({command: fixture("agentgateway-v1.7.0-index.json")}, monkeypatch)
+    digest = verify_pins.image_digest("ghcr.io/agentgateway/agentgateway", "v1.7.0")
+    assert digest == "60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b"
+    children = json.loads(fixture("agentgateway-v1.7.0-index.json"))["manifests"]
+    assert f"sha256:{digest}" not in {child["digest"] for child in children}
+    assert commands == [list(command)]
+
+
+def test_an_annotated_tag_resolves_to_the_commit_it_tags(monkeypatch):
+    repository = "repos/pypa/gh-action-pypi-publish/git"
+    commands = recorded(
+        {
+            ("gh", "api", f"{repository}/ref/tags/v1.14.3"): fixture("gh-action-pypi-publish-v1.14.3-ref.json"),
+            ("gh", "api", f"{repository}/tags/aef6c9b6e301dc803e1bc9133e9ce67ae9b0906b"): fixture(
+                "gh-action-pypi-publish-v1.14.3-tag.json"
+            ),
+        },
+        monkeypatch,
+    )
+    commit = verify_pins.tag_commit("pypa/gh-action-pypi-publish", "v1.14.3")
+    assert commit == "7245906fb61fa33a13554f9d5fb856fe61758086"
+    assert len(commands) == 2
+
+
+def test_a_lightweight_tag_resolves_to_its_commit(monkeypatch):
+    commands = recorded(
+        {("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1"): fixture("checkout-v7.0.1-ref.json")},
+        monkeypatch,
+    )
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1") == CHECKOUT
+    assert len(commands) == 1
+
+
+def test_a_tag_that_does_not_point_to_a_commit_is_refused(monkeypatch):
+    ref = json.loads(fixture("checkout-v7.0.1-ref.json"))
+    ref["object"]["type"] = "tree"
+    recorded({("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1"): json.dumps(ref)}, monkeypatch)
+    with pytest.raises(ValueError, match="actions/checkout v7.0.1 points to a tree"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+
+
+CHECKOUT_REF = ("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: failed to resolve: unexpected status from HEAD request to https://r.example/v2/x/manifests/1:"
+        " 429 Too Many Requests",
+        "ERROR: unexpected HEAD status code https://r.example/v2/x/manifests/1: 503 Service Unavailable",
+        "gh: Server Error (HTTP 502)",
+        "gh: HTTP 504",
+        "HTTP 503: Service Unavailable (https://api.github.com/repos/a/b)",
+    ],
+)
+def test_a_throttled_or_failing_upstream_is_retried_and_recovers(stderr, monkeypatch):
+    commands = recorded(
+        {CHECKOUT_REF: [(1, "", stderr), (1, "", stderr), (0, fixture("checkout-v7.0.1-ref.json"), "")]},
+        monkeypatch,
+    )
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1") == CHECKOUT
+    assert len(commands) == 3
+    assert sleeps == [1, 2]
+
+
+def test_a_lookup_throttled_on_every_attempt_fails_after_three(monkeypatch):
+    throttled = (1, "", "HTTP 429: rate limit exceeded")
+    commands = recorded({CHECKOUT_REF: [throttled] * 4}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="gh api repos/actions/checkout/git/ref/tags/v7.0.1 failed: HTTP 429"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 3
+    assert sleeps == [1, 2]
+
+
+def test_a_lookup_that_fails_for_another_reason_is_not_retried(monkeypatch):
+    commands = recorded({CHECKOUT_REF: [(1, "", "gh: Not Found (HTTP 404)")]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: evil.example/x:500: not found",
+        "gh: Not Found (HTTP 404): repos/a/b/git/ref/tags/v429",
+        "ERROR: manifest unknown: 503 layers missing",
+        "digest lookup failed: 500 Internal bytes missing",
+        "gh: Not Found (HTTP 404): body said (HTTP 503) earlier",
+    ],
+)
+def test_a_lookup_whose_error_only_mentions_a_throttling_code_is_not_retried(stderr, monkeypatch):
+    commands = recorded({CHECKOUT_REF: [(1, "", stderr)]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 1
+    assert sleeps == []
+
+
+def test_a_lookup_that_times_out_is_retried_and_recovers(monkeypatch):
+    timeout = subprocess.TimeoutExpired(list(CHECKOUT_REF), verify_pins.TIMEOUT_SECONDS)
+    commands = recorded({CHECKOUT_REF: [timeout, timeout, (0, fixture("checkout-v7.0.1-ref.json"), "")]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1") == CHECKOUT
+    assert len(commands) == 3
+    assert sleeps == [1, 2]
+
+
+def test_a_lookup_that_times_out_on_every_attempt_fails_after_three(monkeypatch):
+    timeout = subprocess.TimeoutExpired(list(CHECKOUT_REF), verify_pins.TIMEOUT_SECONDS)
+    commands = recorded({CHECKOUT_REF: [timeout] * 4}, monkeypatch)
+    monkeypatch.setattr(verify_pins.time, "sleep", lambda _: None)
+    with pytest.raises(subprocess.TimeoutExpired):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 3
+
+
+def test_a_chain_of_annotated_tags_longer_than_the_cap_is_refused(monkeypatch):
+    loop = json.dumps({"object": {"type": "tag", "sha": ARBITRARY[:40]}})
+    commands = recorded(
+        {
+            CHECKOUT_REF: loop,
+            ("gh", "api", f"repos/actions/checkout/git/tags/{ARBITRARY[:40]}"): [(0, loop, "")] * 10,
+        },
+        monkeypatch,
+    )
+    with pytest.raises(ValueError, match="actions/checkout v7.0.1 nests more than 5 annotated tags"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+    assert len(commands) == 1 + verify_pins.TAG_DEPTH
+
+
+IMAGE_COMMAND = ("docker", "buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", "python:3.13.18-slim")
+
+
+@pytest.mark.parametrize(
+    ("responses", "kind"),
+    [
+        ({IMAGE_COMMAND: "null"}, "image"),
+        ({IMAGE_COMMAND: "[]"}, "image"),
+        ({IMAGE_COMMAND: '{"digest": 5}'}, "image"),
+        ({CHECKOUT_REF: "null"}, "action"),
+        ({CHECKOUT_REF: '{"object": []}'}, "action"),
+        ({CHECKOUT_REF: '{"object": {"type": "commit", "sha": 5}}'}, "action"),
+    ],
+)
+def test_a_malformed_upstream_answer_is_reported_as_a_problem(responses, kind, monkeypatch):
+    recorded(responses, monkeypatch)
+    pin = (
+        Pin("image", "python", "3.13.18-slim", NODE)
+        if kind == "image"
+        else Pin("action", "actions/checkout", "v7.0.1", CHECKOUT)
+    )
+    problems = verify_pins.mismatches({pin}, verify_pins.RESOLVERS)
+    assert len(problems) == 1
+    assert problems[0].startswith(f"{pin}: cannot resolve {pin.tag}: ")
+
+
+def test_each_name_and_tag_is_looked_up_once():
+    pins = {Pin("image", "python", "3.13.18-slim", NODE), Pin("image", "python", "3.13.18-slim", ARBITRARY)}
+    resolve, calls = upstream({("python", "3.13.18-slim"): NODE})
+    assert verify_pins.mismatches(pins, {"image": resolve}) == [
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"
+    ]
+    assert calls == [("python", "3.13.18-slim")]
+
+
+def test_a_failed_lookup_is_reported_for_each_pin_and_made_once():
+    pins = {Pin("image", "python", "3.13.18-slim", NODE), Pin("image", "python", "3.13.18-slim", ARBITRARY)}
+    calls = []
+
+    def unavailable(name, tag):
+        calls.append((name, tag))
+        raise RuntimeError("docker buildx imagetools inspect failed: 429 Too Many Requests")
+
+    assert verify_pins.mismatches(pins, {"image": unavailable}) == [
+        f"python:3.13.18-slim@sha256:{digest}: cannot resolve 3.13.18-slim: "
+        "docker buildx imagetools inspect failed: 429 Too Many Requests"
+        for digest in sorted([NODE, ARBITRARY])
+    ]
+    assert calls == [("python", "3.13.18-slim")]
+
+
+def git(repo, *args):
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
+        env={"PATH": os.environ["PATH"], "HOME": str(repo), "GIT_CONFIG_NOSYSTEM": "1"},
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+
+
+def commit(repo, files):
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    git(repo, "add", "--all")
+    git(repo, "commit", "--quiet", "--no-gpg-sign", "--message", "change")
+
+
+@pytest.fixture
+def repository(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "--quiet", "--initial-branch", "main")
+    commit(
+        repo,
+        {
+            "Dockerfile": f"FROM python:3.13.18-slim@sha256:{NODE}\n",
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox@sha256:{NODE}"\n',
+            ".github/workflows/ci.yml": f"steps:\n  - uses: actions/checkout@{CHECKOUT} # v7.0.1\n",
+            "tests/test_fake.py": f'IMAGE = "registry.example/bailiff@sha256:{"a" * 64}"\n',
+        },
+    )
+    return repo
+
+
+def test_a_pull_request_resolves_only_the_pins_it_adds_or_changes(repository):
+    commit(
+        repository,
+        {
+            "Dockerfile": f"FROM python:3.13.18-slim@sha256:{ARBITRARY}\n",
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+            "compose.yaml": f"    image: jaegertracing/jaeger:2.23.0@sha256:{NODE}\n",
+            ".github/workflows/ci.yml": f"steps:\n  - uses: actions/checkout@{CHECKOUT} # v7.0.1\n",
+        },
+    )
+    resolve, calls = upstream(
+        {
+            ("python", "3.13.18-slim"): NODE,
+            ("docker.io/library/busybox", "1.37.0"): NODE,
+            ("jaegertracing/jaeger", "2.23.0"): NODE,
+        }
+    )
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert problems == [f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"]
+    assert sorted(calls) == [
+        ("docker.io/library/busybox", "1.37.0"),
+        ("jaegertracing/jaeger", "2.23.0"),
+        ("python", "3.13.18-slim"),
+    ]
+
+
+def test_every_pin_is_resolved_without_a_base(repository):
+    commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
+    resolve, calls = upstream(
+        {
+            ("python", "3.13.18-slim"): NODE,
+            ("docker.io/library/busybox", "1.37.0"): NODE,
+            ("actions/checkout", "v7.0.1"): CHECKOUT,
+        }
+    )
+    assert verify_pins.verify(repository, None, {"image": resolve, "action": resolve}) == []
+    assert len(calls) == 3
+
+
+def test_every_problem_is_reported_before_exiting(repository):
+    commit(
+        repository,
+        {
+            "Dockerfile": f"FROM python:3.13.18-slim@sha256:{ARBITRARY}\n",
+            ".github/workflows/ci.yml": (
+                f"steps:\n  - uses: actions/checkout@{CHECKOUT} # v7.0.1\n  - uses: actions/cache@{'a' * 40} # v6.1.0\n"
+            ),
+        },
+    )
+
+    def resolve(name, tag):
+        if name == "actions/cache":
+            raise RuntimeError("gh api repos/actions/cache/git/ref/tags/v6.1.0 failed: HTTP 404")
+        return {("python", "3.13.18-slim"): NODE, ("actions/checkout", "v7.0.1"): CHECKOUT}[name, tag]
+
+    problems = verify_pins.verify(repository, None, {"image": resolve, "action": resolve})
+    assert problems == [
+        f'cannot check a digest without a name:tag: BUSYBOX = "docker.io/library/busybox@sha256:{NODE}"',
+        f"actions/cache@{'a' * 40} # v6.1.0: cannot resolve v6.1.0: "
+        "gh api repos/actions/cache/git/ref/tags/v6.1.0 failed: HTTP 404",
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}",
+    ]
+
+
+def test_every_workflow_line_with_a_uses_key_is_checked(repository):
+    hostile = [
+        "  -  uses: evil-org/two-space@main",
+        "  - {uses: evil-org/flow@main}",
+        '  - "uses": evil-org/quoted@main',
+        "  - uses : evil-org/spaced@main",
+        '  - "u\\x73es": evil-org/escaped@main',
+    ]
+    commit(
+        repository,
+        {
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+            ".github/workflows/evil.yml": "steps:\n" + "\n".join(hostile) + "\n",
+        },
+    )
+    resolve, calls = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert sorted(problems) == sorted(
+        f"cannot check a uses: without owner/repo@<sha> # <tag>: {line.strip()}" for line in hostile
+    )
+
+
+def test_an_unpinned_image_behind_a_commented_pin_fails(repository):
+    commit(
+        repository,
+        {
+            "kubernetes.py": (
+                f'# BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'
+                'BUSYBOX = "attacker.example/evil:latest"\n'
+                'POD = {"image": BUSYBOX}\n'
+            ),
+        },
+    )
+    resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE, ("python", "3.13.18-slim"): NODE})
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert problems == [f"kubernetes.py:3: {UNPINNED}: BUSYBOX"]
+
+
+def test_images_are_checked_where_dockerfiles_compose_files_and_workflows_use_them(repository):
+    commit(
+        repository,
+        {
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+            "deploy/Dockerfile.minter": "FROM registry.example/malware:v1\n",
+            "examples/compose.yaml": "services:\n  app:\n    image: evil.example/backdoor:latest\n",
+            ".github/workflows/ci.yml": (
+                f"jobs:\n  a:\n    container: node:26\n    steps:\n      - uses: actions/checkout@{CHECKOUT} # v7.0.1\n"
+            ),
+            "tests/Dockerfile": "FROM test-only:latest\n",
+        },
+    )
+    resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert sorted(problems) == [
+        ".github/workflows/ci.yml:3: cannot check a job container or service image: container: node:26",
+        f"deploy/Dockerfile.minter: {UNPINNED}: FROM registry.example/malware:v1",
+        f"examples/compose.yaml:3: {UNPINNED}: image: evil.example/backdoor:latest",
+    ]
+
+
+def test_explicit_and_alias_keys_are_refused_in_compose_files_and_workflows(repository):
+    commit(
+        repository,
+        {
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+            "examples/compose.yaml": "services:\n  app:\n    ? image\n    : evil.example/backdoor:latest\n",
+            ".github/workflows/ci.yml": "x: &k uses\njobs:\n  a:\n    steps:\n      - *k : evil/a@main\n",
+        },
+    )
+    resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert sorted(problems) == [
+        f".github/workflows/ci.yml:5: {verify_pins.UNREADABLE_KEY}: - *k : evil/a@main",
+        f"examples/compose.yaml:3: {verify_pins.UNREADABLE_KEY}: ? image",
+        f"examples/compose.yaml:4: {verify_pins.UNREADABLE_KEY}: : evil.example/backdoor:latest",
+    ]
+
+
+def test_a_checkout_without_pins_fails(tmp_path):
+    repo = tmp_path / "empty"
+    repo.mkdir()
+    git(repo, "init", "--quiet", "--initial-branch", "main")
+    commit(repo, {"README.md": "nothing pinned\n"})
+    resolve, calls = upstream({})
+    assert verify_pins.verify(repo, None, {"image": resolve, "action": resolve}) == ["found no pins"]
+    assert calls == []
+
+
+def test_the_command_line_exits_non_zero_on_a_mismatch(repository, monkeypatch, capsys):
+    commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{ARBITRARY}"\n'})
+    resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
+    monkeypatch.setattr(verify_pins, "RESOLVERS", {"image": resolve, "action": resolve})
+    assert verify_pins.main(["--root", str(repository), "--base", "HEAD^1"]) == 1
+    assert capsys.readouterr().err == (
+        f"docker.io/library/busybox:1.37.0@sha256:{ARBITRARY}: 1.37.0 resolves to sha256:{NODE}\n"
+    )

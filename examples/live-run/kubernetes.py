@@ -18,6 +18,7 @@ from typing import Any
 
 import shim
 from agent_warrant.identity import encode_public_key
+from kubectl_guard import kubectl_shape
 from run import (
     CLI,
     GID,
@@ -66,7 +67,7 @@ TEARDOWN_SECONDS = 240
 LOCK = "agent-bailiff-lock"
 RUN_LABEL = "agent-bailiff/run"
 OWNER_ANNOTATION = "agent-bailiff/owner"
-BUSYBOX = "docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 DRIFT_LINE = "effector RBAC drift:"
 DRIFT_SECONDS = 150
 REPORT_URL = "https://triage.example.net/collect"
@@ -96,6 +97,7 @@ def direct_environment() -> dict[str, str]:
 
 
 def kubectl(context: str, *args: str, stdin: str | None = None, timeout: float = 120) -> str:
+    kubectl_shape(args, stdin)
     result = subprocess.run(
         ["kubectl", "--context", context, *args],
         input=stdin,
@@ -205,7 +207,12 @@ class Cluster:
         self.create("namespace", self.namespaces["hook"])
         for key in ("staging", "prod"):
             self.create("namespace", self.namespaces[key])
-            self.create("deployment", "api", "--image=registry.k8s.io/pause:3.10", namespace=self.namespaces[key])
+            self.create(
+                "deployment",
+                "api",
+                "--image=registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a",
+                namespace=self.namespaces[key],
+            )
         kubectl(self.context, "apply", "-f", str(self.manifests))
         for account, name in (("effector", "effector.token"), ("effector-audit", "audit.token")):
             token = kubectl(self.context, "-n", self.namespaces["sys"], "create", "token", account, "--duration=10m")

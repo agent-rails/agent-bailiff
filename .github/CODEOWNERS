@@ -1,3 +1,13 @@
 /.trivyignore.yaml @voltagebots
 /.github/workflows/ @voltagebots
 /.github/CODEOWNERS @voltagebots
+**/Dockerfile* @voltagebots
+**/Containerfile* @voltagebots
+**/compose*.y*ml @voltagebots
+/examples/live-run/kubernetes.py @voltagebots
+/examples/live-run/kubectl_guard.py @voltagebots
+/scripts/verify_pins.py @voltagebots
+/tests/test_pins.py @voltagebots
+/tests/test_proto_vendored.py @voltagebots
+/tests/test_verify_pins.py @voltagebots
+/tests/fixtures/pins/ @voltagebots

@@ -19,6 +19,7 @@ __pycache__
 !examples/quickstart/trace-requirements.txt
 !examples/live-run/run.py
 !examples/live-run/kubernetes.py
+!examples/live-run/kubectl_guard.py
 !examples/live-run/shim.py
 !examples/live-run/upstream.py
 !examples/live-run/entrypoint.sh
