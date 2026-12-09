@@ -2,6 +2,7 @@ name: bailiff-quickstart
 
 x-bailiff: &bailiff
   image: agent-bailiff-quickstart:dev
+  pull_policy: build
   build:
     context: ../..
     dockerfile: examples/quickstart/Dockerfile

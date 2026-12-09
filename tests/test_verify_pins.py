@@ -317,6 +317,11 @@ def test_an_image_built_locally_but_pulled_first_is_refused():
     assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: image: app:dev"]
 
 
+def test_an_image_built_locally_with_pull_policy_build_is_allowed():
+    text = "services:\n  app:\n    build: .\n    pull_policy: build\n    image: app:dev\n"
+    assert verify_pins.compose_errors("compose.yaml", text) == []
+
+
 def test_a_workflow_job_container_or_service_is_refused():
     text = (
         "jobs:\n  a:\n    container: node:26\n    services:\n      db:\n        image: postgres\n    # container: x\n"
