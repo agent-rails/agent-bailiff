@@ -7,10 +7,13 @@ RUN npm ci --no-audit --no-fund && ./node_modules/.bin/claude --version
 FROM --platform=linux/amd64 python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends --only-upgrade libzstd1 libssl3t64 openssl openssl-provider-legacy \
+    && apt-get install --yes --no-install-recommends --only-upgrade libzstd1 libssl3t64 openssl openssl-provider-legacy libc6 libc-bin \
     && dpkg --compare-versions "$(dpkg-query --show --showformat='${Version}' libzstd1)" ge 1.5.7+dfsg-1+deb13u1 \
     && for package in libssl3t64 openssl openssl-provider-legacy; do \
         dpkg --compare-versions "$(dpkg-query --show --showformat='${Version}' "$package")" ge 3.5.10-1~deb13u1 || exit 1; \
+    done \
+    && for package in libc6 libc-bin; do \
+        dpkg --compare-versions "$(dpkg-query --show --showformat='${Version}' "$package")" ge 2.41-12+deb13u6 || exit 1; \
     done \
     && apt-get dist-clean
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DISABLE_AUTOUPDATER=1 AGENT_BAILIFF_CACHE=/opt/agent-bailiff \

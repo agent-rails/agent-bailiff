@@ -36,7 +36,7 @@ Contents:
 | D20 | [Credential echo redaction at the custodian](#d20-credential-echo-redaction-at-the-custodian) |
 | D21 | [Scopes pair tools with resources](#d21-scopes-pair-tools-with-resources) |
 | D22 | [Credential checks at provisioning](#d22-credential-checks-at-provisioning) |
-| D23 | [Python images raise libzstd1 and OpenSSL to a floor](#d23-python-images-raise-libzstd1-and-openssl-to-a-floor) |
+| D23 | [Python images raise libzstd1, OpenSSL and glibc to a floor](#d23-python-images-raise-libzstd1-openssl-and-glibc-to-a-floor) |
 | D24 | [Channel authentication on the single host](#d24-channel-authentication-on-the-single-host) |
 | D25 | [Provider privilege check before a credential is stored](#d25-provider-privilege-check-before-a-credential-is-stored) |
 | D26 | [A bounded wait on the credential store](#d26-a-bounded-wait-on-the-credential-store) |
@@ -358,11 +358,11 @@ Binding the exception into the encryption context means a write to the store fil
 
 Tokens of other schemes stay opaque: the redactor knows no structure in them, so a short field inside a longer token is neither matched nor checked. See [UPGRADE.md](UPGRADE.md) for stores written by an earlier release.
 
-## D23. Python images raise libzstd1 and OpenSSL to a floor
+## D23. Python images raise libzstd1, OpenSSL and glibc to a floor
 
 ### Decision
 
-Every python image stage first runs `apt-get install --only-upgrade` for `libzstd1`, `libssl3t64`, `openssl` and `openssl-provider-legacy`, and fails the build unless `libzstd1` is at least `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1) and each OpenSSL package is at least `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709). It then runs `apt-get dist-clean` as the base does.
+Every python image stage first runs `apt-get install --only-upgrade` for `libzstd1`, `libssl3t64`, `openssl`, `openssl-provider-legacy`, `libc6` and `libc-bin`, and fails the build unless `libzstd1` is at least `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), each OpenSSL package is at least `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709) and each glibc package is at least `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1). It then runs `apt-get dist-clean` as the base does.
 
 A test requires the step directly after each python `FROM`, and the image scan reads the installed versions in each built image and fails below a floor.
 
@@ -374,7 +374,7 @@ Remove a package from the step once every python stage pins a base digest whose 
 
 ### Why
 
-The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
+The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. On 2026-12-09 the tag still resolves to that digest, which ships glibc `2.41-12+deb13u5`. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
 
 It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway` binaries carry their own zstd, which this does not change.
 
