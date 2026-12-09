@@ -112,7 +112,14 @@ logger = logging.getLogger(__name__)
 
 class AuditTransport(Protocol):
     def request(
-        self, method: str, path: str, headers: Mapping[str, str], body: bytes | None, *, timeout: float
+        self,
+        method: str,
+        path: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        *,
+        timeout: float,
+        deadline: float | None = None,
     ) -> tuple[int, bytes]: ...
 
     def close(self) -> None: ...
