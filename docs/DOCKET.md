@@ -173,7 +173,7 @@ Run it as a reader group member, the sink uid or root; it needs read access to t
 ```
 agent-bailiff docket tasks --docket PATH --decide-pin decide.pub.json --custodian-pin custodian.pub.json \
   --control-pin control.pub.json --grant-pin issuer-docket.pub.json --issuers issuers.json \
-  [--pin effector.pub.json] [--archive DIR] [--json]
+  [--pin effector.pub.json] [--archive DIR] [--ledger PATH --ledger-uid UID --ledger-group GID] [--json]
 ```
 
 Run it like `docket verify`. It verifies every record first and prints nothing if any line fails. Then it prints one row per tenant and task id, from records whose `handles` name both and from grants, keyed by the tenant and task id in the grant's root: ROOT, principal, first and last time, decide allows, custodian releases and their refusals. The refusal count includes the custodian's `response_*` entries, which are written after the upstream acted, so a refusal does not show that the call was blocked; read the reason.
@@ -182,13 +182,33 @@ A record's `hop` is a field its writer signs, not a property of its key, so each
 
 PRINCIPAL and `record` come from one record: the task's latest decide record whose tenant matches the row and that names a principal. A custodian record never sets either, nor adds a root. A grant never sets the principal; a task listed only from grants has PRINCIPAL `-` until decide records a call. `docket grants --issuers FILE` shows the issuer-verified principal of each root. A verified grant's `at` counts toward first and last. An invalid grant's `at` sets them only while no trusted record of the task has been read; the first decide or custodian record, or verified grant, replaces it. A task that never made a call is listed from its grant, with zero counts. A grant whose root does not decode gives no row; stderr then says `N grants hold a task root that does not decode; their tasks are not listed`. Refusals before verification are not docketed, so they are not counted; see THREAT_MODEL.md, Unrecorded refusals.
 
-STATE is `revoked` when a revocation recorded in the verified docket names the task, one of its roots or its tenant. Only revocations signed by a `--control-pin` writer count, so another pinned writer cannot mark a task. STATE is what control recorded, not the ledger's state, and a `--control-pin` key can record a revocation the ledger never applied:
+STATE is `revoked` when a revocation recorded in the verified docket names the task, one of its roots or its tenant. Only revocations signed by a `--control-pin` writer count, so another pinned writer cannot mark a task. STATE is what control recorded, not the ledger's state, and a `--control-pin` key can record a revocation the ledger never applied; pass `--ledger` to compare the two (below):
 
 - A link revocation blocks every chain through that link but does not mark the task.
 - If control revoked in the ledger but its docket append failed (`ControlUnrecorded`), the task shows `-`.
 - After segment removal, records in removed segments are read only with `--archive`; without it the listing starts at the manifest base, so older tasks and revocations are missing.
 
 A root is named by its binding, a hash of the signed root, which includes its tenant, so a root revocation marks tasks of one tenant only.
+
+### Checking STATE against the ledger
+
+`--ledger PATH --ledger-uid UID --ledger-group GID` reads decide's ledger, which is what enforces a revocation, and compares it with STATE. The three flags go together; one or two of them are refused, exit 1. The ledger is opened read-only with agent-warrant's `TaskLedger.open_read_only`, the open the custodian uses:
+
+- UID is decide's uid, the ledger's owner; GID is the ledger's group, `ledger.group` in decide's config.
+- The ledger must be mode 0640 in GID, owned by UID, with one hard link, in a directory owned by root or UID that is not group or other writable and is in GID.
+- `PATH-wal` and `PATH-shm` must exist with the same owner, mode and group. They exist only while decide holds the ledger open, so run the report while decide runs.
+- The report runs as a member of GID that can also read the docket.
+
+Any of these that fails, or any ledger read error, refuses the report with `agent-bailiff docket tasks refused: cannot read the ledger PATH: ...`, exit 1, and no rows are printed. There is no fallback to the docket alone.
+
+The ledger is read after the docket scan, so a revocation control applies while the report runs is in the ledger before its docket record is: control writes the ledger, then the docket. The report reads `revoked_tasks`, `revoked_bindings` and `revoked_tenants` once each, one SELECT per table, and keeps only the entries that name a listed task, one of its roots or its tenant; it does not hold a read transaction across the docket scan. A task is revoked in the ledger when its tenant and task id, one of its roots, or its tenant is revoked there. As for STATE, a link revocation does not count, and a root counts only if the report saw it for the task.
+
+The table adds LEDGER, `revoked` or `-`, and CHECK, `mismatch` when STATE and LEDGER differ, else `ok`. `--json` rows add `ledger_revoked` and `ledger_mismatch`. Without `--ledger`, neither the columns nor the fields are printed. stderr then says `N tasks disagree with the ledger: D revoked in the docket only, L revoked in the ledger only`, and the exit code is 5.
+
+- Revoked in the docket only: a `--control-pin` key recorded a revocation the ledger never applied, so the task can still run. Revoke it with `control revoke` from its `record`, then rerun the report.
+- Revoked in the ledger only: control revoked but its docket append failed (`ControlUnrecorded`), or the record is in a removed segment read without `--archive`. The task is blocked.
+
+Each read is linear in the table's rows, and memory grows only with the listed tasks. Measured on a macOS arm64 laptop, CPython 3.13.15: 0.20 s for 100,000 task and 10,000 tenant revocations, 1.42 s for 1,000,000 and 100,000, both against 10,000 rows with 1.1 MB peak allocation. The revocation tables are never pruned, so this time grows with the ledger's age.
 
 ### ROOT
 
@@ -216,9 +236,10 @@ Control verifies that record against its writer pins again, so a doctored row ca
 Exit codes:
 
 - 0: every `decide`, `custodian` and `control` record read came from a writer pinned for its hop. Records with any other hop, such as the effector's, are verified and not counted, and do not change the exit code.
-- 1: a line fails verification, or an input is refused (`agent-bailiff docket tasks refused: ...`), such as a pin, the issuers file, an archive that does not match, or a docket past the budget. No rows are printed.
+- 1: a line fails verification, or an input is refused (`agent-bailiff docket tasks refused: ...`), such as a pin, the issuers file, an archive that does not match, a docket past the budget, or a ledger that cannot be read. No rows are printed.
 - 3: rows are printed, and N records claim a hop their writer is not pinned for. 3 is returned even when a grant is invalid, so 3 can hide 4; stderr still counts invalid grants.
 - 4: rows are printed, and at least one grant is invalid or does not decode.
+- 5: with `--ledger`, rows are printed, and at least one task's STATE differs from the ledger. 5 is returned before 3 and 4, so it can hide them; stderr still reports both.
 
 `unverified` rows alone exit 0. stderr lines come before the rows. The first is `N records verified, T tasks, V verified, U unverified, I invalid grants`, where I counts grants, not rows. When U is not 0 and `--archive` was not given, the next is `U tasks have no verified grant in the read segments; if segments were removed, pass --archive to read them`.
 

@@ -4,6 +4,10 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Added
+
+- `docket tasks --ledger PATH --ledger-uid UID --ledger-group GID` reads decide's ledger read-only after the docket scan and adds its revocation state to each row. A task whose docket STATE and ledger state differ is flagged `mismatch` and the command exits 5, so a revocation a control key recorded without changing the ledger no longer reads as revoked. See [docs/DOCKET.md](docs/DOCKET.md).
+
 ### Fixed
 
 - Quickstart certificates: `examples/quickstart/issue_certs.py check` reports every problem it finds. A fault in one leaf's certificate or key, or a probe that cannot start, no longer hides the other problems, and a key with an unknown algorithm is reported instead of raising.
