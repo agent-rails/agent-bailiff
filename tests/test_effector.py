@@ -603,6 +603,40 @@ def test_a_token_check_that_fails_once_leaves_the_release_unclaimed(token_file):
     assert len(transport.requests) == 1
 
 
+class FailsSecond:
+    def __init__(self):
+        self.reads = 0
+
+    def __call__(self):
+        self.reads += 1
+        if self.reads == 2:
+            raise RuntimeError("clock")
+        return NOW + 2
+
+
+def raises_while_building(*_args):
+    raise RuntimeError("build")
+
+
+@pytest.mark.parametrize("failure, reason", [("clock", "token_unchecked"), ("build", "request_unsent")])
+def test_a_failure_before_the_send_is_a_refused_outcome_and_not_sent(token_file, monkeypatch, failure, reason):
+    if failure == "clock":
+        instance, transport, docket = effector(token_file, clock=FailsSecond())
+    else:
+        monkeypatch.setattr("agent_bailiff.effector.kubernetes.request_path", raises_while_building)
+        instance, transport, docket = effector(token_file)
+    release = release_for()
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == f"effector_{reason}"
+    assert transport.requests == []
+    assert [(entry.decision, entry.outcome, entry.reason) for entry in docket.entries] == [
+        ("attempt", None, None),
+        ("outcome", "refused", reason),
+    ]
+    assert docket.entries[1].performed is False
+    monkeypatch.undo()
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_release_replayed"
+
+
 def test_a_broken_token_logs_its_traceback_once_per_change(token_file, caplog):
     instance, _, _ = effector(token_file)
 

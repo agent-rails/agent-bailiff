@@ -738,6 +738,7 @@ def test_an_unknown_reason_has_no_action():
         ("effector_release_replayed", "stop"),
         ("effector_release_expired", "stop"),
         ("effector_outcome_unknown", "stop"),
+        ("effector_request_unsent", "stop"),
         ("effector_response_too_large", "stop"),
         ("effector_something_new", "stop"),
     ],

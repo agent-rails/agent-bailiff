@@ -10,6 +10,7 @@ import queue
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.parse
 from collections.abc import Buffer, Callable, Mapping
@@ -57,11 +58,19 @@ class StaleConnection(KubernetesUnavailable):
     pass
 
 
-class TokenExpired(KubernetesUnavailable):
+class RequestUnsent(KubernetesUnavailable):
     pass
 
 
-class TokenUnusable(KubernetesUnavailable):
+class TokenExpired(RequestUnsent):
+    pass
+
+
+class TokenUnusable(RequestUnsent):
+    pass
+
+
+class TokenUnchecked(RequestUnsent):
     pass
 
 
@@ -294,6 +303,7 @@ class KubernetesClient:
         self._token_file = token_file
         self._clock = clock
         self._problem: tuple[TokenState, str] | None = None
+        self._problem_lock = threading.Lock()
 
     def token_state(self) -> TokenState:
         try:
@@ -302,14 +312,17 @@ class KubernetesClient:
             return self._report("unusable", "the effector token cannot be used", exc)
         except Exception as exc:
             return self._report("unchecked", "the effector token could not be checked before the claim", exc)
-        self._problem = None
+        with self._problem_lock:
+            self._problem = None
         return state
 
     def _report(self, state: TokenState, message: str, exc: Exception) -> TokenState:
         problem = (state, f"{type(exc).__name__}: {exc}")
-        if problem != self._problem:
+        with self._problem_lock:
+            changed = problem != self._problem
+            self._problem = problem
+        if changed:
             logger.error(message, exc_info=exc)
-        self._problem = problem
         return state
 
     def _read_token(self) -> str:
@@ -329,29 +342,20 @@ class KubernetesClient:
         release_token: str | None = None,
     ) -> KubernetesResult:
         token = self._read_token()
-        call = operation.call
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "text/plain, */*" if call.subresource == "log" else "application/json",
-            "Impersonate-User": f"{USER_PREFIX}:{tenant}:{operation.identity}",
-            f"Impersonate-Extra-{urllib.parse.quote(OP_ID_EXTRA, safe='')}": op_id,
-            f"Impersonate-Extra-{urllib.parse.quote(TRACE_EXTRA, safe='')}": trace_id or "none",
-        }
-        if call.verb == "patch":
-            if not isinstance(release_token, str) or not release_token:
-                raise KubernetesUnavailable("a write requires a release")
-            headers[f"Impersonate-Extra-{urllib.parse.quote(RELEASE_EXTRA, safe='')}"] = release_token
-        body = call.body(arguments, issued_at, op_id)
-        payload = None
-        if body is not None:
-            payload = json.dumps(body).encode()
-            headers["Content-Type"] = (
-                "application/apply-patch+yaml" if call.restarts else "application/merge-patch+json"
+        try:
+            method, path, headers, payload = _build_request(
+                operation, arguments, tenant, op_id, trace_id, issued_at, release_token, token
             )
-        method = {"list": "GET", "get": "GET", "patch": "PATCH"}[call.verb]
-        if expired(token, self._clock()):
+        except Exception as exc:
+            raise RequestUnsent(f"the request could not be built: {type(exc).__name__}: {exc}") from exc
+        try:
+            now = self._clock()
+        except Exception as exc:
+            raise TokenUnchecked(f"the clock could not be read before the send: {type(exc).__name__}: {exc}") from exc
+        if expired(token, now):
             raise TokenExpired(f"the token in {self._token_file} has expired")
-        status, data = self._transport.request(method, request_path(operation, arguments), headers, payload)
+        status, data = self._transport.request(method, path, headers, payload)
+        call = operation.call
         if not 200 <= status < 300:
             return KubernetesResult(status, None)
         if call.subresource == "log":
@@ -361,6 +365,37 @@ class KubernetesClient:
         except ValueError:
             raise KubernetesUnavailable("response is not JSON") from None
         return KubernetesResult(status, project(operation, document))
+
+
+def _build_request(
+    operation: CatalogOperation,
+    arguments: Mapping[str, Any],
+    tenant: str,
+    op_id: str,
+    trace_id: str,
+    issued_at: int,
+    release_token: str | None,
+    token: str,
+) -> tuple[str, str, dict[str, str], bytes | None]:
+    call = operation.call
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "text/plain, */*" if call.subresource == "log" else "application/json",
+        "Impersonate-User": f"{USER_PREFIX}:{tenant}:{operation.identity}",
+        f"Impersonate-Extra-{urllib.parse.quote(OP_ID_EXTRA, safe='')}": op_id,
+        f"Impersonate-Extra-{urllib.parse.quote(TRACE_EXTRA, safe='')}": trace_id or "none",
+    }
+    if call.verb == "patch":
+        if not isinstance(release_token, str) or not release_token:
+            raise KubernetesUnavailable("a write requires a release")
+        headers[f"Impersonate-Extra-{urllib.parse.quote(RELEASE_EXTRA, safe='')}"] = release_token
+    body = call.body(arguments, issued_at, op_id)
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode()
+        headers["Content-Type"] = "application/apply-patch+yaml" if call.restarts else "application/merge-patch+json"
+    method = {"list": "GET", "get": "GET", "patch": "PATCH"}[call.verb]
+    return method, request_path(operation, arguments), headers, payload
 
 
 def log_text(data: bytes, limit: int) -> str:
