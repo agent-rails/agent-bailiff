@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import signal
@@ -1099,3 +1100,211 @@ def test_kubectl_runs_without_proxy_variables(monkeypatch):
     assert kubernetes.kubectl("orbstack", "get", "ns") == "ok"
     assert not {name.lower() for name in calls[0]} & kubernetes.PROXY_VARIABLES
     assert calls[0]["KUBECONFIG"] == "/live/work/kubeconfig"
+
+
+def unpinned_pod():
+    pod = kubernetes.log_pod("worker", "ns", "true", "")
+    pod["spec"]["containers"][0]["image"] = "evil.example/pause:latest"
+    return pod
+
+
+def unreachable(command, **options):
+    raise AssertionError(f"kubectl ran: {command}")
+
+
+@pytest.mark.parametrize(
+    "args, stdin",
+    [
+        (("create", "deployment", "api", "--" + "image=evil.example/pause:latest"), None),
+        (("create", "-f", "-"), json.dumps(unpinned_pod())),
+        (("apply", "-f", "-"), json.dumps({"kind": "List", "items": [unpinned_pod()]})),
+    ],
+)
+def test_kubectl_refuses_an_image_not_pinned_by_digest(args, stdin, monkeypatch):
+    monkeypatch.setattr(kubernetes.subprocess, "run", unreachable)
+    with pytest.raises(RuntimeError, match="not pinned by sha256 digest"):
+        kubernetes.kubectl("orbstack", *args, stdin=stdin)
+
+
+def test_kubectl_refuses_a_manifest_file_with_an_image_not_pinned_by_digest(tmp_path, monkeypatch):
+    manifests = tmp_path / "manifests.json"
+    manifests.write_text(json.dumps({"kind": "List", "items": [unpinned_pod()]}))
+    monkeypatch.setattr(kubernetes.subprocess, "run", unreachable)
+    with pytest.raises(RuntimeError, match="'evil.example/pause:latest'"):
+        kubernetes.kubectl("orbstack", "apply", "-f", str(manifests))
+
+
+def test_a_cluster_deployment_built_from_an_unpinned_image_is_refused(monkeypatch):
+    cluster = object.__new__(kubernetes.Cluster)
+    cluster.context = "orbstack"
+    cluster.run_id = "run"
+    monkeypatch.setattr(kubernetes.subprocess, "run", unreachable)
+    with pytest.raises(RuntimeError, match="'evil.example/pause:latest'"):
+        cluster.create("deployment", "api", "--" + "image=evil.example/pause:latest", namespace="ns")
+
+
+def test_kubectl_sends_a_pod_pinned_by_digest(monkeypatch):
+    sent = []
+
+    def run(command, **options):
+        sent.append(options["input"])
+        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(kubernetes.subprocess, "run", run)
+    pod = json.dumps(kubernetes.log_pod("worker", "ns", "true", ""))
+    assert kubernetes.kubectl("orbstack", "create", "-f", "-", stdin=pod) == "ok"
+    assert sent == [pod]
+
+
+PAUSE = "registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a"
+EVIL = "evil.example/pause:latest"
+EVIL_PATCH = json.dumps({"spec": {"template": {"spec": {"containers": [{"name": "api", "image": EVIL}]}}}})
+CHAIN_PATCH = json.dumps({"spec": {"template": {"spec": {"containers": [{"name": "api", "ima" + "ge": EVIL}]}}}})
+
+
+@pytest.fixture
+def manifests(tmp_path):
+    evil = tmp_path / "evil.json"
+    evil.write_text(json.dumps(unpinned_pod()))
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text(json.dumps(kubernetes.log_pod("worker", "ns", "true", "")))
+    kustomize = tmp_path / "kustomize"
+    kustomize.mkdir()
+    (kustomize / "kustomization.yaml").write_text(
+        f"resources: [../evil.json]\nimages: [{{name: x, newName: {EVIL}}}]\n"
+    )
+    return {"{evil}": str(evil), "{pinned}": str(pinned), "{dir}": str(kustomize)}
+
+
+def placed(args, manifests):
+    return tuple(manifests.get(arg, arg) for arg in args)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("apply", "--filename={evil}"),
+        ("apply", "--filename", "{evil}"),
+        ("apply", "-f={evil}"),
+        ("apply", "-k", "{dir}"),
+        ("apply", "--kustomize={dir}"),
+        ("-n", "ns", "patch", "deployment", "api", "-p", EVIL_PATCH),
+        ("-n", "ns", "patch", "deployment", "api", "--patch=" + EVIL_PATCH),
+        ("-n", "ns", "patch", "deployment", "api", "-p", CHAIN_PATCH),
+        ("run", "x", "--image=" + PAUSE, "--overrides=" + EVIL_PATCH),
+        ("run", "x", "--image", EVIL),
+        ("set", "-n", "ns", "image", "deployment/api", "api=" + EVIL),
+        ("--namespace=ns", "set", "image", "deployment/api", "api=" + EVIL),
+        ("set", "image", "deployment/api", "api=" + EVIL),
+        ("-n", "ns", "rollout", "undo", "deployment/api"),
+        ("debug", "pod/worker", "--image=" + EVIL),
+        ("create", "job", "x", "--image=" + EVIL),
+        ("create", "deployment", "api", "--image", EVIL),
+        ("create", "deployment", "api", "--image=" + PAUSE, "--", "sh"),
+        ("apply", "-f", "https://evil.example/p.json"),
+        ("apply", "-f", "{pinned}", "--context", "production"),
+        ("get", "--raw", "/api/v1/namespaces"),
+        ("frobnicate", "pods"),
+        (),
+    ],
+    ids=lambda args: " ".join(args)[:60],
+)
+def test_kubectl_refuses_every_shape_the_live_run_does_not_use(args, manifests, monkeypatch):
+    monkeypatch.setattr(kubernetes.subprocess, "run", unreachable)
+    with pytest.raises(RuntimeError, match="refused"):
+        kubernetes.kubectl("orbstack", *placed(args, manifests))
+
+
+@pytest.mark.parametrize("field", ["initContainers", "ephemeralContainers"])
+def test_kubectl_refuses_an_unpinned_image_at_any_depth(field, monkeypatch):
+    pod = kubernetes.log_pod("worker", "ns", "true", "")
+    pod["spec"][field] = [{"name": "x", "image": EVIL}]
+    monkeypatch.setattr(kubernetes.subprocess, "run", unreachable)
+    with pytest.raises(RuntimeError, match="not pinned by sha256 digest: 'evil.example/pause:latest'"):
+        kubernetes.kubectl("orbstack", "apply", "-f", "-", stdin=json.dumps({"kind": "List", "items": [pod]}))
+
+
+@pytest.mark.parametrize(
+    "args, stdin, reason",
+    [
+        (("apply", "-f", "-"), f"kind: Pod\nspec:\n  containers:\n  - image: {EVIL}\n", "not one JSON document"),
+        (("apply", "-f", "-"), None, "without a manifest on stdin"),
+        (("get", "pods"), json.dumps(unpinned_pod()), "needs -f -"),
+    ],
+)
+def test_kubectl_refuses_a_manifest_it_cannot_read(args, stdin, reason, monkeypatch):
+    monkeypatch.setattr(kubernetes.subprocess, "run", unreachable)
+    with pytest.raises(RuntimeError, match=reason):
+        kubernetes.kubectl("orbstack", *args, stdin=stdin)
+
+
+@pytest.mark.parametrize(
+    "args, stdin",
+    [
+        (("auth", "whoami", "-o", "json"), None),
+        (("create", "-f", "-"), "pinned"),
+        (("-n", "ns", "create", "-f", "-"), "pinned"),
+        (("get", "namespace", "lock", "-o", "jsonpath={.metadata.annotations.agent-bailiff/owner}"), None),
+        (("get", "namespace", "lock", "--ignore-not-found", "-o", "jsonpath={.metadata.annotations.x}"), None),
+        (("get", "deployment/a", "validatingwebhookconfiguration/b", "--ignore-not-found", "-o", "name"), None),
+        (("-n", "ns", "get", "deployment", "api", "-o", "jsonpath={.spec.replicas}"), None),
+        (("create", "namespace", "ns", "--dry-run=client", "-o", "json"), None),
+        (("-n", "ns", "create", "deployment", "api", "--image=" + PAUSE, "--dry-run=client", "-o", "json"), None),
+        (
+            ("-n", "ns", "create", "secret", "tls", "hook-tls", "--cert=/w/tls.crt", "--key=/w/tls.key")
+            + ("--dry-run=client", "-o", "json"),
+            None,
+        ),
+        (
+            ("-n", "ns", "create", "rolebinding", "drift", "--clusterrole=view", "--serviceaccount=sys:effector")
+            + ("--dry-run=client", "-o", "json"),
+            None,
+        ),
+        (("-n", "ns", "create", "token", "effector", "--duration=10m"), None),
+        (("apply", "-f", "{pinned}"), None),
+        (("apply", "-f", "-"), "pinned"),
+        (("config", "view", "--minify", "--raw", "-o", "json"), None),
+        (("-n", "ns", "rollout", "status", "deployment/hook", "--timeout=90s"), None),
+        (("delete", "validatingwebhookconfiguration/hook", "--ignore-not-found", "--timeout=60s"), None),
+        (("delete", "-f", "{pinned}", "--ignore-not-found", "--timeout=60s"), None),
+        (("delete", "namespace", "a", "b", "c", "--ignore-not-found", "--timeout=120s"), None),
+        (("-n", "ns", "delete", "rolebinding", "drift", "--ignore-not-found"), None),
+        (("-n", "ns", "wait", "--for=condition=Ready", "pod/a", "pod/b", "--timeout=120s"), None),
+    ],
+    ids=lambda value: " ".join(value)[:60] if isinstance(value, tuple) else None,
+)
+def test_kubectl_runs_every_shape_the_live_run_uses(args, stdin, manifests, monkeypatch):
+    ran = []
+    monkeypatch.setattr(
+        kubernetes.subprocess,
+        "run",
+        lambda command, **options: (
+            ran.append(command) or subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+        ),
+    )
+    pod = json.dumps(kubernetes.log_pod("worker", "ns", "true", "")) if stdin else None
+    assert kubernetes.kubectl("orbstack", *placed(args, manifests), stdin=pod) == "ok"
+    assert len(ran) == 1
+
+
+def test_the_image_copies_every_live_run_module_its_scripts_import():
+    dockerfile = (LIVE_RUN / "Dockerfile").read_text().replace("\\\n", " ")
+    copied = {Path(word).name for line in dockerfile.splitlines() if line.startswith("COPY examples/live-run/")
+              for word in line.split()[1:-1]}  # fmt: skip
+    included = {line.removeprefix("!examples/live-run/") for line in (LIVE_RUN.parents[1] / ".dockerignore")
+                .read_text().splitlines() if line.startswith("!examples/live-run/")}  # fmt: skip
+    siblings = {path.stem for path in LIVE_RUN.glob("*.py")}
+    imported = {
+        f"{name}.py"
+        for script in copied
+        if script.endswith(".py")
+        for node in ast.walk(ast.parse((LIVE_RUN / script).read_text()))
+        for name in (
+            [alias.name for alias in node.names] if isinstance(node, ast.Import)
+            else [node.module] if isinstance(node, ast.ImportFrom) and node.module else []
+        )
+        if name in siblings
+    }  # fmt: skip
+    assert "kubectl_guard.py" in imported
+    assert imported <= copied
+    assert imported <= included

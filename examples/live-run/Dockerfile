@@ -32,8 +32,8 @@ RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation . \
     && python -m pip check \
     && python -m pip uninstall --yes pip \
     && rm -rf /app/agent_bailiff /app/agent_bailiff.egg-info /app/build /usr/local/lib/python3.13/ensurepip
-COPY examples/live-run/run.py examples/live-run/kubernetes.py examples/live-run/shim.py \
-    examples/live-run/upstream.py examples/live-run/entrypoint.sh /app/examples/live-run/
+COPY examples/live-run/run.py examples/live-run/kubernetes.py examples/live-run/kubectl_guard.py \
+    examples/live-run/shim.py examples/live-run/upstream.py examples/live-run/entrypoint.sh /app/examples/live-run/
 RUN claude --version && kubectl version --client && setpriv --version \
     && /opt/agent-bailiff/agentgateway/v1.7.0/agentgateway-linux-amd64 --version
 ENTRYPOINT ["/app/examples/live-run/entrypoint.sh"]
