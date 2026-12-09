@@ -10,6 +10,7 @@
 - [Docket grants](#docket-grants)
 - [GitHub sidecar certificate](#github-sidecar-certificate)
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
+- [Scan worker protocol](#scan-worker-protocol)
 
 ## Result size caps
 
@@ -275,3 +276,9 @@ Every JSON document bailiff parses from bytes must now be valid in the encoding 
 ### Rollback
 
 An earlier release accepts such results again, and scans them without matching such an echo.
+
+## Scan worker protocol
+
+The custodian and its scan workers now exchange frames with a kind byte, and a worker answers a second locate request for an echoed result (D29). A worker and a custodian from different releases do not understand each other's frames.
+
+The custodian starts each worker from the installed package. If the package is replaced while the custodian runs, the next worker it starts speaks the new protocol, and every result sent to that worker is refused as `response_internal_error`. Restart the custodian after replacing the package. A container image replaced as a whole is not affected.
