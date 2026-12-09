@@ -23,9 +23,9 @@ type request struct {
 }
 
 type group struct {
-	Name    string      `json:"name"`
-	Pause   float64     `json:"pause_s"`
-	Clients [][]request `json:"clients"`
+	Name    string   `json:"name"`
+	Pause   float64  `json:"pause_s"`
+	Clients []string `json:"clients"`
 }
 
 type plan struct {
@@ -108,7 +108,11 @@ func upstream(args []string) {
 			w.WriteHeader(200)
 			return
 		}
-		raw, _ := io.ReadAll(r.Body)
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		var body struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
@@ -165,7 +169,7 @@ func upstream(args []string) {
 	})
 	fmt.Printf("PORT %d\n", listener.Addr().(*net.TCPAddr).Port)
 	os.Stdout.Sync()
-	server := &http.Server{Handler: mux}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	server.Serve(listener)
 }
 
@@ -328,48 +332,57 @@ func load(args []string) {
 	start := make(chan time.Time)
 	var done sync.WaitGroup
 	for _, g := range p.Groups {
-		for _, requests := range g.Clients {
+		for _, path := range g.Clients {
 			done.Add(1)
-			go func(g group, requests []request) {
+			go func(g group, path string) {
 				defer done.Done()
-				c := newClient(p.URL)
-				err := c.setup()
-				ready.Done()
-				deadline := <-start
-				if err != nil {
+				fail := func(err error) {
 					mu.Lock()
 					out.Failures = append(out.Failures, err.Error())
 					mu.Unlock()
+				}
+				c := newClient(p.URL)
+				file, err := os.Open(path)
+				if err == nil {
+					defer file.Close()
+					err = c.setup()
+				}
+				ready.Done()
+				deadline := <-start
+				if err != nil {
+					fail(err)
 					return
 				}
-				index := 0
+				requests := json.NewDecoder(bufio.NewReader(file))
 				for time.Now().Before(deadline) {
-					if index == len(requests) {
+					var r request
+					if err := requests.Decode(&r); err == io.EOF {
 						mu.Lock()
 						out.Exhausted[g.Name]++
 						mu.Unlock()
 						return
+					} else if err != nil {
+						fail(fmt.Errorf("%s: %w", path, err))
+						return
 					}
-					r := requests[index]
-					index++
 					var written int64
 					trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { written = time.Now().UnixNano() }}
-					began := time.Now().UnixNano()
+					began := time.Now()
 					resp, data, err := c.post([]byte(r.Body), r.Headers, trace)
-					ended := time.Now().UnixNano()
+					elapsed := time.Since(began)
 					outcome := "unknown:transport"
 					if err == nil {
 						outcome = label(resp, data)
 					}
 					mu.Lock()
-					out.Calls[g.Name] = append(out.Calls[g.Name], [3]any{r.Ticket, outcome, float64(ended-began) / 1e6})
-					out.Client[r.Ticket] = [3]int64{began, written, ended}
+					out.Calls[g.Name] = append(out.Calls[g.Name], [3]any{r.Ticket, outcome, float64(elapsed) / 1e6})
+					out.Client[r.Ticket] = [3]int64{began.UnixNano(), written, began.Add(elapsed).UnixNano()}
 					mu.Unlock()
 					if g.Pause > 0 {
 						time.Sleep(time.Duration(g.Pause * float64(time.Second)))
 					}
 				}
-			}(g, requests)
+			}(g, path)
 		}
 	}
 	ready.Wait()

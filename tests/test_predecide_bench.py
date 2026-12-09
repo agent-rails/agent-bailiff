@@ -1,7 +1,12 @@
 import json
+import math
+import multiprocessing
 import os
+import select
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -26,6 +31,7 @@ from test_custodian import (
     GID,
     NOW,
     UID,
+    WRITERS,
 )
 from test_decide import (
     AGENT_KEY,
@@ -42,6 +48,7 @@ from test_decide import (
     Suspension,
     make_root,
 )
+from test_docket import RunningSink
 from test_redactor_gateway_load_bench import (
     NOISY,
     NOISY_TENANT,
@@ -52,13 +59,9 @@ from test_redactor_gateway_load_bench import (
     VICTIM_PAUSE_SECONDS,
     binary,
     ledger_path,
-    open_docket,
     private,
-    reader,
-    sink,
     state,
     workdir,
-    writer,
 )
 from test_redactor_load_bench import BENCHMARKS, CountingRedactor, host, percentile, receive, start_driver, stop_driver
 from test_redactor_load_bench import make_result as make_document
@@ -90,20 +93,25 @@ from agent_bailiff.custodian import (
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS
 from agent_bailiff.custodian.scan_workers import ScanWorkers
 from agent_bailiff.decide import Decider, DeciderConfig, PolicyRef, TargetBinding
-from agent_bailiff.docket import DocketClient
+from agent_bailiff.docket import DocketClient, DocketSink
 
-FIXTURES = (binary, ledger_path, open_docket, private, reader, sink, state, workdir, writer)
+FIXTURES = (binary, ledger_path, private, state, workdir)
 GO_DIRECTORY = Path(__file__).resolve().parents[1] / "benchmarks" / "nativeload"
 SESSION = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
 RUNS = int(os.environ.get("AGENT_BAILIFF_PREDECIDE_RUNS", "10"))
 SOLO_SECONDS = float(os.environ.get("AGENT_BAILIFF_PREDECIDE_SOLO_SECONDS", "15"))
 CONTENDED_SECONDS = float(os.environ.get("AGENT_BAILIFF_PREDECIDE_CONTENDED_SECONDS", "45"))
 NOISY_CLIENTS = int(os.environ.get("AGENT_BAILIFF_PREDECIDE_NOISY_CLIENTS", str(NOISY["clients"])))
-NOISY_REQUESTS_PER_CLIENT = 400
-VICTIM_REQUESTS_PER_CLIENT = 1000
+MIN_CALL_SECONDS = 0.05
+MIN_VICTIM_RESULTS = 20
+MIN_VICTIM_SUCCESS_RATE = 0.5
 CHILD_REPLY_SECONDS = 300
 GO_BUILD_SECONDS = 300
 UPSTREAM_START_SECONDS = 30
+LOAD_GRACE_SECONDS = 300
+GATEWAY_START_ATTEMPTS = 5
+GROUP_EXIT_SECONDS = 30
+GROUP_LEADER = "import os, signal, sys\nsys.stdin.buffer.read()\nos.killpg(0, signal.SIGKILL)\n"
 
 bench = pytest.mark.skipif(
     os.environ.get("AGENT_BAILIFF_TEST_PREDECIDE_BENCH") != "1"
@@ -178,8 +186,45 @@ class StampingDecide:
         return marks
 
 
+class ProcessGroup:
+    def __init__(self, workdir):
+        self.workdir = workdir
+        self.leader = subprocess.Popen(
+            [sys.executable, "-I", "-c", GROUP_LEADER], stdin=subprocess.PIPE, process_group=0
+        )
+        self.pgid = self.leader.pid
+        self.previous = signal.signal(signal.SIGTERM, self.terminated)
+
+    def terminated(self, signum, frame):
+        self.close()
+        for child in multiprocessing.active_children():
+            child.kill()
+            child.join()
+        shutil.rmtree(self.workdir)
+        os.kill(os.getpid(), signum)
+
+    def close(self):
+        signal.signal(signal.SIGTERM, self.previous)
+        self.leader.stdin.close()
+        self.leader.wait(GROUP_EXIT_SECONDS)
+
+
+def serve_sink(connection):
+    setup = connection.recv()
+    os.setpgid(0, setup["pgid"])
+    running = RunningSink(
+        DocketSink(setup["workdir"] / "docket.log", setup["workdir"] / "s" / "docket.sock", WRITERS, {UID})
+    )
+    connection.send("ready")
+    try:
+        connection.recv()
+    finally:
+        running.stop()
+
+
 def serve_decide(connection):
     setup = connection.recv()
+    os.setpgid(0, setup["pgid"])
     server_module.ThreadPoolExecutor = SubmitStampingExecutor
     ledger = TaskLedger.open(setup["ledger"], shared_group=GID)
     state_dir = setup["workdir"] / "decide-child-state"
@@ -221,6 +266,7 @@ def serve_decide(connection):
 
 def serve_custodian(connection):
     setup = connection.recv()
+    os.setpgid(0, setup["pgid"])
     state_dir = setup["state"]
     docket_state = setup["workdir"] / "custodian-child-state"
     docket_state.mkdir(mode=0o700)
@@ -311,7 +357,7 @@ def go_version():
 
 
 class NativeUpstream:
-    def __init__(self, native, directory):
+    def __init__(self, native, directory, pgid):
         paths = {}
         for group in (VICTIM, NOISY):
             paths[group["name"]] = directory / f"{group['name']}.json"
@@ -320,11 +366,21 @@ class NativeUpstream:
             [native, "upstream", "-victim", paths["victim"], "-noisy", paths["noisy"]],
             stdout=subprocess.PIPE,
             text=True,
+            process_group=pgid,
         )
+        try:
+            self.port = self.read_port()
+        except BaseException:
+            self.stop()
+            raise
+        self.url = f"http://127.0.0.1:{self.port}/mcp"
+
+    def read_port(self):
+        readable, _, _ = select.select([self.process.stdout], [], [], UPSTREAM_START_SECONDS)
+        assert readable, f"the native upstream printed no port within {UPSTREAM_START_SECONDS} s"
         line = self.process.stdout.readline()
         assert line.startswith("PORT "), line
-        self.port = int(line.split()[1])
-        self.url = f"http://127.0.0.1:{self.port}/mcp"
+        return int(line.split()[1])
 
     def take(self):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/_take", timeout=UPSTREAM_START_SECONDS) as response:
@@ -333,43 +389,80 @@ class NativeUpstream:
     def stop(self):
         self.process.kill()
         self.process.wait()
+        self.process.stdout.close()
 
 
-def native_plan(url, tag, seconds, groups):
+def start_gateway(binary, config, expected, directory, pgid):
+    for attempt in range(1, GATEWAY_START_ATTEMPTS + 1):
+        admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
+        config["config"] = {
+            "adminAddr": f"127.0.0.1:{admin}",
+            "statsAddr": f"127.0.0.1:{stats}",
+            "readinessAddr": f"127.0.0.1:{readiness}",
+        }
+        assert validate_gateway_config(config, expected) == ()
+        try:
+            return Gateway(binary, config, directory, process_group=pgid)
+        except AssertionError as error:
+            if "Address already in use" not in str(error) or attempt == GATEWAY_START_ATTEMPTS:
+                raise
+
+
+def requests_per_client(group, seconds):
+    shortest_call = group["pause"] if group["pause"] > 0 else MIN_CALL_SECONDS
+    return math.ceil(seconds / shortest_call) + 1
+
+
+def write_client_requests(path, group, name, count):
+    root = make_root(budget=TENANT_BUDGET, task_id=name, tenant_id=group["tenant"])
+    holder = Holder(root.encode(), (), AGENT_KEY, DECIDER_ID)
+    with path.open("w") as requests:
+        for number in range(count):
+            ticket = f"{name}-{number}"
+            prepared = prepare_call(
+                holder,
+                ROUTES,
+                "deploy",
+                "create_ticket",
+                {"ticket": ticket},
+                request_id=number + 1,
+                now=NOW,
+                token_bytes=os.urandom,
+            )
+            request = {"ticket": ticket, "headers": dict(prepared.headers), "body": prepared.body.decode()}
+            requests.write(json.dumps(request) + "\n")
+
+
+def write_plan(directory, url, tag, seconds, groups):
     plan = {"url": url, "seconds": seconds, "groups": []}
     for group in groups:
-        per_client = VICTIM_REQUESTS_PER_CLIENT if group["name"] == "victim" else NOISY_REQUESTS_PER_CLIENT
-        clients = []
+        count = requests_per_client(group, seconds)
+        paths = []
         for index in range(group["clients"]):
             name = f"{group['name']}-{tag}-{index}"
-            root = make_root(budget=TENANT_BUDGET, task_id=name, tenant_id=group["tenant"])
-            holder = Holder(root.encode(), (), AGENT_KEY, DECIDER_ID)
-            requests = []
-            for number in range(per_client):
-                ticket = f"{name}-{number}"
-                prepared = prepare_call(
-                    holder,
-                    ROUTES,
-                    "deploy",
-                    "create_ticket",
-                    {"ticket": ticket},
-                    request_id=number + 1,
-                    now=NOW,
-                    token_bytes=os.urandom,
-                )
-                requests.append({"ticket": ticket, "headers": dict(prepared.headers), "body": prepared.body.decode()})
-            clients.append(requests)
-        plan["groups"].append({"name": group["name"], "pause_s": group["pause"], "clients": clients})
-    return plan
+            path = directory / f"{name}.jsonl"
+            write_client_requests(path, group, name, count)
+            paths.append(str(path))
+        plan["groups"].append({"name": group["name"], "pause_s": group["pause"], "clients": paths})
+    plan_path = directory / "plan.json"
+    plan_path.write_text(json.dumps(plan))
+    return plan_path
 
 
-def run_native(native, directory, url, tag, seconds, groups):
-    plan_path = directory / f"plan-{tag}.json"
+def run_native(native, directory, url, tag, seconds, groups, pgid):
+    plan_directory = directory / f"plan-{tag}"
+    plan_directory.mkdir(mode=0o700)
     out_path = directory / f"out-{tag}.json"
-    plan_path.write_text(json.dumps(native_plan(url, tag, seconds, groups)))
-    subprocess.run([native, "load", "-plan", plan_path, "-out", out_path], check=True, timeout=seconds + 300)
+    plan_path = write_plan(plan_directory, url, tag, seconds, groups)
+    subprocess.run(
+        [native, "load", "-plan", plan_path, "-out", out_path],
+        check=True,
+        timeout=seconds + LOAD_GRACE_SECONDS,
+        process_group=pgid,
+    )
     out = json.loads(out_path.read_text())
-    plan_path.unlink()
+    shutil.rmtree(plan_directory)
+    out_path.unlink()
     assert not out["failures"], out["failures"]
     return out
 
@@ -382,6 +475,7 @@ def summarize_group(group, out, marks):
     calls = out["calls"][group["name"]]
     answered = [ticket for ticket, label, _elapsed in calls if label == "result"]
     end_to_end = [elapsed for _ticket, label, elapsed in calls if label == "result"]
+    every_attempt = [elapsed for _ticket, _label, elapsed in calls]
     to_submit = [
         value
         for value in (
@@ -398,9 +492,12 @@ def summarize_group(group, out, marks):
     return {
         "calls": len(calls),
         "results": len(answered),
+        "success_rate": round(len(answered) / len(calls), 4) if calls else None,
         "outcomes": dict(sorted(outcomes.items())),
         "end_to_end_p50_ms": percentile(end_to_end, 50),
         "end_to_end_p99_ms": percentile(end_to_end, 99),
+        "all_attempts_p50_ms": percentile(every_attempt, 50),
+        "all_attempts_p99_ms": percentile(every_attempt, 99),
         "write_to_decide_submit_p50_ms": percentile(to_submit, 50),
         "write_to_decide_submit_p99_ms": percentile(to_submit, 99),
         "write_to_decide_submit_calls": len(to_submit),
@@ -408,6 +505,22 @@ def summarize_group(group, out, marks):
         "write_to_decide_handler_p99_ms": percentile(to_handler, 99),
         "clients_out_of_requests": out["exhausted"].get(group["name"], 0),
     }
+
+
+def unmet_gates(phases):
+    unmet = []
+    for name, phase in phases.items():
+        if phase["duplicate_executions"]:
+            unmet.append(f"{name}: {phase['duplicate_executions']} duplicate upstream executions")
+        for tenant, summary in sorted(phase["tenants"].items()):
+            if summary["clients_out_of_requests"]:
+                unmet.append(f"{name}: {tenant}: {summary['clients_out_of_requests']} clients ran out of requests")
+        victim = phase["tenants"]["victim"]
+        if victim["results"] < MIN_VICTIM_RESULTS:
+            unmet.append(f"{name}: victim: {victim['results']} results, fewer than {MIN_VICTIM_RESULTS}")
+        if victim["success_rate"] is None or victim["success_rate"] < MIN_VICTIM_SUCCESS_RATE:
+            unmet.append(f"{name}: victim: success rate {victim['success_rate']} below {MIN_VICTIM_SUCCESS_RATE}")
+    return unmet
 
 
 def ratio(contended, solo):
@@ -424,8 +537,11 @@ def summarize_session(records):
     for phase in ("solo", "contended"):
         table[phase] = {}
         for field in (
+            "success_rate",
             "end_to_end_p50_ms",
             "end_to_end_p99_ms",
+            "all_attempts_p50_ms",
+            "all_attempts_p99_ms",
             "write_to_decide_submit_p50_ms",
             "write_to_decide_submit_p99_ms",
         ):
@@ -464,19 +580,30 @@ def native(tmp_path_factory):
     return build_native(tmp_path_factory.mktemp("nativeload"))
 
 
+@pytest.fixture
+def group(workdir):
+    running = ProcessGroup(workdir)
+    yield running
+    running.close()
+
+
 @bench
 @pytest.mark.parametrize("run", range(1, RUNS + 1))
 def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_processes(
-    binary, native, workdir, private, state, ledger_path, writer, sink, run
+    binary, native, workdir, private, state, ledger_path, group, run
 ):
+    TaskLedger.create(ledger_path, shared_group=GID).close()
     store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
     store.put(NOISY_TENANT, "deploy-api", "deploy.example", DEPLOY_SECRET)
     store.close()
     sockets = {name: workdir / name[0] / f"{name}.sock" for name in ("decide", "custodian", "redactor")}
     grpc_directories = {name: private(f"{name}-grpc") for name in ("decide", "custodian", "redactor")}
-    decide = custodian = decide_process = custodian_process = upstream = gateway = None
+    sink = sink_process = decide = custodian = decide_process = custodian_process = upstream = gateway = None
     phases = {}
     try:
+        sink, sink_process = start_driver(serve_sink)
+        sink.send({"workdir": workdir, "pgid": group.pgid})
+        assert receive(sink, sink_process, CHILD_REPLY_SECONDS) == "ready"
         decide, decide_process = start_driver(serve_decide)
         decide.send(
             {
@@ -484,6 +611,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
                 "workdir": workdir,
                 "socket": sockets["decide"],
                 "grpc": grpc_directories["decide"],
+                "pgid": group.pgid,
             }
         )
         assert receive(decide, decide_process, CHILD_REPLY_SECONDS) == "ready"
@@ -492,6 +620,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
             {
                 "ledger": ledger_path,
                 "workdir": workdir,
+                "pgid": group.pgid,
                 "state": state,
                 "custodian_socket": sockets["custodian"],
                 "custodian_grpc": grpc_directories["custodian"],
@@ -503,21 +632,14 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
         )
         assert receive(custodian, custodian_process, CHILD_REPLY_SECONDS) == "ready"
         recorded = host()
-        upstream = NativeUpstream(native, workdir)
+        upstream = NativeUpstream(native, workdir, group.pgid)
         config = gateway_config(
             sockets["decide"], sockets["custodian"], upstream.url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
         )
-        admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
-        config["config"] = {
-            "adminAddr": f"127.0.0.1:{admin}",
-            "statsAddr": f"127.0.0.1:{stats}",
-            "readinessAddr": f"127.0.0.1:{readiness}",
-        }
         expected = GatewayExpectations(
             sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
         )
-        assert validate_gateway_config(config, expected) == ()
-        gateway = Gateway(binary, config, workdir)
+        gateway = start_gateway(binary, config, expected, workdir, group.pgid)
         url = f"http://127.0.0.1:{gateway.port}/mcp"
         victim = dict(VICTIM, pause=VICTIM_PAUSE_SECONDS)
         noisy = dict(NOISY, pause=0, clients=NOISY_CLIENTS)
@@ -528,7 +650,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
             decide.send("take")
             receive(decide, decide_process, CHILD_REPLY_SECONDS)
             load_before = os.getloadavg()
-            out = run_native(native, workdir, url, f"{phase}{run}", seconds, groups)
+            out = run_native(native, workdir, url, f"{phase}{run}", seconds, groups, group.pgid)
             executions = upstream.take()
             custodian.send("drain")
             drained = receive(custodian, custodian_process, CHILD_REPLY_SECONDS)
@@ -544,12 +666,13 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
             }
         assert decide_process.is_alive()
         assert custodian_process.is_alive()
+        assert sink_process.is_alive()
     finally:
         if gateway is not None:
             gateway.stop()
         if upstream is not None:
             upstream.stop()
-        for connection, process in ((decide, decide_process), (custodian, custodian_process)):
+        for connection, process in ((decide, decide_process), (custodian, custodian_process), (sink, sink_process)):
             if connection is not None and process is not None:
                 if process.is_alive():
                     connection.send(None)
@@ -567,18 +690,29 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
         "noisy_clients": NOISY_CLIENTS,
         "victim_clients": VICTIM["clients"],
         "processes": (
-            "bench (pytest), decide, custodian with redactor and scan workers, agentgateway, native upstream and "
-            "native load client, each in its own process"
+            "bench (pytest), docket sink, decide, custodian with redactor and scan workers, agentgateway, native "
+            "upstream and native load client, each in its own process; the ledger file is created by the bench "
+            "before any child starts and is not written by it during the phases"
+        ),
+        "docket_on_call_path": (
+            "synchronous: decide appends the allow entry and custodian appends the release entry, each waiting for "
+            "the sink's fsync and ack before the call continues"
         ),
         "measured_at": (
             "write_to_decide_submit: the native client's socket write finished to decide's gRPC server handing the "
-            "call to its thread pool; end_to_end: client request start to response read; both for calls that "
-            "returned a result, wall clock ns on one host"
+            "call to its thread pool; end_to_end: client request start to response read, calls that returned a "
+            "result; all_attempts: the same span over every call whatever its outcome; wall clock ns on one host"
         ),
+        "gates": {
+            "min_victim_results": MIN_VICTIM_RESULTS,
+            "min_victim_success_rate": MIN_VICTIM_SUCCESS_RATE,
+            "clients_out_of_requests": 0,
+            "duplicate_executions": 0,
+        },
         "phases": phases,
     }
     BENCHMARKS.mkdir(exist_ok=True)
     path = BENCHMARKS / f"predecide-bench-{SESSION}-run-{run:02d}.local.json"
     path.write_text(json.dumps(record, indent=2) + "\n")
     write_session_summary()
-    assert not [phase for phase in phases.values() if phase["duplicate_executions"]]
+    assert unmet_gates(phases) == []
