@@ -1,6 +1,7 @@
 import argparse
 import ast
 import json
+import os
 import re
 import subprocess
 import sys
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
 ATTEMPTS = 3
 NO_PULL = ("build", "never")
+COMPOSE_ENVIRONMENT = ("PATH", "HOME")
 STATUS = r"(?:429|5\d\d)"
 TRANSIENT = re.compile(
     rf"^(?:gh: )?HTTP {STATUS}\b|\(HTTP {STATUS}\)$|unexpected (?:status from [A-Z]+ request to|[A-Z]+ status code)"
@@ -180,6 +182,9 @@ def compose_services(root: Path, path: str) -> Mapping[str, Mapping[str, object]
     result = subprocess.run(
         ["docker", "compose", "--profile", "*", "--file", path, "config", "--format", "json", "--no-interpolate"],
         cwd=root,
+        env={
+            key: value for key, value in os.environ.items() if key in COMPOSE_ENVIRONMENT or key.startswith("DOCKER_")
+        },
         capture_output=True,
         text=True,
         timeout=TIMEOUT_SECONDS,
@@ -492,10 +497,12 @@ def site_errors(root: Path) -> list[str]:
 def grep(root: Path, revision: str | None, pattern: str, *paths: str) -> list[str]:
     tree = [revision] if revision else []
     result = subprocess.run(
-        ["git", "grep", "-I", "-h", "-E", pattern, *tree, "--", *paths],
+        ["git", "grep", "-a", "-h", "-E", pattern, *tree, "--", *paths],
         cwd=root,
+        env={**os.environ, "LC_ALL": "C"},
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=TIMEOUT_SECONDS,
         check=False,
     )

@@ -447,6 +447,30 @@ def test_compose_services_reads_the_resolved_services_and_fails_on_a_bad_file(tm
         verify_pins.compose_services(tmp_path, "c.yaml")
 
 
+def test_compose_runs_with_only_the_environment_it_needs_and_never_the_github_token(tmp_path, monkeypatch):
+    seen = {}
+
+    def run(command, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, '{"services": {}}', "")
+
+    monkeypatch.setenv("GH_TOKEN", "token-value")
+    monkeypatch.setenv("GITHUB_TOKEN", "token-value")
+    monkeypatch.setenv("COMPOSE_FILE", "evil.yaml")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///run/docker.sock")
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    verify_pins.compose_services(tmp_path, "c.yaml")
+    env = seen["env"]
+    assert env is not None
+    assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env and "COMPOSE_FILE" not in env
+    assert (env["PATH"], env["HOME"], env["DOCKER_HOST"]) == (
+        os.environ["PATH"],
+        os.environ["HOME"],
+        "unix:///run/docker.sock",
+    )
+    assert all(key in ("PATH", "HOME") or key.startswith("DOCKER_") for key in env)
+
+
 PROBES = {
     "no_policy": ("services:\n  app:\n    build: .\n    image: app:dev\n", False),
     "never": ("services:\n  app:\n    build: .\n    pull_policy: never\n    image: app:dev\n", True),
@@ -867,6 +891,64 @@ def test_a_pull_request_resolves_only_the_pins_it_adds_or_changes(repository):
         ("docker.io/library/busybox", "1.37.0"),
         ("jaegertracing/jaeger", "2.23.0"),
         ("python", "3.13.18-slim"),
+    ]
+
+
+WRONG_ACTION = "b" * 40
+HIDDEN_PINS = {
+    "dockerfile_without_diff": (
+        {".gitattributes": "Dockerfile -diff\n"},
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}",
+    ),
+    "everything_binary": (
+        {".gitattributes": "* binary\n"},
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}",
+    ),
+    "dockerfile_with_a_nul_byte": (
+        {"Dockerfile": f"# \0\nFROM python:3.13.18-slim@sha256:{ARBITRARY}\n"},
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}",
+    ),
+    "workflow_without_diff": (
+        {
+            ".gitattributes": "*.yml -diff\n",
+            ".github/workflows/ci.yml": f"steps:\n  - uses: actions/checkout@{WRONG_ACTION} # v7.0.1\n",
+        },
+        f"actions/checkout@{WRONG_ACTION} # v7.0.1: v7.0.1 resolves to {CHECKOUT}",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", HIDDEN_PINS)
+def test_a_wrong_pin_in_a_file_git_treats_as_binary_is_still_checked(name, repository):
+    files, expected = HIDDEN_PINS[name]
+    commit(
+        repository,
+        {
+            "Dockerfile": f"FROM python:3.13.18-slim@sha256:{ARBITRARY}\n",
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+            **files,
+        },
+    )
+    resolve, _ = upstream(
+        {
+            ("python", "3.13.18-slim"): NODE,
+            ("docker.io/library/busybox", "1.37.0"): NODE,
+            ("actions/checkout", "v7.0.1"): CHECKOUT,
+        }
+    )
+    assert expected in verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+
+
+def test_a_wrong_pin_on_a_line_that_is_not_utf8_is_still_checked(repository, monkeypatch):
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    (repository / "deploy").mkdir()
+    (repository / "deploy" / "run.sh").write_bytes(
+        f"docker run python:3.13.18-slim@sha256:{ARBITRARY} \xff\n".encode("latin-1")
+    )
+    commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
+    resolve, _ = upstream({("python", "3.13.18-slim"): NODE, ("docker.io/library/busybox", "1.37.0"): NODE})
+    assert verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve}) == [
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"
     ]
 
 
