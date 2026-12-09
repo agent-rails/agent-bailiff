@@ -487,14 +487,17 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[s
 
 
 def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> list[str]:
-    with budget():
-        pins, errors = pins_at(root)
-        errors += site_errors(root)
-        if not pins:
-            return [*errors, "found no pins"]
-        if base:
-            pins -= pins_at(root, base)[0]
-        return errors + mismatches(pins, resolvers)
+    try:
+        with budget():
+            pins, errors = pins_at(root)
+            errors += site_errors(root)
+            if not pins:
+                return [*errors, "found no pins"]
+            if base:
+                pins -= pins_at(root, base)[0]
+            return errors + mismatches(pins, resolvers)
+    except (subprocess.SubprocessError, TimeoutError) as error:
+        return [f"cannot finish the checks: {type(error).__name__}: {error}"]
 
 
 def main(argv: list[str] | None = None) -> int:

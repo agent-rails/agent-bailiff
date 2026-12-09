@@ -979,17 +979,48 @@ def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypat
     real = subprocess.run
     seen = []
 
+    deadlines = []
+
     def run(command, **kwargs):
         seen.append(kwargs["timeout"])
+        deadlines.append(verify_pins.DEADLINE)
         return real(command, **kwargs)
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     monkeypatch.setattr(verify_pins, "LOOKUP_DEADLINE_SECONDS", 30)
     resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
-    verify_pins.verify(repository, None, {"image": resolve, "action": resolve})
+
+    def resolve_recording(name, tag):
+        deadlines.append(verify_pins.DEADLINE)
+        return resolve(name, tag)
+
+    verify_pins.verify(repository, None, {"image": resolve_recording, "action": resolve_recording})
     assert len(seen) >= 4
+    assert len(deadlines) > len(seen)
+    assert None not in deadlines
+    assert len(set(deadlines)) == 1
     assert all(0 < timeout <= 30 for timeout in seen)
     assert verify_pins.DEADLINE is None
+
+
+def test_a_command_timing_out_inside_the_site_checks_is_reported_not_raised(repository, monkeypatch):
+    monkeypatch.setattr(verify_pins, "LOOKUP_DEADLINE_SECONDS", 0)
+    resolve, _ = upstream({})
+    problems = verify_pins.verify(repository, None, {"image": resolve, "action": resolve})
+    assert len(problems) == 1
+    assert "TimeoutError" in problems[0]
+    assert "deadline passed before this command started" in problems[0]
+
+
+def test_a_subprocess_timeout_is_reported_not_raised(repository, monkeypatch):
+    def run(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    resolve, _ = upstream({})
+    problems = verify_pins.verify(repository, None, {"image": resolve, "action": resolve})
+    assert len(problems) == 1
+    assert "TimeoutExpired" in problems[0]
 
 
 def test_the_retry_backoff_is_jittered(monkeypatch):
