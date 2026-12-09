@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -264,7 +265,20 @@ def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
         "services:\n  web:\n    <<: *app\n  db:\n    image: " + PINNED + "\n"
         "  worker:\n    build: .\n    environment:\n      A: b\n    image: worker:dev\n  # image: commented:out\n"
     )
-    assert verify_pins.compose_errors("compose.yaml", text) == []
+    assert (
+        verify_pins.compose_errors(
+            "compose.yaml",
+            text,
+            local_services(
+                {
+                    "app": {"image": "app:dev", "build": {}, "pull_policy": "never"},
+                    "web": {"image": "app:dev", "build": {}, "pull_policy": "never"},
+                    "worker": {"image": "worker:dev", "build": {}, "pull_policy": "never"},
+                }
+            ),
+        )
+        == []
+    )
 
 
 @pytest.mark.parametrize(
@@ -285,7 +299,9 @@ def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
 )
 def test_a_compose_image_that_is_not_one_literal_pin_is_refused(line):
     text = f"services:\n  app:\n    environment:\n      build: .\n{line}\n  other:\n    build: .\n"
-    assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: {line.strip()}"]
+    assert verify_pins.compose_errors("compose.yaml", text, local_services({})) == [
+        f"compose.yaml:5: {UNPINNED}: {line.strip()}"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -312,15 +328,124 @@ def test_yaml_aliases_merges_and_comments_as_values_are_read():
     assert verify_pins.yaml_errors("a.yml", text) == []
 
 
-def test_an_image_built_locally_but_pulled_first_is_refused():
-    text = "services:\n  app:\n    build: .\n    pull_policy: always\n    image: app:dev\n"
-    assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: image: app:dev"]
+def local_services(services):
+    return lambda: services
+
+
+def service(policy, build=True, image="app:dev"):
+    entry = {"image": image}
+    if build:
+        entry["build"] = {"context": "."}
+    if policy is not None:
+        entry["pull_policy"] = policy
+    return entry
+
+
+APP_IMAGE = "services:\n  app:\n    image: app:dev\n"
 
 
 @pytest.mark.parametrize("policy", ["build", "never"])
 def test_an_image_built_locally_that_is_never_pulled_is_allowed(policy):
-    text = f"services:\n  app:\n    build: .\n    pull_policy: {policy}\n    image: app:dev\n"
-    assert verify_pins.compose_errors("compose.yaml", text) == []
+    assert verify_pins.compose_errors("c.yaml", APP_IMAGE, local_services({"app": service(policy)})) == []
+
+
+@pytest.mark.parametrize(
+    "services",
+    [
+        {"app": service(None)},
+        {"app": service("always")},
+        {"app": service("missing")},
+        {"app": service("never", build=False)},
+        {"app": service("never"), "other": service(None)},
+        {},
+    ],
+)
+def test_an_image_that_is_not_built_and_never_pulled_in_the_resolved_file_is_refused(services):
+    assert verify_pins.compose_errors("c.yaml", APP_IMAGE, local_services(services)) == [
+        f"c.yaml:3: {UNPINNED}: image: app:dev"
+    ]
+
+
+def test_a_compose_file_that_cannot_be_resolved_is_refused_and_named():
+    def broken():
+        raise RuntimeError("no such file")
+
+    assert verify_pins.compose_errors("c.yaml", APP_IMAGE, broken) == [
+        "c.yaml: cannot resolve the compose file: no such file",
+        f"c.yaml:3: {UNPINNED}: image: app:dev",
+    ]
+
+
+def test_the_compose_file_is_resolved_once_and_only_when_a_local_image_needs_it():
+    calls = []
+
+    def count():
+        calls.append(1)
+        return {"a": service("never"), "b": service("never", image="b:dev")}
+
+    text = f"services:\n  p:\n    image: {PINNED}\n  a:\n    image: app:dev\n  b:\n    image: b:dev\n"
+    assert verify_pins.compose_errors("c.yaml", text, count) == []
+    assert len(calls) == 1
+    assert verify_pins.compose_errors("c.yaml", f"services:\n  p:\n    image: {PINNED}\n", count) == []
+    assert len(calls) == 1
+
+
+def test_compose_services_reads_the_resolved_services_and_fails_on_a_bad_file(tmp_path, monkeypatch):
+    def run(command, **kwargs):
+        assert command[:6] == ["docker", "compose", "--profile", "*", "--file", "c.yaml"]
+        assert "--no-interpolate" in command
+        assert kwargs["cwd"] == tmp_path
+        return subprocess.CompletedProcess(command, 0, '{"services": {"a": {"image": "a:dev"}}}', "")
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    assert verify_pins.compose_services(tmp_path, "c.yaml") == {"a": {"image": "a:dev"}}
+    monkeypatch.setattr(
+        verify_pins.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 1, "", "bad")
+    )
+    with pytest.raises(RuntimeError, match="bad"):
+        verify_pins.compose_services(tmp_path, "c.yaml")
+    monkeypatch.setattr(
+        verify_pins.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "{}", "")
+    )
+    with pytest.raises(RuntimeError, match="no services"):
+        verify_pins.compose_services(tmp_path, "c.yaml")
+
+
+PROBES = {
+    "no_policy": ("services:\n  app:\n    build: .\n    image: app:dev\n", False),
+    "never": ("services:\n  app:\n    build: .\n    pull_policy: never\n    image: app:dev\n", True),
+    "build": ("services:\n  app:\n    build: .\n    pull_policy: build\n    image: app:dev\n", True),
+    "quoted_never": ('services:\n  app:\n    build: .\n    pull_policy: "never"\n    image: app:dev\n', True),
+    "never_with_comment": (
+        "services:\n  app:\n    build: .\n    pull_policy: never # keep\n    image: app:dev\n",
+        True,
+    ),
+    "never_without_build": ("services:\n  app:\n    pull_policy: never\n    image: app:dev\n", False),
+    "merge_override_to_always": (
+        "x-app: &app\n  build: .\n  pull_policy: never\n"
+        "services:\n  app:\n    <<: *app\n    pull_policy: always\n    image: app:dev\n",
+        False,
+    ),
+    "merge_keeps_never": (
+        "x-app: &app\n  build: .\n  pull_policy: never\nservices:\n  app:\n    <<: *app\n    image: app:dev\n",
+        True,
+    ),
+    "profile_service": (
+        "services:\n  app:\n    profiles: [extra]\n    build: .\n    pull_policy: never\n    image: app:dev\n",
+        True,
+    ),
+}
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+@pytest.mark.parametrize("name", PROBES)
+def test_the_real_compose_config_decides_whether_a_local_image_is_pulled(name, tmp_path):
+    text, allowed = PROBES[name]
+    (tmp_path / "compose.yaml").write_text(text)
+    errors = verify_pins.compose_errors(
+        "compose.yaml", text, lambda: verify_pins.compose_services(tmp_path, "compose.yaml")
+    )
+    assert (errors == []) is allowed
 
 
 def test_a_workflow_job_container_or_service_is_refused():

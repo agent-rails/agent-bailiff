@@ -29,7 +29,7 @@ TAG = r"\w[\w.-]*"
 IMAGE = re.compile(rf"(?<![\w./:@-])({NAME}):({TAG})@sha256:([0-9a-f]{{64}})")
 PINNED = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
-BUILT_IMAGE_LINE = re.compile(rf"( +)image: [a-z0-9][\w.-]*:{TAG}")
+BUILT_IMAGE_LINE = re.compile(rf" +image: {NAME}:{TAG}")
 IMAGE_KEY = re.compile(r"""\bimage["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 JOB_IMAGE_KEY = re.compile(r"""\b(?:container|services)["']?\s*:""")
 DIRECTIVE = re.compile(r"\s*#\s*([a-z]+)\s*=\s*(.*?)\s*", re.IGNORECASE)
@@ -157,24 +157,26 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
     return errors
 
 
-def built_locally(lines: list[str], number: int) -> bool:
-    match = BUILT_IMAGE_LINE.fullmatch(lines[number])
-    if match is None:
-        return False
-    indent = match.group(1)
-    start = number
-    while start > 0 and (not lines[start - 1].strip() or lines[start - 1].startswith(indent)):
-        start -= 1
-    end = number
-    while end + 1 < len(lines) and (not lines[end + 1].strip() or lines[end + 1].startswith(indent)):
-        end += 1
-    block = lines[start : end + 1]
-    pulled = any(
-        line.startswith(f"{indent}pull_policy:")
-        and line not in (f"{indent}pull_policy: {policy}" for policy in NO_PULL)
-        for line in block
+def compose_services(root: Path, path: str) -> Mapping[str, Mapping[str, object]]:
+    result = subprocess.run(
+        ["docker", "compose", "--profile", "*", "--file", path, "config", "--format", "json", "--no-interpolate"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_SECONDS,
+        check=False,
     )
-    return not pulled and any(line.startswith(f"{indent}build:") for line in block)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"docker compose exited {result.returncode}")
+    services = json.loads(result.stdout).get("services")
+    if not isinstance(services, dict):
+        raise RuntimeError("docker compose config has no services")
+    return services
+
+
+def built_locally(image: str, services: Mapping[str, Mapping[str, object]]) -> bool:
+    matches = [service for service in services.values() if service.get("image") == image]
+    return bool(matches) and all("build" in service and service.get("pull_policy") in NO_PULL for service in matches)
 
 
 def yaml_errors(path: str, text: str) -> list[str]:
@@ -185,16 +187,25 @@ def yaml_errors(path: str, text: str) -> list[str]:
     ]
 
 
-def compose_errors(path: str, text: str) -> list[str]:
-    lines = text.splitlines()
-    return [
-        f"{path}:{number + 1}: {UNPINNED}: {line.strip()}"
-        for number, line in enumerate(lines)
-        if not COMMENT.fullmatch(line)
-        and IMAGE_KEY.search(line)
-        and not PINNED_IMAGE_LINE.fullmatch(line)
-        and not built_locally(lines, number)
+def compose_errors(path: str, text: str, services: Callable[[], Mapping[str, Mapping[str, object]]]) -> list[str]:
+    candidates = [
+        (number, line)
+        for number, line in enumerate(text.splitlines())
+        if not COMMENT.fullmatch(line) and IMAGE_KEY.search(line) and not PINNED_IMAGE_LINE.fullmatch(line)
     ]
+    errors = []
+    resolved: Mapping[str, Mapping[str, object]] | None = None
+    for number, line in candidates:
+        match = BUILT_IMAGE_LINE.fullmatch(line)
+        if match is not None and resolved is None:
+            try:
+                resolved = services()
+            except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+                errors.append(f"{path}: cannot resolve the compose file: {error}")
+                resolved = {}
+        if match is None or not built_locally(line.strip().removeprefix("image: "), resolved or {}):
+            errors.append(f"{path}:{number + 1}: {UNPINNED}: {line.strip()}")
+    return errors
 
 
 def workflow_errors(path: str, text: str) -> list[str]:
@@ -295,7 +306,7 @@ def site_errors(root: Path) -> list[str]:
         errors += dockerfile_errors(path, (root / path).read_text())
     for path in tracked(root, "*.yml", "*.yaml", ":(exclude)tests", ":(exclude).github"):
         errors += yaml_errors(path, (root / path).read_text())
-        errors += compose_errors(path, (root / path).read_text())
+        errors += compose_errors(path, (root / path).read_text(), lambda path=path: compose_services(root, path))
     for path in tracked(root, ".github/workflows"):
         errors += yaml_errors(path, (root / path).read_text())
         errors += workflow_errors(path, (root / path).read_text())
