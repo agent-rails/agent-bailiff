@@ -1,6 +1,9 @@
 import json
+import os
 import re
 import subprocess
+import sys
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -297,6 +300,8 @@ PIN_CHECK_YML = r"""name: pins
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main]
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
@@ -314,20 +319,18 @@ jobs:
           path: pr
           persist-credentials: false
           fetch-depth: 2
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
-          path: trusted
-          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - run: |
           if [ "$EVENT" = pull_request ]; then
-            python trusted/scripts/verify_pins.py --root pr --base HEAD^1
+            trusted=$(git -C pr rev-parse --verify HEAD^1)
+            set -- --base "$trusted"
           else
-            python trusted/scripts/verify_pins.py --root pr
+            trusted=$(git -C pr rev-parse --verify HEAD)
           fi
+          git -C pr worktree add --detach ../trusted "$trusted"
+          python trusted/scripts/verify_pins.py --root pr "$@"
         env:
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
@@ -394,10 +397,65 @@ def test_the_live_run_image_pins_every_input_by_digest():
     assert "--require-hashes -r /tmp/requirements-ci.txt" in dockerfile
 
 
-def test_the_pin_check_runs_the_verifier_from_the_base_revision_and_never_from_the_pull_request():
+def test_the_pin_check_reruns_when_a_pull_request_to_main_changes_or_is_retargeted():
     text = PIN_CHECK.read_text()
     assert "pull_request_target" not in text
-    assert "ref: ${{ github.event.pull_request.base.sha || github.sha }}" in text
-    assert "python pr/" not in text
-    assert "python scripts/" not in text
-    assert text.count("python trusted/scripts/verify_pins.py --root pr") == 2
+    assert "  pull_request:\n    types: [opened, synchronize, reopened, edited]\n    branches: [main]\n" in text
+
+
+def pin_check_git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
+        env={"PATH": os.environ["PATH"], "HOME": str(repo), "GIT_CONFIG_NOSYSTEM": "1"},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout.strip()
+
+
+def commit_verifier(repo, name):
+    (repo / "scripts").mkdir(exist_ok=True)
+    (repo / "scripts" / "verify_pins.py").write_text(f"import sys\nprint({name!r}, *sys.argv[1:])\n")
+    pin_check_git(repo, "add", "--all")
+    pin_check_git(repo, "commit", "--quiet", "--no-gpg-sign", "--message", name)
+    return pin_check_git(repo, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("event", ["pull_request", "schedule"])
+def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_against_that_parent(event, tmp_path):
+    text = PIN_CHECK.read_text()
+    assert text.count("actions/checkout@") == 1
+    script = textwrap.dedent(text.split("      - run: |\n", 1)[1].split("        env:\n", 1)[0])
+    repo = tmp_path / "pr"
+    repo.mkdir()
+    pin_check_git(repo, "init", "--quiet", "--initial-branch", "main")
+    commit_verifier(repo, "merge-base")
+    pin_check_git(repo, "checkout", "--quiet", "-b", "feature")
+    commit_verifier(repo, "pull-request")
+    pin_check_git(repo, "checkout", "--quiet", "main")
+    tip = commit_verifier(repo, "base-tip")
+    tree = pin_check_git(repo, "rev-parse", "feature^{tree}")
+    merge = pin_check_git(repo, "commit-tree", tree, "-p", "main", "-p", "feature", "-m", "merge")
+    pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "EVENT": event,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    trusted, expected = (
+        (tip, f"base-tip --root pr --base {tip}") if event == "pull_request" else (merge, "pull-request --root pr")
+    )
+    checked_out, ran = result.stdout.splitlines()
+    assert checked_out.startswith(f"HEAD is now at {trusted[:7]}")
+    assert ran == expected
