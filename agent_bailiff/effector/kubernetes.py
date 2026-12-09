@@ -61,6 +61,13 @@ class TokenExpired(KubernetesUnavailable):
     pass
 
 
+class TokenUnusable(KubernetesUnavailable):
+    pass
+
+
+TokenState = Literal["usable", "expired", "unusable", "unchecked"]
+
+
 class DeadlinePassed(KubernetesUnavailable):
     pass
 
@@ -286,16 +293,30 @@ class KubernetesClient:
         self._transport = transport
         self._token_file = token_file
         self._clock = clock
+        self._problem: tuple[TokenState, str] | None = None
 
-    def token_state(self) -> Literal["usable", "expired", "unusable", "unchecked"]:
+    def token_state(self) -> TokenState:
         try:
-            return "expired" if expired(read_token(self._token_file), self._clock()) else "usable"
-        except (KubernetesUnavailable, OwnedFileError):
-            logger.exception("the effector token cannot be used")
-            return "unusable"
-        except Exception:
-            logger.exception("the effector token could not be checked before the claim")
-            return "unchecked"
+            state: TokenState = "expired" if expired(self._read_token(), self._clock()) else "usable"
+        except TokenUnusable as exc:
+            return self._report("unusable", "the effector token cannot be used", exc)
+        except Exception as exc:
+            return self._report("unchecked", "the effector token could not be checked before the claim", exc)
+        self._problem = None
+        return state
+
+    def _report(self, state: TokenState, message: str, exc: Exception) -> TokenState:
+        problem = (state, f"{type(exc).__name__}: {exc}")
+        if problem != self._problem:
+            logger.error(message, exc_info=exc)
+        self._problem = problem
+        return state
+
+    def _read_token(self) -> str:
+        try:
+            return read_token(self._token_file)
+        except (KubernetesUnavailable, OwnedFileError) as exc:
+            raise TokenUnusable(str(exc)) from None
 
     def call(
         self,
@@ -307,7 +328,7 @@ class KubernetesClient:
         issued_at: int,
         release_token: str | None = None,
     ) -> KubernetesResult:
-        token = read_token(self._token_file)
+        token = self._read_token()
         call = operation.call
         headers = {
             "Authorization": f"Bearer {token}",

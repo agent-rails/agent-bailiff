@@ -15,7 +15,7 @@ from agent_bailiff.decide.decider import DocketWriter, SuspensionCheck
 from agent_bailiff.docket.client import UNACKNOWLEDGED, DocketError
 from agent_bailiff.docket.entry import Entry, Record
 from agent_bailiff.effector.catalog import LABEL, CatalogOperation, KubernetesCall, OperationCatalog
-from agent_bailiff.effector.kubernetes import KubernetesClient, TokenExpired
+from agent_bailiff.effector.kubernetes import KubernetesClient, TokenExpired, TokenUnusable
 from agent_bailiff.effector.release import CheckedCall, ReleaseCheck, ReleaseRefused
 from agent_bailiff.strict_json import parse_strict_json
 
@@ -79,6 +79,9 @@ class Effector:
             if token_state == "unusable":
                 _log_token_refusal("token_unusable", checked)
                 return _error("token_unusable")
+            if token_state != "usable":
+                _log_token_refusal("token_unchecked", checked)
+                return _error("token_unchecked")
             self._check.claim(checked, now)
         except ReleaseRefused as refusal:
             logger.warning("effector refused a call: %s", refusal.reason)
@@ -109,6 +112,10 @@ class Effector:
             logger.warning("effector refused a call: its cluster token has expired")
             self._refuse_outcome(checked, attempt, "token_expired", now)
             return _error("token_expired")
+        except TokenUnusable as exc:
+            logger.warning("effector refused a call: its cluster token cannot be used: %s", exc)
+            self._refuse_outcome(checked, attempt, "token_unusable", now)
+            return _error("token_unusable")
         except Exception:
             logger.exception("kubernetes call failed; the outcome is unknown")
             self._record(
