@@ -1,7 +1,8 @@
 name: bailiff-quickstart
 
 x-bailiff: &bailiff
-  image: agent-bailiff-quickstart:dev
+  image: localhost/agent-bailiff-quickstart:dev
+  pull_policy: never
   build:
     context: ../..
     dockerfile: examples/quickstart/Dockerfile
@@ -18,7 +19,7 @@ x-bailiff: &bailiff
 
 x-trace: &trace
   <<: *bailiff
-  image: agent-bailiff-quickstart-trace:dev
+  image: localhost/agent-bailiff-quickstart-trace:dev
   build:
     context: ../..
     dockerfile: examples/quickstart/Dockerfile
