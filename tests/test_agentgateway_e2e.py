@@ -49,7 +49,7 @@ from agent_bailiff.effector.catalog import Argument
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "v1.7.0"
+VERSION = "v1.8.1"
 PLATFORMS = {("darwin", "arm64"): "darwin-arm64", ("linux", "x86_64"): "linux-amd64"}
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
 AGENT_TOKEN = "Bearer agent-token"
@@ -94,7 +94,7 @@ def pinned_sha256(path):
 BINARY = gateway_binary()
 pytestmark = pytest.mark.skipif(
     BINARY is None,
-    reason="agentgateway v1.7.0 binary not cached; run adapters/agentgateway/scripts/fetch_gateway.sh",
+    reason="agentgateway v1.8.1 binary not cached; run adapters/agentgateway/scripts/fetch_gateway.sh",
 )
 
 ledger_path = test_custodian.ledger_path
@@ -559,6 +559,17 @@ def record_redactor_calls(monkeypatch):
     return seen
 
 
+def test_the_access_line_carries_the_session_header_and_no_identity_or_credential(stack):
+    request = make_request()
+    headers = {**agent_headers(request), "x-claude-code-session-id": "session-from-the-agent"}
+    status, body = stack["agent"].call("deploy_service", request.args, headers)
+    assert status == 200 and body["result"] == text_result("deployed"), body
+    line = call_access_line(stack["gateway"])
+    assert 'agentgateway.session="session-from-the-agent"' in line, line
+    assert "agentgateway.user" not in line and "agentgateway.group" not in line, line
+    assert DEPLOY_SECRET.decode() not in line and AGENT_TOKEN not in line, line
+
+
 def test_an_echo_in_a_json_rpc_error_reaches_a_direct_client_but_not_the_access_log(stack, workdir, monkeypatch):
     redacted = record_redactor_calls(monkeypatch)
     stack["upstream"].call_reply = error_echoing
@@ -723,6 +734,65 @@ def test_max_buffer_size_bounds_an_mcp_result_body(stack, stack_options, monkeyp
     assert (status, body.get("error")) == (500, {"code": -32603, "message": "failed to send message"}), body
     assert seen == [size]
     assert len(stack["upstream"].calls()) == 2
+
+
+def padded_call(request, size):
+    arguments = dict(request.args)
+    message = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "deploy_service", "arguments": arguments},
+    }
+    arguments["pad"] = ""
+    arguments["pad"] = "x" * (size - len(json.dumps(message).encode()))
+    assert len(json.dumps(message).encode()) == size
+    return message
+
+
+def test_a_request_body_over_the_buffer_limit_is_refused_before_decide(stack, monkeypatch):
+    checked = []
+    check_request = DecideProcessor.check_request
+
+    def recording(processor, message):
+        checked.append(message.method)
+        return check_request(processor, message)
+
+    monkeypatch.setattr(DecideProcessor, "check_request", recording)
+    request = make_request()
+    status, text = stack["agent"].exchange(padded_call(request, DEFAULT_BODY_LIMIT), agent_headers(request))
+    assert status == 200 and refused(_json_rpc(text), "malformed_request"), text
+    assert checked == ["tools/call"]
+    status, text = stack["agent"].exchange(padded_call(request, DEFAULT_BODY_LIMIT + 1), agent_headers(request))
+    assert (status, text) == (413, "request body too large")
+    assert checked == ["tools/call"]
+    assert stack["upstream"].calls() == []
+
+
+def test_a_stateless_call_without_a_session_sends_a_handshake_upstream_before_decide(stack, monkeypatch):
+    order = []
+    check_request = DecideProcessor.check_request
+
+    def recording(processor, message):
+        with stack["upstream"].lock:
+            order.append(f"decide:{message.method}")
+        return check_request(processor, message)
+
+    monkeypatch.setattr(DecideProcessor, "check_request", recording)
+    agent = Agent.__new__(Agent)
+    agent.url, agent.context, agent.session, agent.next_id = stack["agent"].url, None, None, 1
+    with stack["upstream"].lock:
+        stack["upstream"].requests.clear()
+    request = make_request()
+    call = {"jsonrpc": "2.0", "id": 5, "method": "tools/call"}
+    call["params"] = {"name": "deploy_service", "arguments": request.args}
+    headers = {**agent_headers(request), "mcp-protocol-version": "2025-11-25"}
+    status, text = agent.exchange(call, headers)
+    assert status == 200 and _json_rpc(text)["result"] == text_result("deployed"), text
+    with stack["upstream"].lock:
+        seen = [method for method, _ in stack["upstream"].requests]
+    assert order == ["decide:tools/call"]
+    assert seen == ["initialize", "notifications/initialized", "tools/call"]
 
 
 @pytest.mark.parametrize("stack_options", [{"max_buffer_size": 3 * MIB}], ids=["3MiB"])
@@ -1000,7 +1070,12 @@ BLOCKED = {
         -32602,
         "unknown resource",
     ),
-    "tasks/get": ({"taskId": "deploy/t1"}, -32602, "unknown resource"),
+    "tasks/get": ({"taskId": "deploy/t1"}, -32001, "method_refused"),
+    "tasks/update": ({"taskId": "deploy/t1", "inputResponses": {}}, -32001, "method_refused"),
+    "tasks/cancel": ({"taskId": "deploy/t1"}, -32001, "method_refused"),
+    "skills/list": ({}, -32001, "method_refused"),
+    "skills/get": ({"uri": "skill://s"}, -32001, "method_refused"),
+    "resources/directory/read": ({"uri": "file:///d"}, -32001, "method_refused"),
 }
 
 
@@ -1009,6 +1084,15 @@ def test_methods_outside_the_allowlist_never_reach_the_upstream(stack, method):
     params, code, message = BLOCKED[method]
     status, body = stack["agent"].post({"method": method, "params": params}, {"authorization": AGENT_TOKEN})
     assert body.get("error") == {"code": code, "message": message}, body
+    assert stack["upstream"].calls(method) == []
+
+
+@pytest.mark.parametrize(
+    "method", ["tasks/get", "tasks/update", "tasks/cancel", "skills/get", "resources/directory/read"]
+)
+def test_the_gateway_rejects_new_v1_8_methods_with_malformed_params_before_any_upstream_call(stack, method):
+    status, body = stack["agent"].post({"method": method, "params": {}}, {"authorization": AGENT_TOKEN})
+    assert (status, body.get("error")) == (500, {"code": -32603, "message": "failed to send message"}), body
     assert stack["upstream"].calls(method) == []
 
 
