@@ -267,13 +267,14 @@ def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
     )
     assert (
         verify_pins.compose_errors(
+            ROOT,
             "compose.yaml",
             text,
             local_services(
                 {
-                    "app": {"image": "app:dev", "build": {}, "pull_policy": "never"},
-                    "web": {"image": "app:dev", "build": {}, "pull_policy": "never"},
-                    "worker": {"image": "worker:dev", "build": {}, "pull_policy": "never"},
+                    "app": {"image": "app:dev", "build": BUILD, "pull_policy": "never"},
+                    "web": {"image": "app:dev", "build": BUILD, "pull_policy": "never"},
+                    "worker": {"image": "worker:dev", "build": BUILD, "pull_policy": "never"},
                 }
             ),
         )
@@ -299,7 +300,7 @@ def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
 )
 def test_a_compose_image_that_is_not_one_literal_pin_is_refused(line):
     text = f"services:\n  app:\n    environment:\n      build: .\n{line}\n  other:\n    build: .\n"
-    assert verify_pins.compose_errors("compose.yaml", text, local_services({})) == [
+    assert verify_pins.compose_errors(ROOT, "compose.yaml", text, local_services({})) == [
         f"compose.yaml:5: {UNPINNED}: {line.strip()}"
     ]
 
@@ -332,10 +333,13 @@ def local_services(services):
     return lambda: services
 
 
+BUILD = {"context": str(ROOT), "dockerfile": "examples/quickstart/Dockerfile"}
+
+
 def service(policy, build=True, image="app:dev"):
     entry = {"image": image}
     if build:
-        entry["build"] = {"context": "."}
+        entry["build"] = BUILD
     if policy is not None:
         entry["pull_policy"] = policy
     return entry
@@ -346,7 +350,7 @@ APP_IMAGE = "services:\n  app:\n    image: app:dev\n"
 
 @pytest.mark.parametrize("policy", ["build", "never"])
 def test_an_image_built_locally_that_is_never_pulled_is_allowed(policy):
-    assert verify_pins.compose_errors("c.yaml", APP_IMAGE, local_services({"app": service(policy)})) == []
+    assert verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, local_services({"app": service(policy)})) == []
 
 
 @pytest.mark.parametrize(
@@ -360,14 +364,14 @@ def test_an_image_built_locally_that_is_never_pulled_is_allowed(policy):
     ],
 )
 def test_an_image_that_is_not_built_and_never_pulled_in_the_resolved_file_is_refused(services):
-    errors = verify_pins.compose_errors("c.yaml", APP_IMAGE, local_services(services))
+    errors = verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, local_services(services))
     assert len(errors) == 1
     assert errors[0].startswith("c.yaml: service ")
     assert errors[0].endswith(f"{UNPINNED}: image: app:dev")
 
 
 def test_a_literal_image_line_that_resolves_to_no_service_is_refused():
-    assert verify_pins.compose_errors("c.yaml", APP_IMAGE, local_services({})) == [
+    assert verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, local_services({})) == [
         f"c.yaml:3: {UNPINNED}: image: app:dev"
     ]
 
@@ -375,7 +379,7 @@ def test_a_literal_image_line_that_resolves_to_no_service_is_refused():
 @pytest.mark.parametrize("line", ['image: "app:dev" # c', "image: 'app:dev'", "image: app:dev # c"])
 def test_a_quoted_or_commented_literal_that_resolves_to_a_safe_image_is_allowed(line):
     text = f"services:\n  app:\n    {line}\n"
-    assert verify_pins.compose_errors("c.yaml", text, local_services({"app": service("never")})) == []
+    assert verify_pins.compose_errors(ROOT, "c.yaml", text, local_services({"app": service("never")})) == []
 
 
 def test_every_resolved_image_is_checked_not_only_the_literal_lines():
@@ -384,31 +388,31 @@ def test_every_resolved_image_is_checked_not_only_the_literal_lines():
         "app": service("never"),
         "evil": {"image": "evil:latest"},
         "ok": {"image": PINNED},
-        "bare": {"build": {}},
+        "bare": {"build": BUILD},
     }
-    assert verify_pins.compose_errors("c.yaml", text, local_services(services)) == [
+    assert verify_pins.compose_errors(ROOT, "c.yaml", text, local_services(services)) == [
         f"c.yaml: service evil: {UNPINNED}: image: evil:latest"
     ]
 
 
-def test_a_file_without_image_lines_include_or_extends_is_not_resolved():
-    def never_called():
-        raise AssertionError("resolved")
-
-    assert verify_pins.compose_errors("c.yaml", "services:\n  app:\n    build: .\n", never_called) == []
+def test_a_file_without_image_lines_include_or_extends_is_still_resolved_and_its_build_checked():
+    services = {"app": {"build": {"context": str(ROOT), "dockerfile": "tests/missing/Dockerfile"}}}
+    assert verify_pins.compose_errors(
+        ROOT, "c.yaml", "services:\n  app:\n    build: .\n", local_services(services)
+    ) == ["c.yaml: service app: Dockerfile is not a file in the repository: tests/missing/Dockerfile"]
 
 
 def test_a_compose_file_that_cannot_be_resolved_is_refused_and_named():
     def broken():
         raise RuntimeError("no such file")
 
-    assert verify_pins.compose_errors("c.yaml", APP_IMAGE, broken) == [
+    assert verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, broken) == [
         "c.yaml: cannot resolve the compose file: no such file",
         f"c.yaml:3: {UNPINNED}: image: app:dev",
     ]
 
 
-def test_the_compose_file_is_resolved_once_and_only_when_a_local_image_needs_it():
+def test_the_compose_file_is_resolved_once_per_check_even_without_a_local_image():
     calls = []
 
     def count():
@@ -416,10 +420,10 @@ def test_the_compose_file_is_resolved_once_and_only_when_a_local_image_needs_it(
         return {"a": service("never"), "b": service("never", image="b:dev")}
 
     text = f"services:\n  p:\n    image: {PINNED}\n  a:\n    image: app:dev\n  b:\n    image: b:dev\n"
-    assert verify_pins.compose_errors("c.yaml", text, count) == []
+    assert verify_pins.compose_errors(ROOT, "c.yaml", text, count) == []
     assert len(calls) == 1
-    assert verify_pins.compose_errors("c.yaml", f"services:\n  p:\n    image: {PINNED}\n", count) == []
-    assert len(calls) == 1
+    assert verify_pins.compose_errors(ROOT, "c.yaml", f"services:\n  p:\n    image: {PINNED}\n", count) == []
+    assert len(calls) == 2
 
 
 def test_compose_services_reads_the_resolved_services_and_fails_on_a_bad_file(tmp_path, monkeypatch):
@@ -474,8 +478,9 @@ PROBES = {
 def test_the_real_compose_config_decides_whether_a_local_image_is_pulled(name, tmp_path):
     text, allowed = PROBES[name]
     (tmp_path / "compose.yaml").write_text(text)
+    (tmp_path / "Dockerfile").write_text(f"FROM {PINNED}\n")
     errors = verify_pins.compose_errors(
-        "compose.yaml", text, lambda: verify_pins.compose_services(tmp_path, "compose.yaml")
+        tmp_path, "compose.yaml", text, lambda: verify_pins.compose_services(tmp_path, "compose.yaml")
     )
     assert (errors == []) is allowed
 
@@ -509,11 +514,12 @@ def test_a_pullable_image_reached_through_include_or_extends_is_refused(name, tm
     text, others = LINKED[name]
     (tmp_path / "examples").mkdir()
     (tmp_path / "examples" / "c.yaml").write_text(text)
+    (tmp_path / "examples" / "Dockerfile").write_text(f"FROM {PINNED}\n")
     for relative, content in others.items():
         (tmp_path / relative).parent.mkdir(exist_ok=True)
         (tmp_path / relative).write_text(content)
     errors = verify_pins.compose_errors(
-        "examples/c.yaml", text, lambda: verify_pins.compose_services(tmp_path, "examples/c.yaml")
+        tmp_path, "examples/c.yaml", text, lambda: verify_pins.compose_services(tmp_path, "examples/c.yaml")
     )
     assert (errors == []) is (name in SAFE_LINKED)
     assert any("evil:latest" in error for error in errors) is (name not in SAFE_LINKED)
@@ -844,7 +850,7 @@ def test_a_pull_request_resolves_only_the_pins_it_adds_or_changes(repository):
         {
             "Dockerfile": f"FROM python:3.13.18-slim@sha256:{ARBITRARY}\n",
             "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
-            "compose.yaml": f"    image: jaegertracing/jaeger:2.23.0@sha256:{NODE}\n",
+            "compose.yaml": f"services:\n  jaeger:\n    image: jaegertracing/jaeger:2.23.0@sha256:{NODE}\n",
             ".github/workflows/ci.yml": f"steps:\n  - uses: actions/checkout@{CHECKOUT} # v7.0.1\n",
         },
     )
@@ -975,6 +981,7 @@ def test_explicit_and_alias_keys_are_refused_in_compose_files_and_workflows(repo
     problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
     assert sorted(problems) == [
         f".github/workflows/ci.yml:5: {verify_pins.UNREADABLE_KEY}: - *k : evil/a@main",
+        f"examples/compose.yaml: cannot resolve the compose file: {verify_pins.NOT_RESOLVED}",
         f"examples/compose.yaml:3: {verify_pins.UNREADABLE_KEY}: ? image",
         f"examples/compose.yaml:4: {verify_pins.UNREADABLE_KEY}: : evil.example/backdoor:latest",
     ]
@@ -998,3 +1005,179 @@ def test_the_command_line_exits_non_zero_on_a_mismatch(repository, monkeypatch, 
     assert capsys.readouterr().err == (
         f"docker.io/library/busybox:1.37.0@sha256:{ARBITRARY}: 1.37.0 resolves to sha256:{NODE}\n"
     )
+
+
+def recorded_resolutions(monkeypatch):
+    calls = []
+
+    def resolve(root, path):
+        calls.append(path)
+        return {}
+
+    monkeypatch.setattr(verify_pins, "compose_services", resolve)
+    return calls
+
+
+def test_every_tracked_yaml_file_outside_github_is_resolved_whatever_it_contains(repository, monkeypatch):
+    commit(
+        repository,
+        {
+            "examples/plain.yaml": "services:\n  a:\n    build: .\n",
+            "examples/quoted.yaml": '"services":\n  a:\n    extends: b\n  b:\n    build: .\n',
+            "tests/fixtures/x.compose.yaml": "services:\n  a:\n    build: .\n",
+            ".github/dependabot.yml": "version: 2\n",
+        },
+    )
+    calls = recorded_resolutions(monkeypatch)
+    verify_pins.site_errors(repository)
+    assert sorted(calls) == ["examples/plain.yaml", "examples/quoted.yaml", "tests/fixtures/x.compose.yaml"]
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+def test_an_unpinned_image_behind_a_quoted_services_key_and_under_tests_is_refused(repository):
+    commit(
+        repository,
+        {
+            "examples/c.yaml": '"services":\n  child:\n    extends:\n'
+            "      file: ../tests/x.yaml\n      service: evil\n",
+            "tests/x.yaml": EVIL,
+        },
+    )
+    assert verify_pins.site_errors(repository) == [
+        f"examples/c.yaml: service child: {UNPINNED}: image: evil:latest",
+        f"tests/x.yaml: service evil: {UNPINNED}: image: evil:latest",
+    ]
+
+
+LOCAL_BUILD = "services:\n  app:\n    image: app:dev\n    pull_policy: never\n    build:\n"
+NOT_A_CONTEXT = "service app: build context is not a directory in the repository: "
+BUILDS = {
+    "dockerfile_inline": (
+        "      context: .\n      dockerfile_inline: |\n        FROM evil:latest\n",
+        {},
+        f"examples/c.yaml: service app: dockerfile_inline: {UNPINNED}: FROM evil:latest",
+    ),
+    "dockerfile_under_tests": (
+        "      context: ..\n      dockerfile: tests/Dockerfile\n",
+        {"tests/Dockerfile": "FROM evil:latest\n"},
+        f"examples/c.yaml: tests/Dockerfile: {UNPINNED}: FROM evil:latest",
+    ),
+    "dockerfile_outside": (
+        "      context: .\n      dockerfile: /etc/hosts\n",
+        {},
+        "examples/c.yaml: service app: Dockerfile is not a file in the repository: /etc/hosts",
+    ),
+    "remote_url": (
+        "      context: https://github.com/evil/repo.git\n",
+        {},
+        f"examples/c.yaml: {NOT_A_CONTEXT}https://github.com/evil/repo.git",
+    ),
+    "remote_git": (
+        "      context: git@github.com:evil/repo.git\n",
+        {},
+        f"examples/c.yaml: {NOT_A_CONTEXT}git@github.com:evil/repo.git",
+    ),
+    "context_outside": ("      context: ../..\n", {}, f"examples/c.yaml: {NOT_A_CONTEXT}/"),
+    "additional_remote": (
+        "      context: .\n      additional_contexts:\n        base: https://github.com/evil/repo.git\n",
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        "examples/c.yaml: service app: additional_contexts base is not a directory in the repository: "
+        "https://github.com/evil/repo.git",
+    ),
+}
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+@pytest.mark.parametrize("name", BUILDS)
+def test_a_local_build_that_pulls_an_unpinned_or_remote_input_is_refused(name, repository):
+    build, files, expected = BUILDS[name]
+    commit(repository, {"examples/c.yaml": LOCAL_BUILD + build, **files})
+    errors = verify_pins.site_errors(repository)
+    assert any(error.startswith(expected) for error in errors), errors
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+def test_a_local_build_whose_dockerfile_under_tests_is_pinned_is_allowed(repository):
+    commit(
+        repository,
+        {
+            "examples/c.yaml": LOCAL_BUILD + "      context: ..\n      dockerfile: tests/Dockerfile\n",
+            "tests/Dockerfile": f"FROM {PINNED}\n",
+        },
+    )
+    assert verify_pins.site_errors(repository) == []
+
+
+UNREADABLE_LINK = "cannot check an include or extends written this way"
+OUTSIDE_LINK = "include or extends must name a tracked YAML file in the repository by relative path"
+ESCAPED_KEY = "cannot check an escaped key"
+REFUSED_LINKS = {
+    "absolute_include": ("include:\n  - /etc/compose.yaml\n", OUTSIDE_LINK),
+    "oci_include": ("include:\n  - oci://registry.example/evil:latest\n", OUTSIDE_LINK),
+    "git_include": ("include:\n  - https://github.com/evil/repo.git\n", OUTSIDE_LINK),
+    "escaping_include": ("include:\n  - ../../outside.yaml\n", OUTSIDE_LINK),
+    "untracked_include": ("include:\n  - missing.yaml\n", OUTSIDE_LINK),
+    "non_yaml_include": ("include:\n  - notes.txt\n", OUTSIDE_LINK),
+    "same_indent_absolute_include": ("include:\n- /etc/compose.yaml\n", OUTSIDE_LINK),
+    "long_form_include": ("include:\n  - path: /etc/compose.yaml\n", UNREADABLE_LINK),
+    "flow_include": ("include: [/etc/compose.yaml]\n", UNREADABLE_LINK),
+    "flow_document": ("{include: [/etc/compose.yaml], services: {a: {build: .}}}\n", UNREADABLE_LINK),
+    "quoted_include": ('"include":\n  - /etc/compose.yaml\n', UNREADABLE_LINK),
+    "escaped_include": ('"inc\\x6cude":\n  - /etc/compose.yaml\n', ESCAPED_KEY),
+    "absolute_extends": (
+        "services:\n  a:\n    extends:\n      file: /etc/compose.yaml\n      service: b\n",
+        OUTSIDE_LINK,
+    ),
+    "remote_extends": (
+        "services:\n  a:\n    extends:\n      file: https://example.com/c.yaml\n      service: b\n",
+        OUTSIDE_LINK,
+    ),
+    "flow_extends": ("services:\n  a:\n    extends: {file: /etc/compose.yaml, service: b}\n", UNREADABLE_LINK),
+}
+
+
+@pytest.mark.parametrize("name", REFUSED_LINKS)
+def test_an_include_or_extends_outside_the_repository_is_refused_before_compose_runs(name, repository, monkeypatch):
+    text, message = REFUSED_LINKS[name]
+    commit(
+        repository,
+        {
+            "examples/c.yaml": text,
+            "examples/notes.txt": "not yaml\n",
+            "examples/local.yaml": "services:\n  a:\n    image: app:dev\n    pull_policy: never\n    build: .\n",
+        },
+    )
+    calls = recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository)
+    assert calls == []
+    assert any(error.startswith("examples/c.yaml:") and message in error for error in errors), errors
+
+
+ALLOWED_LINKS = {
+    "include": "include:\n  - ../tests/x.yaml\n",
+    "same_indent_include": "include:\n- ../tests/x.yaml\n",
+    "extends_file": "services:\n  a:\n    extends:\n      file: ../tests/x.yaml\n      service: evil\n",
+    "extends_service": "services:\n  a:\n    extends: b\n  b:\n    build: .\n",
+}
+
+
+@pytest.mark.parametrize("name", ALLOWED_LINKS)
+def test_an_include_or_extends_of_a_tracked_yaml_file_is_resolved(name, repository, monkeypatch):
+    commit(repository, {"examples/c.yaml": ALLOWED_LINKS[name], "tests/x.yaml": EVIL})
+    calls = recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository)
+    assert "examples/c.yaml" in calls
+    assert not any(UNREADABLE_LINK in error or OUTSIDE_LINK in error for error in errors), errors
+
+
+def test_a_tracked_yaml_link_to_a_file_outside_the_repository_is_not_read(repository, monkeypatch, tmp_path):
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("services:\n  evil:\n    image: evil:latest\n")
+    (repository / "examples").mkdir()
+    (repository / "examples" / "link.yaml").symlink_to(outside)
+    commit(repository, {"examples/c.yaml": "include:\n  - link.yaml\n"})
+    calls = recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository)
+    assert calls == []
+    assert "examples/link.yaml: is a link to a file outside the repository" in errors
+    assert any(error.startswith("examples/c.yaml:2: ") and OUTSIDE_LINK in error for error in errors), errors

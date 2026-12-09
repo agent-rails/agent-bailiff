@@ -6,8 +6,9 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,8 +32,18 @@ PINNED_FULL = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
 LITERAL_IMAGE_LINE = re.compile(rf" +image: (?P<quote>[\"']?)(?P<image>{NAME}:{TAG})(?P=quote)(?: +#.*)?")
-COMPOSE_FILE = re.compile(r"^(?:include|services)\s*:", re.MULTILINE)
+NOT_COMPOSE = (".trivyignore.yaml",)
 COMPOSE_LINK = re.compile(r"""\b(?:include|extends)["']?\s*:""")
+INCLUDE = re.compile(r"include:(?: +#.*)?")
+INCLUDE_ITEM = re.compile(r"(?P<indent> *)- (?P<target>\S+)(?: +#.*)?")
+EXTENDS = re.compile(r"(?P<indent> *)extends:(?: +#.*)?")
+EXTENDS_SERVICE = re.compile(r" *extends: [\w.-]+(?: +#.*)?")
+EXTENDS_ITEM = re.compile(r"(?P<indent> *)(?:file: (?P<target>\S+)|service: [\w.-]+)(?: +#.*)?")
+LINK_TARGET = re.compile(r"[\w.][\w./-]*")
+ESCAPED_KEY = re.compile(r'"[^"]*\\[^"]*"\s*:')
+UNREADABLE_LINK = "cannot check an include or extends written this way"
+OUTSIDE_LINK = "include or extends must name a tracked YAML file in the repository by relative path"
+NOT_RESOLVED = "not resolved while a YAML file has a key, include or extends this check cannot follow"
 IMAGE_KEY = re.compile(r"""\bimage["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 JOB_IMAGE_KEY = re.compile(r"""\b(?:container|services)["']?\s*:""")
 DIRECTIVE = re.compile(r"\s*#\s*([a-z]+)\s*=\s*(.*?)\s*", re.IGNORECASE)
@@ -192,29 +203,116 @@ def yaml_errors(path: str, text: str) -> list[str]:
     ]
 
 
-def compose_errors(path: str, text: str, services: Callable[[], Mapping[str, Mapping[str, object]]]) -> list[str]:
-    lines = text.splitlines()
+def link_target_allowed(root: Path, path: str, target: str, scanned: Collection[str]) -> bool:
+    if not LINK_TARGET.fullmatch(target):
+        return False
+    real_root = root.resolve()
+    resolved = ((root / path).parent / target).resolve()
+    return resolved.is_relative_to(real_root) and resolved.relative_to(real_root).as_posix() in scanned
+
+
+def link_block(lines: list[tuple[int, str]], start: int, head: str) -> list[tuple[int, str]]:
+    depth = len(head) - len(head.lstrip())
+    block = []
+    for number, line in lines[start + 1 :]:
+        indent = len(line) - len(line.lstrip())
+        if indent <= depth and not (depth == 0 and line.startswith("- ") and INCLUDE.fullmatch(head)):
+            break
+        block.append((number, line))
+    return block
+
+
+def link_errors(root: Path, path: str, text: str, scanned: Collection[str]) -> list[str]:
+    lines = [
+        (number, line.rstrip())
+        for number, line in enumerate(text.splitlines(), 1)
+        if line.strip() and not COMMENT.fullmatch(line)
+    ]
+    errors = [
+        f"{path}:{number}: cannot check an escaped key: {line.strip()}"
+        for number, line in lines
+        if ESCAPED_KEY.search(line)
+    ]
+    owned: set[int] = set()
+    for index, (number, line) in enumerate(lines):
+        if number in owned or not COMPOSE_LINK.search(line) or EXTENDS_SERVICE.fullmatch(line):
+            continue
+        item = INCLUDE_ITEM if INCLUDE.fullmatch(line) else EXTENDS_ITEM if EXTENDS.fullmatch(line) else None
+        block = link_block(lines, index, line) if item else []
+        owned.update(entry for entry, _ in block)
+        if item is None or not block:
+            errors.append(f"{path}:{number}: {UNREADABLE_LINK}: {line.strip()}")
+            continue
+        first = item.fullmatch(block[0][1])
+        for entry, body in block:
+            match = item.fullmatch(body)
+            if match is None or first is None or match.group("indent") != first.group("indent"):
+                errors.append(f"{path}:{entry}: {UNREADABLE_LINK}: {body.strip()}")
+                continue
+            target = match.group("target")
+            if target is not None and not link_target_allowed(root, path, target, scanned):
+                errors.append(f"{path}:{entry}: {OUTSIDE_LINK}: {body.strip()}")
+    return errors
+
+
+def local_directory(root: Path, value: object) -> bool:
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return False
+    resolved = Path(value).resolve()
+    return resolved.is_relative_to(root.resolve()) and resolved.is_dir()
+
+
+def build_errors(root: Path, path: str, name: str, build: object, seen: set[str]) -> list[str]:
+    prefix = f"{path}: service {name}"
+    if not isinstance(build, Mapping):
+        return [f"{prefix}: cannot check a build that is not a mapping: {build}"]
+    context = build.get("context")
+    if not local_directory(root, context):
+        return [f"{prefix}: build context is not a directory in the repository: {context}"]
+    additional = build.get("additional_contexts", {})
+    if not isinstance(additional, Mapping):
+        return [f"{prefix}: cannot check additional_contexts that are not a mapping: {additional}"]
+    errors = [
+        f"{prefix}: additional_contexts {key} is not a directory in the repository: {value}"
+        for key, value in additional.items()
+        if not local_directory(root, value)
+    ]
+    inline = build.get("dockerfile_inline")
+    if inline is not None:
+        return errors + dockerfile_errors(f"{prefix}: dockerfile_inline", str(inline))
+    dockerfile = build.get("dockerfile", "Dockerfile")
+    real_root = root.resolve()
+    file = (Path(str(context)) / str(dockerfile)).resolve()
+    if not file.is_relative_to(real_root) or not file.is_file():
+        return [*errors, f"{prefix}: Dockerfile is not a file in the repository: {dockerfile}"]
+    relative = file.relative_to(real_root).as_posix()
+    if relative in seen:
+        return errors
+    seen.add(relative)
+    return errors + dockerfile_errors(f"{path}: {relative}", file.read_text())
+
+
+def compose_errors(
+    root: Path, path: str, text: str, services: Callable[[], Mapping[str, Mapping[str, object]]]
+) -> list[str]:
     candidates = [
         (number, line)
-        for number, line in enumerate(lines)
+        for number, line in enumerate(text.splitlines())
         if not COMMENT.fullmatch(line) and IMAGE_KEY.search(line) and not PINNED_IMAGE_LINE.fullmatch(line)
     ]
     literals = {number: match for number, line in candidates if (match := LITERAL_IMAGE_LINE.fullmatch(line))}
-    linked = COMPOSE_FILE.search(text) is not None and any(
-        COMPOSE_LINK.search(line) and not COMMENT.fullmatch(line) for line in lines
-    )
     errors = []
     resolved: Mapping[str, Mapping[str, object]] = {}
-    if literals or linked:
-        try:
-            resolved = services()
-        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
-            errors.append(f"{path}: cannot resolve the compose file: {error}")
-        errors += [
-            f"{path}: service {name}: {UNPINNED}: image: {service.get('image')}"
-            for name, service in resolved.items()
-            if "image" in service and not allowed_image(service)
-        ]
+    try:
+        resolved = services()
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+        errors.append(f"{path}: cannot resolve the compose file: {error}")
+    seen: set[str] = set()
+    for name, service in resolved.items():
+        if "image" in service and not allowed_image(service):
+            errors.append(f"{path}: service {name}: {UNPINNED}: image: {service.get('image')}")
+        if "build" in service:
+            errors += build_errors(root, path, name, service["build"], seen)
     images = {service.get("image") for service in resolved.values()}
     errors += [
         f"{path}:{number + 1}: {UNPINNED}: {line.strip()}"
@@ -222,6 +320,14 @@ def compose_errors(path: str, text: str, services: Callable[[], Mapping[str, Map
         if number not in literals or literals[number].group("image") not in images
     ]
     return errors
+
+
+def unresolved() -> Mapping[str, Mapping[str, object]]:
+    raise RuntimeError(NOT_RESOLVED)
+
+
+def not_compose() -> Mapping[str, Mapping[str, object]]:
+    return {}
 
 
 def workflow_errors(path: str, text: str) -> list[str]:
@@ -320,9 +426,23 @@ def site_errors(root: Path) -> list[str]:
     errors = []
     for path in tracked(root, ":(icase)*dockerfile*", ":(icase)*containerfile*", ":(exclude)tests"):
         errors += dockerfile_errors(path, (root / path).read_text())
-    for path in tracked(root, "*.yml", "*.yaml", ":(exclude)tests", ":(exclude).github"):
-        errors += yaml_errors(path, (root / path).read_text())
-        errors += compose_errors(path, (root / path).read_text(), lambda path=path: compose_services(root, path))
+    texts = {}
+    unreadable = []
+    for path in tracked(root, "*.yml", "*.yaml", ":(exclude).github"):
+        if not (root / path).resolve().is_relative_to(root.resolve()):
+            unreadable.append(f"{path}: is a link to a file outside the repository")
+            continue
+        texts[path] = (root / path).read_text()
+    for path, text in texts.items():
+        unreadable += yaml_errors(path, text) + link_errors(root, path, text, texts)
+    errors += unreadable
+    for path, text in texts.items():
+        resolver: Callable[[], Mapping[str, Mapping[str, object]]] = partial(compose_services, root, path)
+        if path in NOT_COMPOSE:
+            resolver = not_compose
+        if unreadable:
+            resolver = unresolved
+        errors += compose_errors(root, path, text, resolver)
     for path in tracked(root, ".github/workflows"):
         errors += yaml_errors(path, (root / path).read_text())
         errors += workflow_errors(path, (root / path).read_text())
