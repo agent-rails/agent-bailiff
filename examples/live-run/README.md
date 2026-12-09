@@ -68,7 +68,7 @@ An earlier container run is not counted. Both suspend deploys reached the upstre
 
 ## Run it
 
-Both runs execute in one `linux/amd64` container, started by `launch.py` on the host. Requires OrbStack (Docker and, for the Kubernetes run, its Kubernetes), kubectl, and a Claude Code OAuth token from `claude setup-token`. `ANTHROPIC_API_KEY` must be unset.
+Both runs execute in one container built for the Docker host's architecture (`linux/amd64` or `linux/arm64`), started by `launch.py` on the host. An emulated image does not work: the custodian's scan workers are killed at their address-space cap under amd64 emulation ([AGENTGATEWAY.md](../../docs/AGENTGATEWAY.md#scan-worker-processes)). Requires OrbStack (Docker and, for the Kubernetes run, its Kubernetes), kubectl, and a Claude Code OAuth token from `claude setup-token`. `ANTHROPIC_API_KEY` must be unset.
 
 ```sh
 export CLAUDE_CODE_OAUTH_TOKEN=...
