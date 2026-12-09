@@ -560,3 +560,53 @@ def test_a_table_a_worker_got_wrong_is_refused(name, table):
 def test_the_liar_result_has_three_located_strings_and_three_echoes():
     assert len(lie(lambda honest, text: honest)) == 3
     assert honest_splice(LIAR_RESULT.encode()).hits == 3
+
+
+@pytest.mark.parametrize(
+    ("header", "raw", "before"),
+    [
+        ("123456789012345", '{"n": 123456789012345, "b": "tok 123456789012345 end"}', 'n"'),
+        ("123456789012345", '{"a": ["v", 123456789012345, "tok 123456789012345 end"]}', 'v"'),
+        ("-1.5e+10, 2.25E-3", '{"a": ["v", -1.5e+10, 2.25E-3, "tok -1.5e+10, 2.25E-3 end"]}', 'v"'),
+        ("true,false,null", '{"a": ["v", true,false,null, "tok true,false,null end"]}', 'v"'),
+        ("true , false", '{"a": ["v", true , false , "tok true , false end"]}', 'v"'),
+        ("123456789012345", '{"a": "q\\" tok 123456789012345 end"}', "\\"),
+    ],
+)
+def test_a_table_entry_at_a_quote_that_does_not_open_a_string_is_refused(header, raw, before):
+    found_needles = needles(header)
+    redacted = raw.replace(f"tok {header} end", f"tok {MARKER} end")
+    assert honest_splice(raw.encode(), found_needles) == Redaction(redacted.encode(), 1)
+    with pytest.raises(BadTable):
+        splice(raw.encode(), collect_strings(raw.encode()), located(raw.index(before) + 1), found_needles)
+
+
+def lying_document(chooser, header):
+    values = [f"[{header}]", f'"tok {header} end"', '"v"', '"q\\" x"', f'"{"a" * 12}"', f'["v", {header}, "w"]']
+    members = (f'"k{index}": {chooser.choice(values)}' for index in range(chooser.randrange(1, 6)))
+    return "{" + ", ".join(members) + "}"
+
+
+@pytest.mark.parametrize("header", ["123456789012345", "true,false,null"])
+def test_a_table_with_entries_at_any_quotes_is_refused_or_splices_as_the_honest_table_does(header):
+    chooser = random.Random(226)
+    found_needles = needles(header)
+    outcomes = {"refused": 0, "honest": 0}
+    for _ in range(300):
+        text = lying_document(chooser, header)
+        raw = text.encode()
+        strings, honest = collect_strings(raw), locate_strings(raw)
+        expected = splice(raw, strings, honest, found_needles)
+        quotes = [index for index, character in enumerate(text) if character == '"']
+        honest_offsets = {offset for (offset,) in LOCATED_OFFSET.iter_unpack(honest)}
+        for _ in range(20):
+            lies = set(chooser.sample(quotes, min(len(quotes), chooser.randrange(1, 4))))
+            offsets = sorted(lies | {offset for offset in honest_offsets if chooser.random() < 0.7})
+            try:
+                outcome = splice(raw, strings, located(*offsets), found_needles)
+            except BadTable:
+                outcomes["refused"] += 1
+                continue
+            assert outcome == expected, (text, offsets)
+            outcomes["honest"] += 1
+    assert min(outcomes.values()) >= 100, outcomes

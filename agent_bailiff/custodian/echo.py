@@ -22,6 +22,7 @@ BASE64_ENCODERS = (base64.b64encode, base64.urlsafe_b64encode)
 PREFIX_CHARACTERS = (0, 2, 3)
 PERCENT_ESCAPE = re.compile(r"%[0-9A-F]{2}")
 KEY_END = re.compile(r"[ \t\n\r]*:")
+OUTSIDE_STRINGS = re.compile(r'(?:[^"\\]++|"(?:[^"\\]++|\\.)*+")*+')
 DECODER = json.JSONDecoder()
 
 
@@ -110,6 +111,8 @@ def splice(result: bytes, strings: bytes, located: bytes, needles: Sequence[str]
         if found == 0:
             continue
         start, end = spans[index]
+        if OUTSIDE_STRINGS.fullmatch(text, cursor, start) is None:
+            raise BadTable("locate table has an echoed entry that does not open a string")
         pieces.extend((text[cursor:start], json.dumps(scrubbed)))
         cursor = end
         hits += found
@@ -132,7 +135,7 @@ def _located_strings(text: str, located: bytes) -> tuple[list[tuple[int, int]], 
     cursor = 0
     for (offset,) in LOCATED_OFFSET.iter_unpack(located):
         if not cursor <= offset < len(text) or text[offset] != '"':
-            raise BadTable("locate table has an entry out of order or off an opening quote")
+            raise BadTable("locate table has an entry out of order or off a quote")
         try:
             value, end = DECODER.raw_decode(text, offset)
         except ValueError as error:
