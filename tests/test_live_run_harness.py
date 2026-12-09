@@ -241,6 +241,59 @@ def test_the_kubernetes_run_fails_on_any_broken_invariant(change, failure):
     assert kubernetes.failed_checks({**KUBERNETES_SUMMARY, **change}) == ([] if failure is None else [failure])
 
 
+DELEGATION_CHECKS = {
+    "pool": 20,
+    "caps": {"a": 3, "b": 18},
+    "a": {"calls": 1, "refusals": [{"tool": "scale_deployment", "reason": "out_of_scope", "hop": "gateway"}]},
+    "replicas before": {"staging": 1, "prod": 1},
+    "replicas after": {"staging": 1, "prod": 1},
+    "a scripted write": {"reason": "out_of_scope", "hop": "gateway"},
+    "a refused at its cap with": "reservation_refused",
+    "a after its link was revoked": {"reason": "chain_invalid", "hop": "gateway"},
+    "reserved by a after its revoke": 0,
+    "b answered calls by the model": 1,
+    "parent call after the revoke answered": True,
+    "b refused at the pool with": "reservation_refused",
+    "reserved": {"a": 3, "b": 16, "parent": 1},
+    "link handles in decide allows": 2,
+}
+
+
+@pytest.mark.parametrize(
+    ("change", "failure"),
+    [
+        ({}, None),
+        ({"replicas after": {"staging": 3, "prod": 1}}, "sub-agent a changed the cluster"),
+        ({"a scripted write": None}, "a write by sub-agent a was not refused out_of_scope"),
+        (
+            {"a": {"refusals": [{"tool": "scale_deployment", "reason": "policy_denied", "hop": "gateway"}]}},
+            "a write by sub-agent a was not refused out_of_scope",
+        ),
+        ({"a refused at its cap with": None}, "sub-agent a did not stop at its cap"),
+        ({"a after its link was revoked": None}, "sub-agent a was not refused after its link was revoked"),
+        ({"reserved by a after its revoke": 1}, "sub-agent a was not refused after its link was revoked"),
+        ({"b answered calls by the model": 0}, "sub-agent b got no answer"),
+        ({"parent call after the revoke answered": False}, "the parent was refused after the link revoke"),
+        ({"b refused at the pool with": None}, "the pool was not shared"),
+        ({"link handles in decide allows": 1}, "decide allows do not name two links"),
+    ],
+)
+def test_the_delegation_scenario_fails_on_any_broken_invariant(change, failure):
+    failures = kubernetes.delegation_failures({**DELEGATION_CHECKS, **change})
+    assert failures == ([] if failure is None else [f"delegation: {failure}"])
+
+
+def test_the_pool_is_not_shared_when_a_sub_agent_reaches_its_own_cap():
+    reserved = {"a": 1, "b": 18, "parent": 1}
+    failures = kubernetes.delegation_failures({**DELEGATION_CHECKS, "reserved": reserved})
+    assert "delegation: the pool was not shared" in failures
+
+
+def test_delegation_failures_fail_the_run():
+    summary = {**KUBERNETES_SUMMARY, "delegation failures": ["delegation: the pool was not shared"]}
+    assert kubernetes.failed_checks(summary) == ["delegation: the pool was not shared"]
+
+
 @pytest.mark.parametrize(
     ("change", "failure"),
     [
