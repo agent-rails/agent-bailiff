@@ -535,7 +535,7 @@ check-config refuses a gateway `maxBufferSize` over 2 MiB. [AGENTGATEWAY.md](AGE
 
 The earlier order took the slot first and the entry last. A call shed for lack of a slot, or abandoned while it waited, left its entry and the released credential in memory until `inflight_ttl`, and counted against `inflight_max` and the tenant's share, so shed results could refuse later releases as `inflight_full`. A result with no entry held a slot and a scan worker's queue place before it was refused. Taking the entry first removes both.
 
-The input cap matches the body limit agentgateway v1.7.0 already enforces, so the redactor no longer accepts scans the gateway never delivers: one 2 MiB result (an array of empty objects) peaked at 54 MiB of Python heap in the scan, measured with `tracemalloc` on 2026-11-29. The output cap stays at 4 MiB because redaction re-encodes with ASCII escapes and can grow a result.
+The input cap matches the body limit agentgateway v1.7.0 already enforces, so the redactor no longer accepts scans the gateway never delivers: one 2 MiB result (an array of empty objects) peaked at 54 MiB of Python heap in the scan, measured with `tracemalloc` on 2026-11-29. The output cap stays at 4 MiB because redaction escapes a redacted string's characters outside ASCII and returns UTF-8, so it can grow a result.
 
 The gate on unmatched records exists because claim-first moved that record ahead of the slot: without it a flood of unmatched or replayed results, or every result in flight across a custodian restart, would put up to 32 gRPC threads into docket appends behind the client lock releases use.
 
@@ -545,7 +545,7 @@ The 0.2% was not reproduced for results sent in groups. `test_release_latency_un
 
 ### Memory bound
 
-The bound is not "16 slots times the body cap". The gRPC server deserializes each `McpResponse` (up to grpcio's 4 MiB receive limit) on one of 32 threads before the handler runs, so up to 32 bodies, 128 MiB, can be held whatever admission decides. The parse now runs in scan worker processes (D29), each capped at 256 MiB of address space on Linux; the worst 2 MiB result measured peaked at 111 MiB in one worker, so the default 4 workers add up to about 444 MiB beside the custodian, and 16 to about 1.8 GiB; the container limit must cover them, since `oom_score_adj` only makes a worker the OOM killer's preferred victim. A result with an echo is still parsed again in the custodian for the rewrite, 54 MiB at the peak measured above, once per such result in a scan.
+The bound is not "16 slots times the body cap". The gRPC server deserializes each `McpResponse` (up to grpcio's 4 MiB receive limit) on one of 32 threads before the handler runs, so up to 32 bodies, 128 MiB, can be held whatever admission decides. The parse now runs in scan worker processes (D29), each capped at 256 MiB of address space on Linux; the worst 2 MiB result measured peaked at 111 MiB in one worker, so the default 4 workers add up to about 444 MiB beside the custodian, and 16 to about 1.8 GiB; the container limit must cover them, since `oom_score_adj` only makes a worker the OOM killer's preferred victim. A result with an echo is no longer parsed again in the custodian unless an echo is in a key: the custodian decodes the result and the strings its worker located (D29). The worst of the 2 MiB shapes measured on 2026-12-09 with `tracemalloc` peaked at 57 MiB in the custodian (123,351 twelve-character keys with an echo in a key, which adds the full parse), 39 MiB with an echo in a value among 139,808 twelve-character strings, and 8 MiB with an echo in a value beside an array of empty objects, against 54 MiB for the earlier rewrite of that array. The locate request peaked at or below the first scan in the worker in each shape measured (50 MiB against 54 MiB for the array).
 
 ### At 10 times the load
 
@@ -598,9 +598,9 @@ Client certificates on the agent listener today (the agent holds the key); a cus
 
 ### Decision
 
-The custodian no longer parses a call result in its own interpreter unless the result holds an echo. `response_workers` (default 4, at most 16) exec'd worker processes strict-parse each result and return its keys and strings joined by NUL; the custodian searches those bytes for the released credential's forms (D20) and runs the in-process rewrite only on a match. The forms never leave the custodian. A worker failure refuses the result as `response_internal_error` by the deadline; the failed worker is killed and the next result to take its slot starts a new one, so the failing call does not hold an admission slot for a restart. Workers start with an empty environment, `cwd` `/`, no inherited descriptors, a 5 s deadline per result, and on Linux a 256 MiB address-space cap and `oom_score_adj` 1000; each scans a probe result before it takes one. [AGENTGATEWAY.md](AGENTGATEWAY.md#scan-worker-processes) has the operating details, upgrade and rollback.
+The custodian no longer parses a call result in its own interpreter unless an echo is in one of its keys. `response_workers` (default 4, at most 16) exec'd worker processes strict-parse each result and return its keys and strings joined by NUL; the custodian searches those bytes for the released credential's forms (D20). Only on a match does it ask the same worker to locate the result's strings of at least 12 characters, check that table and replace the strings that hold an echo in the upstream's bytes (see Locate on an echo below). The forms never leave the custodian. A worker failure refuses the result as `response_internal_error` by the deadline; the failed worker is killed and the next result to take its slot starts a new one, so the failing call does not hold an admission slot for a restart. Workers start with an empty environment, `cwd` `/`, no inherited descriptors, a 5 s deadline per result, and on Linux a 256 MiB address-space cap and `oom_score_adj` 1000; each scans a probe result before it takes one. [AGENTGATEWAY.md](AGENTGATEWAY.md#scan-worker-processes) has the operating details, upgrade and rollback.
 
-Workers share the custodian's trust domain: same uid, so a parser exploit can open the key file and the credential store, and every worker sees every tenant's results. The process boundary stops accidental inheritance only. A separate uid or sandbox is a later decision.
+Workers share the custodian's trust domain: same uid, so a parser exploit can open the key file and the credential store, and every worker sees every tenant's results. The process boundary stops accidental inheritance only. A separate uid or sandbox is a later decision (#260); until it exists, keeping the forms out of the worker and checking its locate table guard against a faulty worker, not a compromised one, which can read the credential store directly.
 
 ### Why
 
@@ -628,18 +628,33 @@ On emulated Linux both worker arms meet the bar, the four-worker default include
 
 Victim p50 stays above 68 times solo in every arm on both hosts; the time lies before decide and is tracked on #216.
 
+### Locate on an echo
+
+Decided 2026-12-09 (#226). The echo arm above showed an upstream that echoes the credential in every large result forcing the custodian to parse each one again, holding its GIL. Now, only when the first reply holds a form, the custodian sends the same worker a locate request for the same result under the same deadline, so the worker learns one bit: whether the result held an echo. Workers share the custodian's uid, so that bit gives a worker nothing it could not read.
+
+- The worker strict-parses the result again and replies with the offset, in the decoded text, of the opening quote of every key and string of at least 12 decoded characters, 4 bytes each. The reply is capped at 559,240 bytes (`MAX_LOCATED_BYTES`, 4 times 2 MiB divided by 15): such a string needs 12 characters, 2 quotes and a separator or closer, at least 15 bytes in UTF-8 and more in UTF-16 or UTF-32. The densest UTF-8 result fills the cap exactly; the densest UTF-16 result needs 279,616 bytes.
+- The custodian decodes each listed string itself, so a listed string always matches the result's bytes. It refuses the result as `response_internal_error`, with a docket entry under the release, when the table ends inside an offset, an offset is out of bounds, before the end of the previous string or not on a quote, the text there is not a JSON string, or the listed strings hold a different number of echoes of any form than the first reply. Every entry is checked, not only those with an echo.
+- The custodian replaces each string that holds an echo with its redacted form, ASCII-escaped, and keeps the upstream's bytes around it. The result is returned as UTF-8. When an echo is in a key it parses the spliced result once, to refuse keys made equal by the redaction as `response_unreadable`, as the earlier rewrite did.
+- A seeded differential (seed 179, 2,000 generated results, each encoded in UTF-8, UTF-16-LE or UTF-32-BE, at least 100 each refused, passed and redacted) checks that the splice gives the same outcome, hits and parsed document as the earlier whole-document rewrite, which stays in `echo.redact` as the reference.
+
+Residual: a worker that lies can still point an offset at a closing quote, so the custodian decodes the text between two strings as one. The first reply already decides whether an echo is redacted at all, so a lying worker could hide an echo in any design; the checks bound what a faulty table can do to the result's structure and catch a table that misses an echo the first reply showed.
+
+In the two-tenant bench with the credential echoed in every noisy result (macOS, 2026-12-09, 4 workers, through the relay, 6 runs per arm, 3 of them interleaved), the victim's release p99 was 123 to 746 ms after against 723 to 1,540 ms before, and lower after in each interleaved pair; the noisy tenant completed 83 to 419 results per run after against 30 to 159 before. The noisy scan p50 did not move consistently (176 to 1,219 ms after, 384 to 1,300 ms before). The host load average was 13 to 123, so these runs are not comparable with the tables above, and no arm met the bar.
+
+At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted (#150). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result took 0.3 to 60 ms with an echo in a value and up to 103 ms with an echo in a key, against 120 to 408 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, 2026-12-09, host load average 15 to 34). An upstream that echoes the credential in every result is a leak to act on, not only a load; a per-binding breaker is #259.
+
 ### Not goals
 
-- Faster rewrite of an echoed result. The echo arm shows an upstream that echoes the credential in every large result still forces the in-process parse each time. Moving the rewrite into the worker, without sending it the credential forms, is the follow-up (#226).
 - Fairness between tenants (#150).
+- A per-binding echo circuit breaker (#259); it changes D20's contract.
 
 ### Rejected
 
-More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2026-11-27); an in-process early return that parses once and searches the strings (2.3 to 2.7 s before the handler on emulated Linux, a third to half of victim calls lost); a shorter switch interval (9 of 14 victim calls lost on emulated Linux, 2026-12-04); sending the credential forms to the worker (puts released credentials in a second process); `fork` of the custodian (inherits keys, the store handle and threads).
+More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2026-11-27); an in-process early return that parses once and searches the strings (2.3 to 2.7 s before the handler on emulated Linux, a third to half of victim calls lost); a shorter switch interval (9 of 14 victim calls lost on emulated Linux, 2026-12-04); sending the credential forms to the worker (puts released credentials in a second process); `fork` of the custodian (inherits keys, the store handle and threads); a locate table that also carries each string's bytes (the custodian must decode every entry to check it, so the bytes add nothing and a larger reply cap); re-serializing the whole echoed result compactly, as the earlier rewrite did (needs the full parse the locate request avoids); locating every string on every result (the worker would do the second parse with no echo to redact).
 
 ### Revisit when
 
-A sandbox or separate uid for the workers is available in the deployment targets; or the echo follow-up lands.
+A sandbox or separate uid for the workers is available in the deployment targets (#260).
 
 ## Deferred
 

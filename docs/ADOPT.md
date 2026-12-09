@@ -479,7 +479,7 @@ A result that reaches the redactor is capped at 2 MiB before redaction and 4 MiB
 
 A gateway at the accepted 2 MiB body limit answers HTTP 500 for a larger body before the redactor sees it ([AGENTGATEWAY.md](AGENTGATEWAY.md#response-check-order)).
 
-The redacted result is re-encoded with ASCII escapes, so a result under the input cap with many non-ASCII characters (a character outside the Basic Multilingual Plane is 4 bytes in UTF-8 and 12 bytes escaped) can exceed the output cap only after redaction.
+The redacted result keeps the upstream's bytes outside the strings that held an echo and is returned as UTF-8; each redacted string is ASCII-escaped. A result under the input cap can therefore exceed the output cap only after redaction: a character outside the Basic Multilingual Plane in a redacted string is 4 bytes in UTF-8 and 12 bytes escaped, and a UTF-16 result grows when re-encoded as UTF-8.
 
 ## See also
 

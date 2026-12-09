@@ -13,7 +13,7 @@
 
 ## Result size caps
 
-The redactor now refuses a `tools/call` result over 2 MiB (2,097,152 bytes) as `response_oversize`. The earlier release scanned results up to 4 MiB and refused a larger one as `response_unreadable`. The redacted result may still be up to 4 MiB, because redaction re-encodes with ASCII escapes and can grow the result.
+The redactor now refuses a `tools/call` result over 2 MiB (2,097,152 bytes) as `response_oversize`. The earlier release scanned results up to 4 MiB and refused a larger one as `response_unreadable`. The redacted result may still be up to 4 MiB, because redaction can grow the result.
 
 | Result | Earlier release | This release |
 | --- | --- | --- |
