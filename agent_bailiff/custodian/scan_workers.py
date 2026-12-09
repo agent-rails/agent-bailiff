@@ -284,8 +284,12 @@ class ScanWorkers:
             slot = self._idle.get(timeout=max(0.0, deadline - time.monotonic()))
         except queue.Empty:
             raise ScanWorkerFailed("no scan worker became idle before the deadline") from None
-        if time.monotonic() < deadline:
-            return slot
+        try:
+            if time.monotonic() < deadline:
+                return slot
+        except BaseException:
+            self._give_back(slot)
+            raise
         self._give_back(slot)
         raise ScanWorkerFailed("no scan worker became idle before the deadline")
 

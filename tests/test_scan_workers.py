@@ -219,6 +219,29 @@ def test_an_interrupt_right_after_a_worker_is_borrowed_gives_its_slot_back(stubb
     assert started(runs) == 1
 
 
+def test_an_interrupt_right_after_a_worker_is_taken_from_the_queue_gives_its_slot_back(stubbed, runs, monkeypatch):
+    workers = stubbed(deadline=STUCK_DEADLINE)
+    idle = workers._idle
+    clock = time.monotonic
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    class Interrupting:
+        def get(self, timeout):
+            workers._idle = idle
+            slot = idle.get(timeout=timeout)
+            monkeypatch.setattr(time, "monotonic", interrupt)
+            return slot
+
+    workers._idle = Interrupting()
+    with pytest.raises(KeyboardInterrupt):
+        workers.strings(SMALL)
+    monkeypatch.setattr(time, "monotonic", clock)
+    assert workers.strings(SMALL) == b"a\0b"
+    assert started(runs) == 1
+
+
 def test_a_result_that_waited_for_a_worker_scans_within_the_rest_of_its_deadline(stubbed, runs, monkeypatch):
     budget, wait = 2.0, 1.0
     workers = stubbed(deadline=budget)
