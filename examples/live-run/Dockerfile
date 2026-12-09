@@ -20,9 +20,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DISABLE_AUTOUPDATER=1 AGENT_BAI
     PATH=/opt/claude/node_modules/.bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ADD --checksum=sha256:9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c --chmod=0755 \
     https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl /usr/local/bin/kubectl
-ADD --checksum=sha256:1b2fc01a2de29ca113bbb6258b5cae7b1eb3c724071c09d687a449132f2f42f8 --chmod=0755 \
-    https://github.com/agentgateway/agentgateway/releases/download/v1.7.0/agentgateway-linux-amd64 \
-    /opt/agent-bailiff/agentgateway/v1.7.0/agentgateway-linux-amd64
+ADD --checksum=sha256:69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191 --chmod=0755 \
+    https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-amd64 \
+    /opt/agent-bailiff/agentgateway/v1.8.1/agentgateway-linux-amd64
 COPY --from=claude /opt/claude /opt/claude
 RUN useradd --no-create-home --shell /usr/sbin/nologin bailiff
 
@@ -38,5 +38,5 @@ RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation . \
 COPY examples/live-run/run.py examples/live-run/kubernetes.py examples/live-run/kubectl_guard.py \
     examples/live-run/shim.py examples/live-run/upstream.py examples/live-run/entrypoint.sh /app/examples/live-run/
 RUN claude --version && kubectl version --client && setpriv --version \
-    && /opt/agent-bailiff/agentgateway/v1.7.0/agentgateway-linux-amd64 --version
+    && /opt/agent-bailiff/agentgateway/v1.8.1/agentgateway-linux-amd64 --version
 ENTRYPOINT ["/app/examples/live-run/entrypoint.sh"]

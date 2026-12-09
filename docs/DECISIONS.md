@@ -79,7 +79,7 @@ Decide and the custodian are separate `ExtMcp` processors, decide first and the 
 
 ### Why
 
-A processor's header mutation is the only way to inject a header in agentgateway v1.7.0. Gateway metadata is access-logged and visible to CEL, so it must never carry a secret.
+A processor's header mutation is the only way to inject a header in agentgateway v1.8.1. Gateway metadata is access-logged and visible to CEL, so it must never carry a secret.
 
 ## D4. Unix sockets with peer uid checks
 
@@ -306,7 +306,7 @@ Redacting keeps a result whose effect already happened; refusing it would hide t
 
 Redaction is best-effort suppression of the listed literal forms, not a containment boundary: a hex dump, re-wrapped base64, Unicode lookalikes and a value split across strings are not found. The control is short-lived, target-bound credentials; effector releases and short-lived upstream credentials remove the asset instead of the echo and stay preferred where a target supports them.
 
-JSON-RPC error text and event-stream side messages skip the response hook in agentgateway v1.7.0; see [THREAT_MODEL.md](THREAT_MODEL.md).
+JSON-RPC error text and event-stream side messages skip the response hook in agentgateway v1.8.1; see [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## D21. Scopes pair tools with resources
 
@@ -384,9 +384,9 @@ agentgateway v1.7.0 carries libzstd 1.5.7 without the CVE-2026-124851 fix, which
 
 Observed on the previous pin, `claude` 2.1.301 reports Bun v1.4.3 at revision `9ecafc1`, which oven-sh/bun does not have. The public `bun-v1.4.3` tag compiles zstd at commit `f8745da`, the v1.5.7 tag, with only a patch to its BMI2 probe; the binary contains that commit hash and strings matching libzstd's error messages. That is the evidence for the inference.
 
-agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`. Its vendored `zstd_decompress_block.c` is byte-identical to the one in `2.1.3+zstd.1.5.7`; it lacks `ZSTD_zeroLiteralsBufferPadding` and has 2 of the fix's 14 distinct added code lines (comment, blank and lone-brace lines excluded), while the one in `2.2.0+zstd.1.6.0` has all 14. Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd.
+agentgateway v1.7.0 locks `zstd-sys 2.1.2+zstd.1.5.7`. Its vendored `zstd_decompress_block.c` is byte-identical to the one in `2.1.3+zstd.1.5.7`; it lacks `ZSTD_zeroLiteralsBufferPadding` and has 2 of the fix's 14 distinct added code lines (comment, blank and lone-brace lines excluded), while the one in `2.2.0+zstd.1.6.0` has all 14. Its `ruzstd 0.9.1`, used by `tiktoken`, is a separate Rust decoder, not libzstd. agentgateway v1.8.0 and v1.8.1 lock `zstd-sys 2.1.3+zstd.1.5.7`, which the paragraph above shows has the same unpatched libzstd 1.5.7; the decode run below was not repeated on v1.8.1.
 
-agentgateway decodes zstd on LLM routes (`llm/mod.rs`), under the HTTP compression policy (`http/compression/mod.rs`), in OIDC session cookies after decryption (`http/oidc/session.rs`) and in MCP upstream responses (`mcp/upstream/streamablehttp.rs`, `mcp/upstream/sse.rs`, `mcp/session.rs`). Run on 2026-12-08, both the v1.7.0 linux-amd64 release binary and the arm64 variant of the pinned image decode an MCP upstream response sent with `Content-Encoding: zstd`, although the gateway asked for `identity`, and fail a malformed frame with libzstd's "Unsupported frame parameter". So an MCP upstream reaches the decoder: the loopback fake upstream in live-run, and the configured upstream of the quickstart `gateway`. All three quickstart agentgateway services, `gateway`, `gitea-mcp-tls` and `github-mcp-tls`, run this image; the two sidecars are HTTPS proxies with no MCP target and no compression policy, and whether they decode zstd was not tested.
+agentgateway decodes zstd on LLM routes (`llm/mod.rs`), under the HTTP compression policy (`http/compression/mod.rs`), in OIDC session cookies after decryption (`http/oidc/session.rs`) and in MCP upstream responses (`mcp/upstream/streamablehttp.rs`, `mcp/upstream/sse.rs`, `mcp/session.rs`). Run on 2026-12-08, both the v1.7.0 linux-amd64 release binary and the arm64 variant of the v1.7.0 image then pinned decode an MCP upstream response sent with `Content-Encoding: zstd`, although the gateway asked for `identity`, and fail a malformed frame with libzstd's "Unsupported frame parameter". So an MCP upstream reaches the decoder: the loopback fake upstream in live-run, and the configured upstream of the quickstart `gateway`. All three quickstart agentgateway services, `gateway`, `gitea-mcp-tls` and `github-mcp-tls`, run this image; the two sidecars are HTTPS proxies with no MCP target and no compression policy, and whether they decode zstd was not tested.
 
 Observed on the previous pin, `claude` 2.1.301 sends `Accept-Encoding: gzip, deflate, br, zstd` to its API base URL and decodes a zstd-encoded streaming response (run on 2026-12-08 against a fake API on loopback). So the API endpoint reaches a zstd decoder, not shown to be libzstd. In live-run, as launched and with the tools it exposes, `claude` reaches MCP only through the stdio shim: `run.py` (lines 510-519) passes only the generated stdio config with `--strict-mcp-config`, `--tools ""`, `--setting-sources ""` and a minimal environment.
 
@@ -535,7 +535,7 @@ check-config refuses a gateway `maxBufferSize` over 2 MiB. [AGENTGATEWAY.md](AGE
 
 The earlier order took the slot first and the entry last. A call shed for lack of a slot, or abandoned while it waited, left its entry and the released credential in memory until `inflight_ttl`, and counted against `inflight_max` and the tenant's share, so shed results could refuse later releases as `inflight_full`. A result with no entry held a slot and a scan worker's queue place before it was refused. Taking the entry first removes both.
 
-The input cap matches the body limit agentgateway v1.7.0 already enforces, so the redactor no longer accepts scans the gateway never delivers: one 2 MiB result (an array of empty objects) peaked at 54 MiB of Python heap in the scan, measured with `tracemalloc` on 2026-11-29. The output cap stays at 4 MiB because redaction re-encodes with ASCII escapes and can grow a result.
+The input cap matches the body limit agentgateway v1.8.1 already enforces, so the redactor no longer accepts scans the gateway never delivers: one 2 MiB result (an array of empty objects) peaked at 54 MiB of Python heap in the scan, measured with `tracemalloc` on 2026-11-29. The output cap stays at 4 MiB because redaction re-encodes with ASCII escapes and can grow a result.
 
 The gate on unmatched records exists because claim-first moved that record ahead of the slot: without it a flood of unmatched or replayed results, or every result in flight across a custodian restart, would put up to 32 gRPC threads into docket appends behind the client lock releases use.
 
@@ -566,9 +566,9 @@ Freeing the entry from the shed path instead of claiming first (leaves the unmat
 
 ### Decision
 
-agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and nothing in the gateway or the custodian sets a deadline on a whole call; the client's read deadline (30 s by default, counted from the response headers) ends only its own wait. With agentgateway v1.7.0 it narrows both gaps instead:
+agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and nothing in the gateway or the custodian sets a deadline on a whole call; the client's read deadline (30 s by default, counted from the response headers) ends only its own wait. With agentgateway v1.8.1 it narrows both gaps instead:
 
-- check-config requires `frontendPolicies.accessLog.remove` to include `mcp.error.message`, refuses `config.logging` keys other than `level` and `format`, and refuses `fields` under `config.tracing` and `config.metrics`, so the measured access line does not keep the upstream error message.
+- check-config requires `frontendPolicies.accessLog.remove` to include `mcp.error.message`, refuses `config.logging` keys other than `level` and `format`, and refuses `config.tracing` and `config.metrics`, so the measured access line does not keep the upstream error message.
 - The client and the proxy report a JSON-RPC error as `OutcomeUnknown` without its text and skip stream messages for other ids.
 - A result that arrives after `inflight_ttl` is refused as `response_unmatched` and, within the limit in D27, recorded under decide's entry when the clearance verifies.
 

@@ -26,7 +26,7 @@ import upstream  # noqa: E402
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_BAILIFF_CACHE", str(tmp_path))
-    return tmp_path / "agentgateway" / "v1.7.0"
+    return tmp_path / "agentgateway" / "v1.8.1"
 
 
 def place(cache, name):
@@ -66,7 +66,7 @@ def test_the_cache_defaults_to_the_fetch_script_location(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.setattr(run.sys, "platform", "linux")
     monkeypatch.setattr(run.platform, "machine", lambda: "x86_64")
-    binary = place(tmp_path / "agent-bailiff" / "agentgateway" / "v1.7.0", "linux-amd64")
+    binary = place(tmp_path / "agent-bailiff" / "agentgateway" / "v1.8.1", "linux-amd64")
     assert run.gateway_binary() == binary
 
 
