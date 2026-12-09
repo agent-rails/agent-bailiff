@@ -6,6 +6,7 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Kubernetes transport: a response with fewer body bytes than its `Content-Length` is refused as unavailable instead of returned as complete, for the effector and the webhook audit.
 - Quickstart certificates: `examples/quickstart/issue_certs.py check` reports every problem it finds. A fault in one leaf's certificate or key, or a probe that cannot start, no longer hides the other problems, and a key with an unknown algorithm is reported instead of raising.
 - `check` and the `issue` keep path report a `ca.pem` that holds other than one PEM block or that OpenSSL cannot load, and a CA that is not self-signed, has an unreadable public key or extensions, or is not a CA limited to path length 0.
 - Under `check --keys`, and when `issue` keeps a set, each service completes an in-memory TLS handshake with its own certificate and key against a Python client that trusts `ca.pem` with default verification. A set that client rejects is reported. agentgateway verifies with its own TLS stack, which this handshake does not exercise.

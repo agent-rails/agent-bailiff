@@ -867,6 +867,7 @@ def test_the_transport_refuses_an_oversized_2xx_body(monkeypatch, tmp_path):
 class PooledResponse:
     def __init__(self, status=200, body=b"{}", will_close=False, headers=None):
         self.status, self.body, self.will_close, self.headers = status, body, will_close, headers or {}
+        self.length = None
 
     def getheader(self, name):
         return self.headers.get(name)
@@ -920,6 +921,60 @@ def pooled(monkeypatch, tmp_path):
 
     monkeypatch.setattr(kubernetes.http.client, "HTTPSConnection", connect)
     return kubernetes.PooledTransport("127.0.0.1", 6443, tmp_path / "ca.crt", 2)
+
+
+@pytest.fixture
+def plain_server(monkeypatch, tmp_path):
+    import http.client
+    import socket
+
+    from agent_bailiff.effector import kubernetes
+
+    monkeypatch.setattr(kubernetes.ssl, "create_default_context", lambda cafile: None)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    monkeypatch.setattr(
+        kubernetes.http.client,
+        "HTTPSConnection",
+        lambda host, port, timeout, context: http.client.HTTPConnection(host, port, timeout=timeout),
+    )
+    served = []
+
+    def serve(raw):
+        def run():
+            connection, _ = listener.accept()
+            connection.recv(65536)
+            connection.sendall(raw)
+            connection.close()
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        served.append(thread)
+        return kubernetes.PooledTransport("127.0.0.1", port, tmp_path / "ca.crt", 1)
+
+    yield serve
+    for thread in served:
+        thread.join(5)
+    listener.close()
+
+
+def test_the_pooled_transport_refuses_a_body_shorter_than_its_content_length(plain_server):
+    transport = plain_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + b'{"items": []}')
+    with pytest.raises(KubernetesUnavailable, match="IncompleteRead"):
+        transport.request("GET", "/api", {}, None)
+
+
+def test_the_pooled_transport_accepts_a_full_body_on_a_closed_connection(plain_server):
+    body = b'{"items": []}'
+    transport = plain_server(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    assert transport.request("GET", "/api", {}, None) == (200, body)
+
+
+def test_the_pooled_transport_accepts_a_body_without_a_content_length_that_ends_at_the_close(plain_server):
+    transport = plain_server(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + b'{"items": []}')
+    assert transport.request("GET", "/api", {}, None) == (200, b'{"items": []}')
 
 
 def test_the_pooled_transport_reuses_an_idle_connection(pooled):
