@@ -48,7 +48,7 @@ sub_agent = BailiffClient(url, Holder(task_root, links, sub_agent_key, decider_i
 
 ## Session
 
-- MCP Streamable HTTP. `initialize` offers `2025-11-25` and accepts `2025-11-25` or `2025-06-18`; any other version fails with `GatewayError`. agentgateway v1.7.0 negotiates `2025-11-25`.
+- MCP Streamable HTTP. `initialize` offers `2025-11-25` and accepts `2025-11-25` or `2025-06-18`; any other version fails with `GatewayError`. agentgateway v1.7.0 and v1.8.1 (rmcp 3.9) negotiate `2025-11-25`.
 - After `initialize` the client sends `notifications/initialized`, then sends `MCP-Protocol-Version` on every request, and `Mcp-Session-Id` when the gateway returned one.
 - HTTP 404 on a request that carried a session id ends the session. The next use initializes again after a jittered delay. A `tools/call` that got the 404 returns `OutcomeUnknown("session_expired")` and is not resent; `tools/list` initializes again and retries once.
 - `initialize`, `notifications/initialized` and `tools/list` retry up to 3 attempts with full-jitter backoff (0.2 s base, 2 s cap) on a transport error or HTTP 429, 502, 503 or 504. `tools/call` is never retried.

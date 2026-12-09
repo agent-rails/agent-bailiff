@@ -384,11 +384,11 @@ def test_the_live_run_image_pins_every_input_by_digest():
     assert "--platform" not in dockerfile
     added = dict(re.findall(r"ADD --checksum=sha256:([0-9a-f]{64}) --chmod=0755 \\\n\s+(\S+)", dockerfile))
     assert len(added) == 4
-    pins = (ROOT / "adapters" / "agentgateway" / "agentgateway-v1.7.0.sha256").read_text()
+    pins = (ROOT / "adapters" / "agentgateway" / "agentgateway-v1.8.1.sha256").read_text()
     for architecture in ("amd64", "arm64"):
         name = f"agentgateway-linux-{architecture}"
         gateway = re.search(rf"^([0-9a-f]{{64}})  {name}$", pins, re.MULTILINE).group(1)
-        assert added[gateway].endswith(f"/v1.7.0/{name}")
+        assert added[gateway].endswith(f"/v1.8.1/{name}")
         kubectl = [url for url in added.values() if url.endswith(f"/bin/linux/{architecture}/kubectl")]
         assert len(kubectl) == 1
     assert "npm ci" in dockerfile and "npm install" not in dockerfile

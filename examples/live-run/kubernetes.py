@@ -1,5 +1,5 @@
 """Live run against Kubernetes: every agent-bailiff component and the effector deployed through the CLI,
-agentgateway v1.7.0, a disposable cluster, and Claude Code (headless) as the agent. See README.md."""
+agentgateway v1.8.1, a disposable cluster, and Claude Code (headless) as the agent. See README.md."""
 
 from __future__ import annotations
 
