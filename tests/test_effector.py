@@ -947,7 +947,7 @@ def plain_server(monkeypatch, tmp_path):
     )
     served = []
 
-    def serve(raw):
+    def serve(raw, unpooled=False):
         def run():
             connection, _ = listener.accept()
             connection.recv(65536)
@@ -957,6 +957,8 @@ def plain_server(monkeypatch, tmp_path):
         thread = threading.Thread(target=run)
         thread.start()
         served.append(thread)
+        if unpooled:
+            return kubernetes.HttpsTransport("127.0.0.1", port, tmp_path / "ca.crt")
         return kubernetes.PooledTransport("127.0.0.1", port, tmp_path / "ca.crt", 1)
 
     yield serve
@@ -981,6 +983,20 @@ def test_the_pooled_transport_accepts_a_full_body_under_a_deadline(plain_server)
     body = b'{"items": []}'
     transport = plain_server(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
     assert transport.request("GET", "/api", {}, None, deadline=time.monotonic() + 5) == (200, body)
+
+
+def test_the_transport_refuses_a_body_shorter_than_its_content_length(plain_server):
+    transport = plain_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + b'{"items": []}', unpooled=True)
+    with pytest.raises(KubernetesUnavailable, match="IncompleteRead"):
+        transport.request("GET", "/api", {}, None)
+
+
+def test_the_transport_accepts_a_full_body(plain_server):
+    body = b'{"items": []}'
+    transport = plain_server(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body, unpooled=True
+    )
+    assert transport.request("GET", "/api", {}, None) == (200, body)
 
 
 def test_the_pooled_transport_accepts_a_full_body_on_a_closed_connection(plain_server):

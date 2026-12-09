@@ -134,6 +134,8 @@ class HttpsTransport:
             data = response.read(self._max + 1)
             if len(data) > self._max:
                 raise KubernetesUnavailable("response larger than the limit")
+            if response.length:
+                raise http.client.IncompleteRead(data, response.length)
             return response.status, data
         except (OSError, http.client.HTTPException) as exc:
             raise KubernetesUnavailable(str(exc)) from None
