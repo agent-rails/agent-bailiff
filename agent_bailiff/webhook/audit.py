@@ -6,12 +6,21 @@ import json
 import math
 import random
 import threading
+import time
 import urllib.parse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from agent_bailiff.effector.kubernetes import KubernetesUnavailable, Throttled, Transport
+from agent_bailiff.effector.drift import MAX_PAGES, AuditTransport
+from agent_bailiff.effector.kubernetes import (
+    TIMEOUT_SECONDS,
+    DeadlinePassed,
+    KubernetesUnavailable,
+    Throttled,
+    expired,
+    token_times,
+)
 from agent_bailiff.webhook.guard import (
     CONTROLLERS,
     NAMESPACE_GUARD,
@@ -58,7 +67,8 @@ CONSTRAINED = "authentication.k8s.io"
 NODE_VERBS = ("impersonate:arbitrary-node", "impersonate:associated-node")
 SERVICE_ACCOUNT = "system:serviceaccount:"
 REVIEW_WORKERS = 8
-REVIEW_DEADLINE_SECONDS = 300.0
+DEADLINE_SECONDS = 300.0
+TOKEN_SKEW_SECONDS = 5
 THROTTLE_RETRIES = 5
 RETRY_BASE_SECONDS = 0.5
 RETRY_MAX_SECONDS = 8.0
@@ -68,6 +78,7 @@ BINDING_PATHS = (
     "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings?limit=500",
     "/apis/rbac.authorization.k8s.io/v1/rolebindings?limit=500",
 )
+BINDING_KINDS = ("cluster role binding", "role binding")
 REVIEWED_GROUPS = (None, "system:nodes", "system:masters")
 METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
 Review = tuple[str, str, str | None, str | None, str | None, tuple[str, ...]]
@@ -370,6 +381,29 @@ class ReviewNotStarted(Exception):
     pass
 
 
+class AuditIncomplete(Exception):
+    pass
+
+
+class AuditDeadlineExceeded(AuditIncomplete):
+    pass
+
+
+def _incomplete(inventory: str, problem: object, remedy: str = "rerun audit") -> AuditIncomplete:
+    return AuditIncomplete(f"webhook audit incomplete, cannot read the {inventory} list: {problem}; {remedy}")
+
+
+def _review_failure(failure: BaseException) -> BaseException:
+    if isinstance(failure, RuntimeError):
+        return AuditIncomplete(f"webhook audit incomplete, an access review failed: {failure}")
+    return failure
+
+
+def _shown_path(path: str) -> str:
+    base, separator, _ = path.partition("&continue=")
+    return f"{base} (next page)" if separator else base
+
+
 def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
     if retry_after is None:
         return random.uniform(0, min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2**attempt))
@@ -384,7 +418,7 @@ def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
 class WebhookAudit:
     def __init__(
         self,
-        transport: Transport,
+        transport: AuditTransport,
         token: str,
         manifests: Mapping[str, Any],
         effector_namespace: str,
@@ -392,9 +426,15 @@ class WebhookAudit:
         synthetic_users: Sequence[str],
         tenant_namespaces: Sequence[str],
         review_workers: int = REVIEW_WORKERS,
-        review_deadline: float = REVIEW_DEADLINE_SECONDS,
+        deadline: float = DEADLINE_SECONDS,
+        clock: Callable[[], float] = lambda: time.time(),
     ) -> None:
+        times = token_times(token)
+        if times is None:
+            raise ValueError("the webhook audit token must be a service account token with iat and exp claims")
+        self._expires = times[1]
         self._transport = transport
+        self._clock = clock
         self._token = token
         self._manifests = manifests
         self._namespace = effector_namespace
@@ -404,14 +444,16 @@ class WebhookAudit:
         if isinstance(review_workers, bool) or not isinstance(review_workers, int) or review_workers < 1:
             raise ValueError("review_workers must be a positive integer")
         if (
-            isinstance(review_deadline, bool)
-            or not isinstance(review_deadline, (int, float))
-            or not math.isfinite(review_deadline)
-            or review_deadline <= 0
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+            or deadline <= 0
         ):
-            raise ValueError("review_deadline must be a positive number of seconds")
+            raise ValueError("deadline must be a positive number of seconds")
         self._review_workers = review_workers
-        self._review_deadline = review_deadline
+        self._deadline_seconds = deadline
+        self._limit: float = deadline
+        self._deadline = math.inf
         if sorted(item["kind"] for item in manifests["items"]) != list(REQUIRED_KINDS):
             raise ValueError(
                 "audit needs the full webhook manifest set; render it without --phase in Audit mode "
@@ -443,35 +485,89 @@ class WebhookAudit:
         accept: str = "application/json",
     ) -> dict[str, Any]:
         stop = stop or threading.Event()
+        shown = _shown_path(path)
         headers = {"Authorization": f"Bearer {self._token}", "Accept": accept}
         data = None if body is None else json.dumps(body).encode()
         if data is not None:
             headers["Content-Type"] = "application/json"
         for attempt in range(THROTTLE_RETRIES + 1):
             if stop.is_set():
-                raise RuntimeError(f"webhook audit stopped before {path}; the audit has already failed")
+                raise RuntimeError(f"webhook audit stopped before {shown}; the audit has already failed")
+            if expired(self._token, self._clock()):
+                raise RuntimeError(
+                    f"the webhook audit token expired before {method} {shown}; install a fresh token, then rerun audit"
+                )
+            timeout = min(TIMEOUT_SECONDS, self._remaining())
             try:
-                status, response = self._transport.request(method, path, headers, data)
+                status, response = self._transport.request(
+                    method, path, headers, data, timeout=timeout, deadline=self._deadline
+                )
             except Throttled as exc:
                 if attempt == THROTTLE_RETRIES:
                     raise RuntimeError(
-                        f"webhook audit API returned 429 for {path} after {THROTTLE_RETRIES} retries; "
+                        f"webhook audit API returned 429 for {shown} after {THROTTLE_RETRIES} retries; "
                         "lower --review-workers, then rerun audit"
                     ) from None
-                if stop.wait(_retry_delay(attempt, exc.retry_after, path)):
-                    raise RuntimeError(f"webhook audit stopped retrying {path}; the audit has already failed") from None
+                delay = _retry_delay(attempt, exc.retry_after, shown)
+                if delay >= self._remaining():
+                    raise self._overrun() from None
+                if stop.wait(delay):
+                    raise RuntimeError(
+                        f"webhook audit stopped retrying {shown}; the audit has already failed"
+                    ) from None
                 continue
+            except DeadlinePassed:
+                raise self._overrun() from None
             except KubernetesUnavailable as exc:
-                raise RuntimeError(f"webhook audit request for {path} failed: {exc}") from None
+                raise RuntimeError(f"webhook audit request for {shown} failed: {exc}") from None
             break
         if status not in (200, 201):
-            raise RuntimeError(f"webhook audit API returned {status} for {path}")
-        result = json.loads(response)
+            raise RuntimeError(f"webhook audit API returned {status} for {shown}")
+        try:
+            result = json.loads(response)
+        except (ValueError, RecursionError):
+            raise AuditIncomplete(
+                f"webhook audit incomplete, the API server returned a response that is not JSON for {shown}"
+            ) from None
         if not isinstance(result, dict):
             raise RuntimeError("webhook audit API returned a non-object")
         return result
 
+    def _remaining(self) -> float:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise self._overrun()
+        return left
+
+    def _overrun(self) -> AuditDeadlineExceeded:
+        if self._limit < self._deadline_seconds:
+            return AuditDeadlineExceeded(
+                f"webhook audit passed its {max(self._limit, 0):g} s deadline, the token's exp less "
+                f"{TOKEN_SKEW_SECONDS} s; install a fresh token, then rerun audit"
+            )
+        return AuditDeadlineExceeded(
+            f"webhook audit passed its {self._deadline_seconds:g} s deadline; "
+            "check API server latency, then rerun audit with a longer --deadline"
+        )
+
     def check(self) -> list[str]:
+        try:
+            problems = self._check()
+        except AuditIncomplete as exc:
+            raise type(exc)(self._redact(str(exc))) from None
+        return [self._redact(problem) for problem in problems]
+
+    def _redact(self, text: str) -> str:
+        for secret in (self._token, *self._token.split(".")):
+            if secret:
+                text = text.replace(secret, "[redacted]")
+        return text
+
+    def _check(self) -> list[str]:
+        self._limit = min(self._deadline_seconds, self._expires - TOKEN_SKEW_SECONDS - self._clock())
+        if self._limit <= 0:
+            raise self._overrun()
+        self._deadline = time.monotonic() + self._limit
         problems: list[str] = []
         self._nodes = set()
         self._groups = set()
@@ -503,15 +599,15 @@ class WebhookAudit:
                     f"{item['metadata']['name']} differs from generated manifest; restore the generated object "
                     "or move webhook to Audit mode, investigate, then rerun audit"
                 )
-        problems.extend(self._cluster_nodes())
-        problems.extend(self._bound_groups())
+        self._cluster_nodes()
+        self._bound_groups()
         problems.extend(self._access_reviews())
         return problems
 
     def _list(self, path: str, kind: str, accept: str = "application/json") -> list[dict[str, Any]]:
         listed: list[dict[str, Any]] = []
         page_path = path
-        while True:
+        for _ in range(MAX_PAGES):
             page = self._request("GET", page_path, accept=accept)
             items = page.get("items")
             metadata = page.get("metadata", {})
@@ -526,48 +622,50 @@ class WebhookAudit:
             if not token:
                 return listed
             page_path = f"{path}&continue={urllib.parse.quote(token, safe='')}"
+        raise ValueError(f"webhook audit API returned {kind} with more than {MAX_PAGES} pages")
 
-    def _cluster_nodes(self) -> list[str]:
+    def _cluster_nodes(self) -> None:
         try:
             nodes = self._list(NODES_PATH, "nodes", METADATA_LIST)
         except ValueError as exc:
-            return [f"node: {exc}; rerun audit"]
+            raise _incomplete("node", exc) from None
         except RuntimeError as exc:
-            return [
-                f"node: {exc}; grant the audit account list on nodes with agent-bailiff effector manifests, "
-                "then rerun audit"
-            ]
+            raise _incomplete(
+                "node",
+                exc,
+                "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit",
+            ) from None
         for node in nodes:
             metadata = node.get("metadata")
             name = metadata.get("name") if isinstance(metadata, dict) else None
             if not isinstance(name, str) or not name:
-                return ["node: webhook audit API returned a node without a name; rerun audit"]
+                raise _incomplete("node", "webhook audit API returned a node without a name")
             self._nodes.add(name)
-        return []
 
-    def _bound_groups(self) -> list[str]:
-        for path in BINDING_PATHS:
+    def _bound_groups(self) -> None:
+        for kind, path in zip(BINDING_KINDS, BINDING_PATHS, strict=True):
             try:
-                bindings = self._list(path, "role bindings")
+                bindings = self._list(path, f"{kind}s")
             except ValueError as exc:
-                return [f"group: {exc}; rerun audit"]
+                raise _incomplete(kind, exc) from None
             except RuntimeError as exc:
-                return [
-                    f"group: {exc}; grant the audit account list on role bindings with agent-bailiff effector "
-                    "manifests, then rerun audit"
-                ]
+                raise _incomplete(
+                    kind,
+                    exc,
+                    "grant the audit account list on role bindings with agent-bailiff effector manifests, "
+                    "then rerun audit",
+                ) from None
             for binding in bindings:
                 subjects = binding.get("subjects", [])
                 if not isinstance(subjects, list) or not all(isinstance(subject, dict) for subject in subjects):
-                    return ["group: webhook audit API returned a role binding with invalid subjects; rerun audit"]
+                    raise _incomplete(kind, f"webhook audit API returned a {kind} with invalid subjects")
                 for subject in subjects:
                     if subject.get("kind") != "Group":
                         continue
                     name = subject.get("name")
                     if not isinstance(name, str) or not name:
-                        return ["group: webhook audit API returned a group subject without a name; rerun audit"]
+                        raise _incomplete(kind, "webhook audit API returned a group subject without a name")
                     self._groups.add(name)
-        return []
 
     def _rollout(self, live: Mapping[str, Any]) -> list[str]:
         status = live.get("status")
@@ -679,19 +777,16 @@ class WebhookAudit:
                 executor.map(
                     functools.partial(self._denied, stop=stop, failures=failures),
                     [review for _, review in requests],
-                    timeout=self._review_deadline,
+                    timeout=self._remaining(),
                 )
             )
         except TimeoutError:
             if failures:
-                raise failures[0] from None
-            raise RuntimeError(
-                f"access reviews did not finish within {self._review_deadline} seconds; "
-                "check API server latency, then rerun audit"
-            ) from None
+                raise _review_failure(failures[0]) from None
+            raise self._overrun() from None
         except Exception:
             if failures:
-                raise failures[0] from None
+                raise _review_failure(failures[0]) from None
             raise
         finally:
             stop.set()

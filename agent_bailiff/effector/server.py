@@ -95,14 +95,7 @@ class Effector:
         if not self._record(attempt):
             return _error("docket_unavailable")
         if self._suspension.suspended is not False:
-            self._record(
-                replace(
-                    self._entry(checked, "outcome", now),
-                    parent_entry=attempt.entry_id,
-                    outcome="refused",
-                    reason="suspended",
-                )
-            )
+            self._refuse_outcome(checked, attempt, "suspended", now)
             return _error("suspended")
         try:
             result = self._client.call(
@@ -116,14 +109,7 @@ class Effector:
             )
         except TokenExpired:
             logger.warning("effector refused a call: its cluster token has expired")
-            self._record(
-                replace(
-                    self._entry(checked, "outcome", now),
-                    parent_entry=attempt.entry_id,
-                    outcome="refused",
-                    reason="token_expired",
-                )
-            )
+            self._refuse_outcome(checked, attempt, "token_expired", now)
             return _error("token_expired")
         except Exception:
             logger.exception("kubernetes call failed; the outcome is unknown")
@@ -133,7 +119,7 @@ class Effector:
             return _error("outcome_unknown")
         performed = 200 <= result.status < 300
         outcome = "done" if performed else ("refused" if 400 <= result.status < 500 else "outcome_unknown")
-        recorded = self._record(
+        status = self._append(
             replace(
                 self._entry(checked, "outcome", now),
                 parent_entry=attempt.entry_id,
@@ -142,9 +128,11 @@ class Effector:
                 reason=str(result.status),
             )
         )
+        if outcome == "refused":
+            self._log_unrecorded(status, checked, str(result.status))
         if outcome != "done":
             return _error(f"kubernetes_{result.status}" if outcome == "refused" else "outcome_unknown")
-        if not recorded:
+        if status != "recorded":
             return _error("outcome_unknown")
         text = result.payload if isinstance(result.payload, str) else json.dumps(result.payload, sort_keys=True)
         if len(text.encode()) > checked.operation.max_response_bytes:
@@ -154,16 +142,27 @@ class Effector:
     def _refuse(self, checked: CheckedCall, reason: str, now: int) -> dict[str, Any]:
         handles = {"tenant": checked.release.tenant, "task": checked.release.task}
         status = self._append(replace(self._entry(checked, "refuse", now), reason=reason, handles=handles))
-        if status != "recorded":
-            event = {
-                "event": "effector_refusal_unrecorded",
-                "docket": status,
-                "op_id": checked.release.op_id,
-                "reason": reason,
-            }
-            event.update(handles)
-            logger.error("%s", json.dumps(event, sort_keys=True))
+        self._log_unrecorded(status, checked, reason)
         return _error(reason)
+
+    def _refuse_outcome(self, checked: CheckedCall, attempt: Entry, reason: str, now: int) -> None:
+        outcome = replace(
+            self._entry(checked, "outcome", now), parent_entry=attempt.entry_id, outcome="refused", reason=reason
+        )
+        self._log_unrecorded(self._append(outcome), checked, reason)
+
+    def _log_unrecorded(self, status: str, checked: CheckedCall, reason: str) -> None:
+        if status == "recorded":
+            return
+        event = {
+            "event": "effector_refusal_unrecorded",
+            "docket": status,
+            "op_id": checked.release.op_id,
+            "reason": reason,
+            "tenant": checked.release.tenant,
+            "task": checked.release.task,
+        }
+        logger.error("%s", json.dumps(event, sort_keys=True))
 
     def _entry(self, checked: CheckedCall, decision: str, now: int) -> Entry:
         release, clearance = checked.release, checked.clearance
