@@ -13,7 +13,14 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from agent_bailiff.effector.drift import MAX_PAGES, AuditTransport
-from agent_bailiff.effector.kubernetes import TIMEOUT_SECONDS, KubernetesUnavailable, Throttled, expired, token_times
+from agent_bailiff.effector.kubernetes import (
+    TIMEOUT_SECONDS,
+    DeadlinePassed,
+    KubernetesUnavailable,
+    Throttled,
+    expired,
+    token_times,
+)
 from agent_bailiff.webhook.guard import (
     CONTROLLERS,
     NAMESPACE_GUARD,
@@ -486,7 +493,9 @@ class WebhookAudit:
                 )
             timeout = min(TIMEOUT_SECONDS, self._remaining())
             try:
-                status, response = self._transport.request(method, path, headers, data, timeout=timeout)
+                status, response = self._transport.request(
+                    method, path, headers, data, timeout=timeout, deadline=self._deadline
+                )
             except Throttled as exc:
                 if attempt == THROTTLE_RETRIES:
                     raise RuntimeError(
@@ -499,6 +508,8 @@ class WebhookAudit:
                 if stop.wait(delay):
                     raise RuntimeError(f"webhook audit stopped retrying {path}; the audit has already failed") from None
                 continue
+            except DeadlinePassed:
+                raise self._overrun() from None
             except KubernetesUnavailable as exc:
                 raise RuntimeError(f"webhook audit request for {path} failed: {exc}") from None
             break

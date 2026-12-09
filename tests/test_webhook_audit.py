@@ -1,12 +1,15 @@
 import copy
 import json
+import subprocess
+import sys
 import threading
 import time
 
 import pytest
-from test_effector import AUDIT_TOKEN, CATALOG, NESTED_TOKEN, NOW, service_account_token
+from test_effector import AUDIT_TOKEN, CATALOG, NESTED_TOKEN, NOW, SlowApiServer, service_account_token
 
-from agent_bailiff.effector.kubernetes import KubernetesUnavailable, Throttled, retry_after_seconds
+from agent_bailiff.custodian.files import create_owned
+from agent_bailiff.effector.kubernetes import DeadlinePassed, KubernetesUnavailable, Throttled, retry_after_seconds
 from agent_bailiff.webhook import audit as audit_module
 from agent_bailiff.webhook import cli as webhook_cli
 from agent_bailiff.webhook.audit import (
@@ -124,7 +127,7 @@ class FakeApi:
     def endpoints(self):
         return self.objects[self.slices_path]["items"][0]["endpoints"]
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method == "GET":
             return (200, json.dumps(self.objects[path]).encode()) if path in self.objects else (404, b"")
         review = json.loads(body)
@@ -683,7 +686,7 @@ def test_every_group_named_in_a_role_binding_is_reviewed_for_impersonation():
 
 
 class GroupGrant(FakeApi):
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method == "POST" and json.loads(body)["spec"]["resourceAttributes"].get("name") == "ops-admins":
             self.reviews.append(json.loads(body)["spec"])
             return 200, json.dumps({"status": {"allowed": True}}).encode()
@@ -747,7 +750,7 @@ class PagedNodes(FakeApi):
         }
         self.accepts = []
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if path.startswith(NODES_PATH):
             self.accepts.append(headers["Accept"])
         return super().request(method, path, headers, body)
@@ -804,7 +807,7 @@ class SlowReviews(FakeApi):
         self.active = 0
         self.peak = 0
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method == "GET":
             return super().request(method, path, headers, body)
         with self.lock:
@@ -880,7 +883,7 @@ def test_access_reviews_past_the_deadline_fail_the_audit():
 
 
 class FailingReviews(FakeApi):
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method == "GET":
             return super().request(method, path, headers, body)
         return 500, b""
@@ -913,7 +916,7 @@ class ThrottledApi(FakeApi):
         self.lock = threading.Lock()
         self.throttles = 0
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method in self.methods:
             with self.lock:
                 if self.throttles < self.throttled:
@@ -945,7 +948,7 @@ class HeldApi(ThrottledApi):
         self.unheld = unheld
         self.released = threading.Event()
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method in self.methods and self.throttles >= self.unheld:
             self.released.wait(5)
         return super().request(method, path, headers, body)
@@ -1066,7 +1069,7 @@ class FirstReviewThrottled(FakeApi):
         super().__init__(manifests)
         self.first = None
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method == "GET":
             return super().request(method, path, headers, body)
         if json.loads(body) == self.first:
@@ -1127,7 +1130,7 @@ class InvalidRetryAfterApi(FakeApi):
         self.method = method
         self.refused = []
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method == self.method and not self.refused:
             self.refused.append(path)
             raise Throttled(retry_after_seconds("1.5", time.time()))
@@ -1233,7 +1236,7 @@ class TimeoutRecordingApi(FakeApi):
         super().__init__(manifests)
         self.timeouts = []
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         self.timeouts.append(timeout)
         return super().request(method, path, headers, body)
 
@@ -1254,7 +1257,7 @@ class EndlessNodes(FakeApi):
         super().__init__(manifests)
         self.pages = 0
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if not path.startswith(NODES_PATH):
             return super().request(method, path, headers, body)
         self.pages += 1
@@ -1277,7 +1280,7 @@ class EndlessClusterRoleBindings(FakeApi):
         super().__init__(manifests)
         self.pages = 0
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if not path.startswith(BINDING_PATHS[0]):
             return super().request(method, path, headers, body)
         self.pages += 1
@@ -1307,7 +1310,7 @@ class SlowGetsHeldReviews(FakeApi):
         self.lock = threading.Lock()
         self.released = threading.Event()
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method == "GET":
             self.gets += 1
             time.sleep(self.get_delay)
@@ -1394,7 +1397,7 @@ class RecordingApi(FakeApi):
         self.sent = []
         self.clock = clock
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         self.sent.append(headers["Authorization"])
         self.clock.append(NOW + 600)
         return super().request(method, path, headers, body)
@@ -1448,7 +1451,7 @@ class ThrottledUntilExpiryApi(FakeApi):
         self.sent = []
         self.clock = clock
 
-    def request(self, method, path, headers, body, timeout=None):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
         self.sent.append(path)
         self.clock.append(NOW + 600)
         raise Throttled(0.0)
@@ -1662,3 +1665,93 @@ def test_audit_cli_exits_2_on_a_failed_review_and_never_prints_the_token(tmp_pat
     ]
     assert token not in captured.out + captured.err
     assert token.split(".")[1] not in captured.out + captured.err
+
+
+class DeadlineRecordingApi(FakeApi):
+    def __init__(self, manifests):
+        super().__init__(manifests)
+        self.deadlines = []
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        self.deadlines.append(deadline)
+        return super().request(method, path, headers, body)
+
+
+def test_every_request_carries_the_audit_deadline_to_the_transport():
+    manifests = manifests_in("webhook-ns")
+    api = DeadlineRecordingApi(manifests)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], deadline=2.0, clock=lambda: NOW
+    )
+    started = time.monotonic()
+    audit.check()
+    finished = time.monotonic()
+    assert len(api.deadlines) > 100
+    [deadline] = set(api.deadlines)
+    assert started + 2.0 <= deadline <= finished + 2.0
+
+
+class DeadlinePassedApi(FakeApi):
+    def __init__(self, manifests):
+        super().__init__(manifests)
+        self.calls = 0
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        self.calls += 1
+        raise DeadlinePassed("the request passed its deadline while reading the response")
+
+
+def test_a_request_the_transport_stops_at_the_deadline_fails_the_audit_with_the_deadline():
+    manifests = manifests_in("webhook-ns")
+    api = DeadlinePassedApi(manifests)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], deadline=2.0, clock=lambda: NOW
+    )
+    with pytest.raises(audit_module.AuditDeadlineExceeded, match="^webhook audit passed its 2 s deadline; "):
+        audit.check()
+    assert api.calls == 1
+
+
+CLI_DEADLINE = 2.0
+CLI_GRACE = 1.5
+
+
+@pytest.mark.parametrize("trickled", ["GET", "POST"])
+def test_the_audit_cli_exits_within_its_deadline_when_the_api_server_trickles_responses(tmp_path, trickled):
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+
+    def answer(method, path, body):
+        if method == "GET":
+            status, data = api.request(method, path, {}, None)
+        else:
+            status, data = 200, json.dumps({"status": {"allowed": False}}).encode()
+        return status, data, "body" if method == trickled else None
+
+    (tmp_path / "manifest.json").write_text(json.dumps(manifests))
+    token = service_account_token("effector-audit", issued_at=int(time.time()))
+    create_owned(tmp_path / "token", "token", token.encode())
+    started = time.monotonic()
+    subprocess.run([sys.executable, "-c", "import agent_bailiff.webhook.cli"], check=True)
+    startup = time.monotonic() - started
+    server = SlowApiServer(tmp_path, answer, interval=0.25)
+    argv = [
+        sys.executable,
+        "-m",
+        "agent_bailiff.webhook.cli",
+        *audit_argv(tmp_path, "--kube-port", str(server.port), "--deadline", str(CLI_DEADLINE)),
+    ]
+    argv[argv.index("--kube-ca") + 1] = str(server.ca_file)
+    try:
+        started = time.monotonic()
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=CLI_DEADLINE + startup + 5)
+        elapsed = time.monotonic() - started
+    finally:
+        server.stop()
+    assert result.returncode == 2, result.stderr
+    assert elapsed < CLI_DEADLINE + startup + CLI_GRACE, (elapsed, startup)
+    assert (result.stdout, result.stderr.splitlines()) == (
+        "",
+        ["webhook audit passed its 2 s deadline; check API server latency, then rerun audit with a longer --deadline"],
+    )
+    assert token not in result.stdout + result.stderr
