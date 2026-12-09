@@ -249,7 +249,8 @@ def _parser() -> argparse.ArgumentParser:
             tasks.add_argument(
                 "--ledger",
                 type=Path,
-                help="decide's ledger, opened read-only after the docket scan; adds the ledger's revocation state",
+                help="decide's ledger, opened read-only after the docket scan; adds the ledger's revocation state; "
+                "take it, --ledger-uid and --ledger-group from decide's config",
             )
             tasks.add_argument("--ledger-uid", type=int, help="decide's uid, the ledger owner; needs --ledger")
             tasks.add_argument("--ledger-group", type=int, help="the ledger's group; needs --ledger")
