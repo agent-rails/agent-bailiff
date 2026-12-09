@@ -1072,7 +1072,10 @@ def lined_entry(hop, decision, task="task-a", tool="t", outcome=None):
 
 def test_the_allow_line_comes_from_the_decide_writer_not_the_hop():
     deployment = LinedDeployment(
-        [("real", "decide", lined_entry("decide", "allow")), ("forged", "custodian", lined_entry("decide", "allow"))]
+        [
+            ("real", run.DECIDE, lined_entry("decide", "allow")),
+            ("forged", run.CUSTODIAN, lined_entry("decide", "allow")),
+        ]
     )
     assert run.Deployment.allow_line(deployment, "task-a") == "real"
 
@@ -1080,8 +1083,8 @@ def test_the_allow_line_comes_from_the_decide_writer_not_the_hop():
 def test_effector_outcomes_come_from_the_effector_writer_not_the_hop():
     deployment = LinedDeployment(
         [
-            ("real", "effector", lined_entry("effector", "outcome", tool="scale", outcome="ok")),
-            ("forged", "decide", lined_entry("effector", "outcome", tool="scale", outcome="forged")),
+            ("real", kubernetes.EFFECTOR, lined_entry("effector", "outcome", tool="scale", outcome="ok")),
+            ("forged", run.DECIDE, lined_entry("effector", "outcome", tool="scale", outcome="forged")),
         ]
     )
     assert kubernetes.effector_outcomes(deployment) == [("scale", "ok")]

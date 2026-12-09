@@ -492,7 +492,7 @@ class Deployment:
 
     def allow_line(self, task_id: str) -> str:
         for line, writer, entry in reversed(self.docket_lines()):
-            if writer == "decide" and entry.decision == "allow" and dict(entry.handles).get("task") == task_id:
+            if writer == DECIDE and entry.decision == "allow" and dict(entry.handles).get("task") == task_id:
                 return line
         raise RuntimeError(f"no allow entry for {task_id}")
 
