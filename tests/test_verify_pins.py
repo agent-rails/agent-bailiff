@@ -317,8 +317,9 @@ def test_an_image_built_locally_but_pulled_first_is_refused():
     assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: image: app:dev"]
 
 
-def test_an_image_built_locally_with_pull_policy_build_is_allowed():
-    text = "services:\n  app:\n    build: .\n    pull_policy: build\n    image: app:dev\n"
+@pytest.mark.parametrize("policy", ["build", "never"])
+def test_an_image_built_locally_that_is_never_pulled_is_allowed(policy):
+    text = f"services:\n  app:\n    build: .\n    pull_policy: {policy}\n    image: app:dev\n"
     assert verify_pins.compose_errors("compose.yaml", text) == []
 
 

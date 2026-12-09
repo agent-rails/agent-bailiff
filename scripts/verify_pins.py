@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
 ATTEMPTS = 3
+NO_PULL = ("build", "never")
 STATUS = r"(?:429|5\d\d)"
 TRANSIENT = re.compile(
     rf"^(?:gh: )?HTTP {STATUS}\b|\(HTTP {STATUS}\)$|unexpected (?:status from [A-Z]+ request to|[A-Z]+ status code)"
@@ -168,7 +169,11 @@ def built_locally(lines: list[str], number: int) -> bool:
     while end + 1 < len(lines) and (not lines[end + 1].strip() or lines[end + 1].startswith(indent)):
         end += 1
     block = lines[start : end + 1]
-    pulled = any(line.startswith(f"{indent}pull_policy:") and line != f"{indent}pull_policy: build" for line in block)
+    pulled = any(
+        line.startswith(f"{indent}pull_policy:")
+        and line not in (f"{indent}pull_policy: {policy}" for policy in NO_PULL)
+        for line in block
+    )
     return not pulled and any(line.startswith(f"{indent}build:") for line in block)
 
 

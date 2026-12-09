@@ -260,11 +260,11 @@ def test_gitea_mcp_is_read_only_without_capabilities(config, name):
     assert "no-new-privileges:true" in service["security_opt"]
 
 
-def test_every_locally_built_service_builds_instead_of_pulling_its_image_name(config):
+def test_no_locally_built_service_pulls_its_image_name(config):
     pulled = {
         name
         for name, service in config["services"].items()
-        if "build" in service and service.get("pull_policy") != "build"
+        if "build" in service and service.get("pull_policy") != "never"
     }
     assert pulled == set()
 
