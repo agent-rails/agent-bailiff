@@ -311,16 +311,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: pr
           persist-credentials: false
           fetch-depth: 2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: trusted
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - run: |
           if [ "$EVENT" = pull_request ]; then
-            python scripts/verify_pins.py --base HEAD^1
+            python trusted/scripts/verify_pins.py --root pr --base HEAD^1
           else
-            python scripts/verify_pins.py
+            python trusted/scripts/verify_pins.py --root pr
           fi
         env:
           EVENT: ${{ github.event_name }}
@@ -382,3 +388,12 @@ def test_the_live_run_image_pins_every_input_by_digest():
     assert added[gateway].endswith("/v1.7.0/agentgateway-linux-amd64")
     assert "npm ci" in dockerfile and "npm install" not in dockerfile
     assert "--require-hashes -r /tmp/requirements-ci.txt" in dockerfile
+
+
+def test_the_pin_check_runs_the_verifier_from_the_base_revision_and_never_from_the_pull_request():
+    text = PIN_CHECK.read_text()
+    assert "pull_request_target" not in text
+    assert "ref: ${{ github.event.pull_request.base.sha || github.sha }}" in text
+    assert "python pr/" not in text
+    assert "python scripts/" not in text
+    assert text.count("python trusted/scripts/verify_pins.py --root pr") == 2
