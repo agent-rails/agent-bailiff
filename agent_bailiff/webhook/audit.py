@@ -58,7 +58,7 @@ CONSTRAINED = "authentication.k8s.io"
 NODE_VERBS = ("impersonate:arbitrary-node", "impersonate:associated-node")
 SERVICE_ACCOUNT = "system:serviceaccount:"
 REVIEW_WORKERS = 8
-REVIEW_DEADLINE_SECONDS = 300.0
+DEADLINE_SECONDS = 300.0
 THROTTLE_RETRIES = 5
 RETRY_BASE_SECONDS = 0.5
 RETRY_MAX_SECONDS = 8.0
@@ -392,7 +392,7 @@ class WebhookAudit:
         synthetic_users: Sequence[str],
         tenant_namespaces: Sequence[str],
         review_workers: int = REVIEW_WORKERS,
-        review_deadline: float = REVIEW_DEADLINE_SECONDS,
+        deadline: float = DEADLINE_SECONDS,
     ) -> None:
         self._transport = transport
         self._token = token
@@ -404,14 +404,14 @@ class WebhookAudit:
         if isinstance(review_workers, bool) or not isinstance(review_workers, int) or review_workers < 1:
             raise ValueError("review_workers must be a positive integer")
         if (
-            isinstance(review_deadline, bool)
-            or not isinstance(review_deadline, (int, float))
-            or not math.isfinite(review_deadline)
-            or review_deadline <= 0
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+            or deadline <= 0
         ):
-            raise ValueError("review_deadline must be a positive number of seconds")
+            raise ValueError("deadline must be a positive number of seconds")
         self._review_workers = review_workers
-        self._review_deadline = review_deadline
+        self._deadline_seconds = deadline
         if sorted(item["kind"] for item in manifests["items"]) != list(REQUIRED_KINDS):
             raise ValueError(
                 "audit needs the full webhook manifest set; render it without --phase in Audit mode "
@@ -679,14 +679,14 @@ class WebhookAudit:
                 executor.map(
                     functools.partial(self._denied, stop=stop, failures=failures),
                     [review for _, review in requests],
-                    timeout=self._review_deadline,
+                    timeout=self._deadline_seconds,
                 )
             )
         except TimeoutError:
             if failures:
                 raise failures[0] from None
             raise RuntimeError(
-                f"access reviews did not finish within {self._review_deadline} seconds; "
+                f"access reviews did not finish within {self._deadline_seconds} seconds; "
                 "check API server latency, then rerun audit"
             ) from None
         except Exception:

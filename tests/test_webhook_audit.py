@@ -770,7 +770,7 @@ def test_access_reviews_past_the_deadline_fail_the_audit():
     manifests = manifests_in("webhook-ns")
     api = SlowReviews(manifests, delay=0.05)
     audit = WebhookAudit(
-        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, review_deadline=0.1
+        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=0.1
     )
     with pytest.raises(RuntimeError, match="access reviews did not finish within 0.1 seconds"):
         audit.check()
@@ -944,7 +944,7 @@ def test_a_failed_review_is_reported_while_an_earlier_review_is_still_retrying(m
 
     monkeypatch.setattr(WebhookAudit, "_access_requests", captured)
     audit = WebhookAudit(
-        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, review_deadline=5.0
+        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=5.0
     )
     started = time.monotonic()
     with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
@@ -1019,14 +1019,14 @@ def test_audit_cli_prints_an_invalid_retry_after_finding_and_exits_nonzero(tmp_p
     ]
 
 
-def test_the_review_deadline_stops_retries_that_are_waiting(monkeypatch):
+def test_the_deadline_stops_retries_that_are_waiting(monkeypatch):
     monkeypatch.setattr(audit_module, "RETRY_BASE_SECONDS", 30.0)
     monkeypatch.setattr(audit_module, "RETRY_MAX_SECONDS", 30.0)
     monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: high)
     manifests = manifests_in("webhook-ns")
     api = ThrottledApi(manifests, throttled=10**6)
     audit = WebhookAudit(
-        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, review_deadline=0.1
+        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=0.1
     )
     with pytest.raises(RuntimeError, match="access reviews did not finish within 0.1 seconds"):
         audit.check()
@@ -1054,11 +1054,11 @@ def test_backoff_grows_with_full_jitter_up_to_the_cap(monkeypatch):
         (0, 300.0, "review_workers"),
         (-1, 300.0, "review_workers"),
         (True, 300.0, "review_workers"),
-        (8, 0, "review_deadline"),
-        (8, -1.0, "review_deadline"),
-        (8, float("nan"), "review_deadline"),
-        (8, float("inf"), "review_deadline"),
-        (8, None, "review_deadline"),
+        (8, 0, "deadline"),
+        (8, -1.0, "deadline"),
+        (8, float("nan"), "deadline"),
+        (8, float("inf"), "deadline"),
+        (8, None, "deadline"),
     ],
 )
 def test_review_workers_and_deadline_are_validated(workers, deadline, message):
@@ -1073,7 +1073,7 @@ def test_review_workers_and_deadline_are_validated(workers, deadline, message):
             [],
             ["staging"],
             review_workers=workers,
-            review_deadline=deadline,
+            deadline=deadline,
         )
 
 
@@ -1122,9 +1122,9 @@ def test_audit_cli_passes_review_workers_and_deadline(tmp_path, monkeypatch):
     monkeypatch.setattr(webhook_cli, "read_token", lambda path: "token")
     monkeypatch.setattr(webhook_cli, "_pins", lambda path: {})
     assert webhook_cli.main(audit_argv(tmp_path)) == 0
-    assert seen == {"review_workers": 8, "review_deadline": 300.0}
-    assert webhook_cli.main(audit_argv(tmp_path, "--review-workers", "2", "--review-deadline", "900")) == 0
-    assert seen == {"review_workers": 2, "review_deadline": 900.0}
+    assert seen == {"review_workers": 8, "deadline": 300.0}
+    assert webhook_cli.main(audit_argv(tmp_path, "--review-workers", "2", "--deadline", "900")) == 0
+    assert seen == {"review_workers": 2, "deadline": 900.0}
     assert sizes == [8, 2]
     assert closed == [True, True]
 
@@ -1133,8 +1133,8 @@ def test_audit_cli_passes_review_workers_and_deadline(tmp_path, monkeypatch):
     ("extra", "message"),
     [
         (("--review-workers", "0"), "--review-workers must be at least 1"),
-        (("--review-deadline", "0"), "--review-deadline must be a positive number of seconds"),
-        (("--review-deadline", "nan"), "--review-deadline must be a positive number of seconds"),
+        (("--deadline", "0"), "--deadline must be a positive number of seconds"),
+        (("--deadline", "nan"), "--deadline must be a positive number of seconds"),
     ],
 )
 def test_audit_cli_refuses_bad_review_settings(tmp_path, capsys, extra, message):
