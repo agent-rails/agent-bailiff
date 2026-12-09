@@ -5,6 +5,7 @@ import functools
 import json
 import math
 import random
+import re
 import threading
 import time
 import urllib.parse
@@ -81,6 +82,8 @@ BINDING_PATHS = (
 BINDING_KINDS = ("cluster role binding", "role binding")
 REVIEWED_GROUPS = (None, "system:nodes", "system:masters")
 METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
+POD_NAME = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
+POD_NAME_MAX_LENGTH = 253
 Review = tuple[str, str, str | None, str | None, str | None, tuple[str, ...]]
 
 
@@ -723,13 +726,16 @@ class WebhookAudit:
             ]
         if not isinstance(slices, list):
             return ["endpoint: webhook audit API returned EndpointSlices without items; rerun audit"]
-        for endpoint_slice in slices:
-            malformed = _malformed_slice(endpoint_slice)
-            if malformed:
-                return [f"endpoint: webhook audit API returned {malformed}; rerun audit"]
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
+            malformed = _malformed_slice(endpoint_slice)
+            if malformed:
+                problems.append(
+                    f"endpoint: webhook audit API returned {malformed}; inspect the EndpointSlices of Service "
+                    f"{self._webhook_namespace}/{NAME} and the API response that returned them, then rerun audit"
+                )
+                continue
             slice_name = endpoint_slice.get("metadata", {}).get("name", "<unnamed>")
             for endpoint in endpoint_slice.get("endpoints") or []:
                 addresses = endpoint.get("addresses") or []
@@ -739,6 +745,8 @@ class WebhookAudit:
                     reference.get("kind") != "Pod"
                     or reference.get("namespace") != self._webhook_namespace
                     or not isinstance(pod_name, str)
+                    or len(pod_name) > POD_NAME_MAX_LENGTH
+                    or not POD_NAME.fullmatch(pod_name)
                 ):
                     problems.append(
                         f"endpoint: {addresses} in EndpointSlice {self._webhook_namespace}/{slice_name} does not "
