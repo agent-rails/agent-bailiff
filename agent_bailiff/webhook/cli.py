@@ -5,6 +5,7 @@ import ipaddress
 import json
 import logging
 import math
+import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from agent_bailiff.keys import parse_pinned_keys
 from agent_bailiff.service.init import DEFAULT_CATALOG
 from agent_bailiff.strict_json import parse_strict_json
 from agent_bailiff.webhook.admission import Admission
-from agent_bailiff.webhook.audit import REVIEW_DEADLINE_SECONDS, REVIEW_WORKERS, WebhookAudit
+from agent_bailiff.webhook.audit import DEADLINE_SECONDS, REVIEW_WORKERS, AuditIncomplete, WebhookAudit
 from agent_bailiff.webhook.certs import issue_serving_certificate
 from agent_bailiff.webhook.manifests import NAME, generate_manifests
 from agent_bailiff.webhook.server import WebhookServer
@@ -115,10 +116,10 @@ def main(argv: list[str] | None = None) -> int:
         help="access reviews sent at once; lower it if the audit fails on repeated 429",
     )
     audit.add_argument(
-        "--review-deadline",
+        "--deadline",
         type=float,
-        default=REVIEW_DEADLINE_SECONDS,
-        help="seconds all access reviews must finish in, or the audit fails",
+        default=DEADLINE_SECONDS,
+        help="seconds the whole audit must finish in, or it fails",
     )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
@@ -132,8 +133,8 @@ def main(argv: list[str] | None = None) -> int:
             ipaddress.ip_address(args.kube_host)
         except ValueError:
             parser.error("--kube-host must be an IP address: a host name is resolved without a deadline")
-        if not math.isfinite(args.review_deadline) or args.review_deadline <= 0:
-            parser.error("--review-deadline must be a positive number of seconds")
+        if not math.isfinite(args.deadline) or args.deadline <= 0:
+            parser.error("--deadline must be a positive number of seconds")
         manifest = _pins(args.manifest)
         tenants = parse_tenants(args.tenant)
         users = [f"bailiff:{tenant}:{identity}" for tenant in tenants for identity in ("read", "scale", "restart")]
@@ -148,11 +149,15 @@ def main(argv: list[str] | None = None) -> int:
                     users,
                     sorted({namespace for namespaces in tenants.values() for namespace in namespaces}),
                     review_workers=args.review_workers,
-                    review_deadline=args.review_deadline,
+                    deadline=args.deadline,
                 )
             except (KubernetesUnavailable, ValueError) as exc:
                 parser.error(str(exc))
-            problems = audit_check.check()
+            try:
+                problems = audit_check.check()
+            except AuditIncomplete as exc:
+                print(exc, file=sys.stderr)
+                return 2
         for problem in problems:
             print(problem)
         return 1 if problems else 0
