@@ -9,6 +9,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -287,6 +288,27 @@ def test_the_pool_is_not_shared_when_a_sub_agent_reaches_its_own_cap():
     reserved = {"a": 1, "b": 18, "parent": 1}
     failures = kubernetes.delegation_failures({**DELEGATION_CHECKS, "reserved": reserved})
     assert "delegation: the pool was not shared" in failures
+
+
+def test_the_pool_is_not_shared_when_the_parent_spend_is_not_its_one_call():
+    reserved = {"a": 3, "b": 17, "parent": 0}
+    failures = kubernetes.delegation_failures({**DELEGATION_CHECKS, "reserved": reserved})
+    assert failures == ["delegation: the pool was not shared"]
+
+
+def test_spend_is_attributed_by_the_link_handle_of_each_allow():
+    def allow(cost, **handles):
+        return SimpleNamespace(cost=cost, handles=tuple({"task": "t", **handles}.items()))
+
+    entries = [allow(1, link="la"), allow(2, link="la"), allow(1), allow(4, link="lb"), allow(1, link="lb")]
+    assert kubernetes.spend_by_identity(entries, "la") == {"a": 3, "b": 5, "parent": 1}
+
+
+def test_a_write_run_without_the_delegation_scenario_fails():
+    assert kubernetes.write_run_delegation_failures([]) == ["delegation: the scenario did not run"]
+    outcome = kubernetes.Outcome("delegation", "")
+    outcome.checks = {**DELEGATION_CHECKS, "b refused at the pool with": None}
+    assert kubernetes.write_run_delegation_failures([outcome]) == ["delegation: the pool was not shared"]
 
 
 def test_delegation_failures_fail_the_run():
