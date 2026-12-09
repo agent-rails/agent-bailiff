@@ -310,6 +310,62 @@ def test_logging_that_adds_filters_or_ships_access_log_fields_is_refused(logging
     assert any("config.logging" in problem for problem in problems_after(change))
 
 
+V1_8_KEYS = {
+    "mcp.endpoints": (
+        lambda config: config["mcp"].update(endpoints=[{"path": "/second", "targets": ["deploy"]}]),
+        "mcp has keys check-config does not validate: endpoints",
+    ),
+    "mcp.policies.compression": (
+        lambda config: config["mcp"]["policies"].update(compression={"response": {"algorithms": ["zstd"]}}),
+        "mcp.policies has keys check-config does not validate: compression",
+    ),
+    "frontendPolicies.http.normalize": (
+        lambda config: config["frontendPolicies"].update(http={"maxBufferSize": 2 * 1024 * 1024, "normalize": {}}),
+        "frontendPolicies.http must be absent or exactly",
+    ),
+    "config.database": (
+        lambda config: config["config"].update(database={"url": "postgres://bailiff@127.0.0.1/logs"}),
+        "config has keys check-config does not validate: database",
+    ),
+    "config.fileAccess": (
+        lambda config: config["config"].update(fileAccess={"allow": ["/etc"]}),
+        "config has keys check-config does not validate: fileAccess",
+    ),
+    "config.dns": (
+        lambda config: config["config"].update(dns={"maxTtl": "1h"}),
+        "config has keys check-config does not validate: dns",
+    ),
+    "config.standardAttributes": (
+        lambda config: config["config"].update(standardAttributes={"user": "request.headers.authorization"}),
+        "config has keys check-config does not validate: standardAttributes",
+    ),
+    "config.logging.database": (
+        lambda config: config["config"].update(logging={"database": {"enabled": True}}),
+        "config.logging",
+    ),
+    "access log add of upstreamCalls": (
+        lambda config: config["frontendPolicies"]["accessLog"].update(
+            add={"upstream_auth": "upstreamCalls[0].request.headers.authorization"}
+        ),
+        "frontendPolicies must be exactly",
+    ),
+    "access log remove of agentgateway.session": (
+        lambda config: config["frontendPolicies"]["accessLog"]["remove"].append("agentgateway.session"),
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(V1_8_KEYS))
+def test_agentgateway_v1_8_config_keys_are_refused_unless_they_only_remove_log_fields(name):
+    change, expected = V1_8_KEYS[name]
+    problems = problems_after(change)
+    if expected is None:
+        assert problems == ()
+    else:
+        assert any(problem.startswith(expected) for problem in problems), problems
+
+
 def test_tracing_and_metrics_without_fields_are_accepted():
     def change(config):
         config["config"]["tracing"] = {"otlpEndpoint": "http://127.0.0.1:4317"}
