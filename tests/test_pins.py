@@ -351,6 +351,9 @@ def test_package_imports():
 CLAUDE_CLI = "@anthropic-ai/claude-code"
 CLAUDE_CLI_VERSION = "2.1.332"
 CLAUDE_CLI_INTEGRITY = "sha512-tvSh6bLvEbd97APD31AnojOrRC3AmcRj5R8sF8QIQitu3x2ucOb1kKmTkGDw41kjva+CGJfpkt+wYouk6yv56Q=="
+CLAUDE_CLI_LINUX_X64_INTEGRITY = (
+    "sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw=="
+)
 
 
 def test_the_live_run_claude_cli_is_pinned_by_lockfile():
@@ -359,7 +362,8 @@ def test_the_live_run_claude_cli_is_pinned_by_lockfile():
     packages = json.loads((live_run / "package-lock.json").read_text())["packages"]
     cli = packages[f"node_modules/{CLAUDE_CLI}"]
     assert (cli["version"], cli["integrity"]) == (CLAUDE_CLI_VERSION, CLAUDE_CLI_INTEGRITY)
-    assert f"node_modules/{CLAUDE_CLI}-linux-x64" in packages
+    linux_x64 = packages[f"node_modules/{CLAUDE_CLI}-linux-x64"]
+    assert (linux_x64["version"], linux_x64["integrity"]) == (CLAUDE_CLI_VERSION, CLAUDE_CLI_LINUX_X64_INTEGRITY)
     for path, package in packages.items():
         if not path:
             continue
