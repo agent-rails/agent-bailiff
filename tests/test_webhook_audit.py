@@ -1846,3 +1846,60 @@ def test_the_audit_redacts_its_token_from_every_finding_and_error(tmp_path, monk
     assert "[redacted]" in out
     assert token not in out + err
     assert token.split(".")[2] not in out + err
+
+
+MALFORMED_SLICES = [
+    ("not-an-object", "an EndpointSlice that is not an object"),
+    ({"metadata": "x", "endpoints": []}, "an EndpointSlice whose metadata is not an object"),
+    ({"metadata": {"name": 7}, "endpoints": []}, "an EndpointSlice whose name is not a string"),
+    ({"metadata": {"name": "s"}, "endpoints": "x"}, "EndpointSlice s whose endpoints are not a list"),
+    (
+        {"metadata": {"name": "s"}, "endpoints": ["not-an-object"]},
+        "EndpointSlice s with an endpoint that is not an object",
+    ),
+    (
+        {"metadata": {"name": "s"}, "endpoints": [{"addresses": "10.0.0.1"}]},
+        "EndpointSlice s with endpoint addresses that are not a list of strings",
+    ),
+    (
+        {"metadata": {"name": "s"}, "endpoints": [{"addresses": [1]}]},
+        "EndpointSlice s with endpoint addresses that are not a list of strings",
+    ),
+    (
+        {"metadata": {"name": "s"}, "endpoints": [{"addresses": ["10.0.0.1"], "conditions": ["ready"]}]},
+        "EndpointSlice s with endpoint conditions that are not an object",
+    ),
+    (
+        {"metadata": {"name": "s"}, "endpoints": [{"addresses": ["10.0.0.1"], "targetRef": ["Pod"]}]},
+        "EndpointSlice s with an endpoint targetRef that is not an object",
+    ),
+]
+
+
+@pytest.mark.parametrize(("malformed", "message"), MALFORMED_SLICES)
+def test_a_malformed_endpoint_slice_item_is_one_finding_not_a_traceback(malformed, message):
+    def break_slices(api):
+        api.objects[api.slices_path]["items"].append(malformed)
+
+    assert audit_problems(break_slices) == [f"endpoint: webhook audit API returned {message}; rerun audit"]
+
+
+def test_audit_cli_exits_1_with_a_finding_for_a_malformed_endpoint_slice_item(tmp_path, monkeypatch, capsys):
+    manifests = manifests_in("webhook-ns")
+
+    class MalformedTransport(FakeApi):
+        def __init__(self, host, port, ca, size):
+            super().__init__(manifests)
+            self.objects[self.slices_path]["items"] = ["not-an-object"]
+
+        def close(self):
+            pass
+
+    token = service_account_token("effector-audit", issued_at=int(time.time()))
+    monkeypatch.setattr(webhook_cli, "PooledTransport", MalformedTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: token)
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
+    assert webhook_cli.main(audit_argv(tmp_path)) == 1
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "endpoint: webhook audit API returned an EndpointSlice that is not an object; rerun audit" in captured.out

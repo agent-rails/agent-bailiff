@@ -404,6 +404,31 @@ def _shown_path(path: str) -> str:
     return f"{base} (next page)" if separator else base
 
 
+def _malformed_slice(endpoint_slice: object) -> str | None:
+    if not isinstance(endpoint_slice, dict):
+        return "an EndpointSlice that is not an object"
+    metadata = endpoint_slice.get("metadata", {})
+    if not isinstance(metadata, dict):
+        return "an EndpointSlice whose metadata is not an object"
+    name = metadata.get("name", "<unnamed>")
+    if not isinstance(name, str):
+        return "an EndpointSlice whose name is not a string"
+    endpoints = endpoint_slice.get("endpoints") or []
+    if not isinstance(endpoints, list):
+        return f"EndpointSlice {name} whose endpoints are not a list"
+    for endpoint in endpoints:
+        if not isinstance(endpoint, dict):
+            return f"EndpointSlice {name} with an endpoint that is not an object"
+        addresses = endpoint.get("addresses") or []
+        if not isinstance(addresses, list) or not all(isinstance(address, str) for address in addresses):
+            return f"EndpointSlice {name} with endpoint addresses that are not a list of strings"
+        if not isinstance(endpoint.get("conditions") or {}, dict):
+            return f"EndpointSlice {name} with endpoint conditions that are not an object"
+        if not isinstance(endpoint.get("targetRef") or {}, dict):
+            return f"EndpointSlice {name} with an endpoint targetRef that is not an object"
+    return None
+
+
 def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
     if retry_after is None:
         return random.uniform(0, min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2**attempt))
@@ -698,6 +723,10 @@ class WebhookAudit:
             ]
         if not isinstance(slices, list):
             return ["endpoint: webhook audit API returned EndpointSlices without items; rerun audit"]
+        for endpoint_slice in slices:
+            malformed = _malformed_slice(endpoint_slice)
+            if malformed:
+                return [f"endpoint: webhook audit API returned {malformed}; rerun audit"]
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
