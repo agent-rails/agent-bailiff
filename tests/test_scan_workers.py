@@ -12,6 +12,7 @@ import pytest
 from agent_bailiff import scan_worker
 from agent_bailiff.custodian.scan_workers import (
     ADDRESS_SPACE_BYTES,
+    START_DEADLINE,
     ResultUnreadable,
     ScanWorker,
     ScanWorkerFailed,
@@ -321,6 +322,16 @@ def test_starting_the_workers_fails_at_the_start_deadline(runs, assert_no_child_
     assert_no_child_is_left()
 
 
+def test_the_production_start_deadline_is_two_seconds_and_fails_a_silent_start(runs, assert_no_child_is_left):
+    workers = ScanWorkers(1, command=stub_command(runs, ("hang",)))
+    began = time.monotonic()
+    with pytest.raises(ScanWorkerFailed, match="^scan worker ready frame passed the deadline"):
+        workers.start()
+    assert START_DEADLINE == 2.0
+    assert START_DEADLINE <= time.monotonic() - began < START_DEADLINE + 1.0
+    assert_no_child_is_left()
+
+
 def test_a_replacement_that_fails_to_start_fails_its_result_and_leaves_the_slot_to_the_next(stubbed, runs):
     workers = stubbed("exits_mid_reply", "exits_before_ready")
     with pytest.raises(ScanWorkerFailed, match="closed its output; the child exited with status 7"):
@@ -425,7 +436,9 @@ def test_killing_and_replacing_workers_leaks_no_descriptor(stubbed, runs):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux enforces the address-space cap")
 def test_a_result_that_needs_more_than_the_address_space_cap_fails_and_the_worker_is_replaced(assert_no_child_is_left):
-    workers = ScanWorkers(1, command=worker_command(5.0, address_space_bytes=40 * 1024 * 1024))
+    workers = ScanWorkers(
+        1, command=worker_command(5.0, address_space_bytes=40 * 1024 * 1024), start_deadline=UNHURRIED_START
+    )
     workers.start()
     try:
         with pytest.raises(ScanWorkerFailed, match="closed its output; the child exited with status 1"):
