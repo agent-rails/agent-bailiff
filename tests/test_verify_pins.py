@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -599,6 +600,63 @@ def test_a_failed_lookup_is_reported_for_each_pin_and_made_once():
         for digest in sorted([NODE, ARBITRARY])
     ]
     assert calls == [("python", "3.13.18-slim")]
+
+
+def test_lookups_run_concurrently_within_the_worker_bound():
+    names = [f"image{index:02d}" for index in range(verify_pins.WORKERS * 3)]
+    pins = {Pin("image", name, "1", NODE) for name in names}
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+    gate = threading.Barrier(verify_pins.WORKERS, timeout=10)
+
+    def resolve(name, tag):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            if state["peak"] < verify_pins.WORKERS:
+                gate.wait()
+        except threading.BrokenBarrierError:
+            pass
+        with lock:
+            state["active"] -= 1
+        return NODE
+
+    assert verify_pins.mismatches(pins, {"image": resolve}) == []
+    assert state["peak"] == verify_pins.WORKERS
+
+
+def test_the_report_is_sorted_whatever_order_lookups_finish_in():
+    pins = {Pin("image", name, "1", digest) for name, digest in (("a", ARBITRARY), ("b", ARBITRARY), ("c", ARBITRARY))}
+    release = {"a": threading.Event(), "b": threading.Event(), "c": threading.Event()}
+
+    waited = []
+
+    def resolve(name, tag):
+        if name == "a":
+            waited.append(release["c"].wait(10))
+        if name == "b":
+            waited.append(release["a"].wait(10))
+        release[name].set()
+        return NODE
+
+    problems = verify_pins.mismatches(pins, {"image": resolve})
+    assert waited == [True, True]
+    assert problems == [f"{name}:1@sha256:{ARBITRARY}: 1 resolves to sha256:{NODE}" for name in "abc"]
+
+
+def test_one_failed_lookup_is_reported_beside_the_others_that_ran_concurrently(capsys):
+    pins = {Pin("image", name, "1", NODE) for name in ("a", "b", "c")}
+
+    def resolve(name, tag):
+        if name == "b":
+            raise RuntimeError("429 Too Many Requests")
+        return NODE
+
+    assert verify_pins.mismatches(pins, {"image": resolve}) == [
+        f"b:1@sha256:{NODE}: cannot resolve 1: 429 Too Many Requests"
+    ]
+    assert capsys.readouterr().out.splitlines() == [f"ok a:1@sha256:{NODE}", f"ok c:1@sha256:{NODE}"]
 
 
 def git(repo, *args):

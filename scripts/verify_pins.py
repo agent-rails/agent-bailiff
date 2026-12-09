@@ -7,12 +7,14 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
 ATTEMPTS = 3
+WORKERS = 8
 STATUS = r"(?:429|5\d\d)"
 TRANSIENT = re.compile(
     rf"^(?:gh: )?HTTP {STATUS}\b|\(HTTP {STATUS}\)$|unexpected (?:status from [A-Z]+ request to|[A-Z]+ status code)"
@@ -363,28 +365,33 @@ def tag_commit(repository: str, tag: str) -> str:
 RESOLVERS: Mapping[str, Resolver] = {"image": image_digest, "action": tag_commit}
 
 
+def lookup(resolvers: Mapping[str, Resolver], key: tuple[str, str, str]) -> str | Exception:
+    kind, name, tag = key
+    try:
+        answer = resolvers[kind](name, tag)
+        if not (isinstance(answer, str) and DIGEST_SHAPES[kind].fullmatch(answer)):
+            raise ValueError(f"upstream answered {answer!r}, not a {kind} digest")
+        return answer
+    except (
+        subprocess.SubprocessError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ) as error:
+        return error
+
+
 def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[str]:
     problems = []
-    lookups: dict[tuple[str, str, str], str | Exception] = {}
-    for pin in sorted(pins):
-        key = (pin.kind, pin.name, pin.tag)
-        if key not in lookups:
-            try:
-                answer = resolvers[pin.kind](pin.name, pin.tag)
-                if not (isinstance(answer, str) and DIGEST_SHAPES[pin.kind].fullmatch(answer)):
-                    raise ValueError(f"upstream answered {answer!r}, not a {pin.kind} digest")
-                lookups[key] = answer
-            except (
-                subprocess.SubprocessError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                KeyError,
-                TypeError,
-                AttributeError,
-            ) as error:
-                lookups[key] = error
-        upstream = lookups[key]
+    ordered = sorted(pins)
+    keys = sorted({(pin.kind, pin.name, pin.tag) for pin in ordered})
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        lookups = dict(zip(keys, pool.map(lambda key: lookup(resolvers, key), keys), strict=True))
+    for pin in ordered:
+        upstream = lookups[pin.kind, pin.name, pin.tag]
         if isinstance(upstream, Exception):
             problems.append(f"{pin}: cannot resolve {pin.tag}: {upstream}")
             continue
