@@ -48,7 +48,7 @@ Each component is meant to run as its own OS user. Decide, custodian and docket 
 - Revocation works on a delegation link, a task, a tenant or a task root. There is no revocation of an agent key across every chain that uses it.
 - Control revokes the handles in a record signed by a pinned decide or custodian key. It checks that a tenant handle matches the record's tenant, but trusts that signer for the root and link bindings, so a compromised decide or custodian key can name any binding.
 - Deployment is single host: gateway, bailiff and upstreams on one Docker host or machine. Plain `http` is allowed only to the literal hosts `127.0.0.1` and `[::1]`; `localhost` is refused, and every other hop uses `https://`. The quickstart serves TLS with a per-install CA on every hop that carries a released credential or proof headers (D24 in [docs/DECISIONS.md](docs/DECISIONS.md)). Multi-host, mutual TLS and certificate rotation are not supported, and TLS adds no defence against prompt injection.
-- agentgateway v1.8.1 cannot check client notifications. See [docs/AGENTGATEWAY.md](docs/AGENTGATEWAY.md) for this and the other adapter limits.
+- agentgateway v1.8.1 cannot check client notifications or the `initialize` handshake it sends upstream itself ahead of a stateless call ([#270](https://github.com/agent-rails/agent-bailiff/issues/270)). See [docs/AGENTGATEWAY.md](docs/AGENTGATEWAY.md) for this and the other adapter limits.
 
 ## Packages
 
