@@ -1765,3 +1765,80 @@ def test_the_audit_cli_exits_within_its_deadline_when_the_api_server_trickles_re
         ["webhook audit passed its 2 s deadline; check API server latency, then rerun audit with a longer --deadline"],
     )
     assert token not in result.stdout + result.stderr
+
+
+def run_audit_cli(tmp_path, monkeypatch, capsys, answer):
+    manifests = manifests_in("webhook-ns")
+    token = service_account_token("effector-audit", issued_at=int(time.time()))
+
+    class AnsweringTransport(FakeApi):
+        def __init__(self, host, port, ca, size):
+            super().__init__(manifests)
+
+        def request(self, method, path, headers, body, timeout=None, deadline=None):
+            answered = answer(method, path, token)
+            if answered is not None:
+                return answered
+            return super().request(method, path, headers, body)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(webhook_cli, "PooledTransport", AnsweringTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: token)
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
+    code = webhook_cli.main(audit_argv(tmp_path))
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err, token
+
+
+@pytest.mark.parametrize("data", [b'{"kind": ', b'{"kind": "\xff"}'])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_audit_cli_exits_2_when_a_response_is_not_json(tmp_path, monkeypatch, capsys, method, data):
+    def answer(request_method, path, token):
+        if request_method == method and (method == "POST" or "/deployments/" in path):
+            return 200, data
+        return None
+
+    code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert code == 2
+    assert out == ""
+    [line] = err.splitlines()
+    assert line.startswith("webhook audit incomplete, the API server returned a response that is not JSON for ")
+    assert token not in out + err
+
+
+def test_audit_cli_never_prints_a_token_the_api_server_echoes_as_a_continue_token(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        if path == NODES_PATH:
+            return 200, json.dumps({"items": [], "metadata": {"continue": token}}).encode()
+        if "continue=" in path:
+            return 500, b""
+        return None
+
+    code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert code == 2
+    assert err.splitlines() == [
+        "webhook audit incomplete, cannot read the node list: webhook audit API returned 500 "
+        "for /api/v1/nodes?limit=500 (next page); grant the audit account list on nodes with "
+        "agent-bailiff effector manifests, then rerun audit"
+    ]
+    assert token not in out + err
+    assert token.split(".")[2] not in out + err
+
+
+def test_the_audit_redacts_its_token_from_every_finding_and_error(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        if "/endpointslices" in path:
+            endpoint = {"addresses": ["10.0.0.9"], "conditions": {"ready": True}}
+            endpoint["targetRef"] = {"kind": "Pod", "namespace": "webhook-ns", "name": token}
+            return 200, json.dumps({"items": [{"metadata": {"name": "x"}, "endpoints": [endpoint]}]}).encode()
+        if f"/pods/{token}" in path:
+            return 403, b""
+        return None
+
+    code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert code == 1
+    assert "[redacted]" in out
+    assert token not in out + err
+    assert token.split(".")[2] not in out + err

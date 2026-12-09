@@ -399,6 +399,11 @@ def _review_failure(failure: BaseException) -> BaseException:
     return failure
 
 
+def _shown_path(path: str) -> str:
+    base, separator, _ = path.partition("&continue=")
+    return f"{base} (next page)" if separator else base
+
+
 def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
     if retry_after is None:
         return random.uniform(0, min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2**attempt))
@@ -480,16 +485,17 @@ class WebhookAudit:
         accept: str = "application/json",
     ) -> dict[str, Any]:
         stop = stop or threading.Event()
+        shown = _shown_path(path)
         headers = {"Authorization": f"Bearer {self._token}", "Accept": accept}
         data = None if body is None else json.dumps(body).encode()
         if data is not None:
             headers["Content-Type"] = "application/json"
         for attempt in range(THROTTLE_RETRIES + 1):
             if stop.is_set():
-                raise RuntimeError(f"webhook audit stopped before {path}; the audit has already failed")
+                raise RuntimeError(f"webhook audit stopped before {shown}; the audit has already failed")
             if expired(self._token, self._clock()):
                 raise RuntimeError(
-                    f"the webhook audit token expired before {method} {path}; install a fresh token, then rerun audit"
+                    f"the webhook audit token expired before {method} {shown}; install a fresh token, then rerun audit"
                 )
             timeout = min(TIMEOUT_SECONDS, self._remaining())
             try:
@@ -499,23 +505,30 @@ class WebhookAudit:
             except Throttled as exc:
                 if attempt == THROTTLE_RETRIES:
                     raise RuntimeError(
-                        f"webhook audit API returned 429 for {path} after {THROTTLE_RETRIES} retries; "
+                        f"webhook audit API returned 429 for {shown} after {THROTTLE_RETRIES} retries; "
                         "lower --review-workers, then rerun audit"
                     ) from None
-                delay = _retry_delay(attempt, exc.retry_after, path)
+                delay = _retry_delay(attempt, exc.retry_after, shown)
                 if delay >= self._remaining():
                     raise self._overrun() from None
                 if stop.wait(delay):
-                    raise RuntimeError(f"webhook audit stopped retrying {path}; the audit has already failed") from None
+                    raise RuntimeError(
+                        f"webhook audit stopped retrying {shown}; the audit has already failed"
+                    ) from None
                 continue
             except DeadlinePassed:
                 raise self._overrun() from None
             except KubernetesUnavailable as exc:
-                raise RuntimeError(f"webhook audit request for {path} failed: {exc}") from None
+                raise RuntimeError(f"webhook audit request for {shown} failed: {exc}") from None
             break
         if status not in (200, 201):
-            raise RuntimeError(f"webhook audit API returned {status} for {path}")
-        result = json.loads(response)
+            raise RuntimeError(f"webhook audit API returned {status} for {shown}")
+        try:
+            result = json.loads(response)
+        except ValueError:
+            raise AuditIncomplete(
+                f"webhook audit incomplete, the API server returned a response that is not JSON for {shown}"
+            ) from None
         if not isinstance(result, dict):
             raise RuntimeError("webhook audit API returned a non-object")
         return result
@@ -538,6 +551,19 @@ class WebhookAudit:
         )
 
     def check(self) -> list[str]:
+        try:
+            problems = self._check()
+        except AuditIncomplete as exc:
+            raise type(exc)(self._redact(str(exc))) from None
+        return [self._redact(problem) for problem in problems]
+
+    def _redact(self, text: str) -> str:
+        for secret in (self._token, *self._token.split(".")):
+            if secret:
+                text = text.replace(secret, "[redacted]")
+        return text
+
+    def _check(self) -> list[str]:
         self._limit = min(self._deadline_seconds, self._expires - TOKEN_SKEW_SECONDS - self._clock())
         if self._limit <= 0:
             raise self._overrun()
