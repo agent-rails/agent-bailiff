@@ -9,6 +9,7 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -976,11 +977,9 @@ def test_the_pooled_transport_drops_a_connection_the_server_closes_or_that_overf
     [
         ("2", 2.0),
         ("0", 0.0),
+        ("7\t ", 7.0),
         (None, None),
-        ("", None),
-        ("-1", None),
-        ("1.5", None),
-        ("Wed, 21 Oct 2026 07:28:00 GMT", None),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 0.0),
     ],
 )
 def test_the_pooled_transport_raises_a_throttle_with_its_retry_after(pooled, header, retry_after):
@@ -994,6 +993,130 @@ def test_the_pooled_transport_raises_a_throttle_with_its_retry_after(pooled, hea
     assert raised.value.retry_after == retry_after
     assert pooled.request("GET", "/api", {}, None) == (200, b"{}")
     assert len(PooledConnection.opened) == 1
+
+
+@pytest.mark.parametrize("header", ["", "-1", "1.5", "soon", "120, 5"])
+def test_the_pooled_transport_fails_a_throttle_whose_retry_after_is_invalid(pooled, header):
+    from agent_bailiff.effector.kubernetes import Throttled
+
+    pooled.request("GET", "/api", {}, None)
+    headers = {"Retry-After": header}
+    PooledConnection.opened[0].responses = [PooledResponse(status=429, body=b"", headers=headers), PooledResponse()]
+    with pytest.raises(KubernetesUnavailable, match="Retry-After that is neither seconds nor an HTTP date") as raised:
+        pooled.request("GET", "/api", {}, None)
+    assert not isinstance(raised.value, Throttled)
+    assert pooled.request("GET", "/api", {}, None) == (200, b"{}")
+    assert len(PooledConnection.opened) == 1
+
+
+def test_the_pooled_transport_ignores_a_retry_after_on_a_response_that_is_not_throttled(pooled):
+    pooled.request("GET", "/api", {}, None)
+    PooledConnection.opened[0].responses = [PooledResponse(headers={"Retry-After": "soon"})]
+    assert pooled.request("GET", "/api", {}, None) == (200, b"{}")
+
+
+RETRY_NOW = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC).timestamp()
+
+
+@pytest.mark.parametrize(
+    ("header", "seconds"),
+    [
+        (None, None),
+        ("0", 0.0),
+        ("120", 120.0),
+        ("Tue, 08 Dec 2026 12:00:30 GMT", 30.0),
+        ("Tuesday, 08-Dec-26 12:00:30 GMT", 30.0),
+        ("Tue Dec  8 12:00:30 2026", 30.0),
+        ("Tue Dec 08 12:00:30 2026", 30.0),
+        ("Tue, 08 Dec 2026 11:59:00 GMT", 0.0),
+        ("Tue, 08 Dec 2026 12:00:60 GMT", 60.0),
+        ("Thursday, 08-Dec-77 12:00:00 GMT", 0.0),
+        ("Tuesday, 08-Dec-76 12:00:00 GMT", datetime(2076, 12, 8, 12, tzinfo=UTC).timestamp() - RETRY_NOW),
+    ],
+)
+def test_a_retry_after_is_read_as_seconds_or_any_http_date(header, seconds):
+    from agent_bailiff.effector.kubernetes import retry_after_seconds
+
+    assert retry_after_seconds(header, RETRY_NOW) == seconds
+
+
+def utc(*moment):
+    return datetime(*moment, tzinfo=UTC).timestamp()
+
+
+@pytest.mark.parametrize(
+    ("now", "header", "year"),
+    [
+        (RETRY_NOW, "Thursday, 31-Dec-76 00:00:00 GMT", 1976),
+        (RETRY_NOW, "Tuesday, 08-Dec-76 12:00:00 GMT", 2076),
+        (RETRY_NOW, "Wednesday, 08-Dec-76 12:00:01 GMT", 1976),
+        (utc(2075, 12, 8, 12), "Monday, 08-Dec-25 12:00:01 GMT", 2025),
+        (utc(2075, 12, 8, 12), "Saturday, 08-Dec-25 12:00:00 GMT", 2125),
+        (utc(2075, 12, 8, 12), "Wednesday, 01-Jan-10 00:00:00 GMT", 2110),
+        (utc(2099, 12, 8, 12), "Friday, 01-Jan-00 00:00:00 GMT", 2100),
+    ],
+)
+def test_a_two_digit_year_is_the_one_within_fifty_years_of_the_full_timestamp(now, header, year):
+    from agent_bailiff.effector.kubernetes import retry_after_seconds
+
+    moment = datetime.strptime(header.split(", ")[1], "%d-%b-%y %H:%M:%S GMT").replace(year=year, tzinfo=UTC)
+    assert retry_after_seconds(header, now) == max(0.0, moment.timestamp() - now)
+
+
+def test_a_two_digit_year_read_into_a_year_without_its_date_is_refused():
+    from agent_bailiff.effector.kubernetes import retry_after_seconds
+
+    with pytest.raises(KubernetesUnavailable, match="Retry-After that is neither seconds nor an HTTP date"):
+        retry_after_seconds("Monday, 29-Feb-00 00:00:00 GMT", utc(2099, 12, 8, 12))
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "",
+        " ",
+        "-1",
+        "+5",
+        "1.5",
+        "1e3",
+        "１２",
+        "soon",
+        "120, 5",
+        "Tue, 08 Dec 2026 12:00:30 UTC",
+        "Tue, 08 Dec 2026 12:00:30 +0000",
+        "tue, 08 Dec 2026 12:00:30 GMT",
+        "Tue, 08 dec 2026 12:00:30 GMT",
+        "Tue,  08 Dec 2026 12:00:30 GMT",
+        "Tue, 8 Dec 2026 12:00:30 GMT",
+        "Tue, 31 Feb 2026 12:00:30 GMT",
+        "Tue, 08 Dec 2026 24:00:00 GMT",
+        "Tue, 08 Dec 2026 12:60:00 GMT",
+        "Tue, 08 Dec 2026 12:00:61 GMT",
+        "Tuesday, 08 Dec 2026 12:00:30 GMT",
+        "Tue, 08-Dec-26 12:00:30 GMT",
+        "Tue Dec 8 12:00:30 2026",
+        "Tue, 08 Dec 2026 12:00:30 GMT, 5",
+    ],
+)
+def test_a_retry_after_that_is_neither_seconds_nor_an_http_date_is_refused(header):
+    from agent_bailiff.effector.kubernetes import retry_after_seconds
+
+    with pytest.raises(KubernetesUnavailable, match="Retry-After that is neither seconds nor an HTTP date"):
+        retry_after_seconds(header, RETRY_NOW)
+
+
+@pytest.mark.parametrize(
+    ("header", "shown"),
+    [("1.5", "'1.5'"), (" soon\t", "' soon\\t'"), ("x" * 100, repr("x" * 64))],
+)
+def test_a_refused_retry_after_names_the_value_it_was_given(header, shown):
+    from agent_bailiff.effector.kubernetes import retry_after_seconds
+
+    with pytest.raises(KubernetesUnavailable) as raised:
+        retry_after_seconds(header, RETRY_NOW)
+    assert str(raised.value) == (
+        f"the API server answered 429 with a Retry-After that is neither seconds nor an HTTP date: {shown}"
+    )
 
 
 def test_closing_the_pooled_transport_closes_idle_connections(pooled):

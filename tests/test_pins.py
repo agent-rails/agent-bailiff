@@ -20,6 +20,7 @@ PINS = {
 PINNED_NAMES = ("agent-warrant", "toolcall-authz", "cryptography", "grpcio", "protobuf")
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
+PIN_CHECK = ROOT / ".github" / "workflows" / "pins.yml"
 SETUP_UV_STEPS = {"ci.yml": 2, "release.yml": 1}
 WORKFLOWS = sorted(path for path in (ROOT / ".github" / "workflows").iterdir() if path.suffix in {".yml", ".yaml"})
 EXPORTS = (
@@ -43,15 +44,40 @@ def test_installed_versions_match_the_pins():
 
 
 def test_every_workflow_is_checked():
-    assert [path.name for path in WORKFLOWS] == ["ci.yml", "image-scan.yml", "release.yml"]
+    assert [path.name for path in WORKFLOWS] == ["ci.yml", "image-scan.yml", "pins.yml", "release.yml"]
+
+
+def unpinned_uses(text):
+    keyed = [
+        line
+        for line in text.splitlines()
+        if re.search(r"""\buses["']?\s*:|"[^"]*\\[^"]*"\s*:""", line) and not re.fullmatch(r"\s*#.*", line)
+    ]
+    return [
+        line for line in keyed if not re.fullmatch(r"\s*(?:- )?uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v[\w.-]+", line)
+    ]
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
 def test_workflow_actions_are_pinned_to_commit_shas(workflow):
-    uses = re.findall(r"^\s*(?:- )?uses:\s*(\S+)", workflow.read_text(), re.MULTILINE)
-    assert uses
-    for reference in uses:
-        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", reference), reference
+    text = workflow.read_text()
+    assert "uses: " in text
+    assert unpinned_uses(text) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "      -  uses: evil-org/two-space@main",
+        "      - {uses: evil-org/flow@main}",
+        '      - "uses": evil-org/quoted@main',
+        "      - uses : evil-org/spaced@main",
+        '      - "u\\x73es": evil-org/escaped@main',
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    ],
+)
+def test_an_action_in_any_yaml_form_must_be_pinned(line):
+    assert unpinned_uses(f"    steps:\n{line}\n") == [line]
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
@@ -265,6 +291,45 @@ jobs:
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 """
+
+
+PIN_CHECK_YML = r"""name: pins
+
+on:
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream-tags:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: |
+          if [ "$EVENT" = pull_request ]; then
+            python scripts/verify_pins.py --base HEAD^1
+          else
+            python scripts/verify_pins.py
+          fi
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+"""
+
+
+def test_pull_requests_check_new_pins_and_a_weekly_run_checks_every_pin_against_its_tag():
+    assert PIN_CHECK.read_text() == PIN_CHECK_YML
 
 
 def test_release_publishes_only_from_the_pypi_environment_after_building_within_the_ci_lock():

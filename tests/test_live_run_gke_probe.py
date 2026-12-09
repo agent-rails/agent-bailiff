@@ -137,3 +137,40 @@ def test_statuses_are_tallied_by_their_exact_fields():
 def test_latency_percentiles_use_the_nearest_rank():
     values = [index / 1000 for index in range(1, 101)]
     assert gke_probe.latency(values) == {"p50_ms": 50.0, "p95_ms": 95.0, "p99_ms": 99.0, "max_ms": 100.0}
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("create", "namespace", gke_probe.NAMESPACE),
+        ("-n", gke_probe.NAMESPACE, "create", "serviceaccount", gke_probe.ACCOUNT),
+        ("-n", gke_probe.NAMESPACE, "create", "token", gke_probe.ACCOUNT, "--duration=10m"),
+    ],
+)
+def test_the_probe_kubectl_runs_the_shapes_it_uses(args, tmp_path, monkeypatch):
+    ran = []
+
+    def run(command, **options):
+        ran.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(gke_probe.subprocess, "run", run)
+    assert gke_probe.kubectl(tmp_path / "kubeconfig", *args) == "ok"
+    assert ran == [["kubectl", "--kubeconfig", str(tmp_path / "kubeconfig"), *args]]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("set", "image", "deployment/api", "api=evil.example/x:latest"),
+        ("run", "x", "--image=evil.example/x:latest"),
+        ("apply", "-k", "."),
+    ],
+)
+def test_the_probe_kubectl_refuses_a_shape_it_does_not_use(args, tmp_path, monkeypatch):
+    def run(command, **options):
+        raise AssertionError(f"kubectl ran: {command}")
+
+    monkeypatch.setattr(gke_probe.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="refused"):
+        gke_probe.kubectl(tmp_path / "kubeconfig", *args)
