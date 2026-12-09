@@ -6,12 +6,14 @@ import json
 import math
 import random
 import threading
+import time
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from agent_bailiff.effector.kubernetes import KubernetesUnavailable, Throttled, Transport
+from agent_bailiff.effector.drift import MAX_PAGES, AuditTransport
+from agent_bailiff.effector.kubernetes import TIMEOUT_SECONDS, KubernetesUnavailable, Throttled
 from agent_bailiff.webhook.guard import (
     CONTROLLERS,
     NAMESPACE_GUARD,
@@ -370,6 +372,10 @@ class ReviewNotStarted(Exception):
     pass
 
 
+class AuditDeadlineExceeded(Exception):
+    pass
+
+
 def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
     if retry_after is None:
         return random.uniform(0, min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2**attempt))
@@ -384,7 +390,7 @@ def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
 class WebhookAudit:
     def __init__(
         self,
-        transport: Transport,
+        transport: AuditTransport,
         token: str,
         manifests: Mapping[str, Any],
         effector_namespace: str,
@@ -412,6 +418,7 @@ class WebhookAudit:
             raise ValueError("deadline must be a positive number of seconds")
         self._review_workers = review_workers
         self._deadline_seconds = deadline
+        self._deadline = math.inf
         if sorted(item["kind"] for item in manifests["items"]) != list(REQUIRED_KINDS):
             raise ValueError(
                 "audit needs the full webhook manifest set; render it without --phase in Audit mode "
@@ -450,15 +457,19 @@ class WebhookAudit:
         for attempt in range(THROTTLE_RETRIES + 1):
             if stop.is_set():
                 raise RuntimeError(f"webhook audit stopped before {path}; the audit has already failed")
+            timeout = min(TIMEOUT_SECONDS, self._remaining())
             try:
-                status, response = self._transport.request(method, path, headers, data)
+                status, response = self._transport.request(method, path, headers, data, timeout=timeout)
             except Throttled as exc:
                 if attempt == THROTTLE_RETRIES:
                     raise RuntimeError(
                         f"webhook audit API returned 429 for {path} after {THROTTLE_RETRIES} retries; "
                         "lower --review-workers, then rerun audit"
                     ) from None
-                if stop.wait(_retry_delay(attempt, exc.retry_after, path)):
+                delay = _retry_delay(attempt, exc.retry_after, path)
+                if delay >= self._remaining():
+                    raise self._overrun() from None
+                if stop.wait(delay):
                     raise RuntimeError(f"webhook audit stopped retrying {path}; the audit has already failed") from None
                 continue
             except KubernetesUnavailable as exc:
@@ -471,7 +482,20 @@ class WebhookAudit:
             raise RuntimeError("webhook audit API returned a non-object")
         return result
 
+    def _remaining(self) -> float:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise self._overrun()
+        return left
+
+    def _overrun(self) -> AuditDeadlineExceeded:
+        return AuditDeadlineExceeded(
+            f"webhook audit passed its {self._deadline_seconds:g} s deadline; "
+            "check API server latency, then rerun audit with a longer --deadline"
+        )
+
     def check(self) -> list[str]:
+        self._deadline = time.monotonic() + self._deadline_seconds
         problems: list[str] = []
         self._nodes = set()
         self._groups = set()
@@ -511,7 +535,7 @@ class WebhookAudit:
     def _list(self, path: str, kind: str, accept: str = "application/json") -> list[dict[str, Any]]:
         listed: list[dict[str, Any]] = []
         page_path = path
-        while True:
+        for _ in range(MAX_PAGES):
             page = self._request("GET", page_path, accept=accept)
             items = page.get("items")
             metadata = page.get("metadata", {})
@@ -526,6 +550,7 @@ class WebhookAudit:
             if not token:
                 return listed
             page_path = f"{path}&continue={urllib.parse.quote(token, safe='')}"
+        raise ValueError(f"webhook audit API returned {kind} with more than {MAX_PAGES} pages")
 
     def _cluster_nodes(self) -> list[str]:
         try:
@@ -679,16 +704,13 @@ class WebhookAudit:
                 executor.map(
                     functools.partial(self._denied, stop=stop, failures=failures),
                     [review for _, review in requests],
-                    timeout=self._deadline_seconds,
+                    timeout=self._remaining(),
                 )
             )
         except TimeoutError:
             if failures:
                 raise failures[0] from None
-            raise RuntimeError(
-                f"access reviews did not finish within {self._deadline_seconds} seconds; "
-                "check API server latency, then rerun audit"
-            ) from None
+            raise self._overrun() from None
         except Exception:
             if failures:
                 raise failures[0] from None

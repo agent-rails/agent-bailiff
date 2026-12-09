@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         "--deadline",
         type=float,
         default=DEADLINE_SECONDS,
-        help="seconds all access reviews must finish in, or the audit fails",
+        help="seconds the whole audit must finish in, or it fails",
     )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)

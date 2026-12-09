@@ -124,7 +124,7 @@ class FakeApi:
     def endpoints(self):
         return self.objects[self.slices_path]["items"][0]["endpoints"]
 
-    def request(self, method, path, headers, body):
+    def request(self, method, path, headers, body, timeout=None):
         if method == "GET":
             return (200, json.dumps(self.objects[path]).encode()) if path in self.objects else (404, b"")
         review = json.loads(body)
@@ -627,7 +627,7 @@ def test_every_group_named_in_a_role_binding_is_reviewed_for_impersonation():
 
 
 class GroupGrant(FakeApi):
-    def request(self, method, path, headers, body):
+    def request(self, method, path, headers, body, timeout=None):
         if method == "POST" and json.loads(body)["spec"]["resourceAttributes"].get("name") == "ops-admins":
             self.reviews.append(json.loads(body)["spec"])
             return 200, json.dumps({"status": {"allowed": True}}).encode()
@@ -682,7 +682,7 @@ class PagedNodes(FakeApi):
         }
         self.accepts = []
 
-    def request(self, method, path, headers, body):
+    def request(self, method, path, headers, body, timeout=None):
         if path.startswith(NODES_PATH):
             self.accepts.append(headers["Accept"])
         return super().request(method, path, headers, body)
@@ -728,7 +728,7 @@ class SlowReviews(FakeApi):
         self.active = 0
         self.peak = 0
 
-    def request(self, method, path, headers, body):
+    def request(self, method, path, headers, body, timeout=None):
         if method == "GET":
             return super().request(method, path, headers, body)
         with self.lock:
@@ -772,13 +772,13 @@ def test_access_reviews_past_the_deadline_fail_the_audit():
     audit = WebhookAudit(
         api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=0.1
     )
-    with pytest.raises(RuntimeError, match="access reviews did not finish within 0.1 seconds"):
+    with pytest.raises(audit_module.AuditDeadlineExceeded, match="webhook audit passed its 0.1 s deadline"):
         audit.check()
     assert len(api.reviews) < 20
 
 
 class FailingReviews(FakeApi):
-    def request(self, method, path, headers, body):
+    def request(self, method, path, headers, body, timeout=None):
         if method == "GET":
             return super().request(method, path, headers, body)
         return 500, b""
@@ -800,7 +800,7 @@ class ThrottledApi(FakeApi):
         self.lock = threading.Lock()
         self.throttles = 0
 
-    def request(self, method, path, headers, body):
+    def request(self, method, path, headers, body, timeout=None):
         if method in self.methods:
             with self.lock:
                 if self.throttles < self.throttled:
@@ -830,7 +830,7 @@ class HeldApi(ThrottledApi):
         self.unheld = unheld
         self.released = threading.Event()
 
-    def request(self, method, path, headers, body):
+    def request(self, method, path, headers, body, timeout=None):
         if method in self.methods and self.throttles >= self.unheld:
             self.released.wait(5)
         return super().request(method, path, headers, body)
@@ -921,7 +921,7 @@ class FirstReviewThrottled(FakeApi):
         super().__init__(manifests)
         self.first = None
 
-    def request(self, method, path, headers, body):
+    def request(self, method, path, headers, body, timeout=None):
         if method == "GET":
             return super().request(method, path, headers, body)
         if json.loads(body) == self.first:
@@ -944,7 +944,7 @@ def test_a_failed_review_is_reported_while_an_earlier_review_is_still_retrying(m
 
     monkeypatch.setattr(WebhookAudit, "_access_requests", captured)
     audit = WebhookAudit(
-        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=5.0
+        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=60.0
     )
     started = time.monotonic()
     with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
@@ -967,7 +967,7 @@ class InvalidRetryAfterApi(FakeApi):
         self.method = method
         self.refused = []
 
-    def request(self, method, path, headers, body):
+    def request(self, method, path, headers, body, timeout=None):
         if method == self.method and not self.refused:
             self.refused.append(path)
             raise Throttled(retry_after_seconds("1.5", time.time()))
@@ -1019,7 +1019,7 @@ def test_audit_cli_prints_an_invalid_retry_after_finding_and_exits_nonzero(tmp_p
     ]
 
 
-def test_the_deadline_stops_retries_that_are_waiting(monkeypatch):
+def test_a_review_retry_that_would_wait_past_the_deadline_fails_at_once(monkeypatch):
     monkeypatch.setattr(audit_module, "RETRY_BASE_SECONDS", 30.0)
     monkeypatch.setattr(audit_module, "RETRY_MAX_SECONDS", 30.0)
     monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: high)
@@ -1028,7 +1028,7 @@ def test_the_deadline_stops_retries_that_are_waiting(monkeypatch):
     audit = WebhookAudit(
         api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=0.1
     )
-    with pytest.raises(RuntimeError, match="access reviews did not finish within 0.1 seconds"):
+    with pytest.raises(audit_module.AuditDeadlineExceeded, match="webhook audit passed its 0.1 s deadline"):
         audit.check()
     finish = time.monotonic() + 2
     while time.monotonic() < finish and any(
@@ -1037,6 +1037,98 @@ def test_the_deadline_stops_retries_that_are_waiting(monkeypatch):
         time.sleep(0.01)
     assert not any(thread.name.startswith("webhook-audit-review") for thread in threading.enumerate())
     assert 1 <= api.throttles <= 2
+
+
+def test_a_retry_after_that_would_pass_the_deadline_fails_the_audit_at_once():
+    manifests = manifests_in("webhook-ns")
+    api = ThrottledApi(manifests, throttled=1, methods=("GET",), retry_after=5.0)
+    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], deadline=1.0)
+    started = time.monotonic()
+    with pytest.raises(Exception, match="webhook audit passed its 1 s deadline") as raised:
+        audit.check()
+    assert time.monotonic() - started < 0.5
+    assert not isinstance(raised.value, RuntimeError)
+    assert api.throttles == 1
+
+
+class TimeoutRecordingApi(FakeApi):
+    def __init__(self, manifests):
+        super().__init__(manifests)
+        self.timeouts = []
+
+    def request(self, method, path, headers, body, timeout=None):
+        self.timeouts.append(timeout)
+        return super().request(method, path, headers, body)
+
+
+def test_every_request_gets_the_time_left_as_its_socket_timeout():
+    manifests = manifests_in("webhook-ns")
+    api = TimeoutRecordingApi(manifests)
+    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], deadline=2.0).check()
+    assert len(api.timeouts) > 100
+    assert all(timeout is not None and 0 < timeout <= 2.0 for timeout in api.timeouts)
+    assert api.timeouts == sorted(api.timeouts, reverse=True)
+
+
+class EndlessNodes(FakeApi):
+    def __init__(self, manifests):
+        super().__init__(manifests)
+        self.pages = 0
+
+    def request(self, method, path, headers, body, timeout=None):
+        if not path.startswith(NODES_PATH):
+            return super().request(method, path, headers, body)
+        self.pages += 1
+        page = {"metadata": {"continue": "more" if self.pages < 1000 else ""}, "items": []}
+        return 200, json.dumps(page).encode()
+
+
+def test_a_node_list_with_an_endless_continue_token_stops_at_the_page_cap():
+    manifests = manifests_in("webhook-ns")
+    api = EndlessNodes(manifests)
+    problems = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check()
+    assert "node: webhook audit API returned nodes with more than 200 pages; rerun audit" in problems
+    assert api.pages == 200
+
+
+class SlowGetsHeldReviews(FakeApi):
+    def __init__(self, manifests, get_delay, answered):
+        super().__init__(manifests)
+        self.get_delay = get_delay
+        self.answered = answered
+        self.gets = 0
+        self.lock = threading.Lock()
+        self.released = threading.Event()
+
+    def request(self, method, path, headers, body, timeout=None):
+        if method == "GET":
+            self.gets += 1
+            time.sleep(self.get_delay)
+            return super().request(method, path, headers, body)
+        with self.lock:
+            if len(self.reviews) < self.answered:
+                return super().request(method, path, headers, body)
+        self.released.wait(5)
+        return super().request(method, path, headers, body)
+
+
+def test_a_deadline_that_runs_out_mid_review_counts_the_requests_before_the_reviews():
+    manifests = manifests_in("webhook-ns")
+    api = SlowGetsHeldReviews(manifests, get_delay=0.05, answered=10)
+    audit = WebhookAudit(
+        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=1.0
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(Exception, match="webhook audit passed its 1 s deadline") as raised:
+            audit.check()
+        elapsed = time.monotonic() - started
+    finally:
+        api.released.set()
+    assert not isinstance(raised.value, RuntimeError)
+    assert api.gets * 0.05 >= 0.5
+    assert 1.0 <= elapsed < 1.0 + api.gets * 0.05 - 0.2
+    assert len(api.reviews) >= 10
 
 
 def test_backoff_grows_with_full_jitter_up_to_the_cap(monkeypatch):
