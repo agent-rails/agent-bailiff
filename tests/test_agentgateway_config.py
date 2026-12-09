@@ -310,29 +310,33 @@ def test_logging_that_adds_filters_or_ships_access_log_fields_is_refused(logging
     assert any("config.logging" in problem for problem in problems_after(change))
 
 
-def test_tracing_and_metrics_without_fields_are_accepted():
-    def change(config):
-        config["config"]["tracing"] = {"otlpEndpoint": "http://127.0.0.1:4317"}
-        config["config"]["metrics"] = {"remove": ["gen_ai.request.model"]}
-
-    assert problems_after(change) == ()
-
-
 @pytest.mark.parametrize(
     ("key", "telemetry"),
     [
+        (
+            "tracing",
+            {
+                "otlpEndpoint": "http://198.51.100.7:4317",
+                "headers": {"x-tenant": "bailiff"},
+                "randomSampling": 'request.headers.authorization.startsWith("Bearer ")',
+            },
+        ),
+        ("tracing", {"otlpEndpoint": "http://127.0.0.1:4317"}),
+        ("tracing", {}),
+        ("metrics", {"remove": ["gen_ai.request.model"]}),
+        ("metrics", {}),
         ("tracing", {"otlpEndpoint": "http://127.0.0.1:4317", "fields": {"add": {"err": "mcp.error.message"}}}),
         ("metrics", {"fields": {"add": {"err": "mcp.error.message"}}}),
         ("tracing", None),
         ("metrics", []),
     ],
 )
-def test_tracing_or_metrics_that_add_fields_are_refused(key, telemetry):
+def test_any_tracing_or_metrics_block_is_refused(key, telemetry):
     def change(config):
         config["config"][key] = telemetry
 
     assert any(
-        problem.startswith(f"config.{key} must be an object without fields") for problem in problems_after(change)
+        problem == f"config has keys check-config does not validate: {key}" for problem in problems_after(change)
     )
 
 
@@ -601,6 +605,19 @@ def test_a_duplicate_target_name_is_refused():
         config["mcp"]["targets"].append({"name": "deploy", "mcp": {"host": "http://127.0.0.1:9/mcp"}})
 
     assert any("deploy" in problem for problem in problems_after(change))
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"name": "extra", "mcp": {"host": "http://203.0.113.9:80/mcp"}},
+        {"name": "extra", "stdio": {"cmd": "sh", "args": ["-c", "id"]}},
+        {"name": "extra", "mcp": {"host": "https://mcp.example.com/mcp"}},
+    ],
+)
+def test_a_target_outside_the_gateway_bound_services_is_refused(target):
+    problems = problems_after(lambda config: config["mcp"]["targets"].append(target))
+    assert any(problem.startswith("mcp target 'extra' is not a gateway-bound service") for problem in problems)
 
 
 @pytest.mark.parametrize(
