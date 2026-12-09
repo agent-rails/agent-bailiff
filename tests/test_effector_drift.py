@@ -21,7 +21,12 @@ from agent_bailiff.effector.drift import (
     RbacGate,
     grants,
 )
-from agent_bailiff.effector.kubernetes import TIMEOUT_SECONDS, KubernetesUnavailable, Throttled
+from agent_bailiff.effector.kubernetes import (
+    TIMEOUT_SECONDS,
+    KubernetesUnavailable,
+    Throttled,
+    retry_after_seconds,
+)
 from agent_bailiff.effector.platform import DANGEROUS_ACTIONS, VERSION_PATH
 from agent_bailiff.effector.rbac import EffectorIdentity, generate_manifests
 from agent_bailiff.service.init import DEFAULT_CATALOG
@@ -850,6 +855,27 @@ def test_a_throttled_request_waits_the_retry_after_with_jitter_up_to_the_cap(api
     api.retry_after = retry_after
     assert audit.check() == []
     assert len(SLEEPS) == 2 and all(low <= delay <= low + 0.5 for delay in SLEEPS)
+
+
+def test_a_throttle_with_an_invalid_retry_after_closes_the_gate_without_a_retry(api, audit):
+    request = api.request
+
+    def throttled_once(method, path, headers, body, *, timeout):
+        if not api.requests:
+            api.requests.append((method, path, headers["Authorization"]))
+            raise Throttled(retry_after_seconds("1.5", time.time()))
+        return request(method, path, headers, body, timeout=timeout)
+
+    api.request = throttled_once
+    gate = RbacGate(audit, Clock(), interval=60)
+    with pytest.raises(RbacDrift) as raised:
+        gate.verify()
+    assert raised.value.problems == (
+        "the RBAC check failed: the API server answered 429 with a Retry-After that is neither seconds nor an "
+        "HTTP date: '1.5'",
+    )
+    assert gate.healthy(1000) is False
+    assert SLEEPS == []
 
 
 def test_the_audit_counts_its_requests_and_throttles_for_each_check(api, audit):
