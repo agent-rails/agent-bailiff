@@ -228,7 +228,7 @@ class PooledTransport:
             connection.request(method, path, body=body, headers=dict(headers))
             response = connection.getresponse()
             data = response.read(self._max + 1)
-            if response.length and len(data) <= self._max:
+            if 200 <= response.status < 300 and response.length and len(data) <= self._max:
                 raise http.client.IncompleteRead(data, response.length)
         except (BrokenPipeError, ConnectionResetError) as exc:
             connection.close()

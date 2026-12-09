@@ -36,6 +36,7 @@ from agent_bailiff.effector.catalog import OperationCatalog
 from agent_bailiff.effector.kubernetes import (
     KubernetesClient,
     KubernetesUnavailable,
+    Throttled,
     expired,
     project,
     read_token,
@@ -947,7 +948,7 @@ def plain_server(monkeypatch, tmp_path):
     )
     served = []
 
-    def serve(raw, unpooled=False):
+    def serve(raw, unpooled=False, max_response_bytes=1 << 20):
         def run():
             connection, _ = listener.accept()
             connection.recv(65536)
@@ -958,8 +959,8 @@ def plain_server(monkeypatch, tmp_path):
         thread.start()
         served.append(thread)
         if unpooled:
-            return kubernetes.HttpsTransport("127.0.0.1", port, tmp_path / "ca.crt")
-        return kubernetes.PooledTransport("127.0.0.1", port, tmp_path / "ca.crt", 1)
+            return kubernetes.HttpsTransport("127.0.0.1", port, tmp_path / "ca.crt", max_response_bytes)
+        return kubernetes.PooledTransport("127.0.0.1", port, tmp_path / "ca.crt", 1, max_response_bytes)
 
     yield serve
     for thread in served:
@@ -967,10 +968,72 @@ def plain_server(monkeypatch, tmp_path):
     listener.close()
 
 
-def test_the_pooled_transport_refuses_a_body_shorter_than_its_content_length(plain_server):
-    transport = plain_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + b'{"items": []}')
-    with pytest.raises(KubernetesUnavailable, match="IncompleteRead"):
+CUT_BODY = b'{"items": []}'
+TRANSPORTS = pytest.mark.parametrize("unpooled", [False, True], ids=["pooled", "unpooled"])
+
+
+@TRANSPORTS
+@pytest.mark.parametrize(
+    ("raw", "limit"),
+    [
+        pytest.param(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + CUT_BODY, 1 << 20, id="cut-200"),
+        pytest.param(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n" + CUT_BODY + b"\r\n",
+            1 << 20,
+            id="cut-chunked",
+        ),
+        pytest.param(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + CUT_BODY, 16, id="length-over-the-limit"),
+    ],
+)
+def test_the_transports_refuse_a_cut_2xx_body(plain_server, raw, limit, unpooled):
+    transport = plain_server(raw, unpooled=unpooled, max_response_bytes=limit)
+    with pytest.raises(KubernetesUnavailable, match="IncompleteRead") as raised:
         transport.request("GET", "/api", {}, None)
+    assert type(raised.value) is KubernetesUnavailable
+
+
+@TRANSPORTS
+@pytest.mark.parametrize(
+    ("method", "raw", "limit", "expected"),
+    [
+        pytest.param("HEAD", b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", 1 << 20, (200, b""), id="head"),
+        pytest.param("GET", b"HTTP/1.1 204 No Content\r\nContent-Length: 100\r\n\r\n", 1 << 20, (204, b""), id="204"),
+        pytest.param("GET", b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n", 1 << 20, (304, b""), id="304"),
+        pytest.param(
+            "GET",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n" + CUT_BODY,
+            len(CUT_BODY),
+            (200, CUT_BODY),
+            id="body-at-the-limit",
+        ),
+        pytest.param(
+            "GET",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\n\r\n" + CUT_BODY,
+            1 << 20,
+            (404, b""),
+            id="cut-404",
+        ),
+    ],
+)
+def test_the_transports_return_a_response_without_a_cut_2xx_body(plain_server, method, raw, limit, expected, unpooled):
+    transport = plain_server(raw, unpooled=unpooled, max_response_bytes=limit)
+    assert transport.request(method, "/api", {}, None) == expected
+
+
+def test_the_pooled_transport_raises_throttled_for_a_cut_429(plain_server):
+    transport = plain_server(
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 100\r\n\r\n" + CUT_BODY
+    )
+    with pytest.raises(Throttled) as raised:
+        transport.request("GET", "/api", {}, None)
+    assert raised.value.retry_after == 1.0
+
+
+def test_the_transport_returns_a_cut_429(plain_server):
+    transport = plain_server(
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 100\r\n\r\n" + CUT_BODY, unpooled=True
+    )
+    assert transport.request("GET", "/api", {}, None) == (429, b"")
 
 
 def test_the_pooled_transport_refuses_a_body_shorter_than_its_content_length_under_a_deadline(plain_server):
@@ -983,12 +1046,6 @@ def test_the_pooled_transport_accepts_a_full_body_under_a_deadline(plain_server)
     body = b'{"items": []}'
     transport = plain_server(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
     assert transport.request("GET", "/api", {}, None, deadline=time.monotonic() + 5) == (200, body)
-
-
-def test_the_transport_refuses_a_body_shorter_than_its_content_length(plain_server):
-    transport = plain_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + b'{"items": []}', unpooled=True)
-    with pytest.raises(KubernetesUnavailable, match="IncompleteRead"):
-        transport.request("GET", "/api", {}, None)
 
 
 def test_the_transport_accepts_a_full_body(plain_server):
