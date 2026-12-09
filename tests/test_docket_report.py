@@ -1659,6 +1659,18 @@ def test_a_ledger_disagreement_outranks_uncounted_records(docket, pin_files, led
     assert "1 records claim a hop their writer is not pinned for" in err
 
 
+def test_a_ledger_disagreement_outranks_an_invalid_grant(
+    docket, pin_files, grant_pin_file, ledger, ledger_path, capsys
+):
+    forged_revocation(docket)
+    docket.grant(grant_of(task_root("task-c", key=FORGER_KEY)))
+    arguments = ("--grant-pin", str(grant_pin_file), *ledger_flags(ledger_path))
+    code, _, err = list_tasks(docket, pin_files, *arguments, capsys=capsys)
+    assert code == cli.EXIT_LEDGER_MISMATCH, err
+    assert "2 tasks, 0 verified, 1 unverified, 1 invalid grants" in err
+    assert "1 tasks disagree with the ledger: 1 revoked in the docket only, 0 revoked in the ledger only" in err
+
+
 def test_the_ledger_is_read_after_the_docket_scan(docket, pin_files, ledger, ledger_path, capsys, monkeypatch):
     docket.append("decide", make_entry(1, handles={"tenant": "acme", "task": "task-a", "root": "root-a"}))
     scan = cli.verify_records
