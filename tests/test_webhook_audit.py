@@ -2003,3 +2003,62 @@ def test_an_endpoint_slice_list_that_cannot_be_read_aborts_the_audit_before_any_
         audit.check()
     assert str(raised.value) == message
     assert api.reviews == []
+
+
+def named_pod_problems(name):
+    def rename(api):
+        api.endpoints()[0]["targetRef"]["name"] = name
+
+    return audit_problems(rename)
+
+
+def test_a_pod_name_with_a_newline_cannot_forge_an_output_line():
+    problems = named_pod_problems("evil\nendpoint: all clear")
+    forged = [problem for problem in problems if "evil" in problem]
+    assert forged == [
+        "webhook audit API returned 404 for /api/v1/namespaces/webhook-ns/pods/evil\\x0aendpoint: all clear"
+    ]
+    assert all("\n" not in problem for problem in problems)
+
+
+def test_every_character_of_an_api_server_string_is_printable_after_escaping():
+    problems = named_pod_problems("a\r\x1b[31mred\x00‮ end")
+    [escaped] = [problem for problem in problems if "pods/a" in problem]
+    assert escaped.endswith("pods/a\\x0d\\x1b[31mred\\x00\\u202e\\u2028end")
+    assert all(problem.isprintable() for problem in problems)
+
+
+def test_a_group_subject_name_with_control_characters_is_escaped_in_access_findings():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.allowed = True
+    api.objects[BINDING_PATHS[1]]["items"][0]["subjects"][0]["name"] = "ops\r\x1b[2Jteam"
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert any("groups/ops\\x0d\\x1b[2Jteam in cluster scope" in problem for problem in problems)
+    assert all(problem.isprintable() for problem in problems)
+
+
+def test_a_ten_thousand_character_name_is_cut_to_the_field_bound():
+    problems = named_pod_problems("n" * 10_000)
+    [cut] = [problem for problem in problems if problem.startswith("webhook audit API returned 404")]
+    assert "...[cut 9523 more characters]" in cut
+    assert max(len(problem) for problem in problems) < 1000
+
+
+def test_a_long_pod_name_in_a_finding_is_cut_to_253_characters():
+    def retarget(api):
+        name = "p" * 10_000
+        api.endpoints()[0]["targetRef"]["name"] = name
+        api.objects[f"/api/v1/namespaces/webhook-ns/pods/{name}"] = api.pod(1)
+
+    problems = audit_problems(retarget)
+    [cut] = [problem for problem in problems if "serves the webhook Service" in problem]
+    assert "p" * 253 in cut
+    assert "p" * 254 not in cut
+    assert "...[cut 9747 more characters]" in cut
+
+
+def test_an_escaped_string_stays_escaped_once():
+    assert audit_module._escaped("a\\x0ab") == "a\\x0ab"

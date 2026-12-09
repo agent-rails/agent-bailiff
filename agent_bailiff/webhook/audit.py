@@ -79,6 +79,8 @@ BINDING_PATHS = (
     "/apis/rbac.authorization.k8s.io/v1/rolebindings?limit=500",
 )
 BINDING_KINDS = ("cluster role binding", "role binding")
+FIELD_LIMIT = 253
+PATH_LIMIT = 512
 REVIEWED_GROUPS = (None, "system:nodes", "system:masters")
 METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
 Review = tuple[str, str, str | None, str | None, str | None, tuple[str, ...]]
@@ -399,9 +401,30 @@ def _review_failure(failure: BaseException) -> BaseException:
     return failure
 
 
+def _field(value: object, limit: int = FIELD_LIMIT) -> str:
+    text = str(value)
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}...[cut {len(text) - limit} more characters]"
+
+
+def _escape_character(character: str) -> str:
+    code = ord(character)
+    if code < 0x100:
+        return f"\\x{code:02x}"
+    if code < 0x10000:
+        return f"\\u{code:04x}"
+    return f"\\U{code:08x}"
+
+
+def _escaped(text: str) -> str:
+    return "".join(character if character.isprintable() else _escape_character(character) for character in text)
+
+
 def _shown_path(path: str) -> str:
     base, separator, _ = path.partition("&continue=")
-    return f"{base} (next page)" if separator else base
+    shown = _field(base, PATH_LIMIT)
+    return f"{shown} (next page)" if separator else shown
 
 
 def _malformed_slice(endpoint_slice: Mapping[str, Any]) -> str | None:
@@ -577,8 +600,8 @@ class WebhookAudit:
         try:
             problems = self._check()
         except AuditIncomplete as exc:
-            raise type(exc)(self._redact(str(exc))) from None
-        return [self._redact(problem) for problem in problems]
+            raise type(exc)(_escaped(self._redact(str(exc)))) from None
+        return [_escaped(self._redact(problem)) for problem in problems]
 
     def _redact(self, text: str) -> str:
         for secret in (self._token, *self._token.split(".")):
@@ -728,7 +751,7 @@ class WebhookAudit:
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
-            slice_name = endpoint_slice.get("metadata", {}).get("name", "<unnamed>")
+            slice_name = _field(endpoint_slice.get("metadata", {}).get("name", "<unnamed>"))
             for endpoint in endpoint_slice.get("endpoints") or []:
                 addresses = endpoint.get("addresses") or []
                 reference = endpoint.get("targetRef") or {}
@@ -739,8 +762,8 @@ class WebhookAudit:
                     or not isinstance(pod_name, str)
                 ):
                     problems.append(
-                        f"endpoint: {addresses} in EndpointSlice {self._webhook_namespace}/{slice_name} does not "
-                        "target a webhook pod; delete the EndpointSlice, find who created it, then rerun audit"
+                        f"endpoint: {_field(addresses)} in EndpointSlice {self._webhook_namespace}/{slice_name} "
+                        "does not target a webhook pod; delete the EndpointSlice, find who created it, then rerun audit"
                     )
                     continue
                 try:
@@ -750,8 +773,9 @@ class WebhookAudit:
                     continue
                 if not _is_webhook_pod(pod, template, addresses):
                     problems.append(
-                        f"endpoint: pod {self._webhook_namespace}/{pod_name} serves the webhook Service but does not "
-                        "match the generated pod template; delete the pod, find who created it, then rerun audit"
+                        f"endpoint: pod {self._webhook_namespace}/{_field(pod_name)} serves the webhook Service "
+                        "but does not match the generated pod template; delete the pod, find who created it, "
+                        "then rerun audit"
                     )
                     continue
                 self._serving_pods.add(pod_name)
@@ -861,7 +885,8 @@ class WebhookAudit:
                     }
                     shown = f"{resource}/{subresource}" if subresource else resource
                     problem = (
-                        f"access: {user} may {verb} {shown}/{target or '*'} in {scope or 'cluster scope'}; "
+                        f"access: {user} may {verb} {shown}/{_field(target) if target else '*'} "
+                        f"in {scope or 'cluster scope'}; "
                         "remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit"
                     )
                     requests.append((problem, review))
