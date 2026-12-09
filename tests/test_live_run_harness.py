@@ -130,7 +130,7 @@ def test_the_gateway_document_passes_check_config_with_the_body_limit(tmp_path):
     deployment.upstream_port, deployment.gateway_port = 1, 2
     document = deployment.gateway_document()
     assert document["frontendPolicies"] == {
-        "accessLog": {"remove": ["mcp.error.message"]},
+        "accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]},
         "http": {"maxBufferSize": 2 * 1024 * 1024},
     }
     expected = GatewayExpectations(

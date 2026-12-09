@@ -51,6 +51,7 @@ CHAIN_HEADER_PREFIX = "x-bailiff-"
 REMOVE_PATH = "$.mcp.policies.requestHeaderModifier.remove"
 CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
+SESSION_LOG_FIELD = "agentgateway.session"
 
 REFUSAL_SHAPE = (
     "has(mcp.result.isError) && mcp.result.isError == true"
@@ -175,6 +176,12 @@ def _check_access_log(problems: list[str], frontend: object) -> None:
         problems.append(
             f"frontendPolicies.accessLog.remove is missing {', '.join(missing)}; "
             "upstream error text can echo a released credential"
+        )
+    if SESSION_LOG_FIELD not in remove:
+        problems.append(
+            f"frontendPolicies.accessLog.remove must include {SESSION_LOG_FIELD}; "
+            "agentgateway logs it from a header the agent sets, so an agent could write a value of its choosing "
+            "into the access log"
         )
 
 

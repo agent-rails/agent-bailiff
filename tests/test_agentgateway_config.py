@@ -45,7 +45,7 @@ def gateway_config(
 ):
     return {
         "config": {"adminAddr": "127.0.0.1:15000"},
-        "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message"]}},
+        "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]}},
         "mcp": {
             "port": 3000,
             "statefulMode": "stateless",
@@ -348,6 +348,20 @@ def test_an_access_log_removing_more_fields_is_accepted():
         config["frontendPolicies"]["accessLog"]["remove"].append("http.path")
 
     assert problems_after(change) == ()
+
+
+@pytest.mark.parametrize(
+    "remove",
+    [["mcp.error.message"], ["mcp.error.message", "AGENTGATEWAY.SESSION"], ["mcp.error.message", "http.path"]],
+)
+def test_an_access_log_that_keeps_the_agent_set_session_is_refused(remove):
+    def change(config):
+        config["frontendPolicies"]["accessLog"]["remove"] = remove
+
+    assert any(
+        problem.startswith("frontendPolicies.accessLog.remove must include agentgateway.session")
+        for problem in problems_after(change)
+    )
 
 
 @pytest.mark.parametrize(
