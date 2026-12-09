@@ -16,6 +16,7 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- agentgateway moves from v1.7.0 to v1.8.1 everywhere: `fetch_gateway.sh` and its sha256 pins, the quickstart and live-run images, the e2e tests and the docs ([#222](https://github.com/agent-rails/agent-bailiff/pull/222) moved only the quickstart images). The ExtMcp proto is unchanged. v1.8.1 now routes `tasks/*`, `skills/list`, `skills/get` and `resources/directory/read` to decide, which refuses them with `method_refused`, and adds `agentgateway.session` to the access line. The bundled libzstd is still 1.5.7 without the CVE-2026-124851 fix.
 - The 0.1.0 known limit planned to pin the CA fingerprint outside the writable certificate tree. That pin is dropped. Only the `certs` service mounts the trees writable; anyone else who can write them (host root, the docker group) can write a pin as well, so a pin keeps out no writer. The checks above detect accidental damage, not a hostile writer; see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
 ## [0.1.0] - 2026-12-07
@@ -30,5 +31,4 @@ First release on PyPI. Pre-release: interfaces and wire formats may change, and 
 ### Known limits
 
 - Quickstart certificates: `examples/quickstart/issue_certs.py check` trusts the CA at `public/current/ca.pem` in the tree it checks. Whoever can write that tree can replace the whole set with one under their own CA, and `check --keys` passes it and `issue` keeps it. The CA's self-signature and profile are not checked either. A fix that pins the CA fingerprint outside the writable tree is planned for 0.1.x.
-- agentgateway stays at v1.7.0. The docs, threat model, tests and `fetch_gateway.sh` are measured against it; moving to v1.8.1 ([#222](https://github.com/agent-rails/agent-bailiff/pull/222)) needs all of them moved together.
 - The rest are listed under "What it does not protect" in the README and in [docs/THREAT_MODEL.md](https://github.com/agent-rails/agent-bailiff/blob/v0.1.0/docs/THREAT_MODEL.md).
