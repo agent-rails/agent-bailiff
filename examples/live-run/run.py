@@ -1,4 +1,4 @@
-"""Live run: every agent-bailiff component deployed through the CLI, agentgateway v1.7.0, a fake upstream that
+"""Live run: every agent-bailiff component deployed through the CLI, agentgateway v1.8.1, a fake upstream that
 records headers, and Claude Code (headless) as the agent. See README.md."""
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from agent_bailiff.service.settings import load_docket
 HERE = Path(__file__).resolve().parent
 PYTHON = Path(sys.executable)
 CLI = PYTHON.parent / "agent-bailiff"
-GATEWAY_VERSION = "v1.7.0"
+GATEWAY_VERSION = "v1.8.1"
 GATEWAY_PLATFORMS = {("darwin", "arm64"): "darwin-arm64", ("linux", "x86_64"): "linux-amd64"}
 UID, GID = os.geteuid(), os.getegid()
 TENANT, PRINCIPAL, ISSUER = "acme", "user:alice", "issuer.live"
@@ -327,7 +327,7 @@ class Deployment:
                 "readinessAddr": f"127.0.0.1:{free_port()}",
             },
             "frontendPolicies": {
-                "accessLog": {"remove": ["mcp.error.message"]},
+                "accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]},
                 "http": {"maxBufferSize": 2 * 1024 * 1024},
             },
             "mcp": {

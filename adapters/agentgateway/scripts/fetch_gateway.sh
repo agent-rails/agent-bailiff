@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION=v1.7.0
+VERSION=v1.8.1
 PINS=$(cd "$(dirname "$0")/.." && pwd)/agentgateway-$VERSION.sha256
 case "$(uname -s)-$(uname -m)" in
 Darwin-arm64) PLATFORM=darwin-arm64 ;;
