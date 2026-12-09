@@ -22,7 +22,7 @@ def note(text):
 def ready(**changed):
     scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits() | changed).encode())
     if not changed:
-        probe = scan_worker.read_frame(sys.stdin.buffer, scan_worker.MAX_RESULT_BYTES)
+        _kind, probe = scan_worker.read_frame(sys.stdin.buffer, scan_worker.MAX_RESULT_BYTES)
         scan_worker.write_frame(OUT, scan_worker.TEXT, scan_worker.collect_strings(probe))
 
 
@@ -121,6 +121,41 @@ def exits_mid_reply():
     sys.exit(7)
 
 
+def scanned():
+    ready()
+    _kind, result = frame()
+    scan_worker.write_frame(OUT, scan_worker.TEXT, scan_worker.collect_strings(result))
+    frame()
+
+
+def exits_at_locate():
+    scanned()
+    sys.exit(7)
+
+
+def oversize_located():
+    scanned()
+    reply(scan_worker.LOCATED + scan_worker.LENGTH.pack(scan_worker.MAX_LOCATED_BYTES + 1))
+    hang()
+
+
+def unreadable_at_locate():
+    scanned()
+    scan_worker.write_frame(OUT, scan_worker.UNREADABLE, b"")
+    hang()
+
+
+def text_at_locate():
+    scanned()
+    scan_worker.write_frame(OUT, scan_worker.TEXT, b"")
+    hang()
+
+
+def silent_at_locate():
+    scanned()
+    hang()
+
+
 def exits_before_ready():
     sys.exit(3)
 
@@ -171,6 +206,11 @@ BEHAVIOURS = {
         oversize_text,
         unreadable_with_a_body,
         exits_mid_reply,
+        exits_at_locate,
+        oversize_located,
+        unreadable_at_locate,
+        text_at_locate,
+        silent_at_locate,
         exits_before_ready,
         other_module,
         other_digit_limit,

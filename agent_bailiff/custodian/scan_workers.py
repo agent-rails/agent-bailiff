@@ -9,11 +9,22 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from agent_bailiff import scan_worker
 from agent_bailiff.reported_count import ReportedCount
-from agent_bailiff.scan_worker import LENGTH, MAX_RESULT_BYTES, READY, REPLY_HEAD_BYTES, TEXT, UNREADABLE
+from agent_bailiff.scan_worker import (
+    HEAD_BYTES,
+    LENGTH,
+    LOCATE,
+    LOCATED,
+    MAX_LOCATED_BYTES,
+    MAX_RESULT_BYTES,
+    READY,
+    SCAN,
+    TEXT,
+    UNREADABLE,
+)
 from agent_bailiff.strict_json import parse_strict_json
 
 SCAN_DEADLINE = 5.0
@@ -24,6 +35,7 @@ EXIT_WAIT = 0.2
 FAILURE_LOG_INTERVAL = 10.0
 START_PROBE = b'{"probe": ["start"]}'
 START_PROBE_STRINGS = b"probe\0start"
+FRAME_NAMES = {READY: "ready", TEXT: "text", LOCATED: "located"}
 BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_worker; "
     "sys.exit(scan_worker.main(sys.argv[1:]))"
@@ -104,16 +116,25 @@ class ScanWorker:
     def strings(self, result: bytes, deadline: float) -> bytes:
         return self._scan(result, deadline, "reply")
 
+    def locate(self, result: bytes, deadline: float) -> bytes:
+        try:
+            return self._exchange(LOCATE, result, deadline, "located reply", LOCATED, "a locate request")
+        except ResultUnreadable:
+            raise self._failure("found a readable result unreadable") from None
+
     def _scan(self, result: bytes, deadline: float, step: str) -> bytes:
-        self._write(LENGTH.pack(len(result)), deadline)
+        return self._exchange(SCAN, result, deadline, step, TEXT, "a result")
+
+    def _exchange(self, kind: bytes, result: bytes, deadline: float, step: str, answer: bytes, asked: str) -> bytes:
+        self._write(kind + LENGTH.pack(len(result)), deadline)
         self._write(result, deadline)
         status, body = self._reply(deadline, step)
         if self._readable.poll(0):
             raise self._failure("sent bytes after its reply", exiting=True)
         if status == UNREADABLE:
             raise ResultUnreadable("result is not a readable JSON object")
-        if status != TEXT:
-            raise self._failure("answered a result with a ready frame")
+        if status != answer:
+            raise self._failure(f"answered {asked} with a {FRAME_NAMES[status]} frame")
         return body
 
     def exit(self) -> str:
@@ -141,10 +162,10 @@ class ScanWorker:
                 self._replies.close()
 
     def _reply(self, deadline: float, step: str) -> tuple[bytes, bytes]:
-        head = self._read(REPLY_HEAD_BYTES, deadline, step)
+        head = self._read(HEAD_BYTES, deadline, step)
         status = head[:1]
         (length,) = LENGTH.unpack(head[1:])
-        limit = {READY: MAX_READY_BYTES, TEXT: MAX_RESULT_BYTES, UNREADABLE: 0}.get(status)
+        limit = {READY: MAX_READY_BYTES, TEXT: MAX_RESULT_BYTES, LOCATED: MAX_LOCATED_BYTES, UNREADABLE: 0}.get(status)
         if limit is None:
             raise self._failure("sent an unknown status")
         if length > limit:
@@ -224,8 +245,11 @@ class ScanWorkers:
             raise
 
     def strings(self, result: bytes) -> bytes:
+        return self.scan(result, _nothing_wanted)[0]
+
+    def scan(self, result: bytes, wanted: Callable[[bytes], bool]) -> tuple[bytes, bytes | None]:
         try:
-            return self._strings(result)
+            return self._scanned(result, wanted)
         except ScanWorkerFailed as error:
             self._report(str(error))
             raise
@@ -247,7 +271,7 @@ class ScanWorkers:
         for worker in tracked:
             worker.reap()
 
-    def _strings(self, result: bytes) -> bytes:
+    def _scanned(self, result: bytes, wanted: Callable[[bytes], bool]) -> tuple[bytes, bytes | None]:
         slot = self._borrowed()
         try:
             deadline = time.monotonic() + self._deadline
@@ -259,7 +283,8 @@ class ScanWorkers:
                 slot = self._started(deadline)
             worker = slot
             try:
-                return worker.strings(result, deadline)
+                strings = worker.strings(result, deadline)
+                return strings, worker.locate(result, deadline) if wanted(strings) else None
             except ResultUnreadable:
                 raise
             except BaseException:
@@ -320,3 +345,7 @@ class ScanWorkers:
         due = self._failures.add()
         if due is not None:
             logger.warning("%d scan worker failures (%d since start), the last: %s", *due, problem)
+
+
+def _nothing_wanted(strings: bytes) -> bool:
+    return False
