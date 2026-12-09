@@ -17,6 +17,7 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 ### Changed
 
 - Redactor: a result with an echo is no longer parsed and re-serialized in the custodian. The scan worker that found the echo locates the result's strings, the custodian checks that table and replaces only the strings that hold an echo, keeping the upstream's bytes around them, so the redacted result is no longer compact JSON with ASCII escapes; it is returned as UTF-8. A bad table is refused as `response_internal_error`. See [docs/DECISIONS.md](docs/DECISIONS.md) D29.
+- Credential checks: `put-credential`, `check-credentials` and the custodian refuse a Basic credential whose user or password contains a NUL character, unless it is stored with `--accept-unredactable`; its forms with the NUL are then not redacted. See [docs/UPGRADE.md](docs/UPGRADE.md#stored-credentials).
 - The 0.1.0 known limit planned to pin the CA fingerprint outside the writable certificate tree. That pin is dropped. Only the `certs` service mounts the trees writable; anyone else who can write them (host root, the docker group) can write a pin as well, so a pin keeps out no writer. The checks above detect accidental damage, not a hostile writer; see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
 ## [0.1.0] - 2026-12-07

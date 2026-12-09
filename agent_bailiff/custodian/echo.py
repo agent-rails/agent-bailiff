@@ -54,7 +54,7 @@ def needles(header_value: str) -> tuple[str, ...]:
         upper = quote(form, safe="")
         found.update((form, upper, PERCENT_ESCAPE.sub(_lower_escape, upper), quote_plus(form)))
         found.update(_base64_needles(form.encode("utf-8")))
-    kept = (needle for needle in found if len(needle) >= MIN_NEEDLE_LENGTH)
+    kept = (needle for needle in found if len(needle) >= MIN_NEEDLE_LENGTH and "\0" not in needle)
     return tuple(sorted(kept, key=lambda needle: (-len(needle), needle)))
 
 
@@ -62,7 +62,10 @@ def redaction_problem(header_value: str) -> str | None:
     parts = header_value.split(None, 1)
     if len(parts) == 2 and parts[0].lower() == "basic" and len(_basic_forms(parts[1])) != 2:
         return "its basic token is not base64 of a UTF-8 user:password"
-    if any(len(form) < MIN_NEEDLE_LENGTH for form in _forms(header_value) if form):
+    forms = _forms(header_value)
+    if any("\0" in form for form in forms):
+        return "a form of it contains a NUL character"
+    if any(len(form) < MIN_NEEDLE_LENGTH for form in forms if form):
         return f"a form of it is shorter than {MIN_NEEDLE_LENGTH} characters"
     return None
 
@@ -83,6 +86,8 @@ def redact(result: bytes, needles: Sequence[str]) -> Redaction | None:
 
 
 def splice(result: bytes, strings: bytes, located: bytes, needles: Sequence[str]) -> Redaction | None:
+    if any("\0" in needle for needle in needles):
+        raise ValueError("a needle contains a NUL character")
     if len(located) % LOCATED_OFFSET.size:
         raise BadTable("locate table ends inside an entry")
     try:
@@ -95,12 +100,7 @@ def splice(result: bytes, strings: bytes, located: bytes, needles: Sequence[str]
         if joined.count(needle) != strings.count(needle.encode("utf-8", "surrogatepass")):
             raise BadTable("locate table misses a string with an echo")
     starts = list(accumulate((len(value) + 1 for value in values), initial=0))
-    occurrences = _occurrences(joined, needles)
-    if any("\0" in needle for needle in needles):
-        occurrences = (
-            (start, end) for start, end in occurrences if bisect_right(starts, start) == bisect_right(starts, end)
-        )
-    marked = _merged(occurrences)
+    marked = _merged(_occurrences(joined, needles))
     if not marked:
         return None
     pieces: list[str] = []

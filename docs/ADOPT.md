@@ -168,7 +168,7 @@ The check is point-in-time: run it again when the token's user gains access. Use
 
 Store the credential. The custodian reads it from stdin. Keep the token file mode 0600, owned by the operator, and delete it once the command prints `stored`, or pipe the token from a secret manager.
 
-The command refuses a credential that echo redaction cannot cover, such as one with a form under 12 characters (D22 in [DECISIONS.md](DECISIONS.md)):
+The command refuses a credential that echo redaction cannot cover, such as one with a form under 12 characters or a Basic user or password that contains a NUL character (D22 in [DECISIONS.md](DECISIONS.md)):
 
 ```console
 $ docker compose run --rm --no-deps -T custodian -m agent_bailiff.cli custodian put-credential \
@@ -424,7 +424,7 @@ $ docker compose --profile "*" down --volumes --remove-orphans
 - With `ca_file` in the upstream config, the gateway trusts only those certificates for the upstream, not the system roots.
 - The agent user can read its own key and `task.json`, so anything running as that user can make calls within the task until it expires or is revoked.
 - Echo redaction is best-effort suppression of literal forms in a call's own result, not a containment boundary.
-  - A form under 12 characters, such as a short Basic password (`put-credential` refuses one unless stored with `--accept-unredactable`), an echo split across strings or transformed, JSON-RPC error text and event-stream side messages are not redacted.
+  - A form under 12 characters, such as a short Basic password, or a form with a NUL character, such as a Basic password with one (`put-credential` refuses either unless stored with `--accept-unredactable`), an echo split across strings or transformed, JSON-RPC error text and event-stream side messages are not redacted.
   - The proxy never shows the model error text or side messages, but any client that reaches the gateway port directly, the agent user included, can read them.
   - Prefer short-lived, target-bound credentials.
 

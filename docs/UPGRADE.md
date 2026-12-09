@@ -113,7 +113,7 @@ agentgateway logs the text of an upstream JSON-RPC error as `mcp.error.message`,
 
 ## Credential checks
 
-The credential checks release checks each credential when it is stored and when it is released (D22 in [DECISIONS.md](DECISIONS.md)). `put-credential` refuses a value that is not printable ASCII without leading or trailing space or tab, with no override. It also refuses a valid header value that echo redaction cannot cover: a Basic token that is not base64 of a UTF-8 `user:password`, or a value with a form under 12 characters that echo redaction would match (D20). `--accept-unredactable` stores only such a valid header value, with an `unredactable` exception, and logs a warning.
+The credential checks release checks each credential when it is stored and when it is released (D22 in [DECISIONS.md](DECISIONS.md)). `put-credential` refuses a value that is not printable ASCII without leading or trailing space or tab, with no override. It also refuses a valid header value that echo redaction cannot cover: a Basic token that is not base64 of a UTF-8 `user:password`, a Basic user or password that contains a NUL character, or a value with a form under 12 characters that echo redaction would match (D20). `--accept-unredactable` stores only such a valid header value, with an `unredactable` exception, and logs a warning.
 
 ### Stored credentials
 
@@ -126,6 +126,8 @@ agent-bailiff check-credentials: 1 would be refused at release; 3 stored
 ```
 
 Store each listed credential again with the new `put-credential`; the ones it refuses need a longer credential or `--accept-unredactable`. Run the check again until it exits 0. Exit 0 covers the stored credentials and the binding table only; the other release checks still run at release.
+
+A Basic credential stored by 0.1.0 whose user or password contains a NUL character now fails `check-credentials` and is refused at release. Replace it with one without a NUL, or store it again with `--accept-unredactable`; its forms that contain the NUL are then not redacted.
 
 ### Provider privilege check
 

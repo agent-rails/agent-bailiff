@@ -439,6 +439,20 @@ def test_put_names_the_problem_without_the_credential(store):
     assert "shorter than 12 characters" in str(raised.value) and "short-key" not in str(raised.value)
 
 
+@pytest.mark.parametrize("pair", [b"user:pa\0ssword-long1", b"us\0er-long-name:password-long1"])
+def test_a_basic_credential_with_a_nul_in_its_user_or_password_is_refused(store, pair):
+    with pytest.raises(UnredactableCredential, match="contains a NUL character"):
+        store.put(*BINDING, basic(pair))
+    with pytest.raises(CredentialUnavailable, match="no credential"):
+        store.get(*BINDING)
+
+
+def test_a_stored_basic_credential_with_a_nul_and_no_exception_fails_the_check(state, store, backend):
+    insert_unchecked(state / "credentials.db", backend, BINDING, basic(b"user:pa\0ssword-long1"))
+    [problem] = store.check().problems
+    assert problem.problem.endswith("has no accepted exception: a form of it contains a NUL character")
+
+
 def test_an_accepted_exception_is_stored_with_the_credential_and_logged(state, store, caplog):
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.store"):
         store.put(*BINDING, SHORT, accept_unredactable=True)

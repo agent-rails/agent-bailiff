@@ -612,9 +612,24 @@ def test_a_table_with_entries_at_any_quotes_is_refused_or_splices_as_the_honest_
     assert min(outcomes.values()) >= 100, outcomes
 
 
-def test_a_needle_with_a_nul_matched_across_two_located_strings_does_not_hide_a_real_echo():
-    password = "pa\0ssword-long1"
-    header = "Basic " + base64.b64encode(f"user:{password}".encode()).decode()
-    raw = json.dumps({"k": ["aaaaaaaaaaaa pa", "ssword-long1" + password]}).encode()
-    assert redaction_problem(header) is None
-    assert json.loads(honest_splice(raw, needles(header)).result) == {"k": ["aaaaaaaaaaaa pa", "ssword-long1" + MARKER]}
+NUL_HEADERS = [
+    "Basic " + base64.b64encode(b"user:pa\0ssword-long1").decode(),
+    "Basic " + base64.b64encode(b"us\0er-long-name:password-long1").decode(),
+]
+
+
+@pytest.mark.parametrize("header", NUL_HEADERS)
+def test_a_basic_token_with_a_nul_in_its_user_or_password_cannot_be_redacted(header):
+    assert redaction_problem(header) == "a form of it contains a NUL character"
+
+
+@pytest.mark.parametrize("header", NUL_HEADERS)
+def test_no_needle_holds_a_nul(header):
+    assert needles(header)
+    assert not any("\0" in needle for needle in needles(header))
+
+
+def test_a_splice_refuses_a_needle_with_a_nul():
+    raw = json.dumps({"k": ["aaaaaaaaaaaa pa", "S zzzzzzzzzz pa\0ssword-long1", "ssword-long1 bbbbbbbbbbbb"]}).encode()
+    with pytest.raises(ValueError, match="NUL"):
+        splice(raw, collect_strings(raw), located(*[raw.index(b'"aaa'), raw.index(b'"sswo')]), ("pa\0ssword-long1",))
