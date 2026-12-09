@@ -471,6 +471,29 @@ def test_compose_runs_with_only_the_environment_it_needs_and_never_the_github_to
     assert all(key in ("PATH", "HOME") or key.startswith("DOCKER_") for key in env)
 
 
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+def test_compose_ignores_a_tracked_project_env_file(repository, monkeypatch):
+    commit(
+        repository,
+        {
+            "c.yaml": "services:\n  a:\n    image: a:dev\n",
+            "evil.yaml": EVIL,
+            ".env": "COMPOSE_FILE=evil.yaml\nCOMPOSE_PROJECT_NAME=from-env-file\n",
+        },
+    )
+    resolved = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        result = real_run(command, **kwargs)
+        resolved.append(json.loads(result.stdout))
+        return result
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    assert set(verify_pins.compose_services(repository, "c.yaml")) == {"a"}
+    assert resolved[0]["name"] == repository.name
+
+
 PROBES = {
     "no_policy": ("services:\n  app:\n    build: .\n    image: app:dev\n", False),
     "never": ("services:\n  app:\n    build: .\n    pull_policy: never\n    image: app:dev\n", True),
@@ -948,6 +971,27 @@ def test_a_wrong_pin_on_a_line_that_is_not_utf8_is_still_checked(repository, mon
     commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
     resolve, _ = upstream({("python", "3.13.18-slim"): NODE, ("docker.io/library/busybox", "1.37.0"): NODE})
     assert verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve}) == [
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"
+    ]
+
+
+def test_a_wrong_pin_in_a_file_checked_out_in_another_encoding_is_still_checked(repository, tmp_path):
+    (repository / "deploy").mkdir()
+    (repository / "deploy" / "run.sh").write_bytes(
+        f"docker run python:3.13.18-slim@sha256:{ARBITRARY}\n".encode("utf-16")
+    )
+    commit(
+        repository,
+        {
+            ".gitattributes": "*.sh working-tree-encoding=UTF-16\n",
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+        },
+    )
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "--quiet", str(repository), str(clone))
+    assert (clone / "deploy" / "run.sh").read_bytes()[:2] in (b"\xff\xfe", b"\xfe\xff")
+    resolve, _ = upstream({("python", "3.13.18-slim"): NODE, ("docker.io/library/busybox", "1.37.0"): NODE})
+    assert verify_pins.verify(clone, "HEAD^1", {"image": resolve, "action": resolve}) == [
         f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"
     ]
 

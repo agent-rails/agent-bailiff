@@ -180,7 +180,20 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
 
 def compose_services(root: Path, path: str) -> Mapping[str, Mapping[str, object]]:
     result = subprocess.run(
-        ["docker", "compose", "--profile", "*", "--file", path, "config", "--format", "json", "--no-interpolate"],
+        [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "--file",
+            path,
+            "--env-file",
+            os.devnull,
+            "config",
+            "--format",
+            "json",
+            "--no-interpolate",
+        ],
         cwd=root,
         env={
             key: value for key, value in os.environ.items() if key in COMPOSE_ENVIRONMENT or key.startswith("DOCKER_")
@@ -593,7 +606,7 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[s
 
 
 def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> list[str]:
-    pins, errors = pins_at(root)
+    pins, errors = pins_at(root, "HEAD")
     errors += site_errors(root)
     if not pins:
         return [*errors, "found no pins"]
