@@ -61,6 +61,7 @@ NODE_VERBS = ("impersonate:arbitrary-node", "impersonate:associated-node")
 SERVICE_ACCOUNT = "system:serviceaccount:"
 REVIEW_WORKERS = 8
 DEADLINE_SECONDS = 300.0
+TOKEN_SKEW_SECONDS = 5
 THROTTLE_RETRIES = 5
 RETRY_BASE_SECONDS = 0.5
 RETRY_MAX_SECONDS = 8.0
@@ -401,8 +402,10 @@ class WebhookAudit:
         deadline: float = DEADLINE_SECONDS,
         clock: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
-        if token_times(token) is None:
+        times = token_times(token)
+        if times is None:
             raise ValueError("the webhook audit token must be a service account token with iat and exp claims")
+        self._expires = times[1]
         self._transport = transport
         self._clock = clock
         self._token = token
@@ -422,6 +425,7 @@ class WebhookAudit:
             raise ValueError("deadline must be a positive number of seconds")
         self._review_workers = review_workers
         self._deadline_seconds = deadline
+        self._limit: float = deadline
         self._deadline = math.inf
         if sorted(item["kind"] for item in manifests["items"]) != list(REQUIRED_KINDS):
             raise ValueError(
@@ -497,13 +501,21 @@ class WebhookAudit:
         return left
 
     def _overrun(self) -> AuditDeadlineExceeded:
+        if self._limit < self._deadline_seconds:
+            return AuditDeadlineExceeded(
+                f"webhook audit passed its {max(self._limit, 0):g} s deadline, the token's exp less "
+                f"{TOKEN_SKEW_SECONDS} s; install a fresh token, then rerun audit"
+            )
         return AuditDeadlineExceeded(
             f"webhook audit passed its {self._deadline_seconds:g} s deadline; "
             "check API server latency, then rerun audit with a longer --deadline"
         )
 
     def check(self) -> list[str]:
-        self._deadline = time.monotonic() + self._deadline_seconds
+        self._limit = min(self._deadline_seconds, self._expires - TOKEN_SKEW_SECONDS - self._clock())
+        if self._limit <= 0:
+            raise self._overrun()
+        self._deadline = time.monotonic() + self._limit
         problems: list[str] = []
         self._nodes = set()
         self._groups = set()

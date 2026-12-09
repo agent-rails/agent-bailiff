@@ -1357,7 +1357,9 @@ def test_an_expired_token_is_not_sent():
     expired = service_account_token("effector-audit", issued_at=NOW - 600)
     api = RecordingApi(manifests, [])
     audit = WebhookAudit(api, expired, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
-    with pytest.raises(RuntimeError, match="the webhook audit token expired before ") as caught:
+    with pytest.raises(
+        audit_module.AuditDeadlineExceeded, match="passed its 0 s deadline, the token's exp less 5 s"
+    ) as caught:
         audit.check()
     assert expired not in str(caught.value)
     assert api.sent == []
@@ -1383,13 +1385,70 @@ def test_a_token_that_expires_during_the_audit_stops_it_at_the_next_request():
     assert api.sent == [f"Bearer {AUDIT_TOKEN}"]
 
 
-def test_a_token_one_second_before_its_expiry_is_sent():
+def test_a_token_six_seconds_before_its_expiry_is_sent():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
     audit = WebhookAudit(
-        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW + 599
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW + 594
     )
     assert audit.check() == []
+
+
+class ThrottledUntilExpiryApi(FakeApi):
+    def __init__(self, manifests, clock):
+        super().__init__(manifests)
+        self.sent = []
+        self.clock = clock
+
+    def request(self, method, path, headers, body, timeout=None):
+        self.sent.append(path)
+        self.clock.append(NOW + 600)
+        raise Throttled(0.0)
+
+
+def test_a_token_that_expires_during_a_retry_after_wait_is_not_sent_again(fast_retries):
+    manifests = manifests_in("webhook-ns")
+    now = [NOW]
+    api = ThrottledUntilExpiryApi(manifests, now)
+    audit = WebhookAudit(
+        api,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        review_workers=1,
+        clock=lambda: now[-1],
+    )
+    with pytest.raises(RuntimeError, match="the webhook audit token expired before "):
+        audit.check()
+    assert len(api.sent) == 1
+
+
+def test_the_deadline_ends_five_seconds_before_the_token_expires():
+    manifests = manifests_in("webhook-ns")
+    api = ThrottledApi(manifests, throttled=1, methods=("GET",), retry_after=5.0)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW + 594
+    )
+    started = time.monotonic()
+    with pytest.raises(Exception, match="webhook audit passed its 1 s deadline, the token's exp less 5 s") as raised:
+        audit.check()
+    assert time.monotonic() - started < 0.5
+    assert not isinstance(raised.value, RuntimeError)
+    assert api.throttles == 1
+
+
+def test_a_token_within_five_seconds_of_its_expiry_is_not_sent():
+    manifests = manifests_in("webhook-ns")
+    api = RecordingApi(manifests, [])
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW + 595
+    )
+    with pytest.raises(Exception, match="webhook audit passed its 0 s deadline, the token's exp less 5 s"):
+        audit.check()
+    assert api.sent == []
 
 
 @pytest.mark.parametrize("token", ["token", "a.b.c", NESTED_TOKEN])
