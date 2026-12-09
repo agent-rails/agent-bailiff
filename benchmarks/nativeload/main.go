@@ -169,7 +169,7 @@ func upstream(args []string) {
 	})
 	fmt.Printf("PORT %d\n", listener.Addr().(*net.TCPAddr).Port)
 	os.Stdout.Sync()
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 10 * time.Minute}
 	server.Serve(listener)
 }
 

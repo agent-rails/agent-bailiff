@@ -108,6 +108,7 @@ MIN_VICTIM_SUCCESS_RATE = 0.5
 CHILD_REPLY_SECONDS = 300
 GO_BUILD_SECONDS = 300
 UPSTREAM_START_SECONDS = 30
+PORT_LINE_BYTES = 64
 LOAD_GRACE_SECONDS = 300
 GATEWAY_START_ATTEMPTS = 5
 GROUP_EXIT_SECONDS = 30
@@ -196,12 +197,15 @@ class ProcessGroup:
         self.previous = signal.signal(signal.SIGTERM, self.terminated)
 
     def terminated(self, signum, frame):
-        self.close()
-        for child in multiprocessing.active_children():
-            child.kill()
-            child.join()
-        shutil.rmtree(self.workdir)
-        os.kill(os.getpid(), signum)
+        try:
+            self.close()
+            for child in multiprocessing.active_children():
+                child.kill()
+                child.join()
+            shutil.rmtree(self.workdir)
+        finally:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
 
     def close(self):
         signal.signal(signal.SIGTERM, self.previous)
@@ -365,7 +369,6 @@ class NativeUpstream:
         self.process = subprocess.Popen(
             [native, "upstream", "-victim", paths["victim"], "-noisy", paths["noisy"]],
             stdout=subprocess.PIPE,
-            text=True,
             process_group=pgid,
         )
         try:
@@ -376,10 +379,17 @@ class NativeUpstream:
         self.url = f"http://127.0.0.1:{self.port}/mcp"
 
     def read_port(self):
-        readable, _, _ = select.select([self.process.stdout], [], [], UPSTREAM_START_SECONDS)
-        assert readable, f"the native upstream printed no port within {UPSTREAM_START_SECONDS} s"
-        line = self.process.stdout.readline()
-        assert line.startswith("PORT "), line
+        deadline = time.monotonic() + UPSTREAM_START_SECONDS
+        stdout = self.process.stdout.fileno()
+        line = b""
+        while not line.endswith(b"\n"):
+            assert len(line) < PORT_LINE_BYTES, f"the native upstream printed no port line: {line[:80]!r}"
+            readable, _, _ = select.select([stdout], [], [], max(deadline - time.monotonic(), 0))
+            assert readable, f"the native upstream printed no port line within {UPSTREAM_START_SECONDS} s: {line!r}"
+            chunk = os.read(stdout, PORT_LINE_BYTES - len(line))
+            assert chunk, f"the native upstream exited with no port line: {line!r}"
+            line += chunk
+        assert line.startswith(b"PORT "), line
         return int(line.split()[1])
 
     def take(self):

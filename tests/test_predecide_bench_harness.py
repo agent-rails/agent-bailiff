@@ -23,13 +23,15 @@ from test_redactor_gateway_load_bench import NOISY, VICTIM
 TESTS = Path(__file__).resolve().parent
 EXIT_SECONDS = 10
 GROUP_SCRIPT = """
-import os, signal, subprocess, sys
+import os, shutil, signal, subprocess, sys
 from pathlib import Path
 from test_predecide_bench import ProcessGroup
 
 group = ProcessGroup(Path(sys.argv[1]))
 child = subprocess.Popen(["sleep", "60"], process_group=group.pgid)
 print(child.pid, flush=True)
+if sys.argv[3] == "gone":
+    shutil.rmtree(sys.argv[1])
 os.kill(os.getpid(), int(sys.argv[2]))
 signal.pause()
 """
@@ -115,32 +117,55 @@ def test_the_plan_streams_each_client_s_requests_one_per_line(tmp_path):
     assert len(set(tickets)) == len(tickets)
 
 
-def test_an_upstream_that_prints_no_port_is_killed(tmp_path, monkeypatch):
-    pid_path = tmp_path / "pid"
-    silent = tmp_path / "silent"
-    silent.write_text(f"#!/bin/sh\necho $$ > {pid_path}\nexec sleep 60\n")
-    silent.chmod(0o700)
+@pytest.mark.parametrize("output", ["", "PORT 12", "PORT " + "9" * 200])
+def test_an_upstream_that_prints_no_port_line_is_killed(tmp_path, monkeypatch, output):
+    started = []
+
+    class RecordingPopen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    upstream = tmp_path / "upstream"
+    upstream.write_text(f"#!/bin/sh\nprintf '%s' '{output}'\nexec sleep 60\n")
+    upstream.chmod(0o700)
+    monkeypatch.setattr(test_predecide_bench.subprocess, "Popen", RecordingPopen)
     monkeypatch.setattr(test_predecide_bench, "UPSTREAM_START_SECONDS", 0.5)
 
-    with pytest.raises(AssertionError, match="no port"):
-        NativeUpstream(silent, tmp_path, None)
+    with pytest.raises(AssertionError, match="no port line"):
+        NativeUpstream(upstream, tmp_path, None)
 
-    assert gone(int(pid_path.read_text()))
+    [process] = started
+    assert process.returncode == -signal.SIGKILL
 
 
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
-def test_the_bench_s_children_die_with_it(tmp_path, signum):
-    workdir = tmp_path / "work"
-    workdir.mkdir()
-
-    bench = subprocess.run(
-        [sys.executable, "-c", GROUP_SCRIPT, str(workdir), str(int(signum))],
+def run_grouped_bench(workdir, signum, workdir_state):
+    return subprocess.run(
+        [sys.executable, "-c", GROUP_SCRIPT, str(workdir), str(int(signum)), workdir_state],
         cwd=TESTS,
         capture_output=True,
         text=True,
         timeout=60,
     )
 
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
+def test_the_bench_s_grouped_children_die_with_it(tmp_path, signum):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    bench = run_grouped_bench(workdir, signum, "kept")
+
     assert bench.returncode == -signum, bench.stderr
     assert gone(int(bench.stdout))
     assert workdir.exists() == (signum == signal.SIGKILL)
+
+
+def test_the_bench_still_dies_by_sigterm_when_its_cleanup_fails(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    bench = run_grouped_bench(workdir, signal.SIGTERM, "gone")
+
+    assert bench.returncode == -signal.SIGTERM, bench.stderr
+    assert gone(int(bench.stdout))
