@@ -129,7 +129,7 @@ class HttpsTransport:
             connection = http.client.HTTPSConnection(
                 self._host, self._port, timeout=TIMEOUT_SECONDS, context=self._context
             )
-        except http.client.HTTPException as exc:
+        except (http.client.HTTPException, ValueError, OverflowError) as exc:
             raise KubernetesUnavailable(str(exc)) from None
         try:
             connection.request(method, path, body=body, headers=dict(headers))
@@ -140,7 +140,7 @@ class HttpsTransport:
             if len(data) > self._max:
                 raise KubernetesUnavailable("response larger than the limit")
             return response.status, data
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, ValueError, OverflowError) as exc:
             raise KubernetesUnavailable(str(exc)) from None
         finally:
             connection.close()
@@ -215,7 +215,7 @@ class PooledTransport:
             timeout = min(timeout, left)
         try:
             return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._context)
-        except http.client.HTTPException as exc:
+        except (http.client.HTTPException, ValueError, OverflowError) as exc:
             raise KubernetesUnavailable(str(exc)) from None
 
     def _exchange(
@@ -240,7 +240,7 @@ class PooledTransport:
         except DeadlinePassed:
             connection.close()
             raise
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, ValueError, OverflowError) as exc:
             connection.close()
             if deadline is not None and time.monotonic() >= deadline:
                 raise DeadlinePassed(f"the request passed its deadline: {exc}") from None

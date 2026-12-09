@@ -129,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "audit":
         if args.review_workers < 1:
             parser.error("--review-workers must be at least 1")
+        if not 1 <= args.kube_port <= 65535:
+            parser.error("--kube-port must be between 1 and 65535")
         try:
             address = ipaddress.ip_address(args.kube_host)
         except ValueError:

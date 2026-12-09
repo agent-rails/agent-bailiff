@@ -1908,3 +1908,12 @@ def test_audit_cli_refuses_an_api_server_address_that_is_not_unicast(tmp_path, c
     assert exited.value.code == 2
     assert "--kube-host must be a unicast address" in capsys.readouterr().err
     assert idle_audit == []
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "99999"])
+def test_audit_cli_refuses_an_api_server_port_out_of_range(tmp_path, capsys, idle_audit, port):
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path, "--kube-port", port))
+    assert exited.value.code == 2
+    assert "--kube-port must be between 1 and 65535" in capsys.readouterr().err
+    assert idle_audit == []
