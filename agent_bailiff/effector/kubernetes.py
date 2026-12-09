@@ -163,7 +163,7 @@ class PooledTransport:
         try:
             connection = self._idle.get_nowait()
         except queue.Empty:
-            connection = self._connect(timeout)
+            connection = self._connect(timeout, deadline)
             status, will_close, data, retry_after = self._exchange(connection, method, path, headers, body, deadline)
         else:
             connection.timeout = timeout
@@ -174,7 +174,7 @@ class PooledTransport:
                     connection, method, path, headers, body, deadline
                 )
             except StaleConnection:
-                connection = self._connect(timeout)
+                connection = self._connect(timeout, deadline)
                 status, will_close, data, retry_after = self._exchange(
                     connection, method, path, headers, body, deadline
                 )
@@ -202,7 +202,12 @@ class PooledTransport:
             except queue.Empty:
                 return
 
-    def _connect(self, timeout: float) -> http.client.HTTPSConnection:
+    def _connect(self, timeout: float, deadline: float | None) -> http.client.HTTPSConnection:
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise DeadlinePassed("the request passed its deadline before it connected")
+            timeout = min(timeout, left)
         return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._context)
 
     def _exchange(
@@ -237,8 +242,9 @@ class PooledTransport:
 
 
 class _DeadlineReader(io.RawIOBase):
-    def __init__(self, sock: socket.socket, deadline: float, timeout: float) -> None:
+    def __init__(self, raw: io.RawIOBase, sock: socket.socket, deadline: float, timeout: float) -> None:
         super().__init__()
+        self._raw = raw
         self._sock = sock
         self._deadline = deadline
         self._timeout = timeout
@@ -246,12 +252,17 @@ class _DeadlineReader(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
-    def readinto(self, buffer: Buffer) -> int:
+    def readinto(self, buffer: Buffer) -> int | None:
         left = self._deadline - time.monotonic()
         if left <= 0:
             raise DeadlinePassed("the request passed its deadline while reading the response")
         self._sock.settimeout(min(self._timeout, left))
-        return self._sock.recv_into(buffer)
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            self._raw.close()
+        super().close()
 
 
 def _deadline_response(deadline: float, timeout: float | None) -> type[http.client.HTTPResponse]:
@@ -260,9 +271,9 @@ def _deadline_response(deadline: float, timeout: float | None) -> type[http.clie
             self, sock: socket.socket, debuglevel: int = 0, method: str | None = None, url: str | None = None
         ) -> None:
             super().__init__(sock, debuglevel, method, url)
-            self.fp.close()
+            raw = self.fp.detach()
             self.fp = io.BufferedReader(
-                _DeadlineReader(sock, deadline, TIMEOUT_SECONDS if timeout is None else timeout)
+                _DeadlineReader(raw, sock, deadline, TIMEOUT_SECONDS if timeout is None else timeout)
             )
 
     return DeadlineResponse
