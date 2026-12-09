@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import signal
@@ -318,7 +319,7 @@ def test_starting_the_workers_fails_at_the_start_deadline(runs, assert_no_child_
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="^scan worker ready frame passed the deadline"):
         workers.start()
-    assert STUCK_DEADLINE <= time.monotonic() - began < STUCK_DEADLINE + SLACK
+    assert STUCK_DEADLINE <= time.monotonic() - began < STUCK_DEADLINE + 1.0
     assert_no_child_is_left()
 
 
@@ -328,6 +329,7 @@ def test_the_production_start_deadline_is_two_seconds_and_fails_a_silent_start(r
     with pytest.raises(ScanWorkerFailed, match="^scan worker ready frame passed the deadline"):
         workers.start()
     assert START_DEADLINE == 2.0
+    assert inspect.signature(ScanWorkers).parameters["start_deadline"].default == START_DEADLINE
     assert START_DEADLINE <= time.monotonic() - began < START_DEADLINE + 1.0
     assert_no_child_is_left()
 
