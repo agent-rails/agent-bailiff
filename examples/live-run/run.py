@@ -35,7 +35,11 @@ HERE = Path(__file__).resolve().parent
 PYTHON = Path(sys.executable)
 CLI = PYTHON.parent / "agent-bailiff"
 GATEWAY_VERSION = "v1.7.0"
-GATEWAY_PLATFORMS = {("darwin", "arm64"): "darwin-arm64", ("linux", "x86_64"): "linux-amd64"}
+GATEWAY_PLATFORMS = {
+    ("darwin", "arm64"): "darwin-arm64",
+    ("linux", "x86_64"): "linux-amd64",
+    ("linux", "aarch64"): "linux-arm64",
+}
 UID, GID = os.geteuid(), os.getegid()
 TENANT, PRINCIPAL, ISSUER = "acme", "user:alice", "issuer.live"
 DECIDE, CUSTODIAN, CONTROL = "decide.live", "custodian.live", "control.live"
