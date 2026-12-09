@@ -1,6 +1,7 @@
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -272,7 +273,20 @@ def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
         "services:\n  web:\n    <<: *app\n  db:\n    image: " + PINNED + "\n"
         "  worker:\n    build: .\n    environment:\n      A: b\n    image: worker:dev\n  # image: commented:out\n"
     )
-    assert verify_pins.compose_errors("compose.yaml", text) == []
+    assert (
+        verify_pins.compose_errors(
+            "compose.yaml",
+            text,
+            local_services(
+                {
+                    "app": {"image": "app:dev", "build": {}, "pull_policy": "never"},
+                    "web": {"image": "app:dev", "build": {}, "pull_policy": "never"},
+                    "worker": {"image": "worker:dev", "build": {}, "pull_policy": "never"},
+                }
+            ),
+        )
+        == []
+    )
 
 
 @pytest.mark.parametrize(
@@ -293,7 +307,9 @@ def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
 )
 def test_a_compose_image_that_is_not_one_literal_pin_is_refused(line):
     text = f"services:\n  app:\n    environment:\n      build: .\n{line}\n  other:\n    build: .\n"
-    assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: {line.strip()}"]
+    assert verify_pins.compose_errors("compose.yaml", text, local_services({})) == [
+        f"compose.yaml:5: {UNPINNED}: {line.strip()}"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -320,9 +336,195 @@ def test_yaml_aliases_merges_and_comments_as_values_are_read():
     assert verify_pins.yaml_errors("a.yml", text) == []
 
 
-def test_an_image_built_locally_but_pulled_first_is_refused():
-    text = "services:\n  app:\n    build: .\n    pull_policy: always\n    image: app:dev\n"
-    assert verify_pins.compose_errors("compose.yaml", text) == [f"compose.yaml:5: {UNPINNED}: image: app:dev"]
+def local_services(services):
+    return lambda: services
+
+
+def service(policy, build=True, image="app:dev"):
+    entry = {"image": image}
+    if build:
+        entry["build"] = {"context": "."}
+    if policy is not None:
+        entry["pull_policy"] = policy
+    return entry
+
+
+APP_IMAGE = "services:\n  app:\n    image: app:dev\n"
+
+
+@pytest.mark.parametrize("policy", ["build", "never"])
+def test_an_image_built_locally_that_is_never_pulled_is_allowed(policy):
+    assert verify_pins.compose_errors("c.yaml", APP_IMAGE, local_services({"app": service(policy)})) == []
+
+
+@pytest.mark.parametrize(
+    "services",
+    [
+        {"app": service(None)},
+        {"app": service("always")},
+        {"app": service("missing")},
+        {"app": service("never", build=False)},
+        {"app": service("never"), "other": service(None)},
+    ],
+)
+def test_an_image_that_is_not_built_and_never_pulled_in_the_resolved_file_is_refused(services):
+    errors = verify_pins.compose_errors("c.yaml", APP_IMAGE, local_services(services))
+    assert len(errors) == 1
+    assert errors[0].startswith("c.yaml: service ")
+    assert errors[0].endswith(f"{UNPINNED}: image: app:dev")
+
+
+def test_a_literal_image_line_that_resolves_to_no_service_is_refused():
+    assert verify_pins.compose_errors("c.yaml", APP_IMAGE, local_services({})) == [
+        f"c.yaml:3: {UNPINNED}: image: app:dev"
+    ]
+
+
+@pytest.mark.parametrize("line", ['image: "app:dev" # c', "image: 'app:dev'", "image: app:dev # c"])
+def test_a_quoted_or_commented_literal_that_resolves_to_a_safe_image_is_allowed(line):
+    text = f"services:\n  app:\n    {line}\n"
+    assert verify_pins.compose_errors("c.yaml", text, local_services({"app": service("never")})) == []
+
+
+def test_every_resolved_image_is_checked_not_only_the_literal_lines():
+    text = "include: ../tests/x.yaml\nservices:\n  app:\n    image: app:dev\n"
+    services = {
+        "app": service("never"),
+        "evil": {"image": "evil:latest"},
+        "ok": {"image": PINNED},
+        "bare": {"build": {}},
+    }
+    assert verify_pins.compose_errors("c.yaml", text, local_services(services)) == [
+        f"c.yaml: service evil: {UNPINNED}: image: evil:latest"
+    ]
+
+
+def test_a_file_without_image_lines_include_or_extends_is_not_resolved():
+    def never_called():
+        raise AssertionError("resolved")
+
+    assert verify_pins.compose_errors("c.yaml", "services:\n  app:\n    build: .\n", never_called) == []
+
+
+def test_a_compose_file_that_cannot_be_resolved_is_refused_and_named():
+    def broken():
+        raise RuntimeError("no such file")
+
+    assert verify_pins.compose_errors("c.yaml", APP_IMAGE, broken) == [
+        "c.yaml: cannot resolve the compose file: no such file",
+        f"c.yaml:3: {UNPINNED}: image: app:dev",
+    ]
+
+
+def test_the_compose_file_is_resolved_once_and_only_when_a_local_image_needs_it():
+    calls = []
+
+    def count():
+        calls.append(1)
+        return {"a": service("never"), "b": service("never", image="b:dev")}
+
+    text = f"services:\n  p:\n    image: {PINNED}\n  a:\n    image: app:dev\n  b:\n    image: b:dev\n"
+    assert verify_pins.compose_errors("c.yaml", text, count) == []
+    assert len(calls) == 1
+    assert verify_pins.compose_errors("c.yaml", f"services:\n  p:\n    image: {PINNED}\n", count) == []
+    assert len(calls) == 1
+
+
+def test_compose_services_reads_the_resolved_services_and_fails_on_a_bad_file(tmp_path, monkeypatch):
+    def run(command, **kwargs):
+        assert command[:6] == ["docker", "compose", "--profile", "*", "--file", "c.yaml"]
+        assert "--no-interpolate" in command
+        assert kwargs["cwd"] == tmp_path
+        return subprocess.CompletedProcess(command, 0, '{"services": {"a": {"image": "a:dev"}}}', "")
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    assert verify_pins.compose_services(tmp_path, "c.yaml") == {"a": {"image": "a:dev"}}
+    monkeypatch.setattr(
+        verify_pins.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 1, "", "bad")
+    )
+    with pytest.raises(RuntimeError, match="bad"):
+        verify_pins.compose_services(tmp_path, "c.yaml")
+    monkeypatch.setattr(
+        verify_pins.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "{}", "")
+    )
+    with pytest.raises(RuntimeError, match="no services"):
+        verify_pins.compose_services(tmp_path, "c.yaml")
+
+
+PROBES = {
+    "no_policy": ("services:\n  app:\n    build: .\n    image: app:dev\n", False),
+    "never": ("services:\n  app:\n    build: .\n    pull_policy: never\n    image: app:dev\n", True),
+    "build": ("services:\n  app:\n    build: .\n    pull_policy: build\n    image: app:dev\n", True),
+    "quoted_never": ('services:\n  app:\n    build: .\n    pull_policy: "never"\n    image: app:dev\n', True),
+    "never_with_comment": (
+        "services:\n  app:\n    build: .\n    pull_policy: never # keep\n    image: app:dev\n",
+        True,
+    ),
+    "never_without_build": ("services:\n  app:\n    pull_policy: never\n    image: app:dev\n", False),
+    "merge_override_to_always": (
+        "x-app: &app\n  build: .\n  pull_policy: never\n"
+        "services:\n  app:\n    <<: *app\n    pull_policy: always\n    image: app:dev\n",
+        False,
+    ),
+    "merge_keeps_never": (
+        "x-app: &app\n  build: .\n  pull_policy: never\nservices:\n  app:\n    <<: *app\n    image: app:dev\n",
+        True,
+    ),
+    "profile_service": (
+        "services:\n  app:\n    profiles: [extra]\n    build: .\n    pull_policy: never\n    image: app:dev\n",
+        True,
+    ),
+}
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+@pytest.mark.parametrize("name", PROBES)
+def test_the_real_compose_config_decides_whether_a_local_image_is_pulled(name, tmp_path):
+    text, allowed = PROBES[name]
+    (tmp_path / "compose.yaml").write_text(text)
+    errors = verify_pins.compose_errors(
+        "compose.yaml", text, lambda: verify_pins.compose_services(tmp_path, "compose.yaml")
+    )
+    assert (errors == []) is allowed
+
+
+LOCAL_APP = "  app:\n    build: .\n    pull_policy: never\n    image: app:dev\n"
+EVIL = "services:\n  evil:\n    image: evil:latest\n"
+LINKED = {
+    "include": ("include:\n  - ../tests/x.yaml\nservices:\n" + LOCAL_APP, {"tests/x.yaml": EVIL}),
+    "extends": (
+        "services:\n" + LOCAL_APP + "  child:\n    extends:\n      file: ../tests/x.yaml\n      service: evil\n"
+        "    build: .\n    pull_policy: never\n    image: child:dev\n",
+        {"tests/x.yaml": EVIL},
+    ),
+    "extends_inherits_a_pullable_image": (
+        "services:\n" + LOCAL_APP + "  child:\n    extends:\n      file: ../tests/x.yaml\n      service: evil\n",
+        {"tests/x.yaml": EVIL},
+    ),
+    "include_of_a_pinned_image": (
+        "include:\n  - ../tests/x.yaml\nservices:\n" + LOCAL_APP,
+        {"tests/x.yaml": f"services:\n  ok:\n    image: {PINNED}\n"},
+    ),
+}
+
+
+SAFE_LINKED = {"extends", "include_of_a_pinned_image"}
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+@pytest.mark.parametrize("name", LINKED)
+def test_a_pullable_image_reached_through_include_or_extends_is_refused(name, tmp_path):
+    text, others = LINKED[name]
+    (tmp_path / "examples").mkdir()
+    (tmp_path / "examples" / "c.yaml").write_text(text)
+    for relative, content in others.items():
+        (tmp_path / relative).parent.mkdir(exist_ok=True)
+        (tmp_path / relative).write_text(content)
+    errors = verify_pins.compose_errors(
+        "examples/c.yaml", text, lambda: verify_pins.compose_services(tmp_path, "examples/c.yaml")
+    )
+    assert (errors == []) is (name in SAFE_LINKED)
+    assert any("evil:latest" in error for error in errors) is (name not in SAFE_LINKED)
 
 
 def test_a_workflow_job_container_or_service_is_refused():
@@ -901,7 +1103,7 @@ def test_images_are_checked_where_dockerfiles_compose_files_and_workflows_use_th
     assert sorted(problems) == [
         ".github/workflows/ci.yml:3: cannot check a job container or service image: container: node:26",
         f"deploy/Dockerfile.minter: {UNPINNED}: FROM registry.example/malware:v1",
-        f"examples/compose.yaml:3: {UNPINNED}: image: evil.example/backdoor:latest",
+        f"examples/compose.yaml: service app: {UNPINNED}: image: evil.example/backdoor:latest",
     ]
 
 

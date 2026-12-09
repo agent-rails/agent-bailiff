@@ -1,5 +1,6 @@
 x-tls-stub: &tls-stub
-  image: agent-bailiff-quickstart:dev
+  image: localhost/agent-bailiff-quickstart:dev
+  pull_policy: never
   user: "10011:10011"
   read_only: true
   cap_drop: [ALL]

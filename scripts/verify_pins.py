@@ -19,6 +19,7 @@ WORKERS = 8
 LOOKUP_DEADLINE_SECONDS = 480
 JITTER = random.random
 DEADLINE: float | None = None
+NO_PULL = ("build", "never")
 STATUS = r"(?:429|5\d\d)"
 TRANSIENT = re.compile(
     rf"^(?:gh: )?HTTP {STATUS}\b|\(HTTP {STATUS}\)$|unexpected (?:status from [A-Z]+ request to|[A-Z]+ status code)"
@@ -32,9 +33,12 @@ DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 NAME = r"[a-z0-9][\w.-]*(?:/[\w.-]+)*"
 TAG = r"\w[\w.-]*"
 IMAGE = re.compile(rf"(?<![\w./:@-])({NAME}):({TAG})@sha256:([0-9a-f]{{64}})")
+PINNED_FULL = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
-BUILT_IMAGE_LINE = re.compile(rf"( +)image: [a-z0-9][\w.-]*:{TAG}")
+LITERAL_IMAGE_LINE = re.compile(rf" +image: (?P<quote>[\"']?)(?P<image>{NAME}:{TAG})(?P=quote)(?: +#.*)?")
+COMPOSE_FILE = re.compile(r"^(?:include|services)\s*:", re.MULTILINE)
+COMPOSE_LINK = re.compile(r"""\b(?:include|extends)["']?\s*:""")
 IMAGE_KEY = re.compile(r"""\bimage["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 JOB_IMAGE_KEY = re.compile(r"""\b(?:container|services)["']?\s*:""")
 DIRECTIVE = re.compile(r"\s*#\s*([a-z]+)\s*=\s*(.*?)\s*", re.IGNORECASE)
@@ -162,20 +166,28 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
     return errors
 
 
-def built_locally(lines: list[str], number: int) -> bool:
-    match = BUILT_IMAGE_LINE.fullmatch(lines[number])
-    if match is None:
+def compose_services(root: Path, path: str) -> Mapping[str, Mapping[str, object]]:
+    result = subprocess.run(
+        ["docker", "compose", "--profile", "*", "--file", path, "config", "--format", "json", "--no-interpolate"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_SECONDS,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"docker compose exited {result.returncode}")
+    services = json.loads(result.stdout).get("services")
+    if not isinstance(services, dict):
+        raise RuntimeError("docker compose config has no services")
+    return services
+
+
+def allowed_image(service: Mapping[str, object]) -> bool:
+    image = service.get("image")
+    if not isinstance(image, str):
         return False
-    indent = match.group(1)
-    start = number
-    while start > 0 and (not lines[start - 1].strip() or lines[start - 1].startswith(indent)):
-        start -= 1
-    end = number
-    while end + 1 < len(lines) and (not lines[end + 1].strip() or lines[end + 1].startswith(indent)):
-        end += 1
-    block = lines[start : end + 1]
-    pulled = any(line.startswith(f"{indent}pull_policy:") and line != f"{indent}pull_policy: build" for line in block)
-    return not pulled and any(line.startswith(f"{indent}build:") for line in block)
+    return PINNED_FULL.fullmatch(image) is not None or ("build" in service and service.get("pull_policy") in NO_PULL)
 
 
 def yaml_errors(path: str, text: str) -> list[str]:
@@ -186,16 +198,36 @@ def yaml_errors(path: str, text: str) -> list[str]:
     ]
 
 
-def compose_errors(path: str, text: str) -> list[str]:
+def compose_errors(path: str, text: str, services: Callable[[], Mapping[str, Mapping[str, object]]]) -> list[str]:
     lines = text.splitlines()
-    return [
-        f"{path}:{number + 1}: {UNPINNED}: {line.strip()}"
+    candidates = [
+        (number, line)
         for number, line in enumerate(lines)
-        if not COMMENT.fullmatch(line)
-        and IMAGE_KEY.search(line)
-        and not PINNED_IMAGE_LINE.fullmatch(line)
-        and not built_locally(lines, number)
+        if not COMMENT.fullmatch(line) and IMAGE_KEY.search(line) and not PINNED_IMAGE_LINE.fullmatch(line)
     ]
+    literals = {number: match for number, line in candidates if (match := LITERAL_IMAGE_LINE.fullmatch(line))}
+    linked = COMPOSE_FILE.search(text) is not None and any(
+        COMPOSE_LINK.search(line) and not COMMENT.fullmatch(line) for line in lines
+    )
+    errors = []
+    resolved: Mapping[str, Mapping[str, object]] = {}
+    if literals or linked:
+        try:
+            resolved = services()
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+            errors.append(f"{path}: cannot resolve the compose file: {error}")
+        errors += [
+            f"{path}: service {name}: {UNPINNED}: image: {service.get('image')}"
+            for name, service in resolved.items()
+            if "image" in service and not allowed_image(service)
+        ]
+    images = {service.get("image") for service in resolved.values()}
+    errors += [
+        f"{path}:{number + 1}: {UNPINNED}: {line.strip()}"
+        for number, line in candidates
+        if number not in literals or literals[number].group("image") not in images
+    ]
+    return errors
 
 
 def workflow_errors(path: str, text: str) -> list[str]:
@@ -296,7 +328,7 @@ def site_errors(root: Path) -> list[str]:
         errors += dockerfile_errors(path, (root / path).read_text())
     for path in tracked(root, "*.yml", "*.yaml", ":(exclude)tests", ":(exclude).github"):
         errors += yaml_errors(path, (root / path).read_text())
-        errors += compose_errors(path, (root / path).read_text())
+        errors += compose_errors(path, (root / path).read_text(), lambda path=path: compose_services(root, path))
     for path in tracked(root, ".github/workflows"):
         errors += yaml_errors(path, (root / path).read_text())
         errors += workflow_errors(path, (root / path).read_text())
