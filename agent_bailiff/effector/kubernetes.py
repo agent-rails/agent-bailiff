@@ -226,8 +226,7 @@ class KubernetesClient:
 
     def token_expired(self) -> bool:
         try:
-            times = token_times(read_token(self._token_file))
-            return times is None or self._clock() >= times[1]
+            return expired(read_token(self._token_file), self._clock())
         except Exception:
             logger.exception("the effector token could not be checked before the claim")
             return False
@@ -243,7 +242,6 @@ class KubernetesClient:
         release_token: str | None = None,
     ) -> KubernetesResult:
         token = read_token(self._token_file)
-        times = token_times(token)
         call = operation.call
         headers = {
             "Authorization": f"Bearer {token}",
@@ -264,7 +262,7 @@ class KubernetesClient:
                 "application/apply-patch+yaml" if call.restarts else "application/merge-patch+json"
             )
         method = {"list": "GET", "get": "GET", "patch": "PATCH"}[call.verb]
-        if times is None or self._clock() >= times[1]:
+        if expired(token, self._clock()):
             raise TokenExpired(f"the token in {self._token_file} has expired")
         status, data = self._transport.request(method, request_path(operation, arguments), headers, payload)
         if not 200 <= status < 300:
@@ -297,13 +295,18 @@ def read_token(path: Path) -> str:
     return token
 
 
+def expired(token: str, now: int) -> bool:
+    times = token_times(token)
+    return times is None or now >= times[1]
+
+
 def token_times(token: str) -> tuple[int, int] | None:
     parts = token.split(".")
     if len(parts) != 3:
         return None
     try:
         claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
-    except (binascii.Error, UnicodeDecodeError, ValueError):
+    except (binascii.Error, UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(claims, dict):
         return None

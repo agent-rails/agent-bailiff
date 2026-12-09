@@ -28,7 +28,14 @@ from agent_bailiff.docket.roles import WriterRoles
 from agent_bailiff.docket.sink import VerifiedLine
 from agent_bailiff.docket.tasks import TaskList
 from agent_bailiff.effector.catalog import OperationCatalog
-from agent_bailiff.effector.kubernetes import KubernetesClient, KubernetesUnavailable, project, request_path
+from agent_bailiff.effector.kubernetes import (
+    KubernetesClient,
+    KubernetesUnavailable,
+    expired,
+    project,
+    read_token,
+    request_path,
+)
 from agent_bailiff.effector.release import ReleaseCheck, ReleaseCheckConfig, ReleaseRefused
 from agent_bailiff.effector.server import Effector, EffectorConfig, EffectorServer
 
@@ -61,6 +68,7 @@ def service_account_token(name, lifetime=600, issued_at=NOW):
 
 EFFECTOR_TOKEN = service_account_token("effector")
 AUDIT_TOKEN = service_account_token("effector-audit")
+NESTED_TOKEN = f"e30.{base64.urlsafe_b64encode(b'[' * 12000).decode()}.c2ln"
 
 
 def clearance_for(name="scale_deployment", arguments=None, **overrides):
@@ -553,6 +561,16 @@ def test_a_call_one_second_before_the_token_expiry_is_sent(token_file):
     assert len(transport.requests) == 1
 
 
+def test_a_deeply_nested_token_payload_counts_as_expired():
+    assert expired(NESTED_TOKEN, NOW) is True
+
+
+def test_a_deeply_nested_token_file_is_refused_as_unreadable(token_file):
+    token_file.write_text(NESTED_TOKEN + "\n")
+    with pytest.raises(KubernetesUnavailable, match="must be a service account token"):
+        read_token(token_file)
+
+
 class SlowDocket(RecordingDocket):
     def __init__(self, clock, seconds):
         super().__init__()
@@ -658,6 +676,39 @@ def test_a_refusal_the_docket_does_not_record_is_still_refused_and_logged(token_
         "docket": status,
         "op_id": "op-scale_deployment-3",
         "reason": "rbac_unverified",
+        "task": "task-1",
+        "tenant": "tenant-a",
+    }
+
+
+@pytest.mark.parametrize(
+    "case, text, reason",
+    [
+        ("suspended", "effector_suspended", "suspended"),
+        ("token_expired", "effector_token_expired", "token_expired"),
+        ("kubernetes_403", "effector_kubernetes_403", "403"),
+    ],
+)
+def test_a_refused_outcome_the_docket_does_not_record_is_logged_with_its_op_id(token_file, caplog, case, text, reason):
+    docket = RecordingDocket(fail_on=("outcome",))
+    if case == "token_expired":
+        token_file.write_text(service_account_token("effector", issued_at=NOW + 3 - 600) + "\n")
+        instance, transport, _ = effector(
+            token_file, docket=docket, clock=lambda: NOW + 3 if docket.entries else NOW + 2
+        )
+    else:
+        status = 403 if case == "kubernetes_403" else 200
+        instance, transport, _ = effector(token_file, FakeTransport(status=status, body=b"{}"), docket)
+    if case == "suspended":
+        instance._suspension = SuspendAfterChecks()
+    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == text
+    assert [entry.decision for entry in docket.entries] == ["attempt"]
+    [event] = refusal_events(caplog)
+    assert event == {
+        "event": "effector_refusal_unrecorded",
+        "docket": "unacknowledged",
+        "op_id": "op-scale_deployment-3",
+        "reason": reason,
         "task": "task-1",
         "tenant": "tenant-a",
     }
