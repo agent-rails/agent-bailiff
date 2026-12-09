@@ -327,7 +327,7 @@ class Deployment:
                 "readinessAddr": f"127.0.0.1:{free_port()}",
             },
             "frontendPolicies": {
-                "accessLog": {"remove": ["mcp.error.message"]},
+                "accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]},
                 "http": {"maxBufferSize": 2 * 1024 * 1024},
             },
             "mcp": {

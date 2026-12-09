@@ -45,7 +45,7 @@ def gateway_config(
 ):
     return {
         "config": {"adminAddr": "127.0.0.1:15000"},
-        "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message"]}},
+        "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]}},
         "mcp": {
             "port": 3000,
             "statefulMode": "stateless",
@@ -350,7 +350,13 @@ V1_8_KEYS = {
         "frontendPolicies must be exactly",
     ),
     "access log remove of agentgateway.session": (
-        lambda config: config["frontendPolicies"]["accessLog"]["remove"].append("agentgateway.session"),
+        lambda config: config["frontendPolicies"]["accessLog"].update(
+            remove=["mcp.error.message", "agentgateway.session"]
+        ),
+        None,
+    ),
+    "access log keeping agentgateway.session": (
+        lambda config: config["frontendPolicies"]["accessLog"].update(remove=["mcp.error.message"]),
         None,
     ),
 }

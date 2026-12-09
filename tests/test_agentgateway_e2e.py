@@ -395,6 +395,8 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
         "statsAddr": f"127.0.0.1:{stats}",
         "readinessAddr": f"127.0.0.1:{readiness}",
     }
+    if "logging" in stack_options:
+        config["config"]["logging"] = stack_options["logging"]
     expected = GatewayExpectations(
         sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
     )
@@ -560,15 +562,68 @@ def record_redactor_calls(monkeypatch):
     return seen
 
 
-def test_the_access_line_carries_the_session_header_and_no_identity_or_credential(stack):
-    request = make_request()
-    headers = {**agent_headers(request), "x-claude-code-session-id": "session-from-the-agent"}
-    status, body = stack["agent"].call("deploy_service", request.args, headers)
+SESSION_VALUES = {
+    "token_charset": "Session_from-the-agent-1",
+    "space": "session from-the-agent",
+    "quote": 'session"from-the-agent',
+    "equals": "session=from-the-agent",
+    "tab": "session\tfrom-the-agent",
+}
+LOG_FORMATS = pytest.mark.parametrize("stack_options", [{}, {"logging": {"format": "json"}}], ids=["text", "json"])
+
+
+def traced_call_line(gateway, trace):
+    deadline = time.monotonic() + 5
+    while True:
+        lines = [line for line in gateway.log().splitlines() if trace in line and "tools/call" in line]
+        if lines or time.monotonic() > deadline:
+            assert len(lines) == 1, gateway.log()
+            return lines[0]
+        time.sleep(0.05)
+
+
+def session_call(agent, value, nonce, trace):
+    request = make_request(nonce=nonce)
+    headers = {
+        **agent_headers(request),
+        "traceparent": f"00-{trace}-00f067aa0ba902b7-01",
+        "x-claude-code-session-id": value,
+    }
+    status, body = agent.call("deploy_service", request.args, headers)
     assert status == 200 and body["result"] == text_result("deployed"), body
-    line = call_access_line(stack["gateway"])
-    assert 'agentgateway.session="session-from-the-agent"' in line, line
+
+
+@LOG_FORMATS
+@pytest.mark.parametrize("value", sorted(SESSION_VALUES))
+def test_the_reference_access_line_carries_no_session_identity_or_credential(stack, value):
+    session_call(stack["agent"], SESSION_VALUES[value], "n-1", TRACE)
+    line = traced_call_line(stack["gateway"], TRACE)
+    assert "agentgateway.session" not in line and "from-the-agent" not in line, line
     assert "agentgateway.user" not in line and "agentgateway.group" not in line, line
     assert DEPLOY_SECRET.decode() not in line and AGENT_TOKEN not in line, line
+
+
+@pytest.mark.parametrize("stack_options", [{"custodian": {"rate_limit": len(SESSION_VALUES)}}], ids=["calls"])
+@pytest.mark.parametrize("log_format", ["text", "json"])
+def test_without_its_removal_the_access_line_keeps_only_a_token_charset_session(stack, binary, workdir, log_format):
+    config = copy.deepcopy(stack["config"])
+    config["frontendPolicies"]["accessLog"]["remove"] = ["mcp.error.message"]
+    config["config"]["logging"] = {"format": log_format}
+    assert validate_gateway_config(config, stack["expected"]) == ()
+    gateway = start_gateway(binary, workdir / "session", config)
+    try:
+        agent = Agent(gateway.port)
+        lines = {}
+        for index, name in enumerate(sorted(SESSION_VALUES)):
+            trace = f"{TRACE[:-2]}{index:02x}"
+            session_call(agent, SESSION_VALUES[name], f"s-{index}", trace)
+            lines[name] = traced_call_line(gateway, trace)
+    finally:
+        gateway.stop()
+    logged = {name for name, line in lines.items() if "agentgateway.session" in line}
+    assert logged == {"token_charset"}, lines
+    assert SESSION_VALUES["token_charset"] in lines["token_charset"], lines
+    assert all("from-the-agent" not in lines[name] for name in SESSION_VALUES if name != "token_charset"), lines
 
 
 def test_an_echo_in_a_json_rpc_error_reaches_a_direct_client_but_not_the_access_log(stack, workdir, monkeypatch):
@@ -840,7 +895,7 @@ def test_the_body_limit_does_not_bound_the_result_a_processor_returns(stack, mon
     assert status == 200 and body["result"] == json.loads(mutated), status
 
 
-def gateway_log_after_error_echo(stack, binary, directory, config):
+def start_gateway(binary, directory, config):
     admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
     config["config"].update(
         {
@@ -850,7 +905,11 @@ def gateway_log_after_error_echo(stack, binary, directory, config):
         }
     )
     directory.mkdir()
-    gateway = Gateway(binary, config, directory)
+    return Gateway(binary, config, directory)
+
+
+def gateway_log_after_error_echo(stack, binary, directory, config):
+    gateway = start_gateway(binary, directory, config)
     try:
         stack["upstream"].call_reply = error_echoing
         request = make_request()
