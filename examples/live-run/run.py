@@ -35,7 +35,11 @@ HERE = Path(__file__).resolve().parent
 PYTHON = Path(sys.executable)
 CLI = PYTHON.parent / "agent-bailiff"
 GATEWAY_VERSION = "v1.8.1"
-GATEWAY_PLATFORMS = {("darwin", "arm64"): "darwin-arm64", ("linux", "x86_64"): "linux-amd64"}
+GATEWAY_PLATFORMS = {
+    ("darwin", "arm64"): "darwin-arm64",
+    ("linux", "x86_64"): "linux-amd64",
+    ("linux", "aarch64"): "linux-arm64",
+}
 UID, GID = os.geteuid(), os.getegid()
 TENANT, PRINCIPAL, ISSUER = "acme", "user:alice", "issuer.live"
 DECIDE, CUSTODIAN, CONTROL = "decide.live", "custodian.live", "control.live"
@@ -488,7 +492,7 @@ class Deployment:
 
     def allow_line(self, task_id: str) -> str:
         for line, writer, entry in reversed(self.docket_lines()):
-            if writer == "decide" and entry.decision == "allow" and dict(entry.handles).get("task") == task_id:
+            if writer == DECIDE and entry.decision == "allow" and dict(entry.handles).get("task") == task_id:
                 return line
         raise RuntimeError(f"no allow entry for {task_id}")
 

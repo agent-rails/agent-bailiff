@@ -594,7 +594,7 @@ def effector_outcomes(deployment: KubernetesDeployment) -> list[tuple[str, str |
     return [
         (entry.tool, entry.outcome)
         for _, writer, entry in deployment.docket_lines()
-        if writer == "effector" and entry.decision == "outcome"
+        if writer == EFFECTOR and entry.decision == "outcome"
     ]
 
 

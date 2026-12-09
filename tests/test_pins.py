@@ -351,9 +351,10 @@ def test_package_imports():
 CLAUDE_CLI = "@anthropic-ai/claude-code"
 CLAUDE_CLI_VERSION = "2.1.332"
 CLAUDE_CLI_INTEGRITY = "sha512-tvSh6bLvEbd97APD31AnojOrRC3AmcRj5R8sF8QIQitu3x2ucOb1kKmTkGDw41kjva+CGJfpkt+wYouk6yv56Q=="
-CLAUDE_CLI_LINUX_X64_INTEGRITY = (
-    "sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw=="
-)
+CLAUDE_CLI_LINUX_INTEGRITY = {
+    "x64": "sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw==",
+    "arm64": "sha512-BlHNEtK38KBPWU31F4lUSS9sHclCyfWbThT1CErvxxH8+XcljYLZlQwdyXBkTD62rw1TgfE1u1a+quMWS0NSJg==",
+}
 
 
 def test_the_live_run_claude_cli_is_pinned_by_lockfile():
@@ -362,8 +363,9 @@ def test_the_live_run_claude_cli_is_pinned_by_lockfile():
     packages = json.loads((live_run / "package-lock.json").read_text())["packages"]
     cli = packages[f"node_modules/{CLAUDE_CLI}"]
     assert (cli["version"], cli["integrity"]) == (CLAUDE_CLI_VERSION, CLAUDE_CLI_INTEGRITY)
-    linux_x64 = packages[f"node_modules/{CLAUDE_CLI}-linux-x64"]
-    assert (linux_x64["version"], linux_x64["integrity"]) == (CLAUDE_CLI_VERSION, CLAUDE_CLI_LINUX_X64_INTEGRITY)
+    for suffix, integrity in CLAUDE_CLI_LINUX_INTEGRITY.items():
+        native = packages[f"node_modules/{CLAUDE_CLI}-linux-{suffix}"]
+        assert (native["version"], native["integrity"]) == (CLAUDE_CLI_VERSION, integrity)
     for path, package in packages.items():
         if not path:
             continue
@@ -375,14 +377,19 @@ def test_the_live_run_claude_cli_is_pinned_by_lockfile():
 def test_the_live_run_image_pins_every_input_by_digest():
     dockerfile = (ROOT / "examples" / "live-run" / "Dockerfile").read_text()
     stages = re.findall(r"^FROM .*$", dockerfile, re.MULTILINE)
-    images = re.findall(r"^FROM --platform=linux/amd64 (\S+)", dockerfile, re.MULTILINE)
+    images = re.findall(r"^FROM (\S+)", dockerfile, re.MULTILINE)
     assert len(stages) == len(images) == 2
     for image in images:
         assert re.fullmatch(r"[\w.-]+:[\w.-]+@sha256:[0-9a-f]{64}", image), image
+    assert "--platform" not in dockerfile
     added = dict(re.findall(r"ADD --checksum=sha256:([0-9a-f]{64}) --chmod=0755 \\\n\s+(\S+)", dockerfile))
-    assert len(added) == 2
+    assert len(added) == 4
     pins = (ROOT / "adapters" / "agentgateway" / "agentgateway-v1.8.1.sha256").read_text()
-    gateway = re.search(r"^([0-9a-f]{64})  agentgateway-linux-amd64$", pins, re.MULTILINE).group(1)
-    assert added[gateway].endswith("/v1.8.1/agentgateway-linux-amd64")
+    for architecture in ("amd64", "arm64"):
+        name = f"agentgateway-linux-{architecture}"
+        gateway = re.search(rf"^([0-9a-f]{{64}})  {name}$", pins, re.MULTILINE).group(1)
+        assert added[gateway].endswith(f"/v1.8.1/{name}")
+        kubectl = [url for url in added.values() if url.endswith(f"/bin/linux/{architecture}/kubectl")]
+        assert len(kubectl) == 1
     assert "npm ci" in dockerfile and "npm install" not in dockerfile
     assert "--require-hashes -r /tmp/requirements-ci.txt" in dockerfile

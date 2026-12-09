@@ -50,7 +50,11 @@ from agent_bailiff.routes import ToolRoute, ToolRoutes
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = "v1.8.1"
-PLATFORMS = {("darwin", "arm64"): "darwin-arm64", ("linux", "x86_64"): "linux-amd64"}
+PLATFORMS = {
+    ("darwin", "arm64"): "darwin-arm64",
+    ("linux", "x86_64"): "linux-amd64",
+    ("linux", "aarch64"): "linux-arm64",
+}
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
 AGENT_TOKEN = "Bearer agent-token"
 ROUTES = ToolRoutes(

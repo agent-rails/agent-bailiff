@@ -1,10 +1,20 @@
-FROM --platform=linux/amd64 node:26.14.0-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS claude
+FROM node:26.14.0-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS claude
 
 WORKDIR /opt/claude
 COPY examples/live-run/package.json examples/live-run/package-lock.json ./
 RUN npm ci --no-audit --no-fund && ./node_modules/.bin/claude --version
+ADD --checksum=sha256:9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c --chmod=0755 \
+    https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl /tools/amd64/kubectl
+ADD --checksum=sha256:da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f --chmod=0755 \
+    https://dl.k8s.io/release/v1.37.3/bin/linux/arm64/kubectl /tools/arm64/kubectl
+ADD --checksum=sha256:69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191 --chmod=0755 \
+    https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-amd64 \
+    /tools/amd64/agentgateway-linux-amd64
+ADD --checksum=sha256:c80655859647440468679f93644503860ac232016ebda57364db57cfc22c4a5e --chmod=0755 \
+    https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-arm64 \
+    /tools/arm64/agentgateway-linux-arm64
 
-FROM --platform=linux/amd64 python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends --only-upgrade libzstd1 libssl3t64 openssl openssl-provider-legacy libc6 libc-bin \
@@ -16,13 +26,12 @@ RUN apt-get update \
         dpkg --compare-versions "$(dpkg-query --show --showformat='${Version}' "$package")" ge 2.41-12+deb13u6 || exit 1; \
     done \
     && apt-get dist-clean
+ARG TARGETARCH
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DISABLE_AUTOUPDATER=1 AGENT_BAILIFF_CACHE=/opt/agent-bailiff \
     PATH=/opt/claude/node_modules/.bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ADD --checksum=sha256:9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c --chmod=0755 \
-    https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl /usr/local/bin/kubectl
-ADD --checksum=sha256:69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191 --chmod=0755 \
-    https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-amd64 \
-    /opt/agent-bailiff/agentgateway/v1.8.1/agentgateway-linux-amd64
+COPY --from=claude /tools/${TARGETARCH}/kubectl /usr/local/bin/kubectl
+COPY --from=claude /tools/${TARGETARCH}/agentgateway-linux-${TARGETARCH} \
+    /opt/agent-bailiff/agentgateway/v1.8.1/agentgateway-linux-${TARGETARCH}
 COPY --from=claude /opt/claude /opt/claude
 RUN useradd --no-create-home --shell /usr/sbin/nologin bailiff
 
@@ -38,5 +47,5 @@ RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation . \
 COPY examples/live-run/run.py examples/live-run/kubernetes.py examples/live-run/kubectl_guard.py \
     examples/live-run/shim.py examples/live-run/upstream.py examples/live-run/entrypoint.sh /app/examples/live-run/
 RUN claude --version && kubectl version --client && setpriv --version \
-    && /opt/agent-bailiff/agentgateway/v1.8.1/agentgateway-linux-amd64 --version
+    && "/opt/agent-bailiff/agentgateway/v1.8.1/agentgateway-linux-${TARGETARCH}" --version
 ENTRYPOINT ["/app/examples/live-run/entrypoint.sh"]

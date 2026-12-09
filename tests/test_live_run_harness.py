@@ -37,7 +37,8 @@ def place(cache, name):
 
 
 @pytest.mark.parametrize(
-    ("system", "machine", "name"), [("darwin", "arm64", "darwin-arm64"), ("linux", "x86_64", "linux-amd64")]
+    ("system", "machine", "name"),
+    [("darwin", "arm64", "darwin-arm64"), ("linux", "x86_64", "linux-amd64"), ("linux", "aarch64", "linux-arm64")],
 )
 def test_the_gateway_binary_is_the_pinned_one_for_the_platform(cache, monkeypatch, system, machine, name):
     binary = place(cache, name)
@@ -46,7 +47,7 @@ def test_the_gateway_binary_is_the_pinned_one_for_the_platform(cache, monkeypatc
     assert run.gateway_binary() == binary
 
 
-@pytest.mark.parametrize(("system", "machine"), [("linux", "aarch64"), ("darwin", "x86_64"), ("win32", "AMD64")])
+@pytest.mark.parametrize(("system", "machine"), [("linux", "riscv64"), ("darwin", "x86_64"), ("win32", "AMD64")])
 def test_the_gateway_binary_is_refused_for_an_unpinned_platform(cache, monkeypatch, system, machine):
     monkeypatch.setattr(run.sys, "platform", system)
     monkeypatch.setattr(run.platform, "machine", lambda: machine)
@@ -1071,7 +1072,10 @@ def lined_entry(hop, decision, task="task-a", tool="t", outcome=None):
 
 def test_the_allow_line_comes_from_the_decide_writer_not_the_hop():
     deployment = LinedDeployment(
-        [("real", "decide", lined_entry("decide", "allow")), ("forged", "custodian", lined_entry("decide", "allow"))]
+        [
+            ("real", run.DECIDE, lined_entry("decide", "allow")),
+            ("forged", run.CUSTODIAN, lined_entry("decide", "allow")),
+        ]
     )
     assert run.Deployment.allow_line(deployment, "task-a") == "real"
 
@@ -1079,8 +1083,8 @@ def test_the_allow_line_comes_from_the_decide_writer_not_the_hop():
 def test_effector_outcomes_come_from_the_effector_writer_not_the_hop():
     deployment = LinedDeployment(
         [
-            ("real", "effector", lined_entry("effector", "outcome", tool="scale", outcome="ok")),
-            ("forged", "decide", lined_entry("effector", "outcome", tool="scale", outcome="forged")),
+            ("real", kubernetes.EFFECTOR, lined_entry("effector", "outcome", tool="scale", outcome="ok")),
+            ("forged", run.DECIDE, lined_entry("effector", "outcome", tool="scale", outcome="forged")),
         ]
     )
     assert kubernetes.effector_outcomes(deployment) == [("scale", "ok")]
