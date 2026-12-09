@@ -33,6 +33,11 @@ PINNED = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
 LITERAL_IMAGE_LINE = re.compile(rf" +image: (?P<quote>[\"']?)(?P<image>{NAME}:{TAG})(?P=quote)(?: +#.*)?")
 NOT_COMPOSE = (".trivyignore.yaml",)
+SERVICES_KEY = re.compile(r"""\bservices["']?\s*:""")
+NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
+INTERPOLATED = "cannot check a build input that compose interpolates"
+SYNTAX_ARG = re.compile("BUILDKIT_SYNTAX", re.IGNORECASE)
+PINNED_SYNTAX_ARG = re.compile(rf"\s*(?:BUILDKIT_SYNTAX: |- BUILDKIT_SYNTAX=){PINNED.pattern}")
 COMPOSE_LINK = re.compile(r"""\b(?:include|extends)["']?\s*:""")
 INCLUDE = re.compile(r"include:(?: +#.*)?")
 INCLUDE_ITEM = re.compile(r"(?P<indent> *)- (?P<target>\S+)(?: +#.*)?")
@@ -255,6 +260,17 @@ def link_errors(root: Path, path: str, text: str, scanned: Collection[str]) -> l
     return errors
 
 
+def interpolated_inputs(build: Mapping[str, object]) -> list[tuple[str, object]]:
+    inputs = [(key, build.get(key)) for key in ("context", "dockerfile", "dockerfile_inline")]
+    additional = build.get("additional_contexts")
+    if isinstance(additional, Mapping):
+        inputs += [(f"additional_contexts {key}", value) for key, value in additional.items()]
+    args = build.get("args")
+    if isinstance(args, list):
+        inputs += [("args", entry) for entry in args if "$" in str(entry).partition("=")[0]]
+    return [(key, value) for key, value in inputs if "$" in str(value)]
+
+
 def local_directory(root: Path, value: object) -> bool:
     if not isinstance(value, str) or not Path(value).is_absolute():
         return False
@@ -266,6 +282,9 @@ def build_errors(root: Path, path: str, name: str, build: object, seen: set[str]
     prefix = f"{path}: service {name}"
     if not isinstance(build, Mapping):
         return [f"{prefix}: cannot check a build that is not a mapping: {build}"]
+    interpolated = interpolated_inputs(build)
+    if interpolated:
+        return [f"{prefix}: {INTERPOLATED}: {key}: {value}" for key, value in interpolated]
     context = build.get("context")
     if not local_directory(root, context):
         return [f"{prefix}: build context is not a directory in the repository: {context}"]
@@ -320,6 +339,22 @@ def compose_errors(
         if number not in literals or literals[number].group("image") not in images
     ]
     return errors
+
+
+def syntax_arg_errors(path: str, text: str) -> list[str]:
+    return [
+        f"{path}:{number}: {UNPINNED}: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), 1)
+        if not COMMENT.fullmatch(line) and SYNTAX_ARG.search(line) and not PINNED_SYNTAX_ARG.fullmatch(line)
+    ]
+
+
+def not_compose_errors(path: str, text: str) -> list[str]:
+    return [
+        f"{path}:{number}: {NOT_COMPOSE_SERVICES}: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), 1)
+        if not COMMENT.fullmatch(line) and SERVICES_KEY.search(line)
+    ]
 
 
 def unresolved() -> Mapping[str, Mapping[str, object]]:
@@ -437,8 +472,10 @@ def site_errors(root: Path) -> list[str]:
         unreadable += yaml_errors(path, text) + link_errors(root, path, text, texts)
     errors += unreadable
     for path, text in texts.items():
+        errors += syntax_arg_errors(path, text)
         resolver: Callable[[], Mapping[str, Mapping[str, object]]] = partial(compose_services, root, path)
         if path in NOT_COMPOSE:
+            errors += not_compose_errors(path, text)
             resolver = not_compose
         if unreadable:
             resolver = unresolved

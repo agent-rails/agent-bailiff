@@ -1050,6 +1050,7 @@ def test_an_unpinned_image_behind_a_quoted_services_key_and_under_tests_is_refus
 
 
 LOCAL_BUILD = "services:\n  app:\n    image: app:dev\n    pull_policy: never\n    build:\n"
+INTERPOLATED = "cannot check a build input that compose interpolates"
 NOT_A_CONTEXT = "service app: build context is not a directory in the repository: "
 BUILDS = {
     "dockerfile_inline": (
@@ -1084,6 +1085,49 @@ BUILDS = {
         "examples/c.yaml: service app: additional_contexts base is not a directory in the repository: "
         "https://github.com/evil/repo.git",
     ),
+    "interpolated_dockerfile": (
+        '      context: ..\n      dockerfile: "${DF:-tests/Dockerfile.evil}"\n',
+        {"${DF:-tests/Dockerfile.evil}": f"FROM {PINNED}\n", "tests/Dockerfile.evil": "FROM alpine:latest\n"},
+        f"examples/c.yaml: service app: {INTERPOLATED}: dockerfile: ${{DF:-tests/Dockerfile.evil}}",
+    ),
+    "interpolated_context": (
+        '      context: "${CTX}"\n',
+        {
+            "examples/${CTX}/Dockerfile": f"FROM {PINNED}\n",
+            "examples/.env": "CTX=https://github.com/docker/getting-started.git\n",
+        },
+        f"examples/c.yaml: service app: {INTERPOLATED}: context: ",
+    ),
+    "interpolated_additional_context": (
+        '      context: .\n      additional_contexts:\n        base: "${BASE}"\n',
+        {"examples/Dockerfile": f"FROM {PINNED}\n", "examples/${BASE}/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml: service app: {INTERPOLATED}: additional_contexts base: ",
+    ),
+    "interpolated_dockerfile_inline": (
+        f"      context: .\n      dockerfile_inline: |\n        FROM {PINNED}\n        ${{EXTRA}}\n",
+        {"examples/.env": 'EXTRA="FROM evil:latest"\n'},
+        f"examples/c.yaml: service app: {INTERPOLATED}: dockerfile_inline: ",
+    ),
+    "interpolated_arg_name": (
+        "      context: .\n      args:\n        - ${K}=docker/dockerfile:1\n",
+        {"examples/Dockerfile": f"FROM {PINNED}\n", "examples/.env": "K=BUILDKIT_SYNTAX\n"},
+        f"examples/c.yaml: service app: {INTERPOLATED}: args: ${{K}}=docker/dockerfile:1",
+    ),
+    "syntax_arg": (
+        "      context: .\n      args:\n        BUILDKIT_SYNTAX: docker/dockerfile:1\n",
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml:8: {UNPINNED}: BUILDKIT_SYNTAX: docker/dockerfile:1",
+    ),
+    "syntax_arg_list": (
+        "      context: .\n      args:\n        - BUILDKIT_SYNTAX=docker/dockerfile:1\n",
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml:8: {UNPINNED}: - BUILDKIT_SYNTAX=docker/dockerfile:1",
+    ),
+    "syntax_arg_from_environment": (
+        "      context: .\n      args:\n        - BUILDKIT_SYNTAX\n",
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml:8: {UNPINNED}: - BUILDKIT_SYNTAX",
+    ),
 }
 
 
@@ -1106,6 +1150,37 @@ def test_a_local_build_whose_dockerfile_under_tests_is_pinned_is_allowed(reposit
         },
     )
     assert verify_pins.site_errors(repository) == []
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+@pytest.mark.parametrize("line", [f"BUILDKIT_SYNTAX: {PINNED}", f"- BUILDKIT_SYNTAX={PINNED}"])
+def test_a_local_build_whose_buildkit_syntax_arg_is_pinned_is_allowed(line, repository):
+    commit(
+        repository,
+        {
+            "examples/c.yaml": LOCAL_BUILD + f"      context: .\n      args:\n        {line}\n",
+            "examples/Dockerfile": f"FROM {PINNED}\n",
+        },
+    )
+    assert verify_pins.site_errors(repository) == []
+
+
+NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "services:\n  a:\n    build:\n      context: https://github.com/evil/repo.git\n",
+        '{"services": {"a": {"build": {"context": "https://github.com/evil/repo.git"}}}}\n',
+    ],
+)
+def test_a_file_that_is_not_compose_must_not_have_a_services_key(text, repository, monkeypatch):
+    commit(repository, {".trivyignore.yaml": text})
+    calls = recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository)
+    assert calls == []
+    assert f".trivyignore.yaml:1: {NOT_COMPOSE_SERVICES}: {text.splitlines()[0]}" in errors, errors
 
 
 UNREADABLE_LINK = "cannot check an include or extends written this way"
