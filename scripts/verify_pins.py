@@ -9,6 +9,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -166,13 +167,39 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
     return errors
 
 
+def remaining() -> float:
+    if DEADLINE is None:
+        return TIMEOUT_SECONDS
+    return min(TIMEOUT_SECONDS, DEADLINE - time.monotonic())
+
+
+def call_timeout() -> float:
+    timeout = remaining()
+    if timeout <= 0:
+        raise TimeoutError(f"the {LOOKUP_DEADLINE_SECONDS} s deadline passed before this command started")
+    return timeout
+
+
+@contextmanager
+def budget() -> Iterator[None]:
+    global DEADLINE
+    if DEADLINE is not None:
+        yield
+        return
+    DEADLINE = time.monotonic() + LOOKUP_DEADLINE_SECONDS
+    try:
+        yield
+    finally:
+        DEADLINE = None
+
+
 def compose_services(root: Path, path: str) -> Mapping[str, Mapping[str, object]]:
     result = subprocess.run(
         ["docker", "compose", "--profile", "*", "--file", path, "config", "--format", "json", "--no-interpolate"],
         cwd=root,
         capture_output=True,
         text=True,
-        timeout=TIMEOUT_SECONDS,
+        timeout=call_timeout(),
         check=False,
     )
     if result.returncode != 0:
@@ -316,7 +343,7 @@ def tracked(root: Path, *paths: str) -> list[str]:
         cwd=root,
         capture_output=True,
         text=True,
-        timeout=TIMEOUT_SECONDS,
+        timeout=call_timeout(),
         check=True,
     )
     return [path for path in result.stdout.split("\0") if path]
@@ -345,7 +372,7 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str) -> list[st
         cwd=root,
         capture_output=True,
         text=True,
-        timeout=TIMEOUT_SECONDS,
+        timeout=call_timeout(),
         check=False,
     )
     if result.returncode not in (0, 1):
@@ -357,12 +384,6 @@ def pins_at(root: Path, revision: str | None = None) -> tuple[set[Pin], list[str
     images, image_errors = image_pins(grep(root, revision, DIGEST.pattern, ".", ":(exclude)tests"))
     actions, action_errors = action_pins(grep(root, revision, "^", ".github/workflows"))
     return images | actions, image_errors + action_errors
-
-
-def remaining() -> float:
-    if DEADLINE is None:
-        return TIMEOUT_SECONDS
-    return min(TIMEOUT_SECONDS, DEADLINE - time.monotonic())
 
 
 def run(*command: str) -> str:
@@ -427,6 +448,8 @@ def lookup(resolvers: Mapping[str, Resolver], key: tuple[str, str, str]) -> str 
         return TimeoutError(f"the {LOOKUP_DEADLINE_SECONDS} s lookup deadline passed before this lookup started")
     try:
         answer = resolvers[kind](name, tag)
+        if remaining() <= 0:
+            raise TimeoutError(f"the answer arrived after the {LOOKUP_DEADLINE_SECONDS} s lookup deadline")
         if not (isinstance(answer, str) and DIGEST_SHAPES[kind].fullmatch(answer)):
             raise ValueError(f"upstream answered {answer!r}, not a {kind} digest")
         return answer
@@ -448,13 +471,8 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[s
     problems = []
     ordered = sorted(pins)
     keys = sorted({(pin.kind, pin.name, pin.tag) for pin in ordered})
-    global DEADLINE
-    DEADLINE = time.monotonic() + LOOKUP_DEADLINE_SECONDS
-    try:
-        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            lookups = dict(zip(keys, pool.map(lambda key: lookup(resolvers, key), keys), strict=True))
-    finally:
-        DEADLINE = None
+    with budget(), ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        lookups = dict(zip(keys, pool.map(lambda key: lookup(resolvers, key), keys), strict=True))
     for pin in ordered:
         upstream = lookups[pin.kind, pin.name, pin.tag]
         if isinstance(upstream, Exception):
@@ -469,13 +487,14 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[s
 
 
 def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> list[str]:
-    pins, errors = pins_at(root)
-    errors += site_errors(root)
-    if not pins:
-        return [*errors, "found no pins"]
-    if base:
-        pins -= pins_at(root, base)[0]
-    return errors + mismatches(pins, resolvers)
+    with budget():
+        pins, errors = pins_at(root)
+        errors += site_errors(root)
+        if not pins:
+            return [*errors, "found no pins"]
+        if base:
+            pins -= pins_at(root, base)[0]
+        return errors + mismatches(pins, resolvers)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -937,6 +937,61 @@ def test_a_retry_that_would_sleep_past_the_deadline_stops_at_once(monkeypatch):
     assert sleeps == [1]
 
 
+def test_an_answer_that_arrives_after_the_deadline_is_a_per_pin_problem():
+    pin = Pin("image", "a", "1", NODE)
+
+    def late(name, tag):
+        verify_pins.DEADLINE = time.monotonic() - 1
+        return NODE
+
+    assert verify_pins.mismatches({pin}, {"image": late}) == [
+        f"{pin}: cannot resolve 1: the answer arrived after the {verify_pins.LOOKUP_DEADLINE_SECONDS} s lookup deadline"
+    ]
+
+
+def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_deadline(monkeypatch, tmp_path):
+    seen = []
+
+    def run(command, **kwargs):
+        seen.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0, '{"services": {}}', "")
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() + 10)
+    verify_pins.tracked(tmp_path, "*.py")
+    verify_pins.grep(tmp_path, None, "^", ".")
+    verify_pins.compose_services(tmp_path, "c.yaml")
+    assert len(seen) == 3
+    assert all(9 < timeout <= 10 for timeout in seen)
+    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() - 1)
+    for call in (
+        lambda: verify_pins.tracked(tmp_path, "*.py"),
+        lambda: verify_pins.grep(tmp_path, None, "^", "."),
+        lambda: verify_pins.compose_services(tmp_path, "c.yaml"),
+    ):
+        with pytest.raises(TimeoutError, match="deadline passed before this command started"):
+            call()
+    assert len(seen) == 3
+
+
+def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypatch):
+    commit(repository, {"examples/compose.yaml": f"services:\n  app:\n    image: {PINNED}\n"})
+    real = subprocess.run
+    seen = []
+
+    def run(command, **kwargs):
+        seen.append(kwargs["timeout"])
+        return real(command, **kwargs)
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    monkeypatch.setattr(verify_pins, "LOOKUP_DEADLINE_SECONDS", 30)
+    resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
+    verify_pins.verify(repository, None, {"image": resolve, "action": resolve})
+    assert len(seen) >= 4
+    assert all(0 < timeout <= 30 for timeout in seen)
+    assert verify_pins.DEADLINE is None
+
+
 def test_the_retry_backoff_is_jittered(monkeypatch):
     throttled = (1, "", "HTTP 429: rate limit exceeded")
     recorded({CHECKOUT_REF: [throttled] * 4}, monkeypatch)
