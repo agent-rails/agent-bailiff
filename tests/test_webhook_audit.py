@@ -1887,3 +1887,24 @@ def test_audit_cli_refuses_an_api_server_host_that_is_not_an_ip_address(tmp_path
 def test_audit_cli_accepts_an_ip_address_api_server_host(tmp_path, idle_audit, host):
     assert webhook_cli.main(audit_argv(tmp_path, "--kube-host", host)) == 0
     assert idle_audit == [host]
+
+
+@pytest.mark.parametrize("host", ["::1%lo0", "fe80::1%en0", "::1%☃", "fe80::1%a b"])
+def test_audit_cli_refuses_an_api_server_address_with_a_zone_id(tmp_path, capsys, idle_audit, host):
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path, "--kube-host", host))
+    assert exited.value.code == 2
+    assert "--kube-host must not have an IPv6 zone ID" in capsys.readouterr().err
+    assert idle_audit == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["0.0.0.0", "::", "::ffff:0.0.0.0", "255.255.255.255", "::ffff:255.255.255.255", "224.0.0.1", "ff02::1"],
+)
+def test_audit_cli_refuses_an_api_server_address_that_is_not_unicast(tmp_path, capsys, idle_audit, host):
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path, "--kube-host", host))
+    assert exited.value.code == 2
+    assert "--kube-host must be a unicast address" in capsys.readouterr().err
+    assert idle_audit == []

@@ -130,9 +130,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.review_workers < 1:
             parser.error("--review-workers must be at least 1")
         try:
-            ipaddress.ip_address(args.kube_host)
+            address = ipaddress.ip_address(args.kube_host)
         except ValueError:
             parser.error("--kube-host must be an IP address: a host name is resolved without a deadline")
+        if getattr(address, "scope_id", None) is not None:
+            parser.error("--kube-host must not have an IPv6 zone ID: the zone is resolved without a deadline")
+        target = getattr(address, "ipv4_mapped", None) or address
+        if target.is_unspecified or target.is_multicast or target == ipaddress.IPv4Address("255.255.255.255"):
+            parser.error("--kube-host must be a unicast address")
         if not math.isfinite(args.deadline) or args.deadline <= 0:
             parser.error("--deadline must be a positive number of seconds")
         manifest = _pins(args.manifest)
