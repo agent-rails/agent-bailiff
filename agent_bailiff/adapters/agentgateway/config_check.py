@@ -214,7 +214,7 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
     for name in sorted(set(seen) - expected.services):
         problems.append(
             f"mcp target {name!r} is not a gateway-bound service; check-config validates the transport "
-            "only of services the routes name, and the gateway would forward calls to any other target unchecked"
+            "only of services the routes name, so this target's transport is not checked"
         )
     for service in sorted(expected.services):
         target = seen.get(service)
