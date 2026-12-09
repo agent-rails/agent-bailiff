@@ -4,9 +4,9 @@ import threading
 import time
 
 import pytest
-from test_effector import CATALOG
+from test_effector import AUDIT_TOKEN, CATALOG, NESTED_TOKEN, NOW, service_account_token
 
-from agent_bailiff.effector.kubernetes import Throttled, retry_after_seconds
+from agent_bailiff.effector.kubernetes import KubernetesUnavailable, Throttled, retry_after_seconds
 from agent_bailiff.webhook import audit as audit_module
 from agent_bailiff.webhook import cli as webhook_cli
 from agent_bailiff.webhook.audit import (
@@ -136,7 +136,14 @@ def test_drift_and_access_reviews_cover_the_webhook_assets():
     manifests = manifests_in("bailiff-system")
     api = FakeApi(manifests)
     audit = WebhookAudit(
-        api, "audit-token", manifests, "bailiff-effector", "effector", ["bailiff:ta:scale"], ["staging"]
+        api,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-effector",
+        "effector",
+        ["bailiff:ta:scale"],
+        ["staging"],
+        clock=lambda: NOW,
     )
     assert audit.check() == []
     service_proxy = 9 * 2
@@ -183,7 +190,9 @@ def manifests_in(namespace):
 def test_access_reviews_target_the_webhook_namespace_and_its_attack_surface():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"])
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"], clock=lambda: NOW
+    )
     assert audit.check() == []
     namespaces = {review["resourceAttributes"].get("namespace") for review in api.reviews}
     assert namespaces == {None, "webhook-ns", "kube-system"}
@@ -218,13 +227,15 @@ def test_a_service_selector_wider_than_generated_is_drift():
     api = FakeApi(manifests)
     service = next(path for path in api.objects if path.endswith("/services/bailiff-release-webhook"))
     api.objects[service]["spec"]["selector"]["extra"] = "x"
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"])
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
     assert any("drift: Service webhook-ns/bailiff-release-webhook" in issue for issue in audit.check())
 
 
 def test_the_webhook_namespace_as_a_tenant_namespace_is_reported():
     manifests = manifests_in("webhook-ns")
-    audit = WebhookAudit(FakeApi(manifests), "token", manifests, "bailiff-system", "effector", [], ["webhook-ns"])
+    audit = WebhookAudit(
+        FakeApi(manifests), AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["webhook-ns"], clock=lambda: NOW
+    )
     assert any("webhook namespace webhook-ns is also a tenant namespace" in issue for issue in audit.check())
 
 
@@ -241,7 +252,16 @@ def test_a_phase_manifest_is_not_an_audit_target():
             phase=phase,
         )
         with pytest.raises(ValueError, match="full webhook manifest set"):
-            WebhookAudit(FakeApi(manifests_in("webhook-ns")), "token", manifests, "bailiff-system", "e", [], ["s"])
+            WebhookAudit(
+                FakeApi(manifests_in("webhook-ns")),
+                AUDIT_TOKEN,
+                manifests,
+                "bailiff-system",
+                "e",
+                [],
+                ["s"],
+                clock=lambda: NOW,
+            )
 
 
 def test_the_webhook_may_not_use_a_reserved_namespace():
@@ -254,7 +274,9 @@ def audit_problems(mutate):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
     mutate(api)
-    return WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check()
+    return WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
 
 
 def test_a_clean_cluster_has_no_endpoint_or_rollout_problems():
@@ -332,7 +354,9 @@ def test_image_pull_secrets_from_the_service_account_are_accepted():
 
 def test_the_webhook_namespace_as_the_effector_namespace_is_reported():
     manifests = manifests_in("bailiff-system")
-    audit = WebhookAudit(FakeApi(manifests), "token", manifests, "bailiff-system", "effector", [], ["staging"])
+    audit = WebhookAudit(
+        FakeApi(manifests), AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    )
     assert any("bailiff-system is also the effector namespace" in issue for issue in audit.check())
 
 
@@ -381,7 +405,9 @@ def _live(api, suffix):
 def test_a_changed_guard_binding_is_drift(name, mutate):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"])
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"], clock=lambda: NOW
+    )
     path = f"/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings/bailiff-release-webhook-{name}"
     mutate(api.objects[path]["spec"])
     assert any(
@@ -404,7 +430,9 @@ def test_a_changed_guard_binding_is_drift(name, mutate):
 def test_a_changed_guard_policy_is_drift(mutate):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"])
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"], clock=lambda: NOW
+    )
     path = "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/bailiff-release-webhook-namespace"
     mutate(api.objects[path]["spec"])
     assert any(
@@ -416,7 +444,9 @@ def test_a_changed_guard_policy_is_drift(mutate):
 def test_a_missing_guard_is_reported():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"])
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"], clock=lambda: NOW
+    )
     del api.objects[
         "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/bailiff-release-webhook-registration"
     ]
@@ -426,7 +456,9 @@ def test_a_missing_guard_is_reported():
 def test_access_reviews_cover_writes_to_the_guards():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"]).check()
+    WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"], clock=lambda: NOW
+    ).check()
     reviewed = {
         (
             review["resourceAttributes"]["resource"],
@@ -444,7 +476,9 @@ def test_access_reviews_cover_writes_to_the_guards():
 def test_access_reviews_cover_minting_and_impersonating_controller_identities():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"]).check()
+    WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"], clock=lambda: NOW
+    ).check()
     reviewed = {
         (
             review["resourceAttributes"].get("namespace"),
@@ -471,7 +505,7 @@ def test_a_cluster_scoped_access_finding_names_cluster_scope():
     api = FakeApi(manifests)
     api.allowed = True
     problems = WebhookAudit(
-        api, "token", manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"]
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"], clock=lambda: NOW
     ).check()
     assert any("nodes/proxy/* in cluster scope" in problem for problem in problems)
     assert any("serviceaccounts/token/* in kube-system" in problem for problem in problems)
@@ -494,7 +528,12 @@ def reviewed_with_groups(api):
 def test_impersonation_reviews_use_the_api_group_each_mode_is_authorized_in():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    assert WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check() == []
+    assert (
+        WebhookAudit(
+            api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+        ).check()
+        == []
+    )
     reviewed = reviewed_with_groups(api)
     constrained = "authentication.k8s.io"
     assert ("", None, "users", None, "system:kube-scheduler", "impersonate") in reviewed
@@ -518,7 +557,12 @@ def test_impersonation_reviews_use_the_api_group_each_mode_is_authorized_in():
 def test_access_reviews_cover_impersonating_the_deployer_and_every_node():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    assert WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check() == []
+    assert (
+        WebhookAudit(
+            api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+        ).check()
+        == []
+    )
     reviewed = reviewed_with_groups(api)
     constrained = "authentication.k8s.io"
     assert ("", None, "users", None, "gitops", "impersonate") in reviewed
@@ -543,7 +587,12 @@ def test_a_service_account_deployer_is_reviewed_as_a_service_account():
         enforce=False,
     )
     api = FakeApi(manifests)
-    assert WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check() == []
+    assert (
+        WebhookAudit(
+            api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+        ).check()
+        == []
+    )
     reviewed = reviewed_with_groups(api)
     assert ("", "argocd", "serviceaccounts", None, "applier", "impersonate") in reviewed
     assert (
@@ -561,13 +610,15 @@ def test_guards_that_differ_from_the_generated_guards_are_refused():
     guard = next(item for item in manifests["items"] if item["metadata"]["name"] == REGISTRATION_GUARD)
     guard["spec"]["validations"][0]["expression"] = 'variables.user in ["gitops", "intruder"]'
     with pytest.raises(ValueError, match="guards"):
-        WebhookAudit(FakeApi(manifests), "token", manifests, "bailiff-system", "effector", [], ["staging"])
+        WebhookAudit(
+            FakeApi(manifests), AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+        )
 
 
 def test_access_reviews_cover_proxying_to_the_webhook_and_watching_kube_system_secrets():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check()
+    WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW).check()
     reviewed = reviewed_with_groups(api)
     for verb in ("create", "get"):
         assert ("", "webhook-ns", "pods", "proxy", None, verb) in reviewed
@@ -587,7 +638,7 @@ def test_access_reviews_cover_proxying_to_the_webhook_and_watching_kube_system_s
 def test_access_reviews_cover_impersonating_any_group_and_system_masters():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check()
+    WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW).check()
     reviewed = reviewed_with_groups(api)
     for group in (None, "system:masters"):
         assert ("", None, "groups", None, group, "impersonate") in reviewed
@@ -597,7 +648,7 @@ def test_access_reviews_cover_impersonating_any_group_and_system_masters():
 def test_access_reviews_cover_grants_scoped_to_a_serving_pod():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check()
+    WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW).check()
     reviewed = reviewed_with_groups(api)
     pod = f"{NAME}-abc-1"
     for verb in ("update", "patch"):
@@ -615,7 +666,12 @@ def test_access_reviews_cover_grants_scoped_to_a_serving_pod():
 def test_every_group_named_in_a_role_binding_is_reviewed_for_impersonation():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
-    assert WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check() == []
+    assert (
+        WebhookAudit(
+            api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+        ).check()
+        == []
+    )
     reviewed = reviewed_with_groups(api)
     for group in ("ops-admins", "dev-team", "system:masters"):
         assert ("", None, "groups", None, group, "impersonate") in reviewed
@@ -637,7 +693,9 @@ class GroupGrant(FakeApi):
 def test_a_group_impersonation_grant_is_reported():
     manifests = manifests_in("webhook-ns")
     api = GroupGrant(manifests)
-    problems = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check()
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
     assert [problem for problem in problems if "ops-admins" in problem] == [
         "access: system:serviceaccount:bailiff-system:effector may impersonate groups/ops-admins in cluster scope; "
         "remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
@@ -668,7 +726,9 @@ def test_a_role_binding_list_that_cannot_be_read_is_reported(index, page, messag
         del api.objects[BINDING_PATHS[index]]
     else:
         api.objects[BINDING_PATHS[index]] = page
-    problems = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check()
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
     assert any(problem.startswith(message) for problem in problems), problems
 
 
@@ -691,7 +751,12 @@ class PagedNodes(FakeApi):
 def test_node_lists_are_paged_as_metadata_and_every_page_is_reviewed():
     manifests = manifests_in("webhook-ns")
     api = PagedNodes(manifests)
-    assert WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check() == []
+    assert (
+        WebhookAudit(
+            api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+        ).check()
+        == []
+    )
     assert api.accepts == [METADATA_LIST, METADATA_LIST]
     reviewed = reviewed_with_groups(api)
     for node in ("node-1", "node-2"):
@@ -716,7 +781,9 @@ def test_a_node_list_that_cannot_be_read_is_reported(page, message):
         del api.objects[NODES_PATH]
     else:
         api.objects[NODES_PATH] = page
-    problems = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check()
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
     assert any(problem.startswith(message) for problem in problems), problems
 
 
@@ -745,7 +812,9 @@ class SlowReviews(FakeApi):
 def test_access_reviews_run_concurrently_up_to_the_worker_cap():
     manifests = manifests_in("webhook-ns")
     api = SlowReviews(manifests, delay=0.002)
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=4)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=4, clock=lambda: NOW
+    )
     assert audit.check() == []
     assert api.peak == 4
 
@@ -755,12 +824,27 @@ def test_access_review_problems_keep_review_order_under_concurrency():
     serial = FakeApi(manifests)
     serial.allowed = True
     expected = WebhookAudit(
-        serial, "token", manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"], review_workers=1
+        serial,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        ["bailiff:ta:scale"],
+        ["staging"],
+        review_workers=1,
+        clock=lambda: NOW,
     ).check()
     concurrent = SlowReviews(manifests, delay=0.001)
     concurrent.allowed = True
     problems = WebhookAudit(
-        concurrent, "token", manifests, "bailiff-system", "effector", ["bailiff:ta:scale"], ["staging"]
+        concurrent,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        ["bailiff:ta:scale"],
+        ["staging"],
+        clock=lambda: NOW,
     ).check()
     assert len(expected) == len(serial.reviews)
     assert problems == expected
@@ -770,7 +854,16 @@ def test_access_reviews_past_the_deadline_fail_the_audit():
     manifests = manifests_in("webhook-ns")
     api = SlowReviews(manifests, delay=0.05)
     audit = WebhookAudit(
-        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=0.1
+        api,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        review_workers=2,
+        deadline=0.1,
+        clock=lambda: NOW,
     )
     with pytest.raises(audit_module.AuditDeadlineExceeded, match="webhook audit passed its 0.1 s deadline"):
         audit.check()
@@ -786,7 +879,16 @@ class FailingReviews(FakeApi):
 
 def test_an_access_review_api_error_fails_the_audit():
     manifests = manifests_in("webhook-ns")
-    audit = WebhookAudit(FailingReviews(manifests), "token", manifests, "bailiff-system", "effector", [], ["staging"])
+    audit = WebhookAudit(
+        FailingReviews(manifests),
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        clock=lambda: NOW,
+    )
     with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
         audit.check()
 
@@ -819,7 +921,9 @@ def fast_retries(monkeypatch):
 def test_throttled_requests_are_retried(fast_retries, methods):
     manifests = manifests_in("webhook-ns")
     api = ThrottledApi(manifests, throttled=audit_module.THROTTLE_RETRIES, methods=methods)
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
+    )
     assert audit.check() == []
     assert api.throttles == audit_module.THROTTLE_RETRIES
 
@@ -840,7 +944,9 @@ def test_a_review_still_throttled_after_every_retry_fails_the_audit(fast_retries
     manifests = manifests_in("webhook-ns")
     attempts = audit_module.THROTTLE_RETRIES + 1
     api = HeldApi(manifests, unheld=attempts)
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
+    )
     with pytest.raises(RuntimeError, match="429 for /apis/authorization.k8s.io/v1/subjectaccessreviews after 5 "):
         audit.check()
     api.released.set()
@@ -859,7 +965,17 @@ def test_a_failed_review_keeps_its_error_and_starts_no_later_review(fast_retries
     attempts = audit_module.THROTTLE_RETRIES + 1
     for _ in range(20):
         api = ThrottledApi(manifests, throttled=10**6)
-        audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=8)
+        audit = WebhookAudit(
+            api,
+            AUDIT_TOKEN,
+            manifests,
+            "bailiff-system",
+            "effector",
+            [],
+            ["staging"],
+            review_workers=8,
+            clock=lambda: NOW,
+        )
         with pytest.raises(RuntimeError, match="429 for /apis/authorization.k8s.io/v1/subjectaccessreviews after 5 "):
             audit.check()
         finish = time.monotonic() + 2
@@ -888,7 +1004,15 @@ def test_a_review_that_did_not_start_never_replaces_the_failure_that_stopped_it(
     monkeypatch.setattr(WebhookAudit, "_denied", held)
     manifests = manifests_in("webhook-ns")
     audit = WebhookAudit(
-        FailingReviews(manifests), "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2
+        FailingReviews(manifests),
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        review_workers=2,
+        clock=lambda: NOW,
     )
     with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
         audit.check()
@@ -901,7 +1025,9 @@ def test_a_retry_waits_at_least_the_retry_after_the_api_gave(monkeypatch):
     monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: high)
     manifests = manifests_in("webhook-ns")
     api = ThrottledApi(manifests, throttled=2, retry_after=3.0)
-    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1).check()
+    WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
+    ).check()
     assert waits == [3.5, 3.5]
 
 
@@ -912,7 +1038,9 @@ def test_a_retry_after_of_exactly_the_limit_is_waited(monkeypatch):
     monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: high)
     manifests = manifests_in("webhook-ns")
     api = ThrottledApi(manifests, throttled=1, retry_after=audit_module.RETRY_AFTER_MAX_SECONDS)
-    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1).check()
+    WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
+    ).check()
     assert waits == [30.5]
 
 
@@ -944,7 +1072,16 @@ def test_a_failed_review_is_reported_while_an_earlier_review_is_still_retrying(m
 
     monkeypatch.setattr(WebhookAudit, "_access_requests", captured)
     audit = WebhookAudit(
-        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=60.0
+        api,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        review_workers=2,
+        deadline=60.0,
+        clock=lambda: NOW,
     )
     started = time.monotonic()
     with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
@@ -955,7 +1092,9 @@ def test_a_failed_review_is_reported_while_an_earlier_review_is_still_retrying(m
 def test_a_retry_after_longer_than_the_audit_waits_fails_the_audit():
     manifests = manifests_in("webhook-ns")
     api = ThrottledApi(manifests, throttled=10**6, retry_after=31.0)
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
+    )
     with pytest.raises(RuntimeError, match="asked for 31 seconds before a retry of .*, more than the 30 the audit"):
         audit.check()
     assert api.throttles == 1
@@ -980,7 +1119,9 @@ REFUSED_RETRY_AFTER = "the API server answered 429 with a Retry-After that is ne
 def test_an_invalid_retry_after_on_a_live_object_is_reported_with_the_other_findings():
     manifests = manifests_in("webhook-ns")
     api = InvalidRetryAfterApi(manifests, "GET")
-    problems = WebhookAudit(api, "token", manifests, "webhook-ns", "effector", [], ["staging"]).check()
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "webhook-ns", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
     [path] = api.refused
     assert problems == [
         "namespace: webhook namespace webhook-ns is also the effector namespace; "
@@ -992,7 +1133,9 @@ def test_an_invalid_retry_after_on_a_live_object_is_reported_with_the_other_find
 def test_an_invalid_retry_after_on_an_access_review_fails_the_audit_as_other_review_errors_do():
     manifests = manifests_in("webhook-ns")
     api = InvalidRetryAfterApi(manifests, "POST")
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
+    )
     with pytest.raises(RuntimeError) as raised:
         audit.check()
     assert str(raised.value) == (
@@ -1010,8 +1153,9 @@ def test_audit_cli_prints_an_invalid_retry_after_finding_and_exits_nonzero(tmp_p
         def close(self):
             pass
 
+    token = service_account_token("effector-audit", issued_at=int(time.time()))
     monkeypatch.setattr(webhook_cli, "PooledTransport", InvalidRetryAfterTransport)
-    monkeypatch.setattr(webhook_cli, "read_token", lambda path: "token")
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: token)
     monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
     assert webhook_cli.main(audit_argv(tmp_path)) == 1
     assert capsys.readouterr().out.splitlines() == [
@@ -1026,7 +1170,16 @@ def test_a_review_retry_that_would_wait_past_the_deadline_fails_at_once(monkeypa
     manifests = manifests_in("webhook-ns")
     api = ThrottledApi(manifests, throttled=10**6)
     audit = WebhookAudit(
-        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=0.1
+        api,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        review_workers=2,
+        deadline=0.1,
+        clock=lambda: NOW,
     )
     with pytest.raises(audit_module.AuditDeadlineExceeded, match="webhook audit passed its 0.1 s deadline"):
         audit.check()
@@ -1042,7 +1195,9 @@ def test_a_review_retry_that_would_wait_past_the_deadline_fails_at_once(monkeypa
 def test_a_retry_after_that_would_pass_the_deadline_fails_the_audit_at_once():
     manifests = manifests_in("webhook-ns")
     api = ThrottledApi(manifests, throttled=1, methods=("GET",), retry_after=5.0)
-    audit = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], deadline=1.0)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], deadline=1.0, clock=lambda: NOW
+    )
     started = time.monotonic()
     with pytest.raises(Exception, match="webhook audit passed its 1 s deadline") as raised:
         audit.check()
@@ -1064,7 +1219,9 @@ class TimeoutRecordingApi(FakeApi):
 def test_every_request_gets_the_time_left_as_its_socket_timeout():
     manifests = manifests_in("webhook-ns")
     api = TimeoutRecordingApi(manifests)
-    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], deadline=2.0).check()
+    WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], deadline=2.0, clock=lambda: NOW
+    ).check()
     assert len(api.timeouts) > 100
     assert all(timeout is not None and 0 < timeout <= 2.0 for timeout in api.timeouts)
     assert api.timeouts == sorted(api.timeouts, reverse=True)
@@ -1086,7 +1243,9 @@ class EndlessNodes(FakeApi):
 def test_a_node_list_with_an_endless_continue_token_stops_at_the_page_cap():
     manifests = manifests_in("webhook-ns")
     api = EndlessNodes(manifests)
-    problems = WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"]).check()
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
     assert "node: webhook audit API returned nodes with more than 200 pages; rerun audit" in problems
     assert api.pages == 200
 
@@ -1116,7 +1275,16 @@ def test_a_deadline_that_runs_out_mid_review_counts_the_requests_before_the_revi
     manifests = manifests_in("webhook-ns")
     api = SlowGetsHeldReviews(manifests, get_delay=0.05, answered=10)
     audit = WebhookAudit(
-        api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=2, deadline=1.0
+        api,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        review_workers=2,
+        deadline=1.0,
+        clock=lambda: NOW,
     )
     started = time.monotonic()
     try:
@@ -1136,7 +1304,9 @@ def test_backoff_grows_with_full_jitter_up_to_the_cap(monkeypatch):
     monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: bounds.append((low, high)) or 0.0)
     manifests = manifests_in("webhook-ns")
     api = ThrottledApi(manifests, throttled=audit_module.THROTTLE_RETRIES)
-    WebhookAudit(api, "token", manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1).check()
+    WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
+    ).check()
     assert bounds == [(0, 0.5), (0, 1.0), (0, 2.0), (0, 4.0), (0, 8.0)]
 
 
@@ -1158,7 +1328,7 @@ def test_review_workers_and_deadline_are_validated(workers, deadline, message):
     with pytest.raises(ValueError, match=message):
         WebhookAudit(
             FakeApi(manifests),
-            "token",
+            AUDIT_TOKEN,
             manifests,
             "bailiff-system",
             "effector",
@@ -1166,7 +1336,67 @@ def test_review_workers_and_deadline_are_validated(workers, deadline, message):
             ["staging"],
             review_workers=workers,
             deadline=deadline,
+            clock=lambda: NOW,
         )
+
+
+class RecordingApi(FakeApi):
+    def __init__(self, manifests, clock):
+        super().__init__(manifests)
+        self.sent = []
+        self.clock = clock
+
+    def request(self, method, path, headers, body, timeout=None):
+        self.sent.append(headers["Authorization"])
+        self.clock.append(NOW + 600)
+        return super().request(method, path, headers, body)
+
+
+def test_an_expired_token_is_not_sent():
+    manifests = manifests_in("webhook-ns")
+    expired = service_account_token("effector-audit", issued_at=NOW - 600)
+    api = RecordingApi(manifests, [])
+    audit = WebhookAudit(api, expired, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(RuntimeError, match="the webhook audit token expired before ") as caught:
+        audit.check()
+    assert expired not in str(caught.value)
+    assert api.sent == []
+
+
+def test_a_token_that_expires_during_the_audit_stops_it_at_the_next_request():
+    manifests = manifests_in("webhook-ns")
+    now = [NOW]
+    api = RecordingApi(manifests, now)
+    audit = WebhookAudit(
+        api,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        review_workers=1,
+        clock=lambda: now[-1],
+    )
+    with pytest.raises(RuntimeError, match="the webhook audit token expired before "):
+        audit.check()
+    assert api.sent == [f"Bearer {AUDIT_TOKEN}"]
+
+
+def test_a_token_one_second_before_its_expiry_is_sent():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW + 599
+    )
+    assert audit.check() == []
+
+
+@pytest.mark.parametrize("token", ["token", "a.b.c", NESTED_TOKEN])
+def test_a_token_without_an_expiry_is_refused(token):
+    manifests = manifests_in("webhook-ns")
+    with pytest.raises(ValueError, match="the webhook audit token must be a service account token with iat and exp"):
+        WebhookAudit(FakeApi(manifests), token, manifests, "bailiff-system", "effector", [], ["staging"])
 
 
 def audit_argv(tmp_path, *extra):
@@ -1219,6 +1449,41 @@ def test_audit_cli_passes_review_workers_and_deadline(tmp_path, monkeypatch):
     assert seen == {"review_workers": 2, "deadline": 900.0}
     assert sizes == [8, 2]
     assert closed == [True, True]
+
+
+def unreadable_token_file(path):
+    raise KubernetesUnavailable(f"cannot read the token file {path}: missing")
+
+
+@pytest.mark.parametrize(
+    ("token", "manifest", "message"),
+    [
+        (lambda path: "token", {}, "the webhook audit token must be a service account token with iat and exp"),
+        (lambda path: NESTED_TOKEN, {}, "the webhook audit token must be a service account token with iat and exp"),
+        (unreadable_token_file, {}, "cannot read the token file"),
+        (lambda path: AUDIT_TOKEN, {"items": []}, "audit needs the full webhook manifest set"),
+    ],
+)
+def test_audit_cli_reports_an_audit_it_cannot_start_and_closes_the_transport(
+    tmp_path, monkeypatch, capsys, token, manifest, message
+):
+    closed = []
+
+    class RecordingTransport:
+        def __init__(self, host, port, ca, size):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(webhook_cli, "PooledTransport", RecordingTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", token)
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifest)
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path))
+    assert exited.value.code == 2
+    assert message in capsys.readouterr().err
+    assert closed == [True]
 
 
 @pytest.mark.parametrize(
