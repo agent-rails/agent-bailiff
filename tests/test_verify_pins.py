@@ -1,8 +1,10 @@
+import itertools
 import json
 import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -36,6 +38,11 @@ REPOSITORY_ACTIONS = {
     "astral-sh/setup-uv",
     "pypa/gh-action-pypi-publish",
 }
+
+
+@pytest.fixture(autouse=True)
+def no_jitter(monkeypatch):
+    monkeypatch.setattr(verify_pins, "JITTER", lambda: 0.0)
 
 
 def upstream(digests):
@@ -603,23 +610,22 @@ def test_a_failed_lookup_is_reported_for_each_pin_and_made_once():
 
 
 def test_lookups_run_concurrently_within_the_worker_bound():
-    names = [f"image{index:02d}" for index in range(verify_pins.WORKERS * 3)]
-    pins = {Pin("image", name, "1", NODE) for name in names}
+    pins = {Pin("image", f"image{index:02d}", "1", NODE) for index in range(verify_pins.WORKERS * 3)}
     lock = threading.Lock()
     state = {"active": 0, "peak": 0}
-    gate = threading.Barrier(verify_pins.WORKERS, timeout=10)
+    tickets = itertools.count()
+    gate = threading.Barrier(verify_pins.WORKERS, timeout=3)
 
     def resolve(name, tag):
         with lock:
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
         try:
-            if state["peak"] < verify_pins.WORKERS:
+            if next(tickets) < verify_pins.WORKERS:
                 gate.wait()
-        except threading.BrokenBarrierError:
-            pass
-        with lock:
-            state["active"] -= 1
+        finally:
+            with lock:
+                state["active"] -= 1
         return NODE
 
     assert verify_pins.mismatches(pins, {"image": resolve}) == []
@@ -647,16 +653,97 @@ def test_the_report_is_sorted_whatever_order_lookups_finish_in():
 
 def test_one_failed_lookup_is_reported_beside_the_others_that_ran_concurrently(capsys):
     pins = {Pin("image", name, "1", NODE) for name in ("a", "b", "c")}
+    failed = threading.Event()
+    waited = []
 
     def resolve(name, tag):
         if name == "b":
+            failed.set()
             raise RuntimeError("429 Too Many Requests")
+        waited.append(failed.wait(3))
         return NODE
 
     assert verify_pins.mismatches(pins, {"image": resolve}) == [
         f"b:1@sha256:{NODE}: cannot resolve 1: 429 Too Many Requests"
     ]
+    assert waited == [True, True]
     assert capsys.readouterr().out.splitlines() == [f"ok a:1@sha256:{NODE}", f"ok c:1@sha256:{NODE}"]
+
+
+def test_an_unexpected_exception_is_reported_for_its_pin_and_the_others_still_report(capsys):
+    pins = {Pin("image", name, "1", NODE) for name in ("a", "b", "c")}
+
+    def resolve(name, tag):
+        if name == "b":
+            raise ZeroDivisionError("boom")
+        return NODE
+
+    assert verify_pins.mismatches(pins, {"image": resolve}) == [
+        f"b:1@sha256:{NODE}: cannot resolve 1: unexpected ZeroDivisionError: boom"
+    ]
+    assert capsys.readouterr().out.splitlines() == [f"ok a:1@sha256:{NODE}", f"ok c:1@sha256:{NODE}"]
+
+
+def test_a_lookup_that_starts_after_the_deadline_is_reported_without_calling_the_resolver(monkeypatch):
+    monkeypatch.setattr(verify_pins, "LOOKUP_DEADLINE_SECONDS", 0)
+    pins = {Pin("image", "a", "1", NODE), Pin("action", "o/r", "v1", CHECKOUT)}
+    resolve, calls = upstream({("a", "1"): NODE, ("o/r", "v1"): CHECKOUT})
+    problems = verify_pins.mismatches(pins, {"image": resolve, "action": resolve})
+    assert calls == []
+    assert [problem.split(": ")[0] for problem in problems] == [str(pin) for pin in sorted(pins)]
+    assert all("lookup deadline passed" in problem for problem in problems)
+
+
+def test_a_command_gets_the_time_left_capped_at_the_call_timeout(monkeypatch):
+    seen = []
+
+    def run(command, **kwargs):
+        seen.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0, "out", "")
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() + 10)
+    verify_pins.run("x")
+    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() + 1000)
+    verify_pins.run("x")
+    assert 9 < seen[0] <= 10
+    assert seen[1] == verify_pins.TIMEOUT_SECONDS
+
+
+def test_no_command_starts_once_the_deadline_has_passed(monkeypatch):
+    commands = recorded({CHECKOUT_REF: [(0, "x", "")]}, monkeypatch)
+    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() - 1)
+    with pytest.raises(TimeoutError, match="lookup deadline passed"):
+        verify_pins.run(*CHECKOUT_REF)
+    assert commands == []
+
+
+def test_a_retry_that_would_sleep_past_the_deadline_stops_at_once(monkeypatch):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 1, "", "HTTP 429: rate limit exceeded")
+
+    sleeps = []
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() + 1.5)
+    with pytest.raises(TimeoutError, match="lookup deadline would pass"):
+        verify_pins.run("x")
+    assert len(commands) == 2
+    assert sleeps == [1]
+
+
+def test_the_retry_backoff_is_jittered(monkeypatch):
+    throttled = (1, "", "HTTP 429: rate limit exceeded")
+    recorded({CHECKOUT_REF: [throttled] * 4}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    monkeypatch.setattr(verify_pins, "JITTER", lambda: 0.5)
+    with pytest.raises(RuntimeError):
+        verify_pins.run(*CHECKOUT_REF)
+    assert sleeps == [1.5, 3.0]
 
 
 def git(repo, *args):

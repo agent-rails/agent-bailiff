@@ -1,6 +1,7 @@
 import argparse
 import ast
 import json
+import random
 import re
 import subprocess
 import sys
@@ -15,6 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
 ATTEMPTS = 3
 WORKERS = 8
+LOOKUP_DEADLINE_SECONDS = 480
+JITTER = random.random
+DEADLINE: float | None = None
 STATUS = r"(?:429|5\d\d)"
 TRANSIENT = re.compile(
     rf"^(?:gh: )?HTTP {STATUS}\b|\(HTTP {STATUS}\)$|unexpected (?:status from [A-Z]+ request to|[A-Z]+ status code)"
@@ -323,21 +327,41 @@ def pins_at(root: Path, revision: str | None = None) -> tuple[set[Pin], list[str
     return images | actions, image_errors + action_errors
 
 
+def remaining() -> float:
+    if DEADLINE is None:
+        return TIMEOUT_SECONDS
+    return min(TIMEOUT_SECONDS, DEADLINE - time.monotonic())
+
+
 def run(*command: str) -> str:
     for attempt in range(1, ATTEMPTS + 1):
+        timeout = remaining()
+        if timeout <= 0:
+            raise TimeoutError(
+                f"{' '.join(command)} not started: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline passed"
+            )
         try:
-            result = subprocess.run(list(command), capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+            result = subprocess.run(list(command), capture_output=True, text=True, timeout=timeout, check=False)
         except subprocess.TimeoutExpired:
-            if attempt == ATTEMPTS:
+            if attempt == ATTEMPTS or timeout < TIMEOUT_SECONDS:
                 raise
-            time.sleep(2 ** (attempt - 1))
+            pause(attempt, command)
             continue
         if result.returncode == 0:
             return result.stdout
         if attempt == ATTEMPTS or not TRANSIENT.search(result.stderr):
             raise RuntimeError(f"{' '.join(command)} failed: {result.stderr.strip()}")
-        time.sleep(2 ** (attempt - 1))
+        pause(attempt, command)
     raise RuntimeError(f"{' '.join(command)} made no attempt")
+
+
+def pause(attempt: int, command: tuple[str, ...]) -> None:
+    delay = 2 ** (attempt - 1) * (1 + JITTER())
+    if DEADLINE is not None and time.monotonic() + delay >= DEADLINE:
+        raise TimeoutError(
+            f"{' '.join(command)} not retried: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline would pass"
+        )
+    time.sleep(delay)
 
 
 def image_digest(name: str, tag: str) -> str:
@@ -367,6 +391,8 @@ RESOLVERS: Mapping[str, Resolver] = {"image": image_digest, "action": tag_commit
 
 def lookup(resolvers: Mapping[str, Resolver], key: tuple[str, str, str]) -> str | Exception:
     kind, name, tag = key
+    if remaining() <= 0:
+        return TimeoutError(f"the {LOOKUP_DEADLINE_SECONDS} s lookup deadline passed before this lookup started")
     try:
         answer = resolvers[kind](name, tag)
         if not (isinstance(answer, str) and DIGEST_SHAPES[kind].fullmatch(answer)):
@@ -382,14 +408,21 @@ def lookup(resolvers: Mapping[str, Resolver], key: tuple[str, str, str]) -> str 
         AttributeError,
     ) as error:
         return error
+    except Exception as error:
+        return RuntimeError(f"unexpected {type(error).__name__}: {error}")
 
 
 def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[str]:
     problems = []
     ordered = sorted(pins)
     keys = sorted({(pin.kind, pin.name, pin.tag) for pin in ordered})
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        lookups = dict(zip(keys, pool.map(lambda key: lookup(resolvers, key), keys), strict=True))
+    global DEADLINE
+    DEADLINE = time.monotonic() + LOOKUP_DEADLINE_SECONDS
+    try:
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            lookups = dict(zip(keys, pool.map(lambda key: lookup(resolvers, key), keys), strict=True))
+    finally:
+        DEADLINE = None
     for pin in ordered:
         upstream = lookups[pin.kind, pin.name, pin.tag]
         if isinstance(upstream, Exception):
