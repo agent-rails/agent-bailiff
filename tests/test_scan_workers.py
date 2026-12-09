@@ -318,6 +318,28 @@ def test_a_worker_borrowed_after_the_deadline_is_given_back_unused(stubbed, runs
     assert started(runs) == 1
 
 
+def test_a_result_with_too_little_of_its_deadline_left_starts_no_worker_and_gives_the_slot_back(stubbed, runs):
+    left = 0.2
+    workers = stubbed("exits_mid_reply", deadline=1.0)
+    with pytest.raises(ScanWorkerFailed, match="closed its output"):
+        workers.strings(SMALL)
+    idle = workers._idle
+
+    class Late:
+        def get(self, timeout):
+            time.sleep(timeout - left)
+            workers._idle = idle
+            return idle.get(timeout=timeout)
+
+    workers._idle = Late()
+    refusal = r"^scan worker not started: \d+ ms of the deadline left, under the 300 ms a start needs$"
+    with pytest.raises(ScanWorkerFailed, match=refusal):
+        workers.strings(SMALL)
+    assert started(runs) == 1
+    assert workers.strings(SMALL) == b"a\0b"
+    assert started(runs) == 2
+
+
 def test_a_worker_killed_while_idle_is_replaced_before_the_next_result(stubbed, runs, caplog):
     workers = stubbed()
     os.kill(pid(runs, 0), signal.SIGKILL)

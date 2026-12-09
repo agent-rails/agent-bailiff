@@ -18,6 +18,7 @@ from agent_bailiff.strict_json import parse_strict_json
 
 SCAN_DEADLINE = 5.0
 START_DEADLINE = 2.0
+MIN_START_BUDGET = 0.3
 ADDRESS_SPACE_BYTES = 256 * 1024 * 1024
 MAX_READY_BYTES = 4096
 EXIT_WAIT = 0.2
@@ -256,6 +257,12 @@ class ScanWorkers:
                 self._retire(stale)
                 self._report(f"idle scan worker was replaced before use; the child {stale.exit()}")
             if slot is None:
+                left = deadline - time.monotonic()
+                if left < MIN_START_BUDGET:
+                    raise ScanWorkerFailed(
+                        f"scan worker not started: {max(0.0, left) * 1000:.0f} ms of the deadline left, "
+                        f"under the {MIN_START_BUDGET * 1000:.0f} ms a start needs"
+                    )
                 slot = self._started(deadline)
             worker = slot
             try:
