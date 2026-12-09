@@ -525,7 +525,7 @@ class WebhookAudit:
             raise RuntimeError(f"webhook audit API returned {status} for {shown}")
         try:
             result = json.loads(response)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise AuditIncomplete(
                 f"webhook audit incomplete, the API server returned a response that is not JSON for {shown}"
             ) from None

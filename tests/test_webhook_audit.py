@@ -1792,7 +1792,11 @@ def run_audit_cli(tmp_path, monkeypatch, capsys, answer):
     return code, captured.out, captured.err, token
 
 
-@pytest.mark.parametrize("data", [b'{"kind": ', b'{"kind": "\xff"}'])
+@pytest.mark.parametrize(
+    "data",
+    [b'{"kind": ', b'{"kind": "\xff"}', b"[" * 200000 + b"]" * 200000],
+    ids=["truncated", "not-utf8", "deeply-nested"],
+)
 @pytest.mark.parametrize("method", ["GET", "POST"])
 def test_audit_cli_exits_2_when_a_response_is_not_json(tmp_path, monkeypatch, capsys, method, data):
     def answer(request_method, path, token):
