@@ -71,6 +71,7 @@ BINDING_PATHS = (
     "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings?limit=500",
     "/apis/rbac.authorization.k8s.io/v1/rolebindings?limit=500",
 )
+BINDING_KINDS = ("cluster role binding", "role binding")
 REVIEWED_GROUPS = (None, "system:nodes", "system:masters")
 METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
 Review = tuple[str, str, str | None, str | None, str | None, tuple[str, ...]]
@@ -373,8 +374,22 @@ class ReviewNotStarted(Exception):
     pass
 
 
-class AuditDeadlineExceeded(Exception):
+class AuditIncomplete(Exception):
     pass
+
+
+class AuditDeadlineExceeded(AuditIncomplete):
+    pass
+
+
+def _incomplete(inventory: str, problem: object, remedy: str = "rerun audit") -> AuditIncomplete:
+    return AuditIncomplete(f"webhook audit incomplete, cannot read the {inventory} list: {problem}; {remedy}")
+
+
+def _review_failure(failure: BaseException) -> BaseException:
+    if isinstance(failure, RuntimeError):
+        return AuditIncomplete(f"webhook audit incomplete, an access review failed: {failure}")
+    return failure
 
 
 def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
@@ -547,8 +562,8 @@ class WebhookAudit:
                     f"{item['metadata']['name']} differs from generated manifest; restore the generated object "
                     "or move webhook to Audit mode, investigate, then rerun audit"
                 )
-        problems.extend(self._cluster_nodes())
-        problems.extend(self._bound_groups())
+        self._cluster_nodes()
+        self._bound_groups()
         problems.extend(self._access_reviews())
         return problems
 
@@ -572,47 +587,48 @@ class WebhookAudit:
             page_path = f"{path}&continue={urllib.parse.quote(token, safe='')}"
         raise ValueError(f"webhook audit API returned {kind} with more than {MAX_PAGES} pages")
 
-    def _cluster_nodes(self) -> list[str]:
+    def _cluster_nodes(self) -> None:
         try:
             nodes = self._list(NODES_PATH, "nodes", METADATA_LIST)
         except ValueError as exc:
-            return [f"node: {exc}; rerun audit"]
+            raise _incomplete("node", exc) from None
         except RuntimeError as exc:
-            return [
-                f"node: {exc}; grant the audit account list on nodes with agent-bailiff effector manifests, "
-                "then rerun audit"
-            ]
+            raise _incomplete(
+                "node",
+                exc,
+                "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit",
+            ) from None
         for node in nodes:
             metadata = node.get("metadata")
             name = metadata.get("name") if isinstance(metadata, dict) else None
             if not isinstance(name, str) or not name:
-                return ["node: webhook audit API returned a node without a name; rerun audit"]
+                raise _incomplete("node", "webhook audit API returned a node without a name")
             self._nodes.add(name)
-        return []
 
-    def _bound_groups(self) -> list[str]:
-        for path in BINDING_PATHS:
+    def _bound_groups(self) -> None:
+        for kind, path in zip(BINDING_KINDS, BINDING_PATHS, strict=True):
             try:
-                bindings = self._list(path, "role bindings")
+                bindings = self._list(path, f"{kind}s")
             except ValueError as exc:
-                return [f"group: {exc}; rerun audit"]
+                raise _incomplete(kind, exc) from None
             except RuntimeError as exc:
-                return [
-                    f"group: {exc}; grant the audit account list on role bindings with agent-bailiff effector "
-                    "manifests, then rerun audit"
-                ]
+                raise _incomplete(
+                    kind,
+                    exc,
+                    "grant the audit account list on role bindings with agent-bailiff effector manifests, "
+                    "then rerun audit",
+                ) from None
             for binding in bindings:
                 subjects = binding.get("subjects", [])
                 if not isinstance(subjects, list) or not all(isinstance(subject, dict) for subject in subjects):
-                    return ["group: webhook audit API returned a role binding with invalid subjects; rerun audit"]
+                    raise _incomplete(kind, f"webhook audit API returned a {kind} with invalid subjects")
                 for subject in subjects:
                     if subject.get("kind") != "Group":
                         continue
                     name = subject.get("name")
                     if not isinstance(name, str) or not name:
-                        return ["group: webhook audit API returned a group subject without a name; rerun audit"]
+                        raise _incomplete(kind, "webhook audit API returned a group subject without a name")
                     self._groups.add(name)
-        return []
 
     def _rollout(self, live: Mapping[str, Any]) -> list[str]:
         status = live.get("status")
@@ -729,11 +745,11 @@ class WebhookAudit:
             )
         except TimeoutError:
             if failures:
-                raise failures[0] from None
+                raise _review_failure(failures[0]) from None
             raise self._overrun() from None
         except Exception:
             if failures:
-                raise failures[0] from None
+                raise _review_failure(failures[0]) from None
             raise
         finally:
             stop.set()

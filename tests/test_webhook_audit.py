@@ -704,32 +704,37 @@ def test_a_group_impersonation_grant_is_reported():
     ]
 
 
+CLUSTER_BINDINGS = "webhook audit incomplete, cannot read the cluster role binding list: webhook audit API returned"
+BINDINGS = "webhook audit incomplete, cannot read the role binding list: webhook audit API returned"
+
+
 @pytest.mark.parametrize(
     ("index", "page", "message"),
     [
-        (0, None, "group: webhook audit API returned 404 for /apis/rbac.authorization.k8s.io/v1/clusterrolebindings"),
-        (1, None, "group: webhook audit API returned 404 for /apis/rbac.authorization.k8s.io/v1/rolebindings"),
-        (0, {"items": None}, "group: webhook audit API returned role bindings without items"),
-        (1, {"items": [{"subjects": "x"}]}, "group: webhook audit API returned a role binding with invalid subjects"),
-        (0, {"items": [{"subjects": [{"kind": "Group"}]}]}, "group: webhook audit API returned a group subject"),
-        (1, {"items": [], "metadata": {"continue": 7}}, "group: webhook audit API returned role bindings with an"),
-        (1, {"items": [], "metadata": {"continue": 0}}, "group: webhook audit API returned role bindings with an"),
-        (0, {"items": [], "metadata": {"continue": False}}, "group: webhook audit API returned role bindings with an"),
-        (1, {"items": [{"subjects": False}]}, "group: webhook audit API returned a role binding with invalid subjects"),
-        (0, {"items": [{"subjects": None}]}, "group: webhook audit API returned a role binding with invalid subjects"),
+        (0, None, f"{CLUSTER_BINDINGS} 404 for /apis/rbac.authorization.k8s.io/v1/clusterrolebindings"),
+        (1, None, f"{BINDINGS} 404 for /apis/rbac.authorization.k8s.io/v1/rolebindings"),
+        (0, {"items": None}, f"{CLUSTER_BINDINGS} cluster role bindings without items; rerun audit"),
+        (1, {"items": [{"subjects": "x"}]}, f"{BINDINGS} a role binding with invalid subjects; rerun audit"),
+        (0, {"items": [{"subjects": [{"kind": "Group"}]}]}, f"{CLUSTER_BINDINGS} a group subject without a name"),
+        (1, {"items": [], "metadata": {"continue": 7}}, f"{BINDINGS} role bindings with an invalid continue"),
+        (1, {"items": [], "metadata": {"continue": 0}}, f"{BINDINGS} role bindings with an invalid continue"),
+        (0, {"items": [], "metadata": {"continue": False}}, f"{CLUSTER_BINDINGS} cluster role bindings with an"),
+        (1, {"items": [{"subjects": False}]}, f"{BINDINGS} a role binding with invalid subjects"),
+        (0, {"items": [{"subjects": None}]}, f"{CLUSTER_BINDINGS} a cluster role binding with invalid subjects"),
     ],
 )
-def test_a_role_binding_list_that_cannot_be_read_is_reported(index, page, message):
+def test_a_role_binding_list_that_cannot_be_read_aborts_the_audit_before_any_review(index, page, message):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
     if page is None:
         del api.objects[BINDING_PATHS[index]]
     else:
         api.objects[BINDING_PATHS[index]] = page
-    problems = WebhookAudit(
-        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
-    ).check()
-    assert any(problem.startswith(message) for problem in problems), problems
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value).startswith(message), raised.value
+    assert api.reviews == []
 
 
 class PagedNodes(FakeApi):
@@ -765,26 +770,30 @@ def test_node_lists_are_paged_as_metadata_and_every_page_is_reviewed():
             assert ("authentication.k8s.io", None, "nodes", None, node, verb) in reviewed
 
 
+NODES = "webhook audit incomplete, cannot read the node list: webhook audit API returned"
+
+
 @pytest.mark.parametrize(
     ("page", "message"),
     [
-        (None, "node: webhook audit API returned 404 for /api/v1/nodes?limit=500; grant the audit account list"),
-        ({"items": "x"}, "node: webhook audit API returned nodes without items"),
-        ({"items": [{"metadata": {}}]}, "node: webhook audit API returned a node without a name"),
-        ({"items": ["node-a"]}, "node: webhook audit API returned nodes that are not objects; rerun audit"),
+        (None, f"{NODES} 404 for /api/v1/nodes?limit=500; grant the audit account list on nodes"),
+        ({"items": "x"}, f"{NODES} nodes without items; rerun audit"),
+        ({"items": [{"metadata": {}}]}, f"{NODES} a node without a name; rerun audit"),
+        ({"items": ["node-a"]}, f"{NODES} nodes that are not objects; rerun audit"),
     ],
 )
-def test_a_node_list_that_cannot_be_read_is_reported(page, message):
+def test_a_node_list_that_cannot_be_read_aborts_the_audit_before_any_review(page, message):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
     if page is None:
         del api.objects[NODES_PATH]
     else:
         api.objects[NODES_PATH] = page
-    problems = WebhookAudit(
-        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
-    ).check()
-    assert any(problem.startswith(message) for problem in problems), problems
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value).startswith(message), raised.value
+    assert api.reviews == []
 
 
 class SlowReviews(FakeApi):
@@ -889,7 +898,9 @@ def test_an_access_review_api_error_fails_the_audit():
         ["staging"],
         clock=lambda: NOW,
     )
-    with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
+    with pytest.raises(
+        audit_module.AuditIncomplete, match="webhook audit API returned 500 for /apis/authorization.k8s.io"
+    ):
         audit.check()
 
 
@@ -947,7 +958,9 @@ def test_a_review_still_throttled_after_every_retry_fails_the_audit(fast_retries
     audit = WebhookAudit(
         api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
     )
-    with pytest.raises(RuntimeError, match="429 for /apis/authorization.k8s.io/v1/subjectaccessreviews after 5 "):
+    with pytest.raises(
+        audit_module.AuditIncomplete, match="429 for /apis/authorization.k8s.io/v1/subjectaccessreviews after 5 "
+    ):
         audit.check()
     api.released.set()
     finish = time.monotonic() + 2
@@ -976,7 +989,9 @@ def test_a_failed_review_keeps_its_error_and_starts_no_later_review(fast_retries
             review_workers=8,
             clock=lambda: NOW,
         )
-        with pytest.raises(RuntimeError, match="429 for /apis/authorization.k8s.io/v1/subjectaccessreviews after 5 "):
+        with pytest.raises(
+            audit_module.AuditIncomplete, match="429 for /apis/authorization.k8s.io/v1/subjectaccessreviews after 5 "
+        ):
             audit.check()
         finish = time.monotonic() + 2
         while time.monotonic() < finish and any(
@@ -1014,7 +1029,9 @@ def test_a_review_that_did_not_start_never_replaces_the_failure_that_stopped_it(
         review_workers=2,
         clock=lambda: NOW,
     )
-    with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
+    with pytest.raises(
+        audit_module.AuditIncomplete, match="webhook audit API returned 500 for /apis/authorization.k8s.io"
+    ):
         audit.check()
 
 
@@ -1084,7 +1101,9 @@ def test_a_failed_review_is_reported_while_an_earlier_review_is_still_retrying(m
         clock=lambda: NOW,
     )
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match="webhook audit API returned 500 for /apis/authorization.k8s.io"):
+    with pytest.raises(
+        audit_module.AuditIncomplete, match="webhook audit API returned 500 for /apis/authorization.k8s.io"
+    ):
         audit.check()
     assert time.monotonic() - started < 4.0
 
@@ -1095,7 +1114,9 @@ def test_a_retry_after_longer_than_the_audit_waits_fails_the_audit():
     audit = WebhookAudit(
         api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
     )
-    with pytest.raises(RuntimeError, match="asked for 31 seconds before a retry of .*, more than the 30 the audit"):
+    with pytest.raises(
+        audit_module.AuditIncomplete, match="asked for 31 seconds before a retry of .*, more than the 30 the audit"
+    ):
         audit.check()
     assert api.throttles == 1
 
@@ -1136,10 +1157,11 @@ def test_an_invalid_retry_after_on_an_access_review_fails_the_audit_as_other_rev
     audit = WebhookAudit(
         api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], review_workers=1, clock=lambda: NOW
     )
-    with pytest.raises(RuntimeError) as raised:
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
         audit.check()
     assert str(raised.value) == (
-        f"webhook audit request for /apis/authorization.k8s.io/v1/subjectaccessreviews failed: {REFUSED_RETRY_AFTER}"
+        "webhook audit incomplete, an access review failed: webhook audit request for "
+        f"/apis/authorization.k8s.io/v1/subjectaccessreviews failed: {REFUSED_RETRY_AFTER}"
     )
 
 
@@ -1243,11 +1265,37 @@ class EndlessNodes(FakeApi):
 def test_a_node_list_with_an_endless_continue_token_stops_at_the_page_cap():
     manifests = manifests_in("webhook-ns")
     api = EndlessNodes(manifests)
-    problems = WebhookAudit(
-        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
-    ).check()
-    assert "node: webhook audit API returned nodes with more than 200 pages; rerun audit" in problems
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete, match=f"^{NODES} nodes with more than 200 pages; rerun audit$"):
+        audit.check()
     assert api.pages == 200
+    assert api.reviews == []
+
+
+class EndlessClusterRoleBindings(FakeApi):
+    def __init__(self, manifests):
+        super().__init__(manifests)
+        self.pages = 0
+
+    def request(self, method, path, headers, body, timeout=None):
+        if not path.startswith(BINDING_PATHS[0]):
+            return super().request(method, path, headers, body)
+        self.pages += 1
+        page = {"metadata": {"continue": "more"}, "items": [{"metadata": {"name": f"page-{self.pages}"}}]}
+        return 200, json.dumps(page).encode()
+
+
+def test_a_cluster_role_binding_list_past_the_page_cap_aborts_the_audit_before_any_review():
+    manifests = manifests_in("webhook-ns")
+    api = EndlessClusterRoleBindings(manifests)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(
+        audit_module.AuditIncomplete,
+        match=f"^{CLUSTER_BINDINGS} cluster role bindings with more than 200 pages; rerun audit$",
+    ):
+        audit.check()
+    assert api.pages == 200
+    assert api.reviews == []
 
 
 class SlowGetsHeldReviews(FakeApi):
@@ -1380,7 +1428,7 @@ def test_a_token_that_expires_during_the_audit_stops_it_at_the_next_request():
         review_workers=1,
         clock=lambda: now[-1],
     )
-    with pytest.raises(RuntimeError, match="the webhook audit token expired before "):
+    with pytest.raises(audit_module.AuditIncomplete, match="the webhook audit token expired before "):
         audit.check()
     assert api.sent == [f"Bearer {AUDIT_TOKEN}"]
 
@@ -1421,7 +1469,7 @@ def test_a_token_that_expires_during_a_retry_after_wait_is_not_sent_again(fast_r
         review_workers=1,
         clock=lambda: now[-1],
     )
-    with pytest.raises(RuntimeError, match="the webhook audit token expired before "):
+    with pytest.raises(audit_module.AuditIncomplete, match="the webhook audit token expired before "):
         audit.check()
     assert len(api.sent) == 1
 
