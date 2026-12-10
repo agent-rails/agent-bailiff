@@ -568,7 +568,7 @@ Freeing the entry from the shed path instead of claiming first (leaves the unmat
 
 agent-bailiff does not enforce that agents reach the gateway only through the bailiff client or the stdio proxy, and nothing in the gateway or the custodian sets a deadline on a whole call; the client's read deadline (30 s by default, counted from the response headers) ends only its own wait. With agentgateway v1.8.1 it narrows both gaps instead:
 
-- check-config requires `frontendPolicies.accessLog.remove` to include `mcp.error.message`, refuses `config.logging` keys other than `level` and `format`, and refuses `fields` under `config.tracing` and `config.metrics`, so the measured access line does not keep the upstream error message.
+- check-config requires `frontendPolicies.accessLog.remove` to include `mcp.error.message`, refuses `config.logging` keys other than `level` and `format`, and refuses `config.tracing` and `config.metrics`, so the measured access line does not keep the upstream error message.
 - The client and the proxy report a JSON-RPC error as `OutcomeUnknown` without its text and skip stream messages for other ids.
 - A result that arrives after `inflight_ttl` is refused as `response_unmatched` and, within the limit in D27, recorded under decide's entry when the clearance verifies.
 

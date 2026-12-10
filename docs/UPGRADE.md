@@ -38,7 +38,7 @@ check-config now accepts a body limit in the gateway config, beside the access-l
 
 ```json
 "frontendPolicies": {
-  "accessLog": {"remove": ["mcp.error.message"]},
+  "accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]},
   "http": {"maxBufferSize": 2097152}
 }
 ```
@@ -106,10 +106,10 @@ An earlier release refuses a top-level `gateways` key, so its check-config fails
 check-config now requires the gateway config to carry, at the top level:
 
 ```json
-"frontendPolicies": {"accessLog": {"remove": ["mcp.error.message"]}}
+"frontendPolicies": {"accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]}}
 ```
 
-agentgateway logs the text of an upstream JSON-RPC error as `mcp.error.message`, and that text can echo a released credential. A config without it, with any other `frontendPolicies` or access-log setting, with `config.logging` keys other than `level` and `format`, or with `fields` under `config.tracing` or `config.metrics`, fails check-config. Where startup runs check-config first, as the quickstart's `gateway-check` and `examples/live-run` do, the gateway then does not start; agentgateway itself starts without the block, so a deployment that skips check-config keeps logging the error text. Add the block to your `gateway.json` before upgrading; the quickstart template and `examples/live-run` already have it. From agentgateway v1.8.1 the access line can also carry `agentgateway.session`, a value the agent sets; the quickstart template and `examples/live-run` remove it too (`"remove": ["mcp.error.message", "agentgateway.session"]`), and check-config allows but does not require that. To roll back, an earlier release refuses the unknown `frontendPolicies` key, so remove the block.
+agentgateway logs the text of an upstream JSON-RPC error as `mcp.error.message`, and that text can echo a released credential. A config without it, with any other `frontendPolicies` or access-log setting, with `config.logging` keys other than `level` and `format`, or with a `config.tracing` or `config.metrics` block, fails check-config. Where startup runs check-config first, as the quickstart's `gateway-check` and `examples/live-run` do, the gateway then does not start; agentgateway itself starts without the block, so a deployment that skips check-config keeps logging the error text. Add the block to your `gateway.json` before upgrading; the quickstart template and `examples/live-run` already have it. From agentgateway v1.8.1 the access line can also carry `agentgateway.session`, a value the agent sets; the quickstart template and `examples/live-run` remove it too (`"remove": ["mcp.error.message", "agentgateway.session"]`), and check-config refuses a config that does not. To roll back, an earlier release refuses the unknown `frontendPolicies` key, so remove the block.
 
 ## Credential checks
 

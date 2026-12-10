@@ -613,7 +613,8 @@ def test_without_its_removal_the_access_line_keeps_only_a_token_charset_session(
     config = copy.deepcopy(stack["config"])
     config["frontendPolicies"]["accessLog"]["remove"] = ["mcp.error.message"]
     config["config"]["logging"] = {"format": log_format}
-    assert validate_gateway_config(config, stack["expected"]) == ()
+    problems = validate_gateway_config(config, stack["expected"])
+    assert len(problems) == 1 and problems[0].startswith("frontendPolicies.accessLog.remove must include"), problems
     gateway = start_gateway(binary, workdir / "session", config)
     try:
         agent = Agent(gateway.port)
