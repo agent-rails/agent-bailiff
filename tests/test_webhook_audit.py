@@ -1,3 +1,4 @@
+import base64
 import copy
 import json
 import subprocess
@@ -2153,6 +2154,36 @@ def test_a_long_address_list_in_a_finding_is_cut_to_253_characters():
 
 def test_an_escaped_string_stays_escaped_once():
     assert audit_module._escaped("a\\x0ab") == "a\\x0ab"
+
+
+def test_a_name_that_grows_when_escaped_is_cut_after_escaping():
+    problems = rogue_slice_problems("\x1b" * 5000)
+    [cut] = [problem for problem in problems if "EndpointSlice webhook-ns/\\x1b" in problem]
+    assert "webhook-ns/" + ("\\x1b" * 5000)[:253] + "...[cut 19747 more characters] does not target" in cut
+
+
+SIGNED_TOKEN = f"{AUDIT_TOKEN.rsplit('.', 1)[0]}.{base64.urlsafe_b64encode(bytes(range(256))).rstrip(b'=').decode()}"
+
+
+@pytest.mark.parametrize(("part", "inside"), [(0, 12), (1, 20), (2, 20)], ids=["header", "payload", "signature"])
+def test_a_cut_inside_an_echoed_token_shows_no_part_of_it(part, inside):
+    parts = SIGNED_TOKEN.split(".")
+    lead = audit_module.FIELD_LIMIT - sum(len(earlier) + 1 for earlier in parts[:part]) - inside
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects[api.slices_path]["items"].append(
+        {
+            "metadata": {"name": "a" * lead + SIGNED_TOKEN},
+            "endpoints": [{"addresses": ["10.9.9.9"], "targetRef": {"kind": "Node", "name": "x"}}],
+        }
+    )
+    output = "\n".join(
+        WebhookAudit(
+            api, SIGNED_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+        ).check()
+    )
+    assert parts[part][:inside] not in output
+    assert "webhook-ns/" + "a" * lead + "[redacted] does not target" in output
 
 
 class SizedLists(FakeApi):
