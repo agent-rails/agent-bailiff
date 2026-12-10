@@ -46,6 +46,11 @@ def no_jitter(monkeypatch):
     monkeypatch.setattr(verify_pins, "JITTER", lambda: 0.0)
 
 
+@pytest.fixture(autouse=True)
+def no_cooldown():
+    verify_pins.COOLDOWNS.clear()
+
+
 def later():
     return time.monotonic() + 3600
 
@@ -1071,8 +1076,8 @@ def test_a_command_gets_the_time_left_capped_at_the_call_timeout(monkeypatch):
         return subprocess.CompletedProcess(command, 0, "out", "")
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
-    verify_pins.run("x", deadline=time.monotonic() + 10)
-    verify_pins.run("x", deadline=time.monotonic() + 1000)
+    verify_pins.run("x", host="h", deadline=time.monotonic() + 10)
+    verify_pins.run("x", host="h", deadline=time.monotonic() + 1000)
     assert 9 < seen[0] <= 10
     assert seen[1] == verify_pins.TIMEOUT_SECONDS
 
@@ -1080,7 +1085,7 @@ def test_a_command_gets_the_time_left_capped_at_the_call_timeout(monkeypatch):
 def test_no_command_starts_once_the_deadline_has_passed(monkeypatch):
     commands = recorded({CHECKOUT_REF: [(0, "x", "")]}, monkeypatch)
     with pytest.raises(TimeoutError, match="lookup deadline passed"):
-        verify_pins.run(*CHECKOUT_REF, deadline=time.monotonic() - 1)
+        verify_pins.run(*CHECKOUT_REF, host="h", deadline=time.monotonic() - 1)
     assert commands == []
 
 
@@ -1095,7 +1100,7 @@ def test_a_retry_that_would_sleep_past_the_deadline_stops_at_once(monkeypatch):
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
     with pytest.raises(TimeoutError, match="lookup deadline would pass"):
-        verify_pins.run("x", deadline=time.monotonic() + 1.5)
+        verify_pins.run("x", host="h", deadline=time.monotonic() + 1.5)
     assert len(commands) == 2
     assert sleeps == [1]
 
@@ -1274,7 +1279,7 @@ def test_the_retry_backoff_is_jittered(monkeypatch):
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
     monkeypatch.setattr(verify_pins, "JITTER", lambda: 0.5)
     with pytest.raises(RuntimeError):
-        verify_pins.run(*CHECKOUT_REF, deadline=later())
+        verify_pins.run(*CHECKOUT_REF, host="h", deadline=later())
     assert sleeps == [1.5, 3.0]
 
 
@@ -1393,7 +1398,8 @@ def test_a_wrong_pin_on_a_line_that_is_not_utf8_is_still_checked(repository, mon
     commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
     resolve, _ = upstream({("python", "3.13.18-slim"): NODE, ("docker.io/library/busybox", "1.37.0"): NODE})
     assert verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve}) == [
-        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"
+        "deploy/run.sh: is not valid UTF-8, so a pin inside it would not be found",
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}",
     ]
 
 
@@ -1804,3 +1810,207 @@ def test_a_tracked_yaml_link_to_a_file_outside_the_repository_is_not_read(reposi
     assert calls == []
     assert "examples/link.yaml: is a link to a file outside the repository" in errors
     assert any(error.startswith("examples/c.yaml:2: ") and OUTSIDE_LINK in error for error in errors), errors
+
+
+CACHE_REF = ("gh", "api", "--include", "repos/actions/cache/git/ref/tags/v6.1.0")
+
+
+def cache_ref():
+    return github(json.dumps({"object": {"type": "commit", "sha": "a" * 40}}))
+
+
+def test_a_rate_limit_on_one_lookup_holds_back_the_next_lookup_to_the_same_host(monkeypatch):
+    limited = (1, github(LIMITED_BODY, "403 Forbidden", [("Retry-After", "7")]), SECONDARY_LIMIT)
+    commands = recorded(
+        {CHECKOUT_REF: [limited, (0, github(fixture("checkout-v7.0.1-ref.json")), "")], CACHE_REF: cache_ref()},
+        monkeypatch,
+    )
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", lambda seconds: sleeps.append((len(commands), seconds)))
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1", later()) == CHECKOUT
+    assert verify_pins.tag_commit("actions/cache", "v6.1.0", later()) == "a" * 40
+    assert sleeps[0] == (1, 7)
+    assert len(sleeps) == 2
+    assert sleeps[1][0] == 2
+    assert 6 < sleeps[1][1] <= 7
+
+
+def test_a_rate_limit_on_one_host_does_not_hold_back_another_host(monkeypatch):
+    limited = (1, github(LIMITED_BODY, "403 Forbidden", [("Retry-After", "7")]), SECONDARY_LIMIT)
+    commands = recorded(
+        {
+            CHECKOUT_REF: [limited, (0, github(fixture("checkout-v7.0.1-ref.json")), "")],
+            IMAGE_COMMAND: fixture("agentgateway-v1.8.1-index.json"),
+        },
+        monkeypatch,
+    )
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
+    verify_pins.image_digest("python", "3.13.18-slim", later())
+    assert sleeps == [7]
+    assert len(commands) == 3
+
+
+def test_a_lookup_to_a_host_cooling_past_the_deadline_is_not_started(monkeypatch):
+    limited = (1, github(LIMITED_BODY, "403 Forbidden", [("Retry-After", "600")]), SECONDARY_LIMIT)
+    commands = recorded({CHECKOUT_REF: [limited], CACHE_REF: cache_ref()}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    deadline = time.monotonic() + 100
+    with pytest.raises(TimeoutError, match="lookup deadline would pass"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", deadline)
+    with pytest.raises(TimeoutError, match="repos/actions/cache/git/ref/tags/v6.1.0 not started"):
+        verify_pins.tag_commit("actions/cache", "v6.1.0", deadline)
+    assert len(commands) == 1
+    assert sleeps == []
+
+
+def test_a_secondary_rate_limit_is_read_from_the_status_line_not_from_stderr_text(monkeypatch):
+    limited = (1, github(LIMITED_BODY, "429 Too Many Requests"), "HTTP 429: too many requests")
+    commands = recorded({CHECKOUT_REF: [limited] * 3}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
+    assert len(commands) == 3
+    assert sleeps == [60, 120]
+
+
+def test_a_forbidden_answer_that_only_the_stderr_calls_a_rate_limit_is_not_waited_for(monkeypatch):
+    forbidden = (1, github('{"message": "Resource not accessible"}', "403 Forbidden"), SECONDARY_LIMIT)
+    commands = recorded({CHECKOUT_REF: [forbidden] * 3}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
+    assert len(commands) == 3
+    assert sleeps == [1, 2]
+
+
+def test_a_failing_command_reports_a_bounded_stderr(monkeypatch):
+    recorded({CHECKOUT_REF: [(1, "", "x" * 100_000)]}, monkeypatch)
+    with pytest.raises(RuntimeError) as raised:
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
+    message = str(raised.value)
+    assert len(message) < 1000
+    assert message.endswith("... (99500 more characters)")
+
+
+def test_a_failing_compose_config_reports_a_bounded_stderr(monkeypatch):
+    def run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="y" * 100_000)
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    with pytest.raises(RuntimeError) as raised:
+        verify_pins.compose_services(ROOT, "compose.yaml", later())
+    assert len(str(raised.value)) < 600
+    assert str(raised.value).endswith("... (99500 more characters)")
+
+
+def test_a_failing_git_grep_reports_a_bounded_stderr(monkeypatch):
+    def run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 2, stdout="", stderr="z" * 100_000)
+
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    with pytest.raises(RuntimeError) as raised:
+        verify_pins.grep(ROOT, None, "x", ".", deadline=later())
+    assert len(str(raised.value)) < 600
+    assert str(raised.value).endswith("... (99500 more characters)")
+
+
+def test_a_short_stderr_is_reported_whole(monkeypatch):
+    recorded({CHECKOUT_REF: [(1, "", " gh: Not Found (HTTP 404)\n")]}, monkeypatch)
+    with pytest.raises(RuntimeError) as raised:
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
+    assert str(raised.value).endswith("failed: gh: Not Found (HTTP 404)")
+
+
+@pytest.fixture
+def outside(tmp_path):
+    target = tmp_path / "outside"
+    target.mkdir()
+    return target
+
+
+LINKED_READS = {
+    "dockerfile": ("services/Dockerfile.dev", "FROM python:3.13\n"),
+    "workflow": (".github/workflows/linked.yml", "steps:\n  - uses: evil/evil@main\n"),
+    "python": ("linked.py", 'IMAGE = {"image": "evil:latest"}\n'),
+}
+
+
+@pytest.mark.parametrize("name", LINKED_READS)
+def test_a_tracked_symlink_to_a_file_outside_the_repository_is_not_read(name, repository, outside, monkeypatch):
+    path, text = LINKED_READS[name]
+    (outside / "target").write_text(text)
+    (repository / path).parent.mkdir(parents=True, exist_ok=True)
+    (repository / path).symlink_to(outside / "target")
+    commit(repository, {})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert f"{path}: is a link to a file outside the repository" in errors
+    assert not any("evil" in error for error in errors), errors
+
+
+def test_a_tracked_symlink_to_a_directory_is_not_read(repository, monkeypatch):
+    (repository / "docs").mkdir()
+    (repository / "Dockerfile.docs").symlink_to("docs")
+    commit(repository, {})
+    recorded_resolutions(monkeypatch)
+    assert "Dockerfile.docs: is not a regular file" in verify_pins.site_errors(repository, later())
+
+
+def add_gitlink(repo, path):
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},{path}")
+    git(repo, "commit", "--quiet", "--no-gpg-sign", "--message", "gitlink")
+
+
+def test_a_submodule_gitlink_is_refused(repository, monkeypatch):
+    add_gitlink(repository, "vendor/sub")
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert "vendor/sub: is a submodule, and the pins inside it are not checked" in errors
+
+
+def test_a_gitlink_named_like_a_dockerfile_is_refused_without_being_read(repository, monkeypatch):
+    add_gitlink(repository, "Dockerfile.sub")
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert "Dockerfile.sub: is a submodule, and the pins inside it are not checked" in errors
+
+
+def test_a_blob_committed_in_utf16_is_refused(repository, monkeypatch):
+    (repository / "deploy").mkdir()
+    (repository / "deploy" / "pod.json").write_bytes(f'{{"image": "python:3@sha256:{ARBITRARY}"}}'.encode("utf-16"))
+    commit(repository, {})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert "deploy/pod.json: is not valid UTF-8, so a pin inside it would not be found" in errors
+
+
+def test_a_repository_of_utf8_blobs_has_no_encoding_errors(repository, monkeypatch):
+    commit(repository, {"docs/note.md": "caf\u00e9\n"})
+    recorded_resolutions(monkeypatch)
+    assert not any("UTF-8" in error or "submodule" in error for error in verify_pins.site_errors(repository, later()))
+
+
+def test_a_checkout_file_that_cannot_be_decoded_is_reported_with_its_path(repository, monkeypatch):
+    (repository / "Dockerfile").write_bytes(f"FROM python:3.13.18-slim@sha256:{NODE}\n".encode("utf-16"))
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert any(error.startswith("Dockerfile: is not valid UTF-8 in the checkout: ") for error in errors), errors
+
+
+def test_a_python_file_that_does_not_parse_is_reported_with_its_path(repository, monkeypatch):
+    commit(repository, {"broken.py": "def (:\n"})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert any(error.startswith("broken.py:1: cannot parse the file: ") for error in errors), errors
+
+
+def test_a_python_file_with_a_null_byte_is_reported_with_its_path(repository, monkeypatch):
+    commit(repository, {"nul.py": "x = 1\0\n"})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert any(error.startswith("nul.py: cannot parse the file: ") for error in errors), errors
