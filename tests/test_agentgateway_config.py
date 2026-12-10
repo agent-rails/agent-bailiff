@@ -372,12 +372,27 @@ def test_worker_threads_are_refused(threads):
         ("prefixMode", "always"),
         ("failureMode", "failOpen"),
         ("sseKeepAlive", "1s"),
-        ("dnsRebindingProtection", False),
     ],
 )
 def test_mcp_keys_no_shipped_config_uses_are_refused(key, value):
     problems = problems_after(lambda config: config["mcp"].update({key: value}))
     assert f"mcp has keys check-config does not validate: {key}" in problems
+
+
+@pytest.mark.parametrize("listener", ["mcp.port", "gateways"])
+def test_dns_rebinding_protection_on_is_accepted(listener):
+    config = gateway_config() if listener == "mcp.port" else tls_listener(gateway_config())
+    config["mcp"]["dnsRebindingProtection"] = True
+    assert validate_gateway_config(config, EXPECTED) == ()
+
+
+@pytest.mark.parametrize("value", [False, "true", 1, 0, None, {}, []])
+def test_dns_rebinding_protection_other_than_true_is_refused(value):
+    problems = problems_after(lambda config: config["mcp"].update(dnsRebindingProtection=value))
+    assert [problem for problem in problems if problem.startswith("mcp")] == [
+        "mcp.dnsRebindingProtection may only be true; agentgateway v1.8.1 leaves it off when absent, "
+        "so false or any other value only weakens the default"
+    ]
 
 
 @pytest.mark.parametrize("port", [0, 65536, -1, "3000", True, 3000.0, None])

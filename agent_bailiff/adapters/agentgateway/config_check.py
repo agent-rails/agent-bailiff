@@ -27,7 +27,7 @@ LOOPBACK_ADDRESS = re.compile(r"(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})")
 LOGGING_KEYS = frozenset({"level", "format"})
 LOGGING_LEVELS = ("error", "warn", "info")
 LOGGING_FORMATS = ("text", "json")
-MCP_KEYS = frozenset({"port", "targets", "policies", "statefulMode"})
+MCP_KEYS = frozenset({"port", "targets", "policies", "statefulMode", "dnsRebindingProtection"})
 MCP_POLICY_KEYS = frozenset({"mcpGuardrails", "mcpAuthorization", "timeout", "requestHeaderModifier"})
 TARGET_KEYS = frozenset({"name", "mcp", "sse", "stdio", "openapi", "policies"})
 TARGET_POLICY_KEYS = frozenset({"backendTLS"})
@@ -113,6 +113,11 @@ def validate_gateway_config(document: object, expected: GatewayExpectations) -> 
     _only_keys(problems, "mcp", mcp, MCP_KEYS)
     if "port" in mcp and not _is_valid_target_port(mcp["port"]):
         problems.append("mcp.port must be an integer from 1 to 65535")
+    if "dnsRebindingProtection" in mcp and mcp["dnsRebindingProtection"] is not True:
+        problems.append(
+            "mcp.dnsRebindingProtection may only be true; agentgateway v1.8.1 leaves it off when absent, "
+            "so false or any other value only weakens the default"
+        )
     if "gateways" in document:
         _check_gateways(problems, document["gateways"], mcp)
     if mcp.get("statefulMode") != "stateless":
