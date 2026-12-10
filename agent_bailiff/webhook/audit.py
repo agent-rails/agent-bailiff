@@ -632,8 +632,8 @@ class WebhookAudit:
         problems.extend(self._access_reviews())
         return problems
 
-    def _list(self, path: str, kind: str, accept: str = "application/json") -> list[dict[str, Any]]:
-        listed: list[dict[str, Any]] = []
+    def _list(self, path: str, kind: str, accept: str = "application/json", objects_only: bool = True) -> list[Any]:
+        listed: list[Any] = []
         page_path = path
         for _ in range(MAX_PAGES):
             page = self._request("GET", page_path, accept=accept)
@@ -641,7 +641,7 @@ class WebhookAudit:
             metadata = page.get("metadata", {})
             if not isinstance(items, list) or not isinstance(metadata, dict):
                 raise ValueError(f"webhook audit API returned {kind} without items")
-            if not all(isinstance(item, dict) for item in items):
+            if objects_only and not all(isinstance(item, dict) for item in items):
                 raise ValueError(f"webhook audit API returned {kind} that are not objects")
             listed.extend(items)
             token = metadata.get("continue", "")
@@ -714,18 +714,19 @@ class WebhookAudit:
 
     def _serving_endpoints(self, template: Mapping[str, Any]) -> list[str]:
         try:
-            slices = self._request(
-                "GET",
+            slices = self._list(
                 f"/apis/discovery.k8s.io/v1/namespaces/{self._webhook_namespace}/endpointslices"
-                f"?labelSelector=kubernetes.io%2Fservice-name%3D{NAME}",
-            ).get("items")
+                f"?labelSelector=kubernetes.io%2Fservice-name%3D{NAME}&limit=500",
+                "EndpointSlices",
+                objects_only=False,
+            )
+        except ValueError as exc:
+            raise _incomplete("EndpointSlice", exc) from None
         except RuntimeError as exc:
             return [
                 f"endpoint: {exc}; grant the audit account list on EndpointSlices with "
                 "agent-bailiff effector manifests --webhook-namespace, then rerun audit"
             ]
-        if not isinstance(slices, list):
-            return ["endpoint: webhook audit API returned EndpointSlices without items; rerun audit"]
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
