@@ -150,6 +150,8 @@ class HttpsTransport:
             data = response.read(self._max + 1)
             if len(data) > self._max:
                 raise KubernetesUnavailable("response larger than the limit")
+            if response.length:
+                raise http.client.IncompleteRead(data, response.length)
             return response.status, data
         except (OSError, http.client.HTTPException) as exc:
             raise KubernetesUnavailable(str(exc)) from None
@@ -242,6 +244,8 @@ class PooledTransport:
             connection.request(method, path, body=body, headers=dict(headers))
             response = connection.getresponse()
             data = response.read(self._max + 1)
+            if 200 <= response.status < 300 and response.length and len(data) <= self._max:
+                raise http.client.IncompleteRead(data, response.length)
         except (BrokenPipeError, ConnectionResetError) as exc:
             connection.close()
             raise StaleConnection(str(exc)) from None
