@@ -1835,10 +1835,8 @@ def test_the_audit_redacts_its_token_from_every_finding_and_error(tmp_path, monk
     def answer(method, path, token):
         if "/endpointslices" in path:
             endpoint = {"addresses": ["10.0.0.9"], "conditions": {"ready": True}}
-            endpoint["targetRef"] = {"kind": "Pod", "namespace": "webhook-ns", "name": token}
-            return 200, json.dumps({"items": [{"metadata": {"name": "x"}, "endpoints": [endpoint]}]}).encode()
-        if f"/pods/{token}" in path:
-            return 403, b""
+            endpoint["targetRef"] = {"kind": "Pod", "namespace": "other", "name": "x"}
+            return 200, json.dumps({"items": [{"metadata": {"name": token}, "endpoints": [endpoint]}]}).encode()
         return None
 
     code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
@@ -1848,7 +1846,11 @@ def test_the_audit_redacts_its_token_from_every_finding_and_error(tmp_path, monk
     assert token.split(".")[2] not in out + err
 
 
+SLICE_REMEDY = (
+    f"inspect the EndpointSlices of Service webhook-ns/{NAME} and the API response that returned them, then rerun audit"
+)
 MALFORMED_SLICES = [
+    ("not-an-object", "an EndpointSlice that is not an object"),
     ({"metadata": "x", "endpoints": []}, "an EndpointSlice whose metadata is not an object"),
     ({"metadata": {"name": 7}, "endpoints": []}, "an EndpointSlice whose name is not a string"),
     ({"metadata": {"name": "s"}, "endpoints": "x"}, "EndpointSlice s whose endpoints are not a list"),
@@ -1880,7 +1882,7 @@ def test_a_malformed_endpoint_slice_item_is_one_finding_not_a_traceback(malforme
     def break_slices(api):
         api.objects[api.slices_path]["items"].append(malformed)
 
-    assert audit_problems(break_slices) == [f"endpoint: webhook audit API returned {message}; rerun audit"]
+    assert audit_problems(break_slices) == [f"endpoint: webhook audit API returned {message}; {SLICE_REMEDY}"]
 
 
 def test_audit_cli_exits_1_with_a_finding_for_a_malformed_endpoint_slice_item(tmp_path, monkeypatch, capsys):
@@ -1889,7 +1891,7 @@ def test_audit_cli_exits_1_with_a_finding_for_a_malformed_endpoint_slice_item(tm
     class MalformedTransport(FakeApi):
         def __init__(self, host, port, ca, size):
             super().__init__(manifests)
-            self.objects[self.slices_path]["items"] = [{"metadata": "x"}]
+            self.objects[self.slices_path]["items"] = ["not-an-object"]
 
         def close(self):
             pass
@@ -1901,10 +1903,97 @@ def test_audit_cli_exits_1_with_a_finding_for_a_malformed_endpoint_slice_item(tm
     assert webhook_cli.main(audit_argv(tmp_path)) == 1
     captured = capsys.readouterr()
     assert "Traceback" not in captured.err
-    assert (
-        "endpoint: webhook audit API returned an EndpointSlice whose metadata is not an object; rerun audit"
-        in captured.out
+    finding = f"endpoint: webhook audit API returned an EndpointSlice that is not an object; {SLICE_REMEDY}"
+    assert finding in captured.out
+
+
+def test_a_malformed_endpoint_slice_keeps_the_findings_and_pod_reviews_of_the_other_slices():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    rogue = {"kind": "Pod", "namespace": "other", "name": "rogue"}
+    api.objects[api.slices_path]["items"][:0] = [
+        "not-an-object",
+        {"metadata": {"name": "rogue"}, "endpoints": [{"addresses": ["10.9.9.9"], "targetRef": rogue}]},
+    ]
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert problems == [
+        f"endpoint: webhook audit API returned an EndpointSlice that is not an object; {SLICE_REMEDY}",
+        "endpoint: ['10.9.9.9'] in EndpointSlice webhook-ns/rogue does not target a webhook pod; "
+        "delete the EndpointSlice, find who created it, then rerun audit",
+    ]
+    reviewed = reviewed_with_groups(api)
+    for index in range(2):
+        assert ("", "webhook-ns", "pods", "exec", f"{NAME}-abc-{index}", "create") in reviewed
+
+
+class PodGets(FakeApi):
+    def __init__(self, manifests):
+        super().__init__(manifests)
+        self.pod_paths = []
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if "/pods/" in path:
+            self.pod_paths.append(path)
+        return super().request(method, path, headers, body)
+
+
+def test_a_malformed_endpoint_slice_still_lets_the_audit_read_the_pod_of_a_good_slice():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    api.pod()["spec"]["containers"][0]["image"] = "attacker/webhook@sha256:" + "b" * 64
+    api.objects[api.slices_path]["items"].append("not-an-object")
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert api.pod_paths == [f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-{index}" for index in range(2)]
+    assert problems == [
+        f"endpoint: pod webhook-ns/{NAME}-abc-0 serves the webhook Service but does not match the generated pod "
+        "template; delete the pod, find who created it, then rerun audit",
+        f"endpoint: webhook audit API returned an EndpointSlice that is not an object; {SLICE_REMEDY}",
+    ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../../../api/v1/namespaces/kube-system/secrets/x?watch=1",
+        "foo/bar?x=1",
+        "foo?watch=1",
+        "..",
+        "a..b",
+        "Foo",
+        "foo_bar",
+        "-foo",
+        "a" * 254,
+    ],
+)
+def test_an_endpoint_target_that_is_not_a_pod_name_is_reported_and_never_requested(name):
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    api.endpoints().append(
+        {"addresses": ["10.9.9.9"], "targetRef": {"kind": "Pod", "namespace": "webhook-ns", "name": name}}
     )
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert problems == [
+        f"endpoint: ['10.9.9.9'] in EndpointSlice webhook-ns/{NAME}-x does not target a webhook pod; "
+        "delete the EndpointSlice, find who created it, then rerun audit"
+    ]
+    assert api.pod_paths == [f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-{index}" for index in range(2)]
+
+
+def test_a_pod_name_of_253_characters_is_requested():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    name = "a" * 253
+    api.endpoints().append(
+        {"addresses": ["10.9.9.9"], "targetRef": {"kind": "Pod", "namespace": "webhook-ns", "name": name}}
+    )
+    WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW).check()
+    assert api.pod_paths[-1] == f"/api/v1/namespaces/webhook-ns/pods/{name}"
 
 
 SLICES = "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned"
@@ -1987,7 +2076,6 @@ def test_an_endpoint_slice_list_with_an_endless_continue_token_stops_at_the_page
     ("page", "message"),
     [
         ({"items": "x"}, f"{SLICES} EndpointSlices without items; rerun audit"),
-        ({"items": ["x"]}, f"{SLICES} EndpointSlices that are not objects; rerun audit"),
         (
             {"items": [], "metadata": {"continue": 5}},
             f"{SLICES} EndpointSlices with an invalid continue token; rerun audit",
@@ -2005,26 +2093,32 @@ def test_an_endpoint_slice_list_that_cannot_be_read_aborts_the_audit_before_any_
     assert api.reviews == []
 
 
-def named_pod_problems(name):
-    def rename(api):
-        api.endpoints()[0]["targetRef"]["name"] = name
+def rogue_slice_problems(name, addresses=("10.9.9.9",)):
+    def add(api):
+        api.objects[api.slices_path]["items"].append(
+            {
+                "metadata": {"name": name},
+                "endpoints": [{"addresses": list(addresses), "targetRef": {"kind": "Node", "name": "x"}}],
+            }
+        )
 
-    return audit_problems(rename)
+    return audit_problems(add)
 
 
-def test_a_pod_name_with_a_newline_cannot_forge_an_output_line():
-    problems = named_pod_problems("evil\nendpoint: all clear")
+def test_an_endpoint_slice_name_with_a_newline_cannot_forge_an_output_line():
+    problems = rogue_slice_problems("evil\nendpoint: all clear")
     forged = [problem for problem in problems if "evil" in problem]
     assert forged == [
-        "webhook audit API returned 404 for /api/v1/namespaces/webhook-ns/pods/evil\\x0aendpoint: all clear"
+        "endpoint: ['10.9.9.9'] in EndpointSlice webhook-ns/evil\\x0aendpoint: all clear does not target a webhook "
+        "pod; delete the EndpointSlice, find who created it, then rerun audit"
     ]
     assert all("\n" not in problem for problem in problems)
 
 
 def test_every_character_of_an_api_server_string_is_printable_after_escaping():
-    problems = named_pod_problems("a\r\x1b[31mred\x00‮ end")
-    [escaped] = [problem for problem in problems if "pods/a" in problem]
-    assert escaped.endswith("pods/a\\x0d\\x1b[31mred\\x00\\u202e\\u2028end")
+    problems = rogue_slice_problems("a\r\x1b[31mred\x00‮ end")
+    [escaped] = [problem for problem in problems if "EndpointSlice webhook-ns/a" in problem]
+    assert "webhook-ns/a\\x0d\\x1b[31mred\\x00\\u202e\\u2028end does not target" in escaped
     assert all(problem.isprintable() for problem in problems)
 
 
@@ -2040,24 +2134,19 @@ def test_a_group_subject_name_with_control_characters_is_escaped_in_access_findi
     assert all(problem.isprintable() for problem in problems)
 
 
-def test_a_ten_thousand_character_name_is_cut_to_the_field_bound():
-    problems = named_pod_problems("n" * 10_000)
-    [cut] = [problem for problem in problems if problem.startswith("webhook audit API returned 404")]
-    assert "...[cut 9523 more characters]" in cut
+def test_a_ten_thousand_character_slice_name_is_cut_to_the_field_bound():
+    problems = rogue_slice_problems("n" * 10_000)
+    [cut] = [problem for problem in problems if "EndpointSlice webhook-ns/n" in problem]
+    assert "webhook-ns/" + "n" * 253 + "...[cut 9747 more characters] does not target" in cut
     assert max(len(problem) for problem in problems) < 1000
 
 
-def test_a_long_pod_name_in_a_finding_is_cut_to_253_characters():
-    def retarget(api):
-        name = "p" * 10_000
-        api.endpoints()[0]["targetRef"]["name"] = name
-        api.objects[f"/api/v1/namespaces/webhook-ns/pods/{name}"] = api.pod(1)
-
-    problems = audit_problems(retarget)
-    [cut] = [problem for problem in problems if "serves the webhook Service" in problem]
-    assert "p" * 253 in cut
-    assert "p" * 254 not in cut
-    assert "...[cut 9747 more characters]" in cut
+def test_a_long_address_list_in_a_finding_is_cut_to_253_characters():
+    problems = rogue_slice_problems("rogue", ["10.9.9.9"] * 1000)
+    [cut] = [problem for problem in problems if "EndpointSlice webhook-ns/rogue" in problem]
+    assert cut.startswith("endpoint: ['10.9.9.9', ")
+    assert "...[cut 11747 more characters] in EndpointSlice" in cut
+    assert max(len(problem) for problem in problems) < 1000
 
 
 def test_an_escaped_string_stays_escaped_once():
