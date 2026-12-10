@@ -22,10 +22,12 @@ from test_predecide_bench import (
     MIN_VICTIM_RESULTS,
     MIN_VICTIM_SUCCESS_RATE,
     NativeUpstream,
+    RecordedScanWorker,
     bench_gateway,
     build_native,
     check_plan_fits,
     requests_per_client,
+    scan_worker_records,
     start_gateway,
     summarize_group,
     unmet_gates,
@@ -34,12 +36,15 @@ from test_predecide_bench import (
 from test_redactor_gateway_load_bench import NOISY, VICTIM
 
 from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_config
+from agent_bailiff.custodian import scan_workers as scan_workers_module
+from agent_bailiff.custodian.scan_workers import ScanWorkers
 
 TESTS = Path(__file__).resolve().parent
 EXIT_SECONDS = 10
 PREAMBLE = """
 import multiprocessing, os, shutil, signal, subprocess, sys, time
 from pathlib import Path
+from predecide_bench_janitor import started_at
 from test_predecide_bench import ProcessGroup
 
 workdir = Path(sys.argv[1])
@@ -124,7 +129,7 @@ WORKER_SCRIPT = (
     + """
 group = ProcessGroup(workdir)
 worker = subprocess.Popen(["sleep", "60"], stdout=pipe, start_new_session=True, **QUIET)
-group.record_workers([worker.pid])
+group.record_workers([(worker.pid, started_at(worker.pid))])
 print(worker.pid, group.pgid, flush=True)
 os.kill(os.getpid(), signal.SIGKILL)
 """
@@ -135,10 +140,20 @@ LEADER_THEN_BENCH_SCRIPT = (
 group = ProcessGroup(workdir)
 member = subprocess.Popen(["sleep", "60"], process_group=group.pgid, **QUIET)
 worker = subprocess.Popen(["sleep", "60"], stdout=pipe, start_new_session=True, **QUIET)
-group.record_workers([worker.pid])
+group.record_workers([(worker.pid, started_at(worker.pid))])
 print(worker.pid, group.pgid, flush=True)
 os.kill(group.pgid, signal.SIGKILL)
 member.wait()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+)
+UNRELATED_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+unrelated = subprocess.Popen(["sleep", "60"], stdout=pipe, start_new_session=True, **QUIET)
+group.record_workers([(unrelated.pid, "Thu Jan  1 00:00:00 1970")])
+print(unrelated.pid, group.pgid, flush=True)
 os.kill(os.getpid(), signal.SIGKILL)
 """
 )
@@ -426,6 +441,42 @@ def test_a_scan_worker_the_bench_recorded_is_killed_with_it(tmp_path):
         assert exited(read)
     finally:
         finish(process, read, [int(pgid), int(worker)])
+
+
+def test_a_recorded_pid_that_started_at_another_time_is_not_killed(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(UNRELATED_SCRIPT, workdir, "kept")
+    unrelated = None
+    try:
+        unrelated, pgid = map(int, process.stdout.readline().split())
+        process.wait(EXIT_SECONDS)
+
+        assert removed(workdir)
+        readable, _, _ = select.select([read], [], [], 1)
+        assert not readable
+    finally:
+        if unrelated is not None:
+            try:
+                os.kill(unrelated, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        finish(process, read, [])
+
+
+def test_the_bench_records_each_scan_worker_with_the_start_time_it_had_when_spawned(monkeypatch):
+    monkeypatch.setattr(scan_workers_module, "ScanWorker", RecordedScanWorker)
+    workers = ScanWorkers(2)
+    workers.start()
+    try:
+        records = scan_worker_records(workers)
+
+        assert len(records) == 2
+        for pid, started in records:
+            assert started
+            assert started == predecide_bench_janitor.started_at(pid)
+    finally:
+        workers.close()
 
 
 def test_a_sigterm_stops_only_the_children_the_bench_tracks_and_lets_them_clean_up(tmp_path):

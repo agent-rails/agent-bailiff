@@ -20,6 +20,7 @@ import test_agentgateway_e2e
 from agent_warrant.ledger import TaskLedger
 from agent_warrant.resolver import PinnedResolver
 from agent_warrant.trust import IssuerAllowance, IssuerTrustPolicy, TenantAllowance
+from predecide_bench_janitor import started_at
 from test_agentgateway_config import gateway_config
 from test_agentgateway_e2e import CREDENTIAL_HEADERS, Gateway, free_ports
 from test_custodian import (
@@ -90,8 +91,9 @@ from agent_bailiff.custodian import (
     CustodianConfig,
     LocalBackend,
 )
+from agent_bailiff.custodian import scan_workers as scan_workers_module
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS
-from agent_bailiff.custodian.scan_workers import ScanWorkers
+from agent_bailiff.custodian.scan_workers import ScanWorker, ScanWorkers
 from agent_bailiff.decide import Decider, DeciderConfig, PolicyRef, TargetBinding
 from agent_bailiff.docket import DocketClient, DocketSink
 
@@ -224,8 +226,8 @@ class ProcessGroup:
     def track(self, process):
         self.children.append(process)
 
-    def record_workers(self, pids):
-        self.janitor.stdin.write("".join(f"worker {pid}\n" for pid in pids).encode())
+    def record_workers(self, workers):
+        self.janitor.stdin.write("".join(f"worker {pid} {started}\n" for pid, started in workers).encode())
         self.janitor.stdin.flush()
 
     def terminated(self, signum, frame):
@@ -269,9 +271,15 @@ def terminate_child(signum, frame):
     sys.exit(128 + signum)
 
 
-def scan_worker_pids(scan_workers):
+class RecordedScanWorker(ScanWorker):
+    def __init__(self, command):
+        super().__init__(command)
+        self.started = started_at(self._process.pid)
+
+
+def scan_worker_records(scan_workers):
     with scan_workers._lock:
-        return sorted(worker._process.pid for worker in scan_workers._tracked)
+        return sorted((worker._process.pid, worker.started) for worker in scan_workers._tracked)
 
 
 def serve_sink(connection):
@@ -333,6 +341,7 @@ def serve_custodian(connection):
     signal.signal(signal.SIGTERM, terminate_child)
     setup = connection.recv()
     os.setpgid(0, setup["pgid"])
+    scan_workers_module.ScanWorker = RecordedScanWorker
     state_dir = setup["state"]
     docket_state = setup["workdir"] / "custodian-child-state"
     docket_state.mkdir(mode=0o700)
@@ -390,7 +399,7 @@ def serve_custodian(connection):
     try:
         for server in servers:
             server.start()
-        connection.send({"scan_workers": scan_worker_pids(scan_workers)})
+        connection.send({"scan_workers": scan_worker_records(scan_workers)})
         while connection.recv() is not None:
             deadline = time.monotonic() + setup["drain_seconds"]
             while redactor.active and time.monotonic() < deadline:
@@ -399,7 +408,7 @@ def serve_custodian(connection):
                 {
                     "scans_active": redactor.active,
                     "inflight": len(custodian._inflight._slots),
-                    "scan_workers": scan_worker_pids(scan_workers),
+                    "scan_workers": scan_worker_records(scan_workers),
                 }
             )
     finally:

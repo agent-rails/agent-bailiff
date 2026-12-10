@@ -11,6 +11,8 @@ from pathlib import Path
 LEADER = "import signal\nsignal.pause()\n"
 REMOVE_ATTEMPTS = 10
 REMOVE_PAUSE_SECONDS = 0.2
+PS = "/bin/ps"
+PS_SECONDS = 5
 
 
 def kill_group(pgid):
@@ -21,7 +23,14 @@ def kill_group(pgid):
 
 
 def started_at(pid):
-    result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    result = subprocess.run(
+        [PS, "-o", "lstart=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=PS_SECONDS,
+        env={"LC_ALL": "C", "TZ": "UTC"},
+    )
     return result.stdout.strip()
 
 
@@ -95,7 +104,8 @@ def main(workdir):
                 finished = True
                 break
             if word == "worker":
-                workers[int(value)] = started_at(int(value))
+                pid, _, started = value.partition(" ")
+                workers[int(pid)] = started
 
 
 def kill_workers(workers):
