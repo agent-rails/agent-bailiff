@@ -1264,7 +1264,7 @@ class EndlessNodes(FakeApi):
         if not path.startswith(NODES_PATH):
             return super().request(method, path, headers, body)
         self.pages += 1
-        page = {"metadata": {"continue": "more" if self.pages < 1000 else ""}, "items": []}
+        page = {"metadata": {"continue": f"more-{self.pages}" if self.pages < 1000 else ""}, "items": []}
         return 200, json.dumps(page).encode()
 
 
@@ -1287,7 +1287,10 @@ class EndlessClusterRoleBindings(FakeApi):
         if not path.startswith(BINDING_PATHS[0]):
             return super().request(method, path, headers, body)
         self.pages += 1
-        page = {"metadata": {"continue": "more"}, "items": [{"metadata": {"name": f"page-{self.pages}"}}]}
+        page = {
+            "metadata": {"continue": f"more-{self.pages}"},
+            "items": [{"metadata": {"name": f"page-{self.pages}"}}],
+        }
         return 200, json.dumps(page).encode()
 
 
@@ -2073,7 +2076,7 @@ class EndlessSlices(FakeApi):
         if not path.startswith(self.slices_path):
             return super().request(method, path, headers, body)
         self.pages += 1
-        page = {"metadata": {"continue": "more"}, "items": []}
+        page = {"metadata": {"continue": f"more-{self.pages}"}, "items": []}
         return 200, json.dumps(page).encode()
 
 
@@ -2086,6 +2089,34 @@ def test_an_endpoint_slice_list_with_an_endless_continue_token_stops_at_the_page
     ):
         audit.check()
     assert api.pages == 200
+    assert api.reviews == []
+
+
+class RepeatedSliceTokens(FakeApi):
+    def __init__(self, manifests, tokens):
+        super().__init__(manifests)
+        self.tokens = tokens
+        self.pages = 0
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if not path.startswith(self.slices_path):
+            return super().request(method, path, headers, body)
+        self.pages += 1
+        page = {"metadata": {"continue": self.tokens[min(self.pages, len(self.tokens)) - 1]}, "items": []}
+        return 200, json.dumps(page).encode()
+
+
+@pytest.mark.parametrize("tokens", [["same", "same"], ["a", "b", "a"]], ids=["same-twice", "cycle"])
+def test_a_continue_token_the_list_already_returned_stops_the_audit_at_once(tokens):
+    manifests = manifests_in("webhook-ns")
+    api = RepeatedSliceTokens(manifests, tokens)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(
+        audit_module.AuditIncomplete,
+        match=f"^{SLICES} EndpointSlices with a continue token it returned before; rerun audit$",
+    ):
+        audit.check()
+    assert api.pages == len(tokens)
     assert api.reviews == []
 
 

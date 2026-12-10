@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import itertools
 import json
 import math
@@ -711,6 +712,7 @@ class WebhookAudit:
     ) -> list[Kept]:
         listed: list[Kept] = []
         page_path = path
+        tokens: set[bytes] = set()
         for _ in range(MAX_PAGES):
             page = self._request("GET", page_path, accept=accept)
             items = page.get("items")
@@ -732,6 +734,10 @@ class WebhookAudit:
                 raise ValueError(f"webhook audit API returned {kind} with an invalid continue token")
             if not token:
                 return listed
+            digest = hashlib.sha256(token.encode(errors="surrogatepass")).digest()
+            if digest in tokens:
+                raise ValueError(f"webhook audit API returned {kind} with a continue token it returned before")
+            tokens.add(digest)
             page_path = f"{path}&continue={urllib.parse.quote(token, safe='')}"
         raise ValueError(f"webhook audit API returned {kind} with more than {MAX_PAGES} pages")
 
