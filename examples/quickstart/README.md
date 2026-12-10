@@ -66,7 +66,7 @@ $ export UPSTREAM=gitea COMPOSE_PROFILES=gitea
 | `gitea-mcp` | 10014 | `gitea` profile: Gitea's MCP server (`gitea-mcp-server:1.13.0`), in the sidecar's network namespace, listening on `127.0.0.1:8080` only |
 | `github-mcp-tls` | 10016 | `github` profile: TLS sidecar for github-mcp, the pinned agentgateway image with `github-mcp-tls.json`; serves its install leaf on `upstream` port 8443 and proxies to `127.0.0.1:8082`; adds a placeholder `Authorization` header to a session request that has none ([Run the github profile](#run-the-github-profile)); also joins `egress`, since github-mcp shares its network namespace and calls the GitHub API |
 | `github-mcp` | 10017 | `github` profile: GitHub's MCP server (`github-mcp-server:v2.3.0`), in the sidecar's network namespace, listening on `127.0.0.1:8082` only, started with `--read-only` and four tools |
-| `gateway` | 10004 | agentgateway v1.7.0 with the decide, custodian and redactor processors and the refusal guard, `failClosed`; serves MCP over TLS with its install leaf |
+| `gateway` | 10004 | agentgateway v1.8.1 with the decide, custodian and redactor processors and the refusal guard, `failClosed`; serves MCP over TLS with its install leaf |
 | `decide` | 10002 | Verifies the chain, checks scope and budget, writes the ledger |
 | `custodian` | 10003 | Holds the encrypted Gitea token, releases it per allowed call, and redacts it from that call's result on its own response socket |
 | `docket` | 10001 | Signed append-only record sink |
@@ -428,6 +428,8 @@ Each route builds its resource from the call's `owner` and `repo` arguments, for
 ## Run it
 
 ### Start the stack
+
+The locally built services set `pull_policy: never`, so Compose never pulls their image names from a registry. This does not refresh a stale local image: a cached image with the same name runs without a rebuild. Use `docker compose up --build` to rebuild from the current tree.
 
 ```console
 $ docker compose up --build --detach --wait

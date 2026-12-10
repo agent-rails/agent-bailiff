@@ -19,7 +19,7 @@ from test_issue_certs import certs_module
 QUICKSTART = Path(__file__).resolve().parents[1] / "examples" / "quickstart"
 COMPOSE_FILE = QUICKSTART / "compose.yaml"
 CERT_WATCH_NOW = Path(__file__).resolve().parent / "fixtures" / "quickstart-cert-watch.compose.yaml"
-IMAGE = "agent-bailiff-quickstart:dev"
+IMAGE = "localhost/agent-bailiff-quickstart:dev"
 UP_TIMEOUT_SECONDS = 900
 RUN_TIMEOUT_SECONDS = 180
 pytestmark = [

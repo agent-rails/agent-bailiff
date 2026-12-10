@@ -48,7 +48,7 @@ Each component is meant to run as its own OS user. Decide, custodian and docket 
 - Revocation works on a delegation link, a task, a tenant or a task root. There is no revocation of an agent key across every chain that uses it.
 - Control revokes the handles in a record signed by a pinned decide or custodian key. It checks that a tenant handle matches the record's tenant, but trusts that signer for the root and link bindings, so a compromised decide or custodian key can name any binding.
 - Deployment is single host: gateway, bailiff and upstreams on one Docker host or machine. Plain `http` is allowed only to the literal hosts `127.0.0.1` and `[::1]`; `localhost` is refused, and every other hop uses `https://`. The quickstart serves TLS with a per-install CA on every hop that carries a released credential or proof headers (D24 in [docs/DECISIONS.md](docs/DECISIONS.md)). Multi-host, mutual TLS and certificate rotation are not supported, and TLS adds no defence against prompt injection.
-- agentgateway v1.7.0 cannot check client notifications. See [docs/AGENTGATEWAY.md](docs/AGENTGATEWAY.md) for this and the other adapter limits.
+- agentgateway v1.8.1 cannot check client notifications or the `initialize` handshake it sends upstream itself ahead of a stateless call ([#270](https://github.com/agent-rails/agent-bailiff/issues/270)). See [docs/AGENTGATEWAY.md](docs/AGENTGATEWAY.md) for this and the other adapter limits.
 
 ## Packages
 
@@ -68,7 +68,7 @@ Built on [agent-warrant](https://github.com/agent-rails/agent-warrant) (task roo
 
 - Python 3.13
 - Linux or macOS (peer credentials on Unix sockets)
-- [agentgateway](https://github.com/agentgateway/agentgateway) v1.7.0 for the gateway adapter
+- [agentgateway](https://github.com/agentgateway/agentgateway) v1.8.1 for the gateway adapter
 - For the effector: Kubernetes v1.36 or later (constrained impersonation, beta in v1.36); tested on OrbStack v1.36.5 and kind v1.36.4. On v1.34 the effector's calls are refused (28 of 36 cluster tests fail with 403 on kind v1.34.3).
 - Managed clusters, reads only (`kubernetes-read` catalog, nothing from bailiff runs in the cluster), see [docs/MANAGED_CLUSTERS.md](docs/MANAGED_CLUSTERS.md):
   - GKE Standard 1.36: probed on 1.36.4-gke.2377000 on 2026-11-22; read-only effector run recorded on 2026-11-23 at d673325, later revisions not re-run on GKE. Pod logs reach the agent unfiltered.
@@ -129,9 +129,9 @@ python3.13 -m venv .venv
 
 `requirements-ci.txt`, `deploy/kubernetes/webhook-requirements.txt` and `examples/quickstart/trace-requirements.txt` are exported from `uv.lock`. After changing `uv.lock`, run `sh scripts/export-requirements.sh` and commit the result; CI fails when an export differs.
 
-`generate_proto.sh` checks the sha256 of the vendored agentgateway `ExtMcp` proto (`adapters/agentgateway/proto/ext_mcp.proto`, v1.7.0, commit `26f5aeb`, Apache-2.0) and generates the Python stubs into `agent_bailiff/adapters/agentgateway/_proto`. The stubs are committed so a git install works without `grpcio-tools`; run the script after changing the proto, and the test suite fails when the committed stubs differ from a fresh run.
+`generate_proto.sh` checks the sha256 of the vendored agentgateway `ExtMcp` proto (`adapters/agentgateway/proto/ext_mcp.proto`, v1.8.1, commit `b22a72a`, byte-identical to v1.7.0, Apache-2.0) and generates the Python stubs into `agent_bailiff/adapters/agentgateway/_proto`. The stubs are committed so a git install works without `grpcio-tools`; run the script after changing the proto, and the test suite fails when the committed stubs differ from a fresh run.
 
-The end-to-end tests run against the agentgateway v1.7.0 release binary. `adapters/agentgateway/scripts/fetch_gateway.sh` downloads it into `~/.cache/agent-bailiff`, checked against `adapters/agentgateway/agentgateway-v1.7.0.sha256`; without it those tests are skipped.
+The end-to-end tests run against the agentgateway v1.8.1 release binary. `adapters/agentgateway/scripts/fetch_gateway.sh` downloads it into `~/.cache/agent-bailiff`, checked against `adapters/agentgateway/agentgateway-v1.8.1.sha256`; without it those tests are skipped.
 
 ## License
 

@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture(scope="module")
 def image():
     built = subprocess.run(
-        ["docker", "build", "--platform", "linux/amd64", "-f", "examples/live-run/Dockerfile", "-t", TAG, "."],
+        ["docker", "build", "-f", "examples/live-run/Dockerfile", "-t", TAG, "."],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -41,7 +41,7 @@ def bundle(token=b"t" * 20, kubeconfig=b"", declared=None):
 
 def container(image, script="run.py", *arguments, name=None, tmpfs=True, archiver_uid=ARCHIVER_UID, network=()):
     return [
-        "docker", "run", "--rm", "-i", "--init", "--platform", "linux/amd64",
+        "docker", "run", "--rm", "-i", "--init",
         *(["--name", name] if name else []),
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
         *(["--tmpfs", "/live:size=512m"] if tmpfs else []),
