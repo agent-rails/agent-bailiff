@@ -115,10 +115,7 @@ def validate_gateway_config(document: object, expected: GatewayExpectations) -> 
     if "port" in mcp and not _is_valid_target_port(mcp["port"]):
         problems.append("mcp.port must be an integer from 1 to 65535")
     if "dnsRebindingProtection" in mcp and mcp["dnsRebindingProtection"] is not True:
-        problems.append(
-            "mcp.dnsRebindingProtection may only be true; agentgateway v1.8.1 leaves it off when absent, "
-            "so false or any other value only weakens the default"
-        )
+        problems.append("mcp.dnsRebindingProtection may only be the JSON boolean true")
     if "gateways" in document:
         _check_gateways(problems, document["gateways"], mcp)
     if mcp.get("statefulMode") != "stateless":

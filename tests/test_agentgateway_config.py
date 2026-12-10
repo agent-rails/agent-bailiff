@@ -431,8 +431,7 @@ def test_dns_rebinding_protection_on_is_accepted(listener):
 def test_dns_rebinding_protection_other_than_true_is_refused(value):
     problems = problems_after(lambda config: config["mcp"].update(dnsRebindingProtection=value))
     assert [problem for problem in problems if problem.startswith("mcp")] == [
-        "mcp.dnsRebindingProtection may only be true; agentgateway v1.8.1 leaves it off when absent, "
-        "so false or any other value only weakens the default"
+        "mcp.dnsRebindingProtection may only be the JSON boolean true"
     ]
 
 
