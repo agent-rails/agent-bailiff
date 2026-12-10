@@ -1,24 +1,38 @@
 import argparse
 import ast
 import json
+import os
+import queue
+import random
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
 ATTEMPTS = 3
+WORKERS = 8
+LOOKUP_DEADLINE_SECONDS = 480
+JITTER = random.random
+NO_PULL = ("build", "never")
+COMPOSE_ENVIRONMENT = ("PATH", "HOME")
 STATUS = r"(?:429|5\d\d)"
+GITHUB_LIMIT = r"^gh: .*(?:(?i:rate limit).*\(HTTP 403\)|\(HTTP 429\))$"
+GITHUB_LIMITED = re.compile(GITHUB_LIMIT, re.MULTILINE)
 TRANSIENT = re.compile(
     rf"^(?:gh: )?HTTP {STATUS}\b|\(HTTP {STATUS}\)$|unexpected (?:status from [A-Z]+ request to|[A-Z]+ status code)"
-    rf" \S+: {STATUS} [A-Z]",
+    rf" \S+: {STATUS} [A-Z]|{GITHUB_LIMIT}|(?:^|\s)(?i:toomanyrequests): ",
     re.MULTILINE,
 )
+SECONDARY_WAIT_SECONDS = 60
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 TAG_DEPTH = 5
 DIGEST_SHAPES = {"image": re.compile(r"[0-9a-f]{64}"), "action": re.compile(r"[0-9a-f]{40}")}
@@ -26,9 +40,27 @@ DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 NAME = r"[a-z0-9][\w.-]*(?:/[\w.-]+)*"
 TAG = r"\w[\w.-]*"
 IMAGE = re.compile(rf"(?<![\w./:@-])({NAME}):({TAG})@sha256:([0-9a-f]{{64}})")
+PINNED_FULL = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
-BUILT_IMAGE_LINE = re.compile(rf"( +)image: [a-z0-9][\w.-]*:{TAG}")
+LITERAL_IMAGE_LINE = re.compile(rf" +image: (?P<quote>[\"']?)(?P<image>{NAME}:{TAG})(?P=quote)(?: +#.*)?")
+NOT_COMPOSE = (".trivyignore.yaml",)
+SERVICES_KEY = re.compile(r"""\bservices["']?\s*:""")
+NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
+INTERPOLATED = "cannot check a build input that compose interpolates"
+SYNTAX_ARG = re.compile("BUILDKIT_SYNTAX", re.IGNORECASE)
+PINNED_SYNTAX_ARG = re.compile(rf"\s*(?:BUILDKIT_SYNTAX: |- BUILDKIT_SYNTAX=){PINNED.pattern}")
+COMPOSE_LINK = re.compile(r"""\b(?:include|extends)["']?\s*:""")
+INCLUDE = re.compile(r"include:(?: +#.*)?")
+INCLUDE_ITEM = re.compile(r"(?P<indent> *)- (?P<target>\S+)(?: +#.*)?")
+EXTENDS = re.compile(r"(?P<indent> *)extends:(?: +#.*)?")
+EXTENDS_SERVICE = re.compile(r" *extends: [\w.-]+(?: +#.*)?")
+EXTENDS_ITEM = re.compile(r"(?P<indent> *)(?:file: (?P<target>\S+)|service: [\w.-]+)(?: +#.*)?")
+LINK_TARGET = re.compile(r"[\w.][\w./-]*")
+ESCAPED_KEY = re.compile(r'"[^"]*\\[^"]*"\s*:')
+UNREADABLE_LINK = "cannot check an include or extends written this way"
+OUTSIDE_LINK = "include or extends must name a tracked YAML file in the repository by relative path"
+NOT_RESOLVED = "not resolved while a YAML file has a key, include or extends this check cannot follow"
 IMAGE_KEY = re.compile(r"""\bimage["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 JOB_IMAGE_KEY = re.compile(r"""\b(?:container|services)["']?\s*:""")
 DIRECTIVE = re.compile(r"\s*#\s*([a-z]+)\s*=\s*(.*?)\s*", re.IGNORECASE)
@@ -44,7 +76,8 @@ OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 REPOSITORY = r"(?!\.\.?@)[A-Za-z0-9_.-]{1,100}"
 ACTION = re.compile(rf"\s*(?:- )?uses: ({OWNER}/{REPOSITORY})@([0-9a-f]{{40}}) # (\w[\w.-]*)")
 
-Resolver = Callable[[str, str], str]
+Resolver = Callable[[str, str, float], str]
+Key = tuple[str, str, str]
 
 
 @dataclass(frozen=True, order=True)
@@ -156,20 +189,55 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
     return errors
 
 
-def built_locally(lines: list[str], number: int) -> bool:
-    match = BUILT_IMAGE_LINE.fullmatch(lines[number])
-    if match is None:
+def remaining(deadline: float) -> float:
+    return min(TIMEOUT_SECONDS, deadline - time.monotonic())
+
+
+def call_timeout(deadline: float) -> float:
+    timeout = remaining(deadline)
+    if timeout <= 0:
+        raise TimeoutError(f"the {LOOKUP_DEADLINE_SECONDS} s deadline passed before this command started")
+    return timeout
+
+
+def compose_services(root: Path, path: str, deadline: float) -> Mapping[str, Mapping[str, object]]:
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "--file",
+            path,
+            "--env-file",
+            os.devnull,
+            "config",
+            "--format",
+            "json",
+            "--no-interpolate",
+        ],
+        cwd=root,
+        env={
+            key: value for key, value in os.environ.items() if key in COMPOSE_ENVIRONMENT or key.startswith("DOCKER_")
+        },
+        capture_output=True,
+        text=True,
+        timeout=call_timeout(deadline),
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"docker compose exited {result.returncode}")
+    services = json.loads(result.stdout).get("services")
+    if not isinstance(services, dict):
+        raise RuntimeError("docker compose config has no services")
+    return services
+
+
+def allowed_image(service: Mapping[str, object]) -> bool:
+    image = service.get("image")
+    if not isinstance(image, str):
         return False
-    indent = match.group(1)
-    start = number
-    while start > 0 and (not lines[start - 1].strip() or lines[start - 1].startswith(indent)):
-        start -= 1
-    end = number
-    while end + 1 < len(lines) and (not lines[end + 1].strip() or lines[end + 1].startswith(indent)):
-        end += 1
-    block = lines[start : end + 1]
-    pulled = any(line.startswith(f"{indent}pull_policy:") and line != f"{indent}pull_policy: build" for line in block)
-    return not pulled and any(line.startswith(f"{indent}build:") for line in block)
+    return PINNED_FULL.fullmatch(image) is not None or ("build" in service and service.get("pull_policy") in NO_PULL)
 
 
 def yaml_errors(path: str, text: str) -> list[str]:
@@ -180,16 +248,161 @@ def yaml_errors(path: str, text: str) -> list[str]:
     ]
 
 
-def compose_errors(path: str, text: str) -> list[str]:
-    lines = text.splitlines()
-    return [
-        f"{path}:{number + 1}: {UNPINNED}: {line.strip()}"
-        for number, line in enumerate(lines)
-        if not COMMENT.fullmatch(line)
-        and IMAGE_KEY.search(line)
-        and not PINNED_IMAGE_LINE.fullmatch(line)
-        and not built_locally(lines, number)
+def link_target_allowed(root: Path, path: str, target: str, scanned: Collection[str]) -> bool:
+    if not LINK_TARGET.fullmatch(target):
+        return False
+    real_root = root.resolve()
+    resolved = ((root / path).parent / target).resolve()
+    return resolved.is_relative_to(real_root) and resolved.relative_to(real_root).as_posix() in scanned
+
+
+def link_block(lines: list[tuple[int, str]], start: int, head: str) -> list[tuple[int, str]]:
+    depth = len(head) - len(head.lstrip())
+    block = []
+    for number, line in lines[start + 1 :]:
+        indent = len(line) - len(line.lstrip())
+        if indent <= depth and not (depth == 0 and line.startswith("- ") and INCLUDE.fullmatch(head)):
+            break
+        block.append((number, line))
+    return block
+
+
+def link_errors(root: Path, path: str, text: str, scanned: Collection[str]) -> list[str]:
+    lines = [
+        (number, line.rstrip())
+        for number, line in enumerate(text.splitlines(), 1)
+        if line.strip() and not COMMENT.fullmatch(line)
     ]
+    errors = [
+        f"{path}:{number}: cannot check an escaped key: {line.strip()}"
+        for number, line in lines
+        if ESCAPED_KEY.search(line)
+    ]
+    owned: set[int] = set()
+    for index, (number, line) in enumerate(lines):
+        if number in owned or not COMPOSE_LINK.search(line) or EXTENDS_SERVICE.fullmatch(line):
+            continue
+        item = INCLUDE_ITEM if INCLUDE.fullmatch(line) else EXTENDS_ITEM if EXTENDS.fullmatch(line) else None
+        block = link_block(lines, index, line) if item else []
+        owned.update(entry for entry, _ in block)
+        if item is None or not block:
+            errors.append(f"{path}:{number}: {UNREADABLE_LINK}: {line.strip()}")
+            continue
+        first = item.fullmatch(block[0][1])
+        for entry, body in block:
+            match = item.fullmatch(body)
+            if match is None or first is None or match.group("indent") != first.group("indent"):
+                errors.append(f"{path}:{entry}: {UNREADABLE_LINK}: {body.strip()}")
+                continue
+            target = match.group("target")
+            if target is not None and not link_target_allowed(root, path, target, scanned):
+                errors.append(f"{path}:{entry}: {OUTSIDE_LINK}: {body.strip()}")
+    return errors
+
+
+def interpolated_inputs(build: Mapping[str, object]) -> list[tuple[str, object]]:
+    inputs = [(key, build.get(key)) for key in ("context", "dockerfile", "dockerfile_inline")]
+    additional = build.get("additional_contexts")
+    if isinstance(additional, Mapping):
+        inputs += [(f"additional_contexts {key}", value) for key, value in additional.items()]
+    args = build.get("args")
+    if isinstance(args, list):
+        inputs += [("args", entry) for entry in args if "$" in str(entry).partition("=")[0]]
+    return [(key, value) for key, value in inputs if "$" in str(value)]
+
+
+def local_directory(root: Path, value: object) -> bool:
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return False
+    resolved = Path(value).resolve()
+    return resolved.is_relative_to(root.resolve()) and resolved.is_dir()
+
+
+def build_errors(root: Path, path: str, name: str, build: object, seen: set[str]) -> list[str]:
+    prefix = f"{path}: service {name}"
+    if not isinstance(build, Mapping):
+        return [f"{prefix}: cannot check a build that is not a mapping: {build}"]
+    interpolated = interpolated_inputs(build)
+    if interpolated:
+        return [f"{prefix}: {INTERPOLATED}: {key}: {value}" for key, value in interpolated]
+    context = build.get("context")
+    if not local_directory(root, context):
+        return [f"{prefix}: build context is not a directory in the repository: {context}"]
+    additional = build.get("additional_contexts", {})
+    if not isinstance(additional, Mapping):
+        return [f"{prefix}: cannot check additional_contexts that are not a mapping: {additional}"]
+    errors = [
+        f"{prefix}: additional_contexts {key} is not a directory in the repository: {value}"
+        for key, value in additional.items()
+        if not local_directory(root, value)
+    ]
+    inline = build.get("dockerfile_inline")
+    if inline is not None:
+        return errors + dockerfile_errors(f"{prefix}: dockerfile_inline", str(inline))
+    dockerfile = build.get("dockerfile", "Dockerfile")
+    real_root = root.resolve()
+    file = (Path(str(context)) / str(dockerfile)).resolve()
+    if not file.is_relative_to(real_root) or not file.is_file():
+        return [*errors, f"{prefix}: Dockerfile is not a file in the repository: {dockerfile}"]
+    relative = file.relative_to(real_root).as_posix()
+    if relative in seen:
+        return errors
+    seen.add(relative)
+    return errors + dockerfile_errors(f"{path}: {relative}", file.read_text())
+
+
+def compose_errors(
+    root: Path, path: str, text: str, services: Callable[[], Mapping[str, Mapping[str, object]]]
+) -> list[str]:
+    candidates = [
+        (number, line)
+        for number, line in enumerate(text.splitlines())
+        if not COMMENT.fullmatch(line) and IMAGE_KEY.search(line) and not PINNED_IMAGE_LINE.fullmatch(line)
+    ]
+    literals = {number: match for number, line in candidates if (match := LITERAL_IMAGE_LINE.fullmatch(line))}
+    errors = []
+    resolved: Mapping[str, Mapping[str, object]] = {}
+    try:
+        resolved = services()
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+        errors.append(f"{path}: cannot resolve the compose file: {error}")
+    seen: set[str] = set()
+    for name, service in resolved.items():
+        if "image" in service and not allowed_image(service):
+            errors.append(f"{path}: service {name}: {UNPINNED}: image: {service.get('image')}")
+        if "build" in service:
+            errors += build_errors(root, path, name, service["build"], seen)
+    images = {service.get("image") for service in resolved.values()}
+    errors += [
+        f"{path}:{number + 1}: {UNPINNED}: {line.strip()}"
+        for number, line in candidates
+        if number not in literals or literals[number].group("image") not in images
+    ]
+    return errors
+
+
+def syntax_arg_errors(path: str, text: str) -> list[str]:
+    return [
+        f"{path}:{number}: {UNPINNED}: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), 1)
+        if not COMMENT.fullmatch(line) and SYNTAX_ARG.search(line) and not PINNED_SYNTAX_ARG.fullmatch(line)
+    ]
+
+
+def not_compose_errors(path: str, text: str) -> list[str]:
+    return [
+        f"{path}:{number}: {NOT_COMPOSE_SERVICES}: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), 1)
+        if not COMMENT.fullmatch(line) and SERVICES_KEY.search(line)
+    ]
+
+
+def unresolved() -> Mapping[str, Mapping[str, object]]:
+    raise RuntimeError(NOT_RESOLVED)
+
+
+def not_compose() -> Mapping[str, Mapping[str, object]]:
+    return {}
 
 
 def workflow_errors(path: str, text: str) -> list[str]:
@@ -272,42 +485,62 @@ def python_errors(path: str, text: str) -> list[str]:
     return errors
 
 
-def tracked(root: Path, *paths: str) -> list[str]:
+def tracked(root: Path, *paths: str, deadline: float) -> list[str]:
     result = subprocess.run(
         ["git", "ls-files", "-z", "--", *paths],
         cwd=root,
         capture_output=True,
         text=True,
-        timeout=TIMEOUT_SECONDS,
+        timeout=call_timeout(deadline),
         check=True,
     )
     return [path for path in result.stdout.split("\0") if path]
 
 
-def site_errors(root: Path) -> list[str]:
+def site_errors(root: Path, deadline: float) -> list[str]:
     errors = []
-    for path in tracked(root, ":(icase)*dockerfile*", ":(icase)*containerfile*", ":(exclude)tests"):
+    for path in tracked(root, ":(icase)*dockerfile*", ":(icase)*containerfile*", ":(exclude)tests", deadline=deadline):
         errors += dockerfile_errors(path, (root / path).read_text())
-    for path in tracked(root, "*.yml", "*.yaml", ":(exclude)tests", ":(exclude).github"):
-        errors += yaml_errors(path, (root / path).read_text())
-        errors += compose_errors(path, (root / path).read_text())
-    for path in tracked(root, ".github/workflows"):
+    texts = {}
+    unreadable = []
+    for path in tracked(root, "*.yml", "*.yaml", ":(exclude).github", deadline=deadline):
+        if not (root / path).resolve().is_relative_to(root.resolve()):
+            unreadable.append(f"{path}: is a link to a file outside the repository")
+            continue
+        texts[path] = (root / path).read_text()
+    for path, text in texts.items():
+        unreadable += yaml_errors(path, text) + link_errors(root, path, text, texts)
+    errors += unreadable
+    for path, text in texts.items():
+        errors += syntax_arg_errors(path, text)
+        resolver: Callable[[], Mapping[str, Mapping[str, object]]] = partial(
+            compose_services, root, path, deadline=deadline
+        )
+        if path in NOT_COMPOSE:
+            errors += not_compose_errors(path, text)
+            resolver = not_compose
+        if unreadable:
+            resolver = unresolved
+        errors += compose_errors(root, path, text, resolver)
+    for path in tracked(root, ".github/workflows", deadline=deadline):
         errors += yaml_errors(path, (root / path).read_text())
         errors += workflow_errors(path, (root / path).read_text())
     checkers = (":(exclude)scripts/verify_pins.py", ":(exclude)examples/live-run/kubectl_guard.py")
-    for path in tracked(root, "*.py", ":(exclude)tests", *checkers):
+    for path in tracked(root, "*.py", ":(exclude)tests", *checkers, deadline=deadline):
         errors += python_errors(path, (root / path).read_text())
     return errors
 
 
-def grep(root: Path, revision: str | None, pattern: str, *paths: str) -> list[str]:
+def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> list[str]:
     tree = [revision] if revision else []
     result = subprocess.run(
-        ["git", "grep", "-I", "-h", "-E", pattern, *tree, "--", *paths],
+        ["git", "grep", "-a", "-h", "-E", pattern, *tree, "--", *paths],
         cwd=root,
+        env={**os.environ, "LC_ALL": "C"},
         capture_output=True,
-        text=True,
-        timeout=TIMEOUT_SECONDS,
+        encoding="utf-8",
+        errors="replace",
+        timeout=call_timeout(deadline),
         check=False,
     )
     if result.returncode not in (0, 1):
@@ -315,44 +548,104 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str) -> list[st
     return result.stdout.splitlines()
 
 
-def pins_at(root: Path, revision: str | None = None) -> tuple[set[Pin], list[str]]:
-    images, image_errors = image_pins(grep(root, revision, DIGEST.pattern, ".", ":(exclude)tests"))
-    actions, action_errors = action_pins(grep(root, revision, "^", ".github/workflows"))
+def pins_at(root: Path, revision: str | None, deadline: float) -> tuple[set[Pin], list[str]]:
+    images, image_errors = image_pins(grep(root, revision, DIGEST.pattern, ".", ":(exclude)tests", deadline=deadline))
+    actions, action_errors = action_pins(grep(root, revision, "^", ".github/workflows", deadline=deadline))
     return images | actions, image_errors + action_errors
 
 
-def run(*command: str) -> str:
+def no_wait(stdout: str, stderr: str, attempt: int) -> float:
+    return 0.0
+
+
+def run(*command: str, deadline: float, wait: Callable[[str, str, int], float] = no_wait) -> str:
     for attempt in range(1, ATTEMPTS + 1):
+        timeout = remaining(deadline)
+        if timeout <= 0:
+            raise TimeoutError(
+                f"{' '.join(command)} not started: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline passed"
+            )
         try:
-            result = subprocess.run(list(command), capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+            result = subprocess.run(list(command), capture_output=True, text=True, timeout=timeout, check=False)
         except subprocess.TimeoutExpired:
-            if attempt == ATTEMPTS:
+            if attempt == ATTEMPTS or timeout < TIMEOUT_SECONDS:
                 raise
-            time.sleep(2 ** (attempt - 1))
+            pause(attempt, command, deadline, 0.0)
             continue
         if result.returncode == 0:
             return result.stdout
         if attempt == ATTEMPTS or not TRANSIENT.search(result.stderr):
             raise RuntimeError(f"{' '.join(command)} failed: {result.stderr.strip()}")
-        time.sleep(2 ** (attempt - 1))
+        pause(attempt, command, deadline, wait(result.stdout, result.stderr, attempt))
     raise RuntimeError(f"{' '.join(command)} made no attempt")
 
 
-def image_digest(name: str, tag: str) -> str:
+def pause(attempt: int, command: tuple[str, ...], deadline: float, requested: float) -> None:
+    delay = max(requested, 2 ** (attempt - 1) * (1 + JITTER()))
+    if time.monotonic() + delay >= deadline:
+        raise TimeoutError(
+            f"{' '.join(command)} not retried: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline would pass"
+        )
+    time.sleep(delay)
+
+
+def http_headers(stdout: str) -> dict[str, str]:
+    lines = stdout.partition("\n\n")[0].splitlines()
+    if not lines or not lines[0].startswith("HTTP/"):
+        return {}
+    return {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines[1:])}
+
+
+def header_seconds(headers: Mapping[str, str], name: str) -> float:
+    value = headers[name]
+    if not value.isdecimal():
+        raise ValueError(f"cannot read the {name} header: {value!r}")
+    return float(value)
+
+
+def github_wait(stdout: str, stderr: str, attempt: int) -> float:
+    headers = http_headers(stdout)
+    if "retry-after" in headers:
+        return header_seconds(headers, "retry-after")
+    if headers.get("x-ratelimit-remaining") == "0":
+        return header_seconds(headers, "x-ratelimit-reset") - time.time()
+    if GITHUB_LIMITED.search(stderr):
+        return float(SECONDARY_WAIT_SECONDS * 2 ** (attempt - 1))
+    return 0.0
+
+
+def github_api(path: str, deadline: float) -> Any:
+    stdout = run("gh", "api", "--include", path, deadline=deadline, wait=github_wait)
+    status, separator, body = stdout.partition("\n\n")
+    if not status.startswith("HTTP/") or not separator:
+        raise ValueError(f"gh api {path} answered without an HTTP status line")
+    return json.loads(body)
+
+
+def image_digest(name: str, tag: str, deadline: float) -> str:
     manifest = json.loads(
-        run("docker", "buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", f"{name}:{tag}")
+        run(
+            "docker",
+            "buildx",
+            "imagetools",
+            "inspect",
+            "--format",
+            "{{json .Manifest}}",
+            f"{name}:{tag}",
+            deadline=deadline,
+        )
     )
     digest: str = manifest["digest"]
     return digest.removeprefix("sha256:")
 
 
-def tag_commit(repository: str, tag: str) -> str:
-    target = json.loads(run("gh", "api", f"repos/{repository}/git/ref/tags/{tag}"))["object"]
+def tag_commit(repository: str, tag: str, deadline: float) -> str:
+    target = github_api(f"repos/{repository}/git/ref/tags/{tag}", deadline)["object"]
     depth = 0
     while target["type"] == "tag":
         if depth == TAG_DEPTH:
             raise ValueError(f"{repository} {tag} nests more than {TAG_DEPTH} annotated tags")
-        target = json.loads(run("gh", "api", f"repos/{repository}/git/tags/{target['sha']}"))["object"]
+        target = github_api(f"repos/{repository}/git/tags/{target['sha']}", deadline)["object"]
         depth += 1
     if target["type"] != "commit":
         raise ValueError(f"{repository} {tag} points to a {target['type']}, not a commit")
@@ -363,28 +656,74 @@ def tag_commit(repository: str, tag: str) -> str:
 RESOLVERS: Mapping[str, Resolver] = {"image": image_digest, "action": tag_commit}
 
 
-def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[str]:
+def lookup(resolvers: Mapping[str, Resolver], key: Key, deadline: float) -> str | Exception:
+    kind, name, tag = key
+    if remaining(deadline) <= 0:
+        return TimeoutError(f"the {LOOKUP_DEADLINE_SECONDS} s lookup deadline passed before this lookup started")
+    try:
+        answer = resolvers[kind](name, tag, deadline)
+        if remaining(deadline) <= 0:
+            raise TimeoutError(f"the answer arrived after the {LOOKUP_DEADLINE_SECONDS} s lookup deadline")
+        if not (isinstance(answer, str) and DIGEST_SHAPES[kind].fullmatch(answer)):
+            raise ValueError(f"upstream answered {answer!r}, not a {kind} digest")
+        return answer
+    except (
+        subprocess.SubprocessError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ) as error:
+        return error
+    except Exception as error:
+        return RuntimeError(f"unexpected {type(error).__name__}: {error}")
+
+
+def work(
+    resolvers: Mapping[str, Resolver],
+    pending: queue.SimpleQueue[Key],
+    answers: queue.SimpleQueue[tuple[Key, str | Exception]],
+    deadline: float,
+) -> None:
+    while True:
+        try:
+            key = pending.get_nowait()
+        except queue.Empty:
+            return
+        answers.put((key, lookup(resolvers, key, deadline)))
+
+
+def resolve_all(resolvers: Mapping[str, Resolver], keys: list[Key], deadline: float) -> dict[Key, str | Exception]:
+    pending: queue.SimpleQueue[Key] = queue.SimpleQueue()
+    for key in keys:
+        pending.put(key)
+    answers: queue.SimpleQueue[tuple[Key, str | Exception]] = queue.SimpleQueue()
+    for _ in range(min(WORKERS, len(keys))):
+        threading.Thread(target=work, args=(resolvers, pending, answers, deadline), daemon=True).start()
+    found: dict[Key, str | Exception] = {}
+    while len(found) < len(keys):
+        try:
+            key, answer = answers.get(timeout=max(0.0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        found[key] = answer
+    return {
+        key: found[key]
+        if key in found
+        else TimeoutError(f"no answer within the {LOOKUP_DEADLINE_SECONDS} s lookup deadline")
+        for key in keys
+    }
+
+
+def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver], deadline: float) -> list[str]:
     problems = []
-    lookups: dict[tuple[str, str, str], str | Exception] = {}
-    for pin in sorted(pins):
-        key = (pin.kind, pin.name, pin.tag)
-        if key not in lookups:
-            try:
-                answer = resolvers[pin.kind](pin.name, pin.tag)
-                if not (isinstance(answer, str) and DIGEST_SHAPES[pin.kind].fullmatch(answer)):
-                    raise ValueError(f"upstream answered {answer!r}, not a {pin.kind} digest")
-                lookups[key] = answer
-            except (
-                subprocess.SubprocessError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                KeyError,
-                TypeError,
-                AttributeError,
-            ) as error:
-                lookups[key] = error
-        upstream = lookups[key]
+    ordered = sorted(pins)
+    keys = sorted({(pin.kind, pin.name, pin.tag) for pin in ordered})
+    lookups = resolve_all(resolvers, keys, deadline)
+    for pin in ordered:
+        upstream = lookups[pin.kind, pin.name, pin.tag]
         if isinstance(upstream, Exception):
             problems.append(f"{pin}: cannot resolve {pin.tag}: {upstream}")
             continue
@@ -397,13 +736,17 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[s
 
 
 def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> list[str]:
-    pins, errors = pins_at(root)
-    errors += site_errors(root)
-    if not pins:
-        return [*errors, "found no pins"]
-    if base:
-        pins -= pins_at(root, base)[0]
-    return errors + mismatches(pins, resolvers)
+    deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
+    try:
+        pins, errors = pins_at(root, "HEAD", deadline)
+        errors += site_errors(root, deadline)
+        if not pins:
+            return [*errors, "found no pins"]
+        if base:
+            pins -= pins_at(root, base, deadline)[0]
+        return errors + mismatches(pins, resolvers, deadline)
+    except (subprocess.SubprocessError, TimeoutError) as error:
+        return [f"cannot finish the checks: {type(error).__name__}: {error}"]
 
 
 def main(argv: list[str] | None = None) -> int:

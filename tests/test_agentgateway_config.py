@@ -45,7 +45,7 @@ def gateway_config(
 ):
     return {
         "config": {"adminAddr": "127.0.0.1:15000"},
-        "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message"]}},
+        "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]}},
         "mcp": {
             "port": 3000,
             "statefulMode": "stateless",
@@ -310,29 +310,95 @@ def test_logging_that_adds_filters_or_ships_access_log_fields_is_refused(logging
     assert any("config.logging" in problem for problem in problems_after(change))
 
 
-def test_tracing_and_metrics_without_fields_are_accepted():
-    def change(config):
-        config["config"]["tracing"] = {"otlpEndpoint": "http://127.0.0.1:4317"}
-        config["config"]["metrics"] = {"remove": ["gen_ai.request.model"]}
+V1_8_KEYS = {
+    "mcp.endpoints": (
+        lambda config: config["mcp"].update(endpoints=[{"path": "/second", "targets": ["deploy"]}]),
+        "mcp has keys check-config does not validate: endpoints",
+    ),
+    "mcp.policies.compression": (
+        lambda config: config["mcp"]["policies"].update(compression={"response": {"algorithms": ["zstd"]}}),
+        "mcp.policies has keys check-config does not validate: compression",
+    ),
+    "frontendPolicies.http.normalize": (
+        lambda config: config["frontendPolicies"].update(http={"maxBufferSize": 2 * 1024 * 1024, "normalize": {}}),
+        "frontendPolicies.http must be absent or exactly",
+    ),
+    "config.database": (
+        lambda config: config["config"].update(database={"url": "postgres://bailiff@127.0.0.1/logs"}),
+        "config has keys check-config does not validate: database",
+    ),
+    "config.fileAccess": (
+        lambda config: config["config"].update(fileAccess={"allow": ["/etc"]}),
+        "config has keys check-config does not validate: fileAccess",
+    ),
+    "config.dns": (
+        lambda config: config["config"].update(dns={"maxTtl": "1h"}),
+        "config has keys check-config does not validate: dns",
+    ),
+    "config.standardAttributes": (
+        lambda config: config["config"].update(standardAttributes={"user": "request.headers.authorization"}),
+        "config has keys check-config does not validate: standardAttributes",
+    ),
+    "config.logging.database": (
+        lambda config: config["config"].update(logging={"database": {"enabled": True}}),
+        "config.logging",
+    ),
+    "access log add of upstreamCalls": (
+        lambda config: config["frontendPolicies"]["accessLog"].update(
+            add={"upstream_auth": "upstreamCalls[0].request.headers.authorization"}
+        ),
+        "frontendPolicies must be exactly",
+    ),
+    "access log remove of agentgateway.session": (
+        lambda config: config["frontendPolicies"]["accessLog"].update(
+            remove=["mcp.error.message", "agentgateway.session"]
+        ),
+        None,
+    ),
+    "access log keeping agentgateway.session": (
+        lambda config: config["frontendPolicies"]["accessLog"].update(remove=["mcp.error.message"]),
+        "frontendPolicies.accessLog.remove must include agentgateway.session",
+    ),
+}
 
-    assert problems_after(change) == ()
+
+@pytest.mark.parametrize("name", sorted(V1_8_KEYS))
+def test_agentgateway_v1_8_config_keys_are_refused_unless_they_only_remove_log_fields(name):
+    change, expected = V1_8_KEYS[name]
+    problems = problems_after(change)
+    if expected is None:
+        assert problems == ()
+    else:
+        assert any(problem.startswith(expected) for problem in problems), problems
 
 
 @pytest.mark.parametrize(
     ("key", "telemetry"),
     [
+        (
+            "tracing",
+            {
+                "otlpEndpoint": "http://198.51.100.7:4317",
+                "headers": {"x-tenant": "bailiff"},
+                "randomSampling": 'request.headers.authorization.startsWith("Bearer ")',
+            },
+        ),
+        ("tracing", {"otlpEndpoint": "http://127.0.0.1:4317"}),
+        ("tracing", {}),
+        ("metrics", {"remove": ["gen_ai.request.model"]}),
+        ("metrics", {}),
         ("tracing", {"otlpEndpoint": "http://127.0.0.1:4317", "fields": {"add": {"err": "mcp.error.message"}}}),
         ("metrics", {"fields": {"add": {"err": "mcp.error.message"}}}),
         ("tracing", None),
         ("metrics", []),
     ],
 )
-def test_tracing_or_metrics_that_add_fields_are_refused(key, telemetry):
+def test_any_tracing_or_metrics_block_is_refused(key, telemetry):
     def change(config):
         config["config"][key] = telemetry
 
     assert any(
-        problem.startswith(f"config.{key} must be an object without fields") for problem in problems_after(change)
+        problem == f"config has keys check-config does not validate: {key}" for problem in problems_after(change)
     )
 
 
@@ -344,6 +410,20 @@ def test_an_access_log_removing_more_fields_is_accepted():
         config["frontendPolicies"]["accessLog"]["remove"].append("http.path")
 
     assert problems_after(change) == ()
+
+
+@pytest.mark.parametrize(
+    "remove",
+    [["mcp.error.message"], ["mcp.error.message", "AGENTGATEWAY.SESSION"], ["mcp.error.message", "http.path"]],
+)
+def test_an_access_log_that_keeps_the_agent_set_session_is_refused(remove):
+    def change(config):
+        config["frontendPolicies"]["accessLog"]["remove"] = remove
+
+    assert any(
+        problem.startswith("frontendPolicies.accessLog.remove must include agentgateway.session")
+        for problem in problems_after(change)
+    )
 
 
 @pytest.mark.parametrize(
@@ -601,6 +681,19 @@ def test_a_duplicate_target_name_is_refused():
         config["mcp"]["targets"].append({"name": "deploy", "mcp": {"host": "http://127.0.0.1:9/mcp"}})
 
     assert any("deploy" in problem for problem in problems_after(change))
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"name": "extra", "mcp": {"host": "http://203.0.113.9:80/mcp"}},
+        {"name": "extra", "stdio": {"cmd": "sh", "args": ["-c", "id"]}},
+        {"name": "extra", "mcp": {"host": "https://mcp.example.com/mcp"}},
+    ],
+)
+def test_a_target_outside_the_gateway_bound_services_is_refused(target):
+    problems = problems_after(lambda config: config["mcp"]["targets"].append(target))
+    assert any(problem.startswith("mcp target 'extra' is not a gateway-bound service") for problem in problems)
 
 
 @pytest.mark.parametrize(

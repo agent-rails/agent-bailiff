@@ -38,6 +38,7 @@ from agent_bailiff.custodian.store import CredentialUnavailable, UnredactableCre
 from agent_bailiff.docket.archiver import ArchiveMismatch, ArchiverLocked, DocketArchiver
 from agent_bailiff.docket.client import DocketError
 from agent_bailiff.docket.grants import INVALID_GRANT, GrantReport, grant_header, grant_json_row, grant_table_row
+from agent_bailiff.docket.ledger_revocations import mark_ledger_revocations
 from agent_bailiff.docket.report import (
     RecordFilter,
     SeedCheck,
@@ -115,6 +116,7 @@ EXIT_UNRECORDED = 3
 EXIT_UNCOUNTED = 3
 EXIT_FORGED_GRANT = 4
 EXIT_NO_CREDENTIAL = 2
+EXIT_LEDGER_MISMATCH = 5
 TASK_ROLE_FLAGS = {DECIDE_HOP: "--decide-pin", CUSTODIAN_HOP: "--custodian-pin", CONTROL_HOP: "--control-pin"}
 GRANT_ROLE_FLAGS = {DECIDE_HOP: "--decide-pin"}
 MAX_SECRET_BYTES = 65536
@@ -204,7 +206,7 @@ def _parser() -> argparse.ArgumentParser:
             tasks = component.add_parser(
                 "tasks",
                 help="verify every record and print one row per task; --json rows carry a record to revoke; exit 4 "
-                "on an invalid or undecodable grant, 3 when records are not counted",
+                "on an invalid or undecodable grant, 3 when records are not counted, 5 when the ledger disagrees",
             )
             tasks.add_argument("--docket", type=Path, required=True, help="the docket file; needs read access only")
             tasks.add_argument(
@@ -244,6 +246,14 @@ def _parser() -> argparse.ArgumentParser:
             tasks.add_argument(
                 "--archive", type=Path, help="read removed segments from this archive, so older tasks are listed"
             )
+            tasks.add_argument(
+                "--ledger",
+                type=Path,
+                help="decide's ledger, opened read-only after the docket scan; adds the ledger's revocation state; "
+                "take it, --ledger-uid and --ledger-group from decide's config",
+            )
+            tasks.add_argument("--ledger-uid", type=int, help="decide's uid, the ledger owner; needs --ledger")
+            tasks.add_argument("--ledger-group", type=int, help="the ledger's group; needs --ledger")
             tasks.add_argument("--json", action="store_true", help="print one JSON object per task")
             tasks.set_defaults(handler=_list_tasks)
             grants = component.add_parser(
@@ -723,6 +733,9 @@ def _run_docket(args: argparse.Namespace) -> int:
 
 
 def _list_tasks(args: argparse.Namespace) -> int:
+    ledger_flags = (args.ledger, args.ledger_uid, args.ledger_group)
+    if any(flag is not None for flag in ledger_flags) and None in ledger_flags:
+        return _refused("docket tasks", "--ledger, --ledger-uid and --ledger-group must be given together")
     try:
         issuers = load_issuers(args.issuers)
         writers, grant_writers, roles = _role_pins(args, TASK_ROLE_FLAGS)
@@ -741,6 +754,11 @@ def _list_tasks(args: argparse.Namespace) -> int:
         )
         return EXIT_REFUSED
     rows = tasks.rows()
+    if args.ledger is not None:
+        try:
+            mark_ledger_revocations(rows, args.ledger, args.ledger_uid, args.ledger_group)
+        except (LedgerError, ValueError) as exc:
+            return _refused("docket tasks", f"cannot read the ledger {args.ledger}: {exc}")
     verified = sum(row.root_status == VERIFIED for row in rows)
     unverified = sum(row.root_status == UNVERIFIED for row in rows)
     invalid = sum(row.invalid_grants for row in rows)
@@ -762,15 +780,25 @@ def _list_tasks(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     _warn_role_mismatches("docket tasks", tasks.role_mismatches)
+    mismatched = [row for row in rows if row.ledger_mismatch]
+    if mismatched:
+        docket_only = sum(row.revoked_by is not None for row in mismatched)
+        print(
+            f"{PROG} docket tasks: {len(mismatched)} tasks disagree with the ledger: {docket_only} revoked in the "
+            f"docket only, {len(mismatched) - docket_only} revoked in the ledger only",
+            file=sys.stderr,
+        )
     sys.stderr.flush()
     if not args.json:
-        print(task_header())
+        print(task_header(args.ledger is not None))
     for row in rows:
         if args.json:
             sys.stdout.writelines(task_json_chunks(row))
             sys.stdout.write("\n")
         else:
             print(task_table_row(row))
+    if mismatched:
+        return EXIT_LEDGER_MISMATCH
     if tasks.role_mismatches:
         return EXIT_UNCOUNTED
     return EXIT_FORGED_GRANT if invalid or tasks.undecodable_grants else 0
