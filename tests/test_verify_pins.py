@@ -2115,6 +2115,57 @@ def test_an_upper_case_compose_suffix_is_resolved_and_checked(repository, monkey
     assert calls == ["compose.YAML"]
 
 
+def fake_git(tmp_path, monkeypatch, cat_file):
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    script = directory / "git"
+    script.write_text(f'#!/bin/sh\nif [ "$1" = cat-file ]; then {cat_file}; fi\nexec "{shutil.which("git")}" "$@"\n')
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
+
+
+def cat_file_processes(monkeypatch, wait):
+    started = []
+
+    class Recorded(subprocess.Popen):
+        def __init__(self, args, **kwargs):
+            super().__init__(args, **kwargs)
+            if list(args[:2]) == ["git", "cat-file"]:
+                started.append(self)
+                if wait:
+                    self.wait(timeout=30)
+
+    monkeypatch.setattr(subprocess, "Popen", Recorded)
+    return started
+
+
+def test_git_cat_file_exiting_before_it_reads_a_request_is_a_check_that_cannot_finish(
+    repository, tmp_path, monkeypatch
+):
+    fake_git(tmp_path, monkeypatch, "exit 0")
+    cat_file_processes(monkeypatch, wait=True)
+    recorded_resolutions(monkeypatch)
+    problems = verify_pins.verify(repository, None, {})
+    assert len(problems) == 1
+    assert problems[0].startswith(
+        "cannot finish the checks: SubprocessError: git cat-file --batch exited before it read every request"
+    ), problems
+
+
+def test_a_timer_kill_while_a_request_is_written_is_a_timeout(repository, monkeypatch):
+    started = cat_file_processes(monkeypatch, wait=False)
+    monkeypatch.setattr(verify_pins, "call_timeout", lambda deadline: 0.5)
+    sha = blob_sha(repository, "Dockerfile")
+
+    def requested():
+        yield sha
+        started[0].wait(timeout=30)
+        yield sha
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        list(verify_pins.blob_contents(repository, requested(), later()))
+
+
 def test_git_is_asked_for_the_next_blob_only_after_the_last_one_is_read(repository):
     first, second = blob_sha(repository, "Dockerfile"), blob_sha(repository, "kubernetes.py")
     read = []

@@ -597,30 +597,35 @@ def blob_head(stdout: IO[bytes], sha: str) -> bytes:
 def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[tuple[str, bytes]]:
     command = ["git", "cat-file", "--batch"]
     timeout = call_timeout(deadline)
-    with subprocess.Popen(
-        command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-    ) as process:
-        if process.stdin is None or process.stdout is None:
-            raise subprocess.SubprocessError("git cat-file --batch started without pipes")
-        expired = threading.Event()
+    expired = threading.Event()
+    try:
+        with subprocess.Popen(
+            command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        ) as process:
+            if process.stdin is None or process.stdout is None:
+                raise subprocess.SubprocessError("git cat-file --batch started without pipes")
 
-        def expire() -> None:
-            expired.set()
-            process.kill()
+            def expire() -> None:
+                expired.set()
+                process.kill()
 
-        timer = threading.Timer(timeout, expire)
-        timer.start()
-        try:
-            for sha in shas:
-                process.stdin.write(f"{sha}\n".encode())
-                process.stdin.flush()
-                yield sha, blob_head(process.stdout, sha)
-        except (BrokenPipeError, subprocess.SubprocessError) as error:
-            if expired.is_set():
-                raise subprocess.TimeoutExpired(command, timeout) from error
-            raise
-        finally:
-            timer.cancel()
+            timer = threading.Timer(timeout, expire)
+            timer.start()
+            try:
+                for sha in shas:
+                    process.stdin.write(f"{sha}\n".encode())
+                    process.stdin.flush()
+                    yield sha, blob_head(process.stdout, sha)
+            finally:
+                timer.cancel()
+    except (BrokenPipeError, subprocess.SubprocessError) as error:
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(command, timeout) from error
+        if isinstance(error, BrokenPipeError):
+            raise subprocess.SubprocessError(
+                f"git cat-file --batch exited before it read every request: {error}"
+            ) from error
+        raise
 
 
 def starts_as_wide_ascii(content: bytes, codec: str) -> bool:
