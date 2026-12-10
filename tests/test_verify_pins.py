@@ -33,6 +33,7 @@ REPOSITORY_IMAGES = {
 REPOSITORY_ACTIONS = {
     "actions/checkout",
     "actions/setup-python",
+    "actions/setup-go",
     "actions/cache",
     "actions/upload-artifact",
     "actions/download-artifact",
