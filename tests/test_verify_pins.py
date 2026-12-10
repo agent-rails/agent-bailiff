@@ -66,7 +66,8 @@ def upstream(digests):
 
 
 def test_every_pin_in_the_repository_names_its_tag():
-    pins, errors = verify_pins.pins_at(ROOT, None, later())
+    found, errors = verify_pins.pins_at(ROOT, None, later())
+    pins = {pin for _, pin in found}
     assert errors == []
     assert {pin.name for pin in pins if pin.kind == "image"} == REPOSITORY_IMAGES
     assert {pin.name for pin in pins if pin.kind == "action"} == REPOSITORY_ACTIONS
@@ -1132,7 +1133,7 @@ def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_dea
 
     def run(command, **kwargs):
         seen.append(kwargs["timeout"])
-        return subprocess.CompletedProcess(command, 0, '{"services": {}}', "")
+        return subprocess.CompletedProcess(command, 0, '{"services": {}}' if "compose" in command else "", "")
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     soon = time.monotonic() + 10
@@ -1342,6 +1343,24 @@ def test_a_pull_request_resolves_only_the_pins_it_adds_or_changes(repository):
         ("jaegertracing/jaeger", "2.23.0"),
         ("python", "3.13.18-slim"),
     ]
+
+
+STALE_FROM = f"FROM python:3.13.18-slim@sha256:{ARBITRARY}\n"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [{"b/Dockerfile": STALE_FROM}, {"a/Dockerfile": STALE_FROM + STALE_FROM}],
+    ids=["another_file", "same_file"],
+)
+def test_a_pull_request_that_adds_a_copy_of_a_wrong_pin_already_on_the_base_is_checked(files, repository):
+    commit(repository, {"a/Dockerfile": STALE_FROM, "kubernetes.py": f'BUSYBOX = "busybox:1.37.0@sha256:{NODE}"\n'})
+    commit(repository, files)
+    resolve, calls = upstream({("python", "3.13.18-slim"): NODE})
+    assert verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve}) == [
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"
+    ]
+    assert calls == [("python", "3.13.18-slim")]
 
 
 WRONG_ACTION = "b" * 40

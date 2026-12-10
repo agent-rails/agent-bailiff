@@ -641,10 +641,10 @@ def site_errors(root: Path, deadline: float) -> list[str]:
     return errors
 
 
-def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> list[str]:
+def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> list[tuple[str, str]]:
     tree = [revision] if revision else []
     result = subprocess.run(
-        ["git", "grep", "-a", "-h", "-E", pattern, *tree, "--", *paths],
+        ["git", "grep", "-a", "-z", "-E", pattern, *tree, "--", *paths],
         cwd=root,
         env={**os.environ, "LC_ALL": "C"},
         capture_output=True,
@@ -655,13 +655,35 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: 
     )
     if result.returncode not in (0, 1):
         raise RuntimeError(f"git grep failed: {excerpt(result.stderr)}")
-    return result.stdout.splitlines()
+    prefix = f"{revision}:" if revision else ""
+    found = []
+    for record in result.stdout.split("\n"):
+        if not record:
+            continue
+        path, separator, text = record.partition("\0")
+        if not separator:
+            raise RuntimeError(f"git grep printed a line without its file name: {excerpt(record)}")
+        found += [(path.removeprefix(prefix), line) for line in text.splitlines()]
+    return found
 
 
-def pins_at(root: Path, revision: str | None, deadline: float) -> tuple[set[Pin], list[str]]:
-    images, image_errors = image_pins(grep(root, revision, DIGEST.pattern, ".", ":(exclude)tests", deadline=deadline))
-    actions, action_errors = action_pins(grep(root, revision, "^", ".github/workflows", deadline=deadline))
-    return images | actions, image_errors + action_errors
+def occurrences(
+    lines: list[tuple[str, str]], read: Callable[[Iterable[str]], tuple[set[Pin], list[str]]]
+) -> tuple[Counter[tuple[str, Pin]], list[str]]:
+    found: Counter[tuple[str, Pin]] = Counter()
+    errors = []
+    for path, line in lines:
+        pins, line_errors = read([line])
+        found.update((path, pin) for pin in pins)
+        errors += line_errors
+    return found, errors
+
+
+def pins_at(root: Path, revision: str | None, deadline: float) -> tuple[Counter[tuple[str, Pin]], list[str]]:
+    image_lines = grep(root, revision, DIGEST.pattern, ".", ":(exclude)tests", deadline=deadline)
+    images, image_errors = occurrences(image_lines, image_pins)
+    actions, action_errors = occurrences(grep(root, revision, "^", ".github/workflows", deadline=deadline), action_pins)
+    return images + actions, image_errors + action_errors
 
 
 def no_wait(stdout: str, stderr: str, attempt: int) -> float:
@@ -868,13 +890,13 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver], deadline:
 def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> list[str]:
     deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
     try:
-        pins, errors = pins_at(root, "HEAD", deadline)
+        found, errors = pins_at(root, "HEAD", deadline)
         errors += site_errors(root, deadline)
-        if not pins:
+        if not found:
             return [*errors, "found no pins"]
         if base:
-            pins -= pins_at(root, base, deadline)[0]
-        return errors + mismatches(pins, resolvers, deadline)
+            found -= pins_at(root, base, deadline)[0]
+        return errors + mismatches({pin for _, pin in found}, resolvers, deadline)
     except (subprocess.SubprocessError, TimeoutError) as error:
         return [f"cannot finish the checks: {type(error).__name__}: {error}"]
 
