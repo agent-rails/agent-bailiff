@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-LEADER = "import signal\nsignal.pause()\n"
+LEADER = "import os\nos.read(0, 1)\n"
 REMOVE_ATTEMPTS = 10
 REMOVE_PAUSE_SECONDS = 0.2
 PS = "/bin/ps"
@@ -59,7 +59,7 @@ class Leader:
     def __init__(self):
         self.process = subprocess.Popen(
             [sys.executable, "-I", "-c", LEADER],
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             process_group=0,
         )
@@ -81,6 +81,7 @@ class Leader:
             kill_group(self.pgid)
             self.process.wait()
             self.reaped = True
+        self.process.stdin.close()
 
 
 def main(workdir):

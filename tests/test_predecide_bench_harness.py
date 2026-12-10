@@ -157,6 +157,14 @@ print(unrelated.pid, group.pgid, flush=True)
 os.kill(os.getpid(), signal.SIGKILL)
 """
 )
+JANITOR_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+print(group.janitor.pid, group.pgid, flush=True)
+time.sleep(60)
+"""
+)
 MIB = 1024 * 1024
 Usage = namedtuple("Usage", "total used free")
 
@@ -176,6 +184,18 @@ def removed(path):
     while path.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     return not path.exists()
+
+
+def ended(pid):
+    deadline = time.monotonic() + EXIT_SECONDS
+    while time.monotonic() < deadline:
+        state = subprocess.run(
+            [predecide_bench_janitor.PS, "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5
+        ).stdout.strip()
+        if not state or state.startswith("Z"):
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def phase(results=MIN_VICTIM_RESULTS, success_rate=1.0, exhausted=0, duplicates=0):
@@ -428,6 +448,21 @@ def test_the_watcher_never_signals_the_group_after_the_janitor_reaps_its_leader(
 
     assert not watcher.is_alive()
     assert signalled == [False]
+
+
+def test_the_group_leader_exits_when_the_janitor_is_killed(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(JANITOR_SCRIPT, workdir, "kept")
+    leader_ended = False
+    try:
+        janitor, pgid = map(int, process.stdout.readline().split())
+        os.kill(janitor, signal.SIGKILL)
+        leader_ended = ended(pgid)
+
+        assert leader_ended
+    finally:
+        finish(process, read, [] if leader_ended else [pgid])
 
 
 def test_a_scan_worker_the_bench_recorded_is_killed_with_it(tmp_path):
