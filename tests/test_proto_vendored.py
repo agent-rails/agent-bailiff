@@ -415,3 +415,260 @@ def test_every_python_stage_installs_the_fixed_debian_packages():
     assert len(stages) >= PYTHON_STAGES
     for stage in stages:
         assert re.search(r"^FROM \S.*\n\n" + re.escape(DEBIAN_UPGRADE), stage, re.MULTILINE), stage
+
+
+CHECK_STEPS = ["Check libzstd1", "Check openssl", "Check glibc"]
+WORKFLOW_HEADER = r"""name: image-scan
+
+on:
+  pull_request:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRIVY_VERSION: 0.76.2
+  TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+
+jobs:
+"""
+CHANGES_JOB = r"""  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.diff.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "images=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only HEAD^1 HEAD -- . \
+            ':(exclude)docs' \
+            ':(exclude)tests')"
+          echo "$changed"
+          if [ -n "$changed" ]; then
+            echo "images=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "images=false" >> "$GITHUB_OUTPUT"
+          fi
+"""
+DB_JOB_HEADER = r"""  db:
+    needs: changes
+    if: needs.changes.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    steps:
+"""
+SCAN_JOB = (
+    r"""  scan:
+    needs: db
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: quickstart
+            build: --file examples/quickstart/Dockerfile --target quickstart
+          - image: quickstart-trace
+            build: --file examples/quickstart/Dockerfile --target quickstart --build-arg"""
+    r""" REQUIREMENTS=examples/quickstart/trace-requirements.txt
+          - image: webhook
+            build: --file deploy/kubernetes/Dockerfile.webhook
+          - image: minter
+            build: --file deploy/gke/Dockerfile.minter
+          - image: live-run
+            build: --file examples/live-run/Dockerfile
+    env:
+      IMAGE: agent-bailiff-${{ matrix.image }}:scan
+      LIBZSTD_FLOOR: 1.5.7+dfsg-1+deb13u1
+      OPENSSL_FLOOR: 3.5.10-1~deb13u1
+      GLIBC_FLOOR: 2.41-12+deb13u6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install trivy
+        run: |
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/"""
+    r"""v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          printf '%s  %s\n' "$TRIVY_SHA256" "$archive" > "$RUNNER_TEMP/trivy.sha256"
+          sha256sum --check --strict "$RUNNER_TEMP/trivy.sha256"
+          tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trivy-cache/db
+          key: ${{ needs.db.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Build image
+        env:
+          BUILD: ${{ matrix.build }}
+        run: |
+          read -ra build <<< "$BUILD"
+          docker build "${build[@]}" --tag "$IMAGE" .
+      - name: Check libzstd1
+        run: |
+          status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
+    r""" --showformat='${db:Status-Abbrev} ${Version}\n' libzstd1)"
+          echo "libzstd1 $status"
+          test "$(wc -l <<< "$status")" -eq 1
+          test "${status:0:4}" = "ii  "
+          dpkg --compare-versions "${status:4}" ge "$LIBZSTD_FLOOR"
+      - name: Check openssl
+        run: |
+          for package in libssl3t64 openssl openssl-provider-legacy; do
+            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
+    r""" --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
+            echo "$package $status"
+            test "$(wc -l <<< "$status")" -eq 1
+            test "${status:0:4}" = "ii  "
+            dpkg --compare-versions "${status:4}" ge "$OPENSSL_FLOOR"
+          done
+      - name: Check glibc
+        run: |
+          for package in libc6 libc-bin; do
+            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
+    r""" --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
+            echo "$package $status"
+            test "$(wc -l <<< "$status")" -eq 1
+            test "${status:0:4}" = "ii  "
+            dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"
+          done
+      - name: Scan image
+        run: >-
+          "$RUNNER_TEMP/trivy" image --config /dev/null --secret-config "" --cache-dir"""
+    r""" "$RUNNER_TEMP/trivy-cache" --skip-db-update --skip-java-db-update
+          --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore.yaml --show-suppressed
+          --exit-code 1 --no-progress "$IMAGE"
+"""
+)
+AGGREGATOR_JOB = (
+    r"""  image-scan:
+    if: always()
+    needs: [changes, db, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "$RESULTS" = "success true success success" || test "$RESULTS" = "success false skipped"""
+    r""" skipped"
+        env:
+          RESULTS: ${{ needs.changes.result }} ${{ needs.changes.outputs.images }} ${{ needs.db.result }}"""
+    r""" ${{ needs.scan.result }}
+"""
+)
+DB_STEPS = r"(?:(?: {6}[ -~]*)?\n)+"
+GLIBC = r"^      - name: Check glibc\n        run: \|\n"
+GLIBC_COMPARISON = r'^            dpkg --compare-versions "\$\{status:4\}" ge "\$GLIBC_FLOOR"$'
+BUILD = r'^          docker build "\$\{build\[@\]\}" --tag "\$IMAGE" \.\n'
+SCAN_NEEDS = r"^  scan:\n    needs: db\n"
+DB_LAST_LINE = r"^          DB_MAX_AGE_SECONDS: 172800\n"
+MUTATIONS = {
+    "workflow_env_bash_env": [(r"^  TRIVY_SHA256: .*\n", "\\g<0>  BASH_ENV: .github/check-env\n")],
+    "workflow_defaults_shell": [(r"^jobs:\n", "defaults:\n  run:\n    shell: bash {0}\n\n\\g<0>")],
+    "workflow_key_after_jobs": [(r"\Z", "defaults:\n  run:\n    shell: bash {0}\n")],
+    "changes_checkout_ref": [(r"^          fetch-depth: 2\n", "\\g<0>          ref: 0420623\n")],
+    "changes_event_constant": [(r"^          EVENT: \$\{\{ github\.event_name \}\}$", "          EVENT: pull_request")],
+    "changes_env_extra": [(r"^          EVENT: .*\n", "\\g<0>          GIT_DIR: /nonexistent\n")],
+    "changes_false": [(r'^          if \[ -n "\$changed" \]; then$', "          if false; then")],
+    "changes_output_constant": [
+        (r"^      images: \$\{\{ steps\.diff\.outputs\.images \}\}$", "      images: ${{ 'false' }}")
+    ],
+    "db_if_false": [(r"^    if: needs\.changes\.outputs\.images == 'true'$", "    if: false")],
+    "db_job_key_after_steps": [(DB_LAST_LINE, "\\g<0>    continue-on-error: true\n")],
+    "db_unicode_line_break": [
+        (DB_LAST_LINE, "          DB_MAX_AGE_SECONDS: 172800\u2028    continue-on-error: true\n")
+    ],
+    "scan_job_if": [(SCAN_NEEDS, "\\g<0>    if: false\n")],
+    "scan_job_defaults_shell": [(SCAN_NEEDS, "\\g<0>    defaults:\n      run:\n        shell: bash {0}\n")],
+    "scan_env_second_floor": [(r"^      GLIBC_FLOOR: .*\n", '\\g<0>      GLIBC_FLOOR: "0"\n')],
+    "matrix_drops_an_image": [(r"^          - image: live-run\n            build: .*\n", "")],
+    "matrix_builds_another_file": [(r"Dockerfile\.minter$", "Dockerfile.webhook")],
+    "build_quoted_if": [(r"^      - name: Build image\n", '\\g<0>        "if": false\n')],
+    "build_writes_bash_env": [
+        (
+            BUILD,
+            '\\g<0>          echo "dpkg() { :; }" > "$RUNNER_TEMP/e"\n'
+            '          echo "BASH_ENV=$RUNNER_TEMP/e" >> "$GITHUB_ENV"\n',
+        )
+    ],
+    "build_writes_floor": [(BUILD, '\\g<0>          echo "GLIBC_FLOOR=0" >> "$GITHUB_ENV"\n')],
+    "build_writes_image": [(BUILD, '\\g<0>          echo "IMAGE=debian:trixie" >> "$GITHUB_ENV"\n')],
+    "build_writes_path": [(BUILD, '\\g<0>          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"\n')],
+    "check_if_false": [(GLIBC, "      - name: Check glibc\n        if: false\n        run: |\n")],
+    "check_continue_on_error": [
+        (GLIBC, "      - name: Check glibc\n        continue-on-error: true\n        run: |\n")
+    ],
+    "check_shell_no_e": [(GLIBC, "      - name: Check glibc\n        shell: bash {0}\n        run: |\n")],
+    "check_or_true": [(GLIBC_COMPARISON, "\\g<0> || true")],
+    "check_pipe_cat": [(GLIBC_COMPARISON, "\\g<0> | cat")],
+    "check_background": [(GLIBC_COMPARISON, "\\g<0> &")],
+    "check_leading_comment": [
+        (GLIBC_COMPARISON, '            # dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"')
+    ],
+    "check_trailing_comment": [
+        (GLIBC_COMPARISON, '            echo checked # dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"')
+    ],
+    "check_until": [
+        (GLIBC_COMPARISON, '            until dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"; do break; done')
+    ],
+    "check_command_substitution": [
+        (GLIBC_COMPARISON, '            echo "$(dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR")"')
+    ],
+    "check_exec_first": [(GLIBC, "\\g<0>          exec echo ok\n")],
+    "check_dpkg_function": [(GLIBC, "\\g<0>          dpkg() { :; }\n")],
+    "check_test_function": [(GLIBC, "\\g<0>          test() { :; }\n")],
+    "scan_image_continue_on_error": [(r"^      - name: Scan image\n", "\\g<0>        continue-on-error: true\n")],
+    "scan_image_exit_code_zero": [(r"--exit-code 1 ", "--exit-code 0 ")],
+    "aggregator_step_if": [(r"^          RESULTS: .*\n", "\\g<0>        if: false\n")],
+    "aggregator_job_continue_on_error": [
+        (r"^  image-scan:\n    if: always\(\)\n", "\\g<0>    continue-on-error: true\n")
+    ],
+}
+
+
+def assert_the_image_checks_gate(text):
+    workflow = "\n".join(line.rstrip(" \t") for line in text.split("\n"))
+    head = WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB_HEADER
+    tail = SCAN_JOB + "\n" + AGGREGATOR_JOB
+    assert re.fullmatch(re.escape(head) + DB_STEPS + re.escape(tail), workflow)
+
+
+def test_the_pinned_scan_job_runs_every_image_check_as_a_plain_step():
+    assert re.findall(r"^      - name: (Check .*)\n        run: \|\n", SCAN_JOB, re.MULTILINE) == CHECK_STEPS
+    assert re.findall(r"^ *(?:- )?name: (Check .*)$", SCAN_JOB, re.MULTILINE) == CHECK_STEPS
+
+
+def test_every_image_check_step_and_its_route_to_the_required_check_gates_the_build():
+    assert_the_image_checks_gate(IMAGE_SCAN.read_text())
+
+
+def test_the_gate_check_ignores_trailing_whitespace():
+    assert_the_image_checks_gate(IMAGE_SCAN.read_text().replace("\n", " \t\n"))
+
+
+@pytest.mark.parametrize("mutation", MUTATIONS.values(), ids=MUTATIONS.keys())
+def test_the_gate_check_refuses_a_change_that_stops_an_image_check_gating_the_build(mutation):
+    text = IMAGE_SCAN.read_text()
+    for pattern, replacement in mutation:
+        text, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
+        assert count == 1, pattern
+    with pytest.raises(AssertionError):
+        assert_the_image_checks_gate(text)
