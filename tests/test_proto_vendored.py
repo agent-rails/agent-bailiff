@@ -415,3 +415,56 @@ def test_every_python_stage_installs_the_fixed_debian_packages():
     assert len(stages) >= PYTHON_STAGES
     for stage in stages:
         assert re.search(r"^FROM \S.*\n\n" + re.escape(DEBIAN_UPGRADE), stage, re.MULTILINE), stage
+
+
+CHECK_STEPS = ["Check libzstd1", "Check openssl", "Check glibc"]
+SKIP_KEYS = ("if", "continue-on-error")
+
+
+def skipping_keys(text, job, steps):
+    lines = text.splitlines()
+    start = lines.index(f"  {job}:")
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"  \S", lines[i])), len(lines))
+    blocks = [[]]
+    for line in lines[start + 1 : end]:
+        if re.match(r"      - \S", line):
+            blocks.append([line[8:]])
+        elif re.match(r"        \S", line):
+            blocks[-1].append(line.strip())
+        elif re.match(r"    \S", line) and len(blocks) == 1:
+            blocks[0].append(line.strip())
+    named = {f"job {job}": blocks[0]}
+    for block in blocks[1:]:
+        name = next((key[6:] for key in block if key.startswith("name: ")), None)
+        named[name] = block
+    assert all(name in named for name in steps), sorted(map(str, named))
+    skipping = {name: [key for key in named[name] if key.split(":")[0] in SKIP_KEYS] for name in [f"job {job}", *steps]}
+    return {name: keys for name, keys in skipping.items() if keys}
+
+
+def test_no_image_check_step_or_its_job_can_be_skipped_or_allowed_to_fail():
+    assert skipping_keys(IMAGE_SCAN.read_text(), "scan", CHECK_STEPS) == {}
+
+
+@pytest.mark.parametrize("step", CHECK_STEPS)
+@pytest.mark.parametrize("key", ["if: false", "continue-on-error: true"])
+def test_the_skip_scan_finds_a_key_added_to_a_check_step(step, key):
+    text = IMAGE_SCAN.read_text().replace(f"      - name: {step}\n", f"      - name: {step}\n        {key}\n")
+    assert skipping_keys(text, "scan", CHECK_STEPS) == {step: [key]}
+
+
+@pytest.mark.parametrize("step", CHECK_STEPS)
+def test_the_skip_scan_finds_a_key_written_before_the_step_name(step):
+    text = IMAGE_SCAN.read_text().replace(f"      - name: {step}\n", f"      - if: false\n        name: {step}\n")
+    assert skipping_keys(text, "scan", CHECK_STEPS) == {step: ["if: false"]}
+
+
+@pytest.mark.parametrize("key", ["if: false", "continue-on-error: true"])
+def test_the_skip_scan_finds_a_key_added_to_the_scan_job(key):
+    text = IMAGE_SCAN.read_text().replace("\n  scan:\n", f"\n  scan:\n    {key}\n", 1)
+    assert skipping_keys(text, "scan", CHECK_STEPS) == {"job scan": [key]}
+
+
+def test_the_skip_scan_ignores_a_key_in_another_step_or_job():
+    text = IMAGE_SCAN.read_text().replace("      - name: Scan image\n", "      - name: Scan image\n        if: false\n")
+    assert skipping_keys(text, "scan", CHECK_STEPS) == {}
