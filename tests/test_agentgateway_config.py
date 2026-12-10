@@ -359,6 +359,47 @@ def test_a_missing_config_block_is_refused():
     ]
 
 
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("adminAddr", "statsAddr"), ("adminAddr", "readinessAddr"), ("statsAddr", "readinessAddr")],
+)
+@pytest.mark.parametrize("address", ["127.0.0.1:15100", "[::1]:15100"])
+def test_two_listener_addresses_on_one_host_and_port_are_refused(first, second, address):
+    problems = problems_after(lambda config: config["config"].update({first: address, second: address}))
+    assert problems == (f"config.{second} and config.{first} both name {address}; each needs its own",)
+
+
+def test_three_listener_addresses_on_one_host_and_port_are_refused():
+    address = "127.0.0.1:15100"
+    problems = problems_after(lambda config: config["config"].update(dict.fromkeys(LISTENER_ADDRESSES, address)))
+    assert problems == (
+        f"config.statsAddr and config.adminAddr both name {address}; each needs its own",
+        f"config.readinessAddr and config.adminAddr both name {address}; each needs its own",
+    )
+
+
+MCP_LISTENERS = {
+    "mcp.port": lambda config: config["mcp"].update(port=3100),
+    "mcp.port default": lambda config: config["mcp"].pop("port"),
+    "gateways.default.port": lambda config: tls_listener(config)["gateways"]["default"].update(port=3100),
+}
+
+
+@pytest.mark.parametrize("listener", sorted(MCP_LISTENERS))
+@pytest.mark.parametrize("key", LISTENER_ADDRESSES)
+@pytest.mark.parametrize("host", ["127.0.0.1", "[::1]"])
+def test_a_listener_address_on_the_mcp_listener_port_is_refused(listener, key, host):
+    port = 3000 if listener == "mcp.port default" else 3100
+
+    def change(config):
+        MCP_LISTENERS[listener](config)
+        config["config"][key] = f"{host}:{port}"
+
+    assert problems_after(change) == (
+        f"config.{key} must not use port {port}; the MCP listener binds that port on every interface",
+    )
+
+
 @pytest.mark.parametrize("threads", [0, 1, 4, "4", None])
 def test_worker_threads_are_refused(threads):
     problems = problems_after(lambda config: config["config"].update(workerThreads=threads))

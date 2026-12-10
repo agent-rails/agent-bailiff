@@ -28,6 +28,7 @@ LOGGING_KEYS = frozenset({"level", "format"})
 LOGGING_LEVELS = ("error", "warn", "info")
 LOGGING_FORMATS = ("text", "json")
 MCP_KEYS = frozenset({"port", "targets", "policies", "statefulMode", "dnsRebindingProtection"})
+DEFAULT_MCP_PORT = 3000
 MCP_POLICY_KEYS = frozenset({"mcpGuardrails", "mcpAuthorization", "timeout", "requestHeaderModifier"})
 TARGET_KEYS = frozenset({"name", "mcp", "sse", "stdio", "openapi", "policies"})
 TARGET_POLICY_KEYS = frozenset({"backendTLS"})
@@ -102,7 +103,7 @@ def validate_gateway_config(document: object, expected: GatewayExpectations) -> 
     config = document.get("config", {})
     if isinstance(config, dict):
         _only_keys(problems, "config", config, CONFIG_KEYS)
-        _check_listener_addresses(problems, config)
+        _check_listener_addresses(problems, config, _mcp_listener_port(document))
         _check_logging(problems, config.get("logging", {}))
     else:
         problems.append("config must be an object")
@@ -151,7 +152,8 @@ def _check_gateways(problems: list[str], gateways: object, mcp: Mapping[str, Any
         problems.append("mcp.port must be absent when gateways is set; it would keep a plaintext listener")
 
 
-def _check_listener_addresses(problems: list[str], config: Mapping[str, Any]) -> None:
+def _check_listener_addresses(problems: list[str], config: Mapping[str, Any], mcp_port: int | None) -> None:
+    seen: dict[str, str] = {}
     for key in LISTENER_ADDRESS_KEYS:
         address = config.get(key)
         match = LOOPBACK_ADDRESS.fullmatch(address) if isinstance(address, str) else None
@@ -160,6 +162,28 @@ def _check_listener_addresses(problems: list[str], config: Mapping[str, Any]) ->
                 f"config.{key} must be 127.0.0.1:PORT or [::1]:PORT; "
                 "agentgateway binds statsAddr and readinessAddr on every interface when they are absent"
             )
+            continue
+        bound = match.group(0)
+        if bound in seen:
+            problems.append(f"config.{key} and config.{seen[bound]} both name {bound}; each needs its own")
+        seen.setdefault(bound, key)
+        if int(match.group(1)) == mcp_port:
+            problems.append(
+                f"config.{key} must not use port {mcp_port}; the MCP listener binds that port on every interface"
+            )
+
+
+def _mcp_listener_port(document: Mapping[str, Any]) -> int | None:
+    gateways = document.get("gateways")
+    mcp = document.get("mcp")
+    if isinstance(gateways, dict):
+        listener = gateways.get("default")
+        port = listener.get("port") if isinstance(listener, dict) else None
+    elif isinstance(mcp, dict):
+        port = mcp.get("port", DEFAULT_MCP_PORT)
+    else:
+        return None
+    return port if _is_valid_target_port(port) else None
 
 
 def _check_logging(problems: list[str], logging: object) -> None:
