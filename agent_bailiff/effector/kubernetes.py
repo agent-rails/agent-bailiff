@@ -141,7 +141,12 @@ class HttpsTransport:
         self._max = max_response_bytes
 
     def request(self, method: str, path: str, headers: Mapping[str, str], body: bytes | None) -> tuple[int, bytes]:
-        connection = http.client.HTTPSConnection(self._host, self._port, timeout=TIMEOUT_SECONDS, context=self._context)
+        try:
+            connection = http.client.HTTPSConnection(
+                self._host, self._port, timeout=TIMEOUT_SECONDS, context=self._context
+            )
+        except (http.client.HTTPException, ValueError, OverflowError) as exc:
+            raise KubernetesUnavailable(str(exc)) from None
         try:
             connection.request(method, path, body=body, headers=dict(headers))
             response = connection.getresponse()
@@ -153,7 +158,7 @@ class HttpsTransport:
             if response.length:
                 raise http.client.IncompleteRead(data, response.length)
             return response.status, data
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, ValueError, OverflowError) as exc:
             raise KubernetesUnavailable(str(exc)) from None
         finally:
             connection.close()
@@ -226,7 +231,10 @@ class PooledTransport:
             if left <= 0:
                 raise DeadlinePassed("the request passed its deadline before it connected")
             timeout = min(timeout, left)
-        return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._context)
+        try:
+            return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._context)
+        except (http.client.HTTPException, ValueError, OverflowError) as exc:
+            raise KubernetesUnavailable(str(exc)) from None
 
     def _exchange(
         self,
@@ -252,7 +260,7 @@ class PooledTransport:
         except DeadlinePassed:
             connection.close()
             raise
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, ValueError, OverflowError) as exc:
             connection.close()
             if deadline is not None and time.monotonic() >= deadline:
                 raise DeadlinePassed(f"the request passed its deadline: {exc}") from None
