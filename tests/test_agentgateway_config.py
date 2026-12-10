@@ -44,7 +44,7 @@ def gateway_config(
     redactor_socket=REDACTOR_SOCKET,
 ):
     return {
-        "config": {"adminAddr": "127.0.0.1:15000"},
+        "config": {"adminAddr": "127.0.0.1:15000", "statsAddr": "127.0.0.1:15020", "readinessAddr": "[::1]:15021"},
         "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]}},
         "mcp": {
             "port": 3000,
@@ -285,11 +285,143 @@ def test_missing_or_unbounded_upstream_timeouts_are_refused(timeout):
     assert any("timeout" in problem for problem in problems_after(change))
 
 
-def test_a_logging_level_and_format_are_accepted():
+@pytest.mark.parametrize("level", ["error", "warn", "info"])
+@pytest.mark.parametrize("log_format", ["text", "json"])
+def test_a_logging_level_and_format_are_accepted(level, log_format):
     def change(config):
-        config["config"]["logging"] = {"level": "debug", "format": "json"}
+        config["config"]["logging"] = {"level": level, "format": log_format}
 
     assert problems_after(change) == ()
+
+
+@pytest.mark.parametrize("level", ["debug", "trace", "agentgateway=trace,info", "INFO", "bogus", "", 1, None])
+def test_a_logging_level_more_verbose_than_info_or_unknown_is_refused(level):
+    def change(config):
+        config["config"]["logging"] = {"level": level}
+
+    problems = problems_after(change)
+    assert any(problem.startswith("config.logging.level must be error, warn or info;") for problem in problems)
+
+
+@pytest.mark.parametrize("log_format", ["xml", "Json", "", 1, None])
+def test_an_unknown_logging_format_is_refused(log_format):
+    def change(config):
+        config["config"]["logging"] = {"format": log_format}
+
+    assert "config.logging.format must be text or json" in problems_after(change)
+
+
+LISTENER_ADDRESSES = ("adminAddr", "statsAddr", "readinessAddr")
+
+
+@pytest.mark.parametrize("key", LISTENER_ADDRESSES)
+@pytest.mark.parametrize("address", ["127.0.0.1:1", "127.0.0.1:65535", "[::1]:15000"])
+def test_a_loopback_listener_address_is_accepted(key, address):
+    assert problems_after(lambda config: config["config"].update({key: address})) == ()
+
+
+@pytest.mark.parametrize("key", LISTENER_ADDRESSES)
+@pytest.mark.parametrize(
+    "address",
+    [
+        "0.0.0.0:15000",
+        "[::]:15000",
+        "10.0.0.5:15000",
+        "169.254.169.254:15000",
+        "localhost:15000",
+        "127.0.0.2:15000",
+        "[::ffff:127.0.0.1]:15000",
+        "::1:15000",
+        "127.0.0.1",
+        "127.0.0.1:0",
+        "127.0.0.1:015000",
+        "127.0.0.1:65536",
+        ":15000",
+        15000,
+        None,
+    ],
+)
+def test_a_listener_address_off_loopback_is_refused(key, address):
+    problems = problems_after(lambda config: config["config"].update({key: address}))
+    assert any(problem.startswith(f"config.{key} must be 127.0.0.1:PORT or [::1]:PORT;") for problem in problems)
+
+
+@pytest.mark.parametrize("key", LISTENER_ADDRESSES)
+def test_a_missing_listener_address_is_refused(key):
+    problems = problems_after(lambda config: config["config"].pop(key))
+    assert any(problem.startswith(f"config.{key} must be 127.0.0.1:PORT or [::1]:PORT;") for problem in problems)
+
+
+def test_a_missing_config_block_is_refused():
+    problems = problems_after(lambda config: config.pop("config"))
+    assert [problem.split(";")[0] for problem in problems if problem.startswith("config.")] == [
+        f"config.{key} must be 127.0.0.1:PORT or [::1]:PORT" for key in LISTENER_ADDRESSES
+    ]
+
+
+@pytest.mark.parametrize("threads", [0, 1, 4, "4", None])
+def test_worker_threads_are_refused(threads):
+    problems = problems_after(lambda config: config["config"].update(workerThreads=threads))
+    assert "config has keys check-config does not validate: workerThreads" in problems
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("server", {"name": "bailiff", "version": "1"}),
+        ("prefixMode", "always"),
+        ("failureMode", "failOpen"),
+        ("sseKeepAlive", "1s"),
+        ("dnsRebindingProtection", False),
+    ],
+)
+def test_mcp_keys_no_shipped_config_uses_are_refused(key, value):
+    problems = problems_after(lambda config: config["mcp"].update({key: value}))
+    assert f"mcp has keys check-config does not validate: {key}" in problems
+
+
+@pytest.mark.parametrize("port", [0, 65536, -1, "3000", True, 3000.0, None])
+def test_an_mcp_port_outside_1_to_65535_is_refused(port):
+    problems = problems_after(lambda config: config["mcp"].update(port=port))
+    assert "mcp.port must be an integer from 1 to 65535" in problems
+
+
+@pytest.mark.parametrize("port", [1, 3000, 65535])
+def test_an_mcp_port_from_1_to_65535_is_accepted(port):
+    assert problems_after(lambda config: config["mcp"].update(port=port)) == ()
+
+
+UNUSED_POLICIES = {
+    "jwtAuth jwks on the metadata address": (
+        "jwtAuth",
+        {"issuer": "i", "audiences": ["a"], "jwks": {"url": "http://169.254.169.254/latest/meta-data/jwks"}},
+    ),
+    "jwtAuth jwks over https on a link-local address": (
+        "jwtAuth",
+        {"issuer": "i", "audiences": ["a"], "jwks": {"url": "https://[fe80::1]/jwks"}},
+    ),
+    "jwtAuth jwks over https": (
+        "jwtAuth",
+        {"issuer": "i", "audiences": ["a"], "jwks": {"url": "https://issuer.example/jwks"}},
+    ),
+    "mcpAuthentication jwks on the metadata address": (
+        "mcpAuthentication",
+        {"issuer": "i", "jwks": {"url": "http://169.254.169.254/jwks"}},
+    ),
+    "authorization that allows everything": ("authorization", {"rules": ["true"]}),
+    "cors from any origin": ("cors", {"allowOrigins": ["*"], "allowHeaders": ["*"]}),
+    "csrf": ("csrf", {"additionalOrigins": ["https://attacker.example"]}),
+    "apiKey": ("apiKey", {"mode": "optional", "keys": [{"key": "k"}]}),
+    "basicAuth": ("basicAuth", {"mode": "optional", "htpasswd": "user:hash"}),
+    "localRateLimit": ("localRateLimit", [{"maxTokens": 1, "tokensPerFill": 1, "fillInterval": "1s"}]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(UNUSED_POLICIES))
+def test_mcp_policies_no_shipped_config_uses_are_refused(name):
+    key, value = UNUSED_POLICIES[name]
+    problems = problems_after(lambda config: config["mcp"]["policies"].update({key: value}))
+    assert f"mcp.policies has keys check-config does not validate: {key}" in problems
 
 
 @pytest.mark.parametrize(
