@@ -46,10 +46,14 @@ def no_jitter(monkeypatch):
     monkeypatch.setattr(verify_pins, "JITTER", lambda: 0.0)
 
 
+def later():
+    return time.monotonic() + 3600
+
+
 def upstream(digests):
     calls = []
 
-    def resolve(name, tag):
+    def resolve(name, tag, deadline):
         calls.append((name, tag))
         return digests[name, tag]
 
@@ -57,7 +61,7 @@ def upstream(digests):
 
 
 def test_every_pin_in_the_repository_names_its_tag():
-    pins, errors = verify_pins.pins_at(ROOT)
+    pins, errors = verify_pins.pins_at(ROOT, None, later())
     assert errors == []
     assert {pin.name for pin in pins if pin.kind == "image"} == REPOSITORY_IMAGES
     assert {pin.name for pin in pins if pin.kind == "action"} == REPOSITORY_ACTIONS
@@ -70,7 +74,7 @@ def test_an_arbitrary_digest_does_not_match_its_tag():
     )
     assert errors == []
     resolve, calls = upstream({("node", "26.14.0-slim"): NODE})
-    assert verify_pins.mismatches(pins, {"image": resolve}) == [
+    assert verify_pins.mismatches(pins, {"image": resolve}, later()) == [
         f"node:26.14.0-slim@sha256:{ARBITRARY}: 26.14.0-slim resolves to sha256:{NODE}"
     ]
     assert calls == [("node", "26.14.0-slim")]
@@ -80,7 +84,7 @@ def test_an_arbitrary_sha_does_not_match_its_tag():
     pins, errors = verify_pins.action_pins([f"      - uses: actions/checkout@{'f' * 40} # v7.0.1"])
     assert errors == []
     resolve, _ = upstream({("actions/checkout", "v7.0.1"): CHECKOUT})
-    assert verify_pins.mismatches(pins, {"action": resolve}) == [
+    assert verify_pins.mismatches(pins, {"action": resolve}, later()) == [
         f"actions/checkout@{'f' * 40} # v7.0.1: v7.0.1 resolves to {CHECKOUT}"
     ]
 
@@ -113,7 +117,7 @@ def test_pins_that_match_their_tags_pass():
         Pin("action", "astral-sh/setup_uv.next", "v10.4.2", CHECKOUT),
     }
     resolve, calls = upstream({(pin.name, pin.tag): pin.digest for pin in images | actions})
-    assert verify_pins.mismatches(images | actions, {"image": resolve, "action": resolve}) == []
+    assert verify_pins.mismatches(images | actions, {"image": resolve, "action": resolve}, later()) == []
     assert len(calls) == 7
 
 
@@ -184,7 +188,7 @@ UNPINNED = "image is not one literal name:tag@sha256:<digest>"
 
 
 def test_every_image_in_the_repository_is_used_as_one_literal_pin():
-    assert verify_pins.site_errors(ROOT) == []
+    assert verify_pins.site_errors(ROOT, later()) == []
 
 
 def test_a_dockerfile_may_use_pinned_images_and_earlier_stages():
@@ -442,17 +446,17 @@ def test_compose_services_reads_the_resolved_services_and_fails_on_a_bad_file(tm
         return subprocess.CompletedProcess(command, 0, '{"services": {"a": {"image": "a:dev"}}}', "")
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
-    assert verify_pins.compose_services(tmp_path, "c.yaml") == {"a": {"image": "a:dev"}}
+    assert verify_pins.compose_services(tmp_path, "c.yaml", later()) == {"a": {"image": "a:dev"}}
     monkeypatch.setattr(
         verify_pins.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 1, "", "bad")
     )
     with pytest.raises(RuntimeError, match="bad"):
-        verify_pins.compose_services(tmp_path, "c.yaml")
+        verify_pins.compose_services(tmp_path, "c.yaml", later())
     monkeypatch.setattr(
         verify_pins.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "{}", "")
     )
     with pytest.raises(RuntimeError, match="no services"):
-        verify_pins.compose_services(tmp_path, "c.yaml")
+        verify_pins.compose_services(tmp_path, "c.yaml", later())
 
 
 def test_compose_runs_with_only_the_environment_it_needs_and_never_the_github_token(tmp_path, monkeypatch):
@@ -467,7 +471,7 @@ def test_compose_runs_with_only_the_environment_it_needs_and_never_the_github_to
     monkeypatch.setenv("COMPOSE_FILE", "evil.yaml")
     monkeypatch.setenv("DOCKER_HOST", "unix:///run/docker.sock")
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
-    verify_pins.compose_services(tmp_path, "c.yaml")
+    verify_pins.compose_services(tmp_path, "c.yaml", later())
     env = seen["env"]
     assert env is not None
     assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env and "COMPOSE_FILE" not in env
@@ -498,7 +502,7 @@ def test_compose_ignores_a_tracked_project_env_file(repository, monkeypatch):
         return result
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
-    assert set(verify_pins.compose_services(repository, "c.yaml")) == {"a"}
+    assert set(verify_pins.compose_services(repository, "c.yaml", later())) == {"a"}
     assert resolved[0]["name"] == repository.name
 
 
@@ -535,7 +539,7 @@ def test_the_real_compose_config_decides_whether_a_local_image_is_pulled(name, t
     (tmp_path / "compose.yaml").write_text(text)
     (tmp_path / "Dockerfile").write_text(f"FROM {PINNED}\n")
     errors = verify_pins.compose_errors(
-        tmp_path, "compose.yaml", text, lambda: verify_pins.compose_services(tmp_path, "compose.yaml")
+        tmp_path, "compose.yaml", text, lambda: verify_pins.compose_services(tmp_path, "compose.yaml", later())
     )
     assert (errors == []) is allowed
 
@@ -574,7 +578,7 @@ def test_a_pullable_image_reached_through_include_or_extends_is_refused(name, tm
         (tmp_path / relative).parent.mkdir(exist_ok=True)
         (tmp_path / relative).write_text(content)
     errors = verify_pins.compose_errors(
-        tmp_path, "examples/c.yaml", text, lambda: verify_pins.compose_services(tmp_path, "examples/c.yaml")
+        tmp_path, "examples/c.yaml", text, lambda: verify_pins.compose_services(tmp_path, "examples/c.yaml", later())
     )
     assert (errors == []) is (name in SAFE_LINKED)
     assert any("evil:latest" in error for error in errors) is (name not in SAFE_LINKED)
@@ -673,7 +677,7 @@ def test_the_image_digest_is_the_index_digest_for_the_tag(monkeypatch):
         "ghcr.io/agentgateway/agentgateway:v1.8.1",
     )
     commands = recorded({command: fixture("agentgateway-v1.8.1-index.json")}, monkeypatch)
-    digest = verify_pins.image_digest("ghcr.io/agentgateway/agentgateway", "v1.8.1")
+    digest = verify_pins.image_digest("ghcr.io/agentgateway/agentgateway", "v1.8.1", later())
     assert digest == "d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695"
     children = json.loads(fixture("agentgateway-v1.8.1-index.json"))["manifests"]
     assert f"sha256:{digest}" not in {child["digest"] for child in children}
@@ -691,7 +695,7 @@ def test_an_annotated_tag_resolves_to_the_commit_it_tags(monkeypatch):
         },
         monkeypatch,
     )
-    commit = verify_pins.tag_commit("pypa/gh-action-pypi-publish", "v1.14.3")
+    commit = verify_pins.tag_commit("pypa/gh-action-pypi-publish", "v1.14.3", later())
     assert commit == "7245906fb61fa33a13554f9d5fb856fe61758086"
     assert len(commands) == 2
 
@@ -701,7 +705,7 @@ def test_a_lightweight_tag_resolves_to_its_commit(monkeypatch):
         {("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1"): fixture("checkout-v7.0.1-ref.json")},
         monkeypatch,
     )
-    assert verify_pins.tag_commit("actions/checkout", "v7.0.1") == CHECKOUT
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1", later()) == CHECKOUT
     assert len(commands) == 1
 
 
@@ -710,7 +714,7 @@ def test_a_tag_that_does_not_point_to_a_commit_is_refused(monkeypatch):
     ref["object"]["type"] = "tree"
     recorded({("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1"): json.dumps(ref)}, monkeypatch)
     with pytest.raises(ValueError, match="actions/checkout v7.0.1 points to a tree"):
-        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
 
 
 CHECKOUT_REF = ("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1")
@@ -734,7 +738,7 @@ def test_a_throttled_or_failing_upstream_is_retried_and_recovers(stderr, monkeyp
     )
     sleeps = []
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
-    assert verify_pins.tag_commit("actions/checkout", "v7.0.1") == CHECKOUT
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1", later()) == CHECKOUT
     assert len(commands) == 3
     assert sleeps == [1, 2]
 
@@ -745,7 +749,7 @@ def test_a_lookup_throttled_on_every_attempt_fails_after_three(monkeypatch):
     sleeps = []
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
     with pytest.raises(RuntimeError, match="gh api repos/actions/checkout/git/ref/tags/v7.0.1 failed: HTTP 429"):
-        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
     assert len(commands) == 3
     assert sleeps == [1, 2]
 
@@ -755,7 +759,7 @@ def test_a_lookup_that_fails_for_another_reason_is_not_retried(monkeypatch):
     sleeps = []
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
     with pytest.raises(RuntimeError, match="HTTP 404"):
-        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
     assert len(commands) == 1
     assert sleeps == []
 
@@ -775,7 +779,7 @@ def test_a_lookup_whose_error_only_mentions_a_throttling_code_is_not_retried(std
     sleeps = []
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
     with pytest.raises(RuntimeError):
-        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
     assert len(commands) == 1
     assert sleeps == []
 
@@ -785,7 +789,7 @@ def test_a_lookup_that_times_out_is_retried_and_recovers(monkeypatch):
     commands = recorded({CHECKOUT_REF: [timeout, timeout, (0, fixture("checkout-v7.0.1-ref.json"), "")]}, monkeypatch)
     sleeps = []
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
-    assert verify_pins.tag_commit("actions/checkout", "v7.0.1") == CHECKOUT
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1", later()) == CHECKOUT
     assert len(commands) == 3
     assert sleeps == [1, 2]
 
@@ -795,7 +799,7 @@ def test_a_lookup_that_times_out_on_every_attempt_fails_after_three(monkeypatch)
     commands = recorded({CHECKOUT_REF: [timeout] * 4}, monkeypatch)
     monkeypatch.setattr(verify_pins.time, "sleep", lambda _: None)
     with pytest.raises(subprocess.TimeoutExpired):
-        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
     assert len(commands) == 3
 
 
@@ -809,7 +813,7 @@ def test_a_chain_of_annotated_tags_longer_than_the_cap_is_refused(monkeypatch):
         monkeypatch,
     )
     with pytest.raises(ValueError, match="actions/checkout v7.0.1 nests more than 5 annotated tags"):
-        verify_pins.tag_commit("actions/checkout", "v7.0.1")
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
     assert len(commands) == 1 + verify_pins.TAG_DEPTH
 
 
@@ -834,7 +838,7 @@ def test_a_malformed_upstream_answer_is_reported_as_a_problem(responses, kind, m
         if kind == "image"
         else Pin("action", "actions/checkout", "v7.0.1", CHECKOUT)
     )
-    problems = verify_pins.mismatches({pin}, verify_pins.RESOLVERS)
+    problems = verify_pins.mismatches({pin}, verify_pins.RESOLVERS, later())
     assert len(problems) == 1
     assert problems[0].startswith(f"{pin}: cannot resolve {pin.tag}: ")
 
@@ -842,7 +846,7 @@ def test_a_malformed_upstream_answer_is_reported_as_a_problem(responses, kind, m
 def test_each_name_and_tag_is_looked_up_once():
     pins = {Pin("image", "python", "3.13.18-slim", NODE), Pin("image", "python", "3.13.18-slim", ARBITRARY)}
     resolve, calls = upstream({("python", "3.13.18-slim"): NODE})
-    assert verify_pins.mismatches(pins, {"image": resolve}) == [
+    assert verify_pins.mismatches(pins, {"image": resolve}, later()) == [
         f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"
     ]
     assert calls == [("python", "3.13.18-slim")]
@@ -852,11 +856,11 @@ def test_a_failed_lookup_is_reported_for_each_pin_and_made_once():
     pins = {Pin("image", "python", "3.13.18-slim", NODE), Pin("image", "python", "3.13.18-slim", ARBITRARY)}
     calls = []
 
-    def unavailable(name, tag):
+    def unavailable(name, tag, deadline):
         calls.append((name, tag))
         raise RuntimeError("docker buildx imagetools inspect failed: 429 Too Many Requests")
 
-    assert verify_pins.mismatches(pins, {"image": unavailable}) == [
+    assert verify_pins.mismatches(pins, {"image": unavailable}, later()) == [
         f"python:3.13.18-slim@sha256:{digest}: cannot resolve 3.13.18-slim: "
         "docker buildx imagetools inspect failed: 429 Too Many Requests"
         for digest in sorted([NODE, ARBITRARY])
@@ -871,7 +875,7 @@ def test_lookups_run_concurrently_within_the_worker_bound():
     tickets = itertools.count()
     gate = threading.Barrier(verify_pins.WORKERS, timeout=3)
 
-    def resolve(name, tag):
+    def resolve(name, tag, deadline):
         with lock:
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
@@ -883,7 +887,7 @@ def test_lookups_run_concurrently_within_the_worker_bound():
                 state["active"] -= 1
         return NODE
 
-    assert verify_pins.mismatches(pins, {"image": resolve}) == []
+    assert verify_pins.mismatches(pins, {"image": resolve}, later()) == []
     assert state["peak"] == verify_pins.WORKERS
 
 
@@ -893,7 +897,7 @@ def test_the_report_is_sorted_whatever_order_lookups_finish_in():
 
     waited = []
 
-    def resolve(name, tag):
+    def resolve(name, tag, deadline):
         if name == "a":
             waited.append(release["c"].wait(10))
         if name == "b":
@@ -901,7 +905,7 @@ def test_the_report_is_sorted_whatever_order_lookups_finish_in():
         release[name].set()
         return NODE
 
-    problems = verify_pins.mismatches(pins, {"image": resolve})
+    problems = verify_pins.mismatches(pins, {"image": resolve}, later())
     assert waited == [True, True]
     assert problems == [f"{name}:1@sha256:{ARBITRARY}: 1 resolves to sha256:{NODE}" for name in "abc"]
 
@@ -911,14 +915,14 @@ def test_one_failed_lookup_is_reported_beside_the_others_that_ran_concurrently(c
     failed = threading.Event()
     waited = []
 
-    def resolve(name, tag):
+    def resolve(name, tag, deadline):
         if name == "b":
             failed.set()
             raise RuntimeError("429 Too Many Requests")
         waited.append(failed.wait(3))
         return NODE
 
-    assert verify_pins.mismatches(pins, {"image": resolve}) == [
+    assert verify_pins.mismatches(pins, {"image": resolve}, later()) == [
         f"b:1@sha256:{NODE}: cannot resolve 1: 429 Too Many Requests"
     ]
     assert waited == [True, True]
@@ -928,22 +932,21 @@ def test_one_failed_lookup_is_reported_beside_the_others_that_ran_concurrently(c
 def test_an_unexpected_exception_is_reported_for_its_pin_and_the_others_still_report(capsys):
     pins = {Pin("image", name, "1", NODE) for name in ("a", "b", "c")}
 
-    def resolve(name, tag):
+    def resolve(name, tag, deadline):
         if name == "b":
             raise ZeroDivisionError("boom")
         return NODE
 
-    assert verify_pins.mismatches(pins, {"image": resolve}) == [
+    assert verify_pins.mismatches(pins, {"image": resolve}, later()) == [
         f"b:1@sha256:{NODE}: cannot resolve 1: unexpected ZeroDivisionError: boom"
     ]
     assert capsys.readouterr().out.splitlines() == [f"ok a:1@sha256:{NODE}", f"ok c:1@sha256:{NODE}"]
 
 
-def test_a_lookup_that_starts_after_the_deadline_is_reported_without_calling_the_resolver(monkeypatch):
-    monkeypatch.setattr(verify_pins, "LOOKUP_DEADLINE_SECONDS", 0)
+def test_a_lookup_that_starts_after_the_deadline_is_reported_without_calling_the_resolver():
     pins = {Pin("image", "a", "1", NODE), Pin("action", "o/r", "v1", CHECKOUT)}
     resolve, calls = upstream({("a", "1"): NODE, ("o/r", "v1"): CHECKOUT})
-    problems = verify_pins.mismatches(pins, {"image": resolve, "action": resolve})
+    problems = verify_pins.mismatches(pins, {"image": resolve, "action": resolve}, time.monotonic() - 1)
     assert calls == []
     assert [problem.split(": ")[0] for problem in problems] == [str(pin) for pin in sorted(pins)]
     assert all("lookup deadline passed" in problem for problem in problems)
@@ -957,19 +960,16 @@ def test_a_command_gets_the_time_left_capped_at_the_call_timeout(monkeypatch):
         return subprocess.CompletedProcess(command, 0, "out", "")
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
-    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() + 10)
-    verify_pins.run("x")
-    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() + 1000)
-    verify_pins.run("x")
+    verify_pins.run("x", deadline=time.monotonic() + 10)
+    verify_pins.run("x", deadline=time.monotonic() + 1000)
     assert 9 < seen[0] <= 10
     assert seen[1] == verify_pins.TIMEOUT_SECONDS
 
 
 def test_no_command_starts_once_the_deadline_has_passed(monkeypatch):
     commands = recorded({CHECKOUT_REF: [(0, "x", "")]}, monkeypatch)
-    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() - 1)
     with pytest.raises(TimeoutError, match="lookup deadline passed"):
-        verify_pins.run(*CHECKOUT_REF)
+        verify_pins.run(*CHECKOUT_REF, deadline=time.monotonic() - 1)
     assert commands == []
 
 
@@ -983,9 +983,8 @@ def test_a_retry_that_would_sleep_past_the_deadline_stops_at_once(monkeypatch):
     sleeps = []
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
-    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() + 1.5)
     with pytest.raises(TimeoutError, match="lookup deadline would pass"):
-        verify_pins.run("x")
+        verify_pins.run("x", deadline=time.monotonic() + 1.5)
     assert len(commands) == 2
     assert sleeps == [1]
 
@@ -993,11 +992,11 @@ def test_a_retry_that_would_sleep_past_the_deadline_stops_at_once(monkeypatch):
 def test_an_answer_that_arrives_after_the_deadline_is_a_per_pin_problem():
     pin = Pin("image", "a", "1", NODE)
 
-    def late(name, tag):
-        verify_pins.DEADLINE = time.monotonic() - 1
+    def late(name, tag, deadline):
+        time.sleep(max(0.0, deadline - time.monotonic()) + 0.1)
         return NODE
 
-    assert verify_pins.mismatches({pin}, {"image": late}) == [
+    assert verify_pins.mismatches({pin}, {"image": late}, time.monotonic() + 0.2) == [
         f"{pin}: cannot resolve 1: the answer arrived after the {verify_pins.LOOKUP_DEADLINE_SECONDS} s lookup deadline"
     ]
 
@@ -1010,17 +1009,17 @@ def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_dea
         return subprocess.CompletedProcess(command, 0, '{"services": {}}', "")
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
-    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() + 10)
-    verify_pins.tracked(tmp_path, "*.py")
-    verify_pins.grep(tmp_path, None, "^", ".")
-    verify_pins.compose_services(tmp_path, "c.yaml")
+    soon = time.monotonic() + 10
+    verify_pins.tracked(tmp_path, "*.py", deadline=soon)
+    verify_pins.grep(tmp_path, None, "^", ".", deadline=soon)
+    verify_pins.compose_services(tmp_path, "c.yaml", soon)
     assert len(seen) == 3
     assert all(9 < timeout <= 10 for timeout in seen)
-    monkeypatch.setattr(verify_pins, "DEADLINE", time.monotonic() - 1)
+    passed = time.monotonic() - 1
     for call in (
-        lambda: verify_pins.tracked(tmp_path, "*.py"),
-        lambda: verify_pins.grep(tmp_path, None, "^", "."),
-        lambda: verify_pins.compose_services(tmp_path, "c.yaml"),
+        lambda: verify_pins.tracked(tmp_path, "*.py", deadline=passed),
+        lambda: verify_pins.grep(tmp_path, None, "^", ".", deadline=passed),
+        lambda: verify_pins.compose_services(tmp_path, "c.yaml", passed),
     ):
         with pytest.raises(TimeoutError, match="deadline passed before this command started"):
             call()
@@ -1031,29 +1030,28 @@ def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypat
     commit(repository, {"examples/compose.yaml": f"services:\n  app:\n    image: {PINNED}\n"})
     real = subprocess.run
     seen = []
-
     deadlines = []
 
     def run(command, **kwargs):
         seen.append(kwargs["timeout"])
-        deadlines.append(verify_pins.DEADLINE)
         return real(command, **kwargs)
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     monkeypatch.setattr(verify_pins, "LOOKUP_DEADLINE_SECONDS", 30)
     resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
 
-    def resolve_recording(name, tag):
-        deadlines.append(verify_pins.DEADLINE)
-        return resolve(name, tag)
+    def resolve_recording(name, tag, deadline):
+        deadlines.append(deadline)
+        return resolve(name, tag, deadline)
 
+    started = time.monotonic()
     verify_pins.verify(repository, None, {"image": resolve_recording, "action": resolve_recording})
+    finished = time.monotonic()
     assert len(seen) >= 4
-    assert len(deadlines) > len(seen)
-    assert None not in deadlines
+    assert len(deadlines) > 1
     assert len(set(deadlines)) == 1
+    assert started + 30 <= deadlines[0] <= finished + 30
     assert all(0 < timeout <= 30 for timeout in seen)
-    assert verify_pins.DEADLINE is None
 
 
 def test_a_command_timing_out_inside_the_site_checks_is_reported_not_raised(repository, monkeypatch):
@@ -1063,6 +1061,34 @@ def test_a_command_timing_out_inside_the_site_checks_is_reported_not_raised(repo
     assert len(problems) == 1
     assert "TimeoutError" in problems[0]
     assert "deadline passed before this command started" in problems[0]
+
+
+def test_concurrent_checks_each_keep_their_own_deadline():
+    pins = {Pin("image", "a", "1", NODE)}
+    started = threading.Event()
+    release = threading.Event()
+    results = {}
+
+    def slow(name, tag, deadline):
+        started.set()
+        release.wait(5)
+        return NODE
+
+    def check_long():
+        results["long"] = verify_pins.mismatches(pins, {"image": slow}, later())
+
+    long = threading.Thread(target=check_long)
+    long.start()
+    assert started.wait(5)
+    resolve, calls = upstream({("a", "1"): NODE})
+    results["passed"] = verify_pins.mismatches(pins, {"image": resolve}, time.monotonic() - 1)
+    release.set()
+    long.join(5)
+    assert calls == []
+    assert results["long"] == []
+    assert len(results["passed"]) == 1
+    assert "lookup deadline passed" in results["passed"][0]
+    assert not hasattr(verify_pins, "DEADLINE")
 
 
 def test_a_subprocess_timeout_is_reported_not_raised(repository, monkeypatch):
@@ -1083,7 +1109,7 @@ def test_the_retry_backoff_is_jittered(monkeypatch):
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
     monkeypatch.setattr(verify_pins, "JITTER", lambda: 0.5)
     with pytest.raises(RuntimeError):
-        verify_pins.run(*CHECKOUT_REF)
+        verify_pins.run(*CHECKOUT_REF, deadline=later())
     assert sleeps == [1.5, 3.0]
 
 
@@ -1251,7 +1277,7 @@ def test_every_problem_is_reported_before_exiting(repository):
         },
     )
 
-    def resolve(name, tag):
+    def resolve(name, tag, deadline):
         if name == "actions/cache":
             raise RuntimeError("gh api repos/actions/cache/git/ref/tags/v6.1.0 failed: HTTP 404")
         return {("python", "3.13.18-slim"): NODE, ("actions/checkout", "v7.0.1"): CHECKOUT}[name, tag]
@@ -1367,7 +1393,7 @@ def test_the_command_line_exits_non_zero_on_a_mismatch(repository, monkeypatch, 
 def recorded_resolutions(monkeypatch):
     calls = []
 
-    def resolve(root, path):
+    def resolve(root, path, deadline):
         calls.append(path)
         return {}
 
@@ -1386,7 +1412,7 @@ def test_every_tracked_yaml_file_outside_github_is_resolved_whatever_it_contains
         },
     )
     calls = recorded_resolutions(monkeypatch)
-    verify_pins.site_errors(repository)
+    verify_pins.site_errors(repository, later())
     assert sorted(calls) == ["examples/plain.yaml", "examples/quoted.yaml", "tests/fixtures/x.compose.yaml"]
 
 
@@ -1400,7 +1426,7 @@ def test_an_unpinned_image_behind_a_quoted_services_key_and_under_tests_is_refus
             "tests/x.yaml": EVIL,
         },
     )
-    assert verify_pins.site_errors(repository) == [
+    assert verify_pins.site_errors(repository, later()) == [
         f"examples/c.yaml: service child: {UNPINNED}: image: evil:latest",
         f"tests/x.yaml: service evil: {UNPINNED}: image: evil:latest",
     ]
@@ -1493,7 +1519,7 @@ BUILDS = {
 def test_a_local_build_that_pulls_an_unpinned_or_remote_input_is_refused(name, repository):
     build, files, expected = BUILDS[name]
     commit(repository, {"examples/c.yaml": LOCAL_BUILD + build, **files})
-    errors = verify_pins.site_errors(repository)
+    errors = verify_pins.site_errors(repository, later())
     assert any(error.startswith(expected) for error in errors), errors
 
 
@@ -1506,7 +1532,7 @@ def test_a_local_build_whose_dockerfile_under_tests_is_pinned_is_allowed(reposit
             "tests/Dockerfile": f"FROM {PINNED}\n",
         },
     )
-    assert verify_pins.site_errors(repository) == []
+    assert verify_pins.site_errors(repository, later()) == []
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
@@ -1519,7 +1545,7 @@ def test_a_local_build_whose_buildkit_syntax_arg_is_pinned_is_allowed(line, repo
             "examples/Dockerfile": f"FROM {PINNED}\n",
         },
     )
-    assert verify_pins.site_errors(repository) == []
+    assert verify_pins.site_errors(repository, later()) == []
 
 
 NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
@@ -1535,7 +1561,7 @@ NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a servic
 def test_a_file_that_is_not_compose_must_not_have_a_services_key(text, repository, monkeypatch):
     commit(repository, {".trivyignore.yaml": text})
     calls = recorded_resolutions(monkeypatch)
-    errors = verify_pins.site_errors(repository)
+    errors = verify_pins.site_errors(repository, later())
     assert calls == []
     assert f".trivyignore.yaml:1: {NOT_COMPOSE_SERVICES}: {text.splitlines()[0]}" in errors, errors
 
@@ -1580,7 +1606,7 @@ def test_an_include_or_extends_outside_the_repository_is_refused_before_compose_
         },
     )
     calls = recorded_resolutions(monkeypatch)
-    errors = verify_pins.site_errors(repository)
+    errors = verify_pins.site_errors(repository, later())
     assert calls == []
     assert any(error.startswith("examples/c.yaml:") and message in error for error in errors), errors
 
@@ -1597,7 +1623,7 @@ ALLOWED_LINKS = {
 def test_an_include_or_extends_of_a_tracked_yaml_file_is_resolved(name, repository, monkeypatch):
     commit(repository, {"examples/c.yaml": ALLOWED_LINKS[name], "tests/x.yaml": EVIL})
     calls = recorded_resolutions(monkeypatch)
-    errors = verify_pins.site_errors(repository)
+    errors = verify_pins.site_errors(repository, later())
     assert "examples/c.yaml" in calls
     assert not any(UNREADABLE_LINK in error or OUTSIDE_LINK in error for error in errors), errors
 
@@ -1609,7 +1635,7 @@ def test_a_tracked_yaml_link_to_a_file_outside_the_repository_is_not_read(reposi
     (repository / "examples" / "link.yaml").symlink_to(outside)
     commit(repository, {"examples/c.yaml": "include:\n  - link.yaml\n"})
     calls = recorded_resolutions(monkeypatch)
-    errors = verify_pins.site_errors(repository)
+    errors = verify_pins.site_errors(repository, later())
     assert calls == []
     assert "examples/link.yaml: is a link to a file outside the repository" in errors
     assert any(error.startswith("examples/c.yaml:2: ") and OUTSIDE_LINK in error for error in errors), errors

@@ -10,7 +10,6 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -21,7 +20,6 @@ ATTEMPTS = 3
 WORKERS = 8
 LOOKUP_DEADLINE_SECONDS = 480
 JITTER = random.random
-DEADLINE: float | None = None
 NO_PULL = ("build", "never")
 COMPOSE_ENVIRONMENT = ("PATH", "HOME")
 STATUS = r"(?:429|5\d\d)"
@@ -73,7 +71,7 @@ OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 REPOSITORY = r"(?!\.\.?@)[A-Za-z0-9_.-]{1,100}"
 ACTION = re.compile(rf"\s*(?:- )?uses: ({OWNER}/{REPOSITORY})@([0-9a-f]{{40}}) # (\w[\w.-]*)")
 
-Resolver = Callable[[str, str], str]
+Resolver = Callable[[str, str, float], str]
 
 
 @dataclass(frozen=True, order=True)
@@ -185,33 +183,18 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
     return errors
 
 
-def remaining() -> float:
-    if DEADLINE is None:
-        return TIMEOUT_SECONDS
-    return min(TIMEOUT_SECONDS, DEADLINE - time.monotonic())
+def remaining(deadline: float) -> float:
+    return min(TIMEOUT_SECONDS, deadline - time.monotonic())
 
 
-def call_timeout() -> float:
-    timeout = remaining()
+def call_timeout(deadline: float) -> float:
+    timeout = remaining(deadline)
     if timeout <= 0:
         raise TimeoutError(f"the {LOOKUP_DEADLINE_SECONDS} s deadline passed before this command started")
     return timeout
 
 
-@contextmanager
-def budget() -> Iterator[None]:
-    global DEADLINE
-    if DEADLINE is not None:
-        yield
-        return
-    DEADLINE = time.monotonic() + LOOKUP_DEADLINE_SECONDS
-    try:
-        yield
-    finally:
-        DEADLINE = None
-
-
-def compose_services(root: Path, path: str) -> Mapping[str, Mapping[str, object]]:
+def compose_services(root: Path, path: str, deadline: float) -> Mapping[str, Mapping[str, object]]:
     result = subprocess.run(
         [
             "docker",
@@ -233,7 +216,7 @@ def compose_services(root: Path, path: str) -> Mapping[str, Mapping[str, object]
         },
         capture_output=True,
         text=True,
-        timeout=call_timeout(),
+        timeout=call_timeout(deadline),
         check=False,
     )
     if result.returncode != 0:
@@ -496,25 +479,25 @@ def python_errors(path: str, text: str) -> list[str]:
     return errors
 
 
-def tracked(root: Path, *paths: str) -> list[str]:
+def tracked(root: Path, *paths: str, deadline: float) -> list[str]:
     result = subprocess.run(
         ["git", "ls-files", "-z", "--", *paths],
         cwd=root,
         capture_output=True,
         text=True,
-        timeout=call_timeout(),
+        timeout=call_timeout(deadline),
         check=True,
     )
     return [path for path in result.stdout.split("\0") if path]
 
 
-def site_errors(root: Path) -> list[str]:
+def site_errors(root: Path, deadline: float) -> list[str]:
     errors = []
-    for path in tracked(root, ":(icase)*dockerfile*", ":(icase)*containerfile*", ":(exclude)tests"):
+    for path in tracked(root, ":(icase)*dockerfile*", ":(icase)*containerfile*", ":(exclude)tests", deadline=deadline):
         errors += dockerfile_errors(path, (root / path).read_text())
     texts = {}
     unreadable = []
-    for path in tracked(root, "*.yml", "*.yaml", ":(exclude).github"):
+    for path in tracked(root, "*.yml", "*.yaml", ":(exclude).github", deadline=deadline):
         if not (root / path).resolve().is_relative_to(root.resolve()):
             unreadable.append(f"{path}: is a link to a file outside the repository")
             continue
@@ -524,23 +507,25 @@ def site_errors(root: Path) -> list[str]:
     errors += unreadable
     for path, text in texts.items():
         errors += syntax_arg_errors(path, text)
-        resolver: Callable[[], Mapping[str, Mapping[str, object]]] = partial(compose_services, root, path)
+        resolver: Callable[[], Mapping[str, Mapping[str, object]]] = partial(
+            compose_services, root, path, deadline=deadline
+        )
         if path in NOT_COMPOSE:
             errors += not_compose_errors(path, text)
             resolver = not_compose
         if unreadable:
             resolver = unresolved
         errors += compose_errors(root, path, text, resolver)
-    for path in tracked(root, ".github/workflows"):
+    for path in tracked(root, ".github/workflows", deadline=deadline):
         errors += yaml_errors(path, (root / path).read_text())
         errors += workflow_errors(path, (root / path).read_text())
     checkers = (":(exclude)scripts/verify_pins.py", ":(exclude)examples/live-run/kubectl_guard.py")
-    for path in tracked(root, "*.py", ":(exclude)tests", *checkers):
+    for path in tracked(root, "*.py", ":(exclude)tests", *checkers, deadline=deadline):
         errors += python_errors(path, (root / path).read_text())
     return errors
 
 
-def grep(root: Path, revision: str | None, pattern: str, *paths: str) -> list[str]:
+def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> list[str]:
     tree = [revision] if revision else []
     result = subprocess.run(
         ["git", "grep", "-a", "-h", "-E", pattern, *tree, "--", *paths],
@@ -549,7 +534,7 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str) -> list[st
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-        timeout=call_timeout(),
+        timeout=call_timeout(deadline),
         check=False,
     )
     if result.returncode not in (0, 1):
@@ -557,15 +542,15 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str) -> list[st
     return result.stdout.splitlines()
 
 
-def pins_at(root: Path, revision: str | None = None) -> tuple[set[Pin], list[str]]:
-    images, image_errors = image_pins(grep(root, revision, DIGEST.pattern, ".", ":(exclude)tests"))
-    actions, action_errors = action_pins(grep(root, revision, "^", ".github/workflows"))
+def pins_at(root: Path, revision: str | None, deadline: float) -> tuple[set[Pin], list[str]]:
+    images, image_errors = image_pins(grep(root, revision, DIGEST.pattern, ".", ":(exclude)tests", deadline=deadline))
+    actions, action_errors = action_pins(grep(root, revision, "^", ".github/workflows", deadline=deadline))
     return images | actions, image_errors + action_errors
 
 
-def run(*command: str) -> str:
+def run(*command: str, deadline: float) -> str:
     for attempt in range(1, ATTEMPTS + 1):
-        timeout = remaining()
+        timeout = remaining(deadline)
         if timeout <= 0:
             raise TimeoutError(
                 f"{' '.join(command)} not started: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline passed"
@@ -575,40 +560,51 @@ def run(*command: str) -> str:
         except subprocess.TimeoutExpired:
             if attempt == ATTEMPTS or timeout < TIMEOUT_SECONDS:
                 raise
-            pause(attempt, command)
+            pause(attempt, command, deadline)
             continue
         if result.returncode == 0:
             return result.stdout
         if attempt == ATTEMPTS or not TRANSIENT.search(result.stderr):
             raise RuntimeError(f"{' '.join(command)} failed: {result.stderr.strip()}")
-        pause(attempt, command)
+        pause(attempt, command, deadline)
     raise RuntimeError(f"{' '.join(command)} made no attempt")
 
 
-def pause(attempt: int, command: tuple[str, ...]) -> None:
+def pause(attempt: int, command: tuple[str, ...], deadline: float) -> None:
     delay = 2 ** (attempt - 1) * (1 + JITTER())
-    if DEADLINE is not None and time.monotonic() + delay >= DEADLINE:
+    if time.monotonic() + delay >= deadline:
         raise TimeoutError(
             f"{' '.join(command)} not retried: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline would pass"
         )
     time.sleep(delay)
 
 
-def image_digest(name: str, tag: str) -> str:
+def image_digest(name: str, tag: str, deadline: float) -> str:
     manifest = json.loads(
-        run("docker", "buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", f"{name}:{tag}")
+        run(
+            "docker",
+            "buildx",
+            "imagetools",
+            "inspect",
+            "--format",
+            "{{json .Manifest}}",
+            f"{name}:{tag}",
+            deadline=deadline,
+        )
     )
     digest: str = manifest["digest"]
     return digest.removeprefix("sha256:")
 
 
-def tag_commit(repository: str, tag: str) -> str:
-    target = json.loads(run("gh", "api", f"repos/{repository}/git/ref/tags/{tag}"))["object"]
+def tag_commit(repository: str, tag: str, deadline: float) -> str:
+    target = json.loads(run("gh", "api", f"repos/{repository}/git/ref/tags/{tag}", deadline=deadline))["object"]
     depth = 0
     while target["type"] == "tag":
         if depth == TAG_DEPTH:
             raise ValueError(f"{repository} {tag} nests more than {TAG_DEPTH} annotated tags")
-        target = json.loads(run("gh", "api", f"repos/{repository}/git/tags/{target['sha']}"))["object"]
+        target = json.loads(run("gh", "api", f"repos/{repository}/git/tags/{target['sha']}", deadline=deadline))[
+            "object"
+        ]
         depth += 1
     if target["type"] != "commit":
         raise ValueError(f"{repository} {tag} points to a {target['type']}, not a commit")
@@ -619,13 +615,13 @@ def tag_commit(repository: str, tag: str) -> str:
 RESOLVERS: Mapping[str, Resolver] = {"image": image_digest, "action": tag_commit}
 
 
-def lookup(resolvers: Mapping[str, Resolver], key: tuple[str, str, str]) -> str | Exception:
+def lookup(resolvers: Mapping[str, Resolver], key: tuple[str, str, str], deadline: float) -> str | Exception:
     kind, name, tag = key
-    if remaining() <= 0:
+    if remaining(deadline) <= 0:
         return TimeoutError(f"the {LOOKUP_DEADLINE_SECONDS} s lookup deadline passed before this lookup started")
     try:
-        answer = resolvers[kind](name, tag)
-        if remaining() <= 0:
+        answer = resolvers[kind](name, tag, deadline)
+        if remaining(deadline) <= 0:
             raise TimeoutError(f"the answer arrived after the {LOOKUP_DEADLINE_SECONDS} s lookup deadline")
         if not (isinstance(answer, str) and DIGEST_SHAPES[kind].fullmatch(answer)):
             raise ValueError(f"upstream answered {answer!r}, not a {kind} digest")
@@ -644,12 +640,12 @@ def lookup(resolvers: Mapping[str, Resolver], key: tuple[str, str, str]) -> str 
         return RuntimeError(f"unexpected {type(error).__name__}: {error}")
 
 
-def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[str]:
+def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver], deadline: float) -> list[str]:
     problems = []
     ordered = sorted(pins)
     keys = sorted({(pin.kind, pin.name, pin.tag) for pin in ordered})
-    with budget(), ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        lookups = dict(zip(keys, pool.map(lambda key: lookup(resolvers, key), keys), strict=True))
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        lookups = dict(zip(keys, pool.map(lambda key: lookup(resolvers, key, deadline), keys), strict=True))
     for pin in ordered:
         upstream = lookups[pin.kind, pin.name, pin.tag]
         if isinstance(upstream, Exception):
@@ -664,15 +660,15 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver]) -> list[s
 
 
 def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> list[str]:
+    deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
     try:
-        with budget():
-            pins, errors = pins_at(root, "HEAD")
-            errors += site_errors(root)
-            if not pins:
-                return [*errors, "found no pins"]
-            if base:
-                pins -= pins_at(root, base)[0]
-            return errors + mismatches(pins, resolvers)
+        pins, errors = pins_at(root, "HEAD", deadline)
+        errors += site_errors(root, deadline)
+        if not pins:
+            return [*errors, "found no pins"]
+        if base:
+            pins -= pins_at(root, base, deadline)[0]
+        return errors + mismatches(pins, resolvers, deadline)
     except (subprocess.SubprocessError, TimeoutError) as error:
         return [f"cannot finish the checks: {type(error).__name__}: {error}"]
 
