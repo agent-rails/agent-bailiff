@@ -1,19 +1,28 @@
 import json
 import os
+import re
+import select
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
+from collections import namedtuple
 from pathlib import Path
 
 import pytest
 import test_predecide_bench
 from test_predecide_bench import (
+    GO_DIRECTORY,
+    MAX_PLAN_BYTES,
     MIN_CALL_SECONDS,
     MIN_VICTIM_RESULTS,
     MIN_VICTIM_SUCCESS_RATE,
     NativeUpstream,
     bench_gateway,
+    build_native,
+    check_plan_fits,
     requests_per_client,
     start_gateway,
     summarize_group,
@@ -26,30 +35,117 @@ from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_co
 
 TESTS = Path(__file__).resolve().parent
 EXIT_SECONDS = 10
-GROUP_SCRIPT = """
-import os, shutil, signal, subprocess, sys
+PREAMBLE = """
+import multiprocessing, os, shutil, signal, subprocess, sys, time
 from pathlib import Path
 from test_predecide_bench import ProcessGroup
 
-group = ProcessGroup(Path(sys.argv[1]))
-child = subprocess.Popen(["sleep", "60"], process_group=group.pgid)
-print(child.pid, flush=True)
-if sys.argv[3] == "gone":
-    shutil.rmtree(sys.argv[1])
-os.kill(os.getpid(), int(sys.argv[2]))
+workdir = Path(sys.argv[1])
+pipe = int(sys.argv[2])
+mode = sys.argv[3]
+fork = multiprocessing.get_context("fork")
+QUIET = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def quiet():
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+"""
+GROUP_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+child = subprocess.Popen(["sleep", "60"], stdout=pipe, process_group=group.pgid, **QUIET)
+print(child.pid, group.pgid, flush=True)
+if mode == "gone":
+    shutil.rmtree(workdir)
+os.kill(os.getpid(), int(sys.argv[4]))
 signal.pause()
 """
+)
+LEADER_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+child = subprocess.Popen(["sleep", "60"], stdout=pipe, process_group=group.pgid, **QUIET)
+os.close(pipe)
+print(child.pid, group.pgid, flush=True)
+os.kill(group.pgid, signal.SIGKILL)
+time.sleep(60)
+"""
+)
+CHILDREN_SCRIPT = (
+    PREAMBLE
+    + """
+marker = sys.argv[4]
 
 
-def gone(pid):
+def bystander():
+    quiet()
+    time.sleep(30)
+
+
+def own():
+    quiet()
+    signal.signal(signal.SIGTERM, lambda *_: (Path(marker).write_text("terminated"), os._exit(0)))
+    Path(marker + ".ready").touch()
+    time.sleep(30)
+
+
+group = ProcessGroup(workdir)
+mine, other = fork.Process(target=own), fork.Process(target=bystander)
+mine.start()
+other.start()
+group.track(mine)
+while not Path(marker + ".ready").exists():
+    time.sleep(0.01)
+print(mine.pid, other.pid, flush=True)
+os.kill(os.getpid(), signal.SIGTERM)
+signal.pause()
+"""
+)
+CHAIN_SCRIPT = (
+    PREAMBLE
+    + """
+mark = Path(sys.argv[4])
+signal.signal(signal.SIGTERM, lambda *_: mark.write_text("earlier handler"))
+group = ProcessGroup(workdir)
+print(group.pgid, flush=True)
+os.kill(os.getpid(), signal.SIGTERM)
+time.sleep(1)
+print("survived", flush=True)
+"""
+)
+WORKER_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+worker = subprocess.Popen(["sleep", "60"], stdout=pipe, start_new_session=True, **QUIET)
+group.record_workers([worker.pid])
+print(worker.pid, group.pgid, flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+)
+MIB = 1024 * 1024
+Usage = namedtuple("Usage", "total used free")
+
+
+def exited(descriptor):
     deadline = time.monotonic() + EXIT_SECONDS
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+    while True:
+        readable, _, _ = select.select([descriptor], [], [], max(deadline - time.monotonic(), 0))
+        if not readable:
+            return False
+        if not os.read(descriptor, 1):
             return True
+
+
+def removed(path):
+    deadline = time.monotonic() + EXIT_SECONDS
+    while path.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
-    return False
+    return not path.exists()
 
 
 def phase(results=MIN_VICTIM_RESULTS, success_rate=1.0, exhausted=0, duplicates=0):
@@ -143,6 +239,19 @@ def test_an_upstream_that_prints_no_port_line_is_killed(tmp_path, monkeypatch, o
     assert process.returncode == -signal.SIGKILL
 
 
+@pytest.mark.parametrize("output", ["PORT 12\\nready\\n", "PORT 12\\nextra", "PORT 12\\n\\n\\n"])
+def test_an_upstream_that_prints_more_after_the_port_line_is_accepted(tmp_path, output):
+    upstream = tmp_path / "upstream"
+    upstream.write_text(f"#!/bin/sh\nprintf '{output}'\nexec sleep 60\n")
+    upstream.chmod(0o700)
+
+    running = NativeUpstream(upstream, tmp_path, None)
+    try:
+        assert running.port == 12
+    finally:
+        running.stop()
+
+
 def test_the_gateway_config_the_bench_starts_passes_check_config(tmp_path, monkeypatch):
     started = []
     monkeypatch.setattr(
@@ -157,33 +266,257 @@ def test_the_gateway_config_the_bench_starts_passes_check_config(tmp_path, monke
     assert not {"tracing", "metrics"} & set(config["config"])
 
 
-def run_grouped_bench(workdir, signum, workdir_state):
-    return subprocess.run(
-        [sys.executable, "-c", GROUP_SCRIPT, str(workdir), str(int(signum)), workdir_state],
-        cwd=TESTS,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+def start_bench(script, workdir, *arguments):
+    read, write = os.pipe()
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-c", script, str(workdir), str(write), *map(str, arguments)],
+            cwd=TESTS,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            pass_fds=(write,),
+        )
+    except BaseException:
+        os.close(read)
+        raise
+    finally:
+        os.close(write)
+    return process, read
+
+
+def finish(process, read, pids):
+    for pid in pids:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    process.kill()
+    process.communicate()
+    os.close(read)
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
 def test_the_bench_s_grouped_children_die_with_it(tmp_path, signum):
     workdir = tmp_path / "work"
     workdir.mkdir()
+    process, read = start_bench(GROUP_SCRIPT, workdir, "kept", int(signum))
+    try:
+        _child, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
 
-    bench = run_grouped_bench(workdir, signum, "kept")
+        assert process.returncode == -signum, process.stderr.read()
+        assert exited(read)
+    finally:
+        finish(process, read, [int(pgid)])
 
-    assert bench.returncode == -signum, bench.stderr
-    assert gone(int(bench.stdout))
-    assert workdir.exists() == (signum == signal.SIGKILL)
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
+def test_the_bench_s_workdir_is_removed_whichever_signal_ends_it(tmp_path, signum):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    (workdir / "kept").touch()
+    process, read = start_bench(GROUP_SCRIPT, workdir, "kept", int(signum))
+    try:
+        _child, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
+
+        assert removed(workdir)
+    finally:
+        finish(process, read, [int(pgid)])
 
 
 def test_the_bench_still_dies_by_sigterm_when_its_cleanup_fails(tmp_path):
     workdir = tmp_path / "work"
     workdir.mkdir()
+    process, read = start_bench(GROUP_SCRIPT, workdir, "gone", int(signal.SIGTERM))
+    try:
+        _child, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
 
-    bench = run_grouped_bench(workdir, signal.SIGTERM, "gone")
+        assert process.returncode == -signal.SIGTERM, process.stderr.read()
+        assert exited(read)
+    finally:
+        finish(process, read, [int(pgid)])
 
-    assert bench.returncode == -signal.SIGTERM, bench.stderr
-    assert gone(int(bench.stdout))
+
+def test_the_group_dies_when_its_leader_dies_before_the_bench(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(LEADER_SCRIPT, workdir, "kept")
+    try:
+        _child, pgid = process.stdout.readline().split()
+
+        assert exited(read)
+        assert process.poll() is None
+    finally:
+        finish(process, read, [int(pgid)])
+
+
+def test_a_scan_worker_the_bench_recorded_is_killed_with_it(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(WORKER_SCRIPT, workdir, "kept")
+    try:
+        worker, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
+
+        assert exited(read)
+    finally:
+        finish(process, read, [int(pgid), int(worker)])
+
+
+def test_a_sigterm_stops_only_the_children_the_bench_tracks_and_lets_them_clean_up(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    marker = tmp_path / "marker"
+    process, read = start_bench(CHILDREN_SCRIPT, workdir, "kept", marker)
+    bystander = None
+    try:
+        mine, bystander = map(int, process.stdout.readline().split())
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == -signal.SIGTERM, process.stderr.read()
+        assert marker.read_text() == "terminated"
+        os.kill(bystander, 0)
+    finally:
+        if bystander is not None:
+            try:
+                os.kill(bystander, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        finish(process, read, [])
+
+
+def test_a_sigterm_runs_the_handler_that_was_installed_before_the_bench(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    marker = tmp_path / "marker"
+    process, read = start_bench(CHAIN_SCRIPT, workdir, "kept", marker)
+    try:
+        pgid = int(process.stdout.readline())
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == 0, process.stderr.read()
+        assert marker.read_text() == "earlier handler"
+        assert not workdir.exists()
+    finally:
+        finish(process, read, [pgid])
+
+
+def test_a_pipe_reports_a_child_exit_that_kill_zero_misses():
+    read, write = os.pipe()
+    child = subprocess.Popen(["true"], stdout=write)
+    os.close(write)
+    try:
+        assert exited(read)
+        os.kill(child.pid, 0)
+    finally:
+        child.wait()
+        os.close(read)
+
+
+def test_a_plan_over_the_byte_cap_is_refused_before_any_file_is_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_predecide_bench, "MAX_PLAN_BYTES", 1024)
+
+    with pytest.raises(AssertionError, match="byte cap"):
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, pause=0.05)])
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_plan_the_disk_cannot_hold_is_refused_before_any_file_is_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_predecide_bench, "free_disk", lambda directory: 1)
+
+    with pytest.raises(AssertionError, match="must stay free"):
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, pause=0.05)])
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_plan_with_more_clients_than_descriptors_is_refused_before_any_file_is_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_predecide_bench, "descriptor_limit", lambda: 100)
+    noisy = dict(NOISY, pause=0, clients=64)
+
+    with pytest.raises(AssertionError, match="descriptors"):
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [noisy])
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_bench_s_own_load_fits_and_ten_times_the_clients_and_seconds_does_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_predecide_bench, "free_disk", lambda directory: 1 << 40)
+    monkeypatch.setattr(test_predecide_bench, "descriptor_limit", lambda: 1 << 20)
+    victim = dict(VICTIM, pause=0.05)
+    noisy = dict(NOISY, pause=0)
+
+    check_plan_fits(tmp_path, 45, [victim, noisy])
+    with pytest.raises(AssertionError, match="byte cap"):
+        check_plan_fits(tmp_path, 450, [dict(victim, clients=20), dict(noisy, clients=640)])
+
+    assert MAX_PLAN_BYTES == 1024**3
+
+
+def go_satisfies_the_module():
+    if shutil.which("go") is None:
+        return False
+    needed = re.search(r"^go (\S+)$", (GO_DIRECTORY / "go.mod").read_text(), re.MULTILINE).group(1)
+    have = subprocess.run(["go", "env", "GOVERSION"], capture_output=True, text=True, check=True).stdout.strip()
+
+    def numbers(version):
+        return tuple(int(part) for part in re.findall(r"\d+", version))
+
+    return numbers(have.removeprefix("go")) >= numbers(needed)
+
+
+@pytest.fixture(scope="module")
+def native(tmp_path_factory):
+    return build_native(tmp_path_factory.mktemp("nativeload"))
+
+
+@pytest.mark.skipif(
+    not go_satisfies_the_module(), reason="needs a Go toolchain that satisfies benchmarks/nativeload/go.mod"
+)
+def test_the_upstream_drops_a_client_that_stops_reading_its_response(native, tmp_path):
+    size = 32 * MIB
+    (tmp_path / "victim.json").write_text(json.dumps({"x": "a" * size}))
+    (tmp_path / "noisy.json").write_text("{}")
+    upstream = subprocess.Popen(
+        [
+            native,
+            "upstream",
+            "-victim",
+            tmp_path / "victim.json",
+            "-noisy",
+            tmp_path / "noisy.json",
+            "-write-timeout",
+            "500ms",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        port = int(upstream.stdout.readline().split()[1])
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"arguments": {"ticket": "victim-1"}}}
+        )
+        client = socket.socket()
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        client.connect(("127.0.0.1", port))
+        head = f"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(body)}"
+        request = f"{head}\r\n\r\n{body}"
+        client.sendall(request.encode())
+        time.sleep(2)
+        client.settimeout(EXIT_SECONDS)
+        received = 0
+        try:
+            while chunk := client.recv(MIB):
+                received += len(chunk)
+        except (ConnectionResetError, TimeoutError):
+            pass
+        client.close()
+
+        assert received < size
+    finally:
+        upstream.kill()
+        upstream.wait()
+        upstream.stdout.close()
