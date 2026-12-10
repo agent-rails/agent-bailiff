@@ -1,5 +1,6 @@
 import argparse
 import ast
+import codecs
 import json
 import os
 import queue
@@ -14,7 +15,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
@@ -36,6 +37,12 @@ SECONDARY_WAIT_SECONDS = 60
 STDERR_LIMIT = 500
 GITLINK_MODE = "160000"
 MAX_BLOB_BYTES = 1_048_576
+IMAGE_PATHS = (".", ":(exclude)tests")
+WIDE_CODECS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+WIDE_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)
+WIDE_DIGESTS = tuple("@sha256:".encode(codec) for codec in WIDE_CODECS)
+ASCII_TEXT = re.compile(r"[\t\n\r\x20-\x7e]+")
+WIDE_TEXT = "is UTF-16 or UTF-32 text, which git grep cannot search for pins"
 GITHUB_HOST = "github.com"
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 TAG_DEPTH = 5
@@ -562,16 +569,29 @@ def readable(root: Path, path: str, errors: list[str]) -> str | None:
         return None
 
 
-def carries_pins(path: str) -> bool:
-    if path.startswith("tests/"):
-        return False
+def checked_as_text(path: str) -> bool:
     lowered = path.lower()
     return (
         "dockerfile" in lowered
         or "containerfile" in lowered
-        or path.endswith((".py", ".yml", ".yaml"))
+        or lowered.endswith((".py", ".yml", ".yaml"))
         or path.startswith(".github/workflows/")
     )
+
+
+def blob_head(stdout: IO[bytes], sha: str) -> bytes:
+    header = stdout.readline()
+    fields = header.split()
+    if len(fields) != 3 or fields[1] != b"blob":
+        raise subprocess.SubprocessError(f"git cat-file --batch answered {header!r} for {sha}")
+    size = int(fields[2])
+    head = stdout.read(min(size, MAX_BLOB_BYTES))
+    left = size + 1 - len(head)
+    while left > 0 and (chunk := stdout.read(min(left, MAX_BLOB_BYTES))):
+        left -= len(chunk)
+    if left > 0:
+        raise subprocess.SubprocessError(f"git cat-file --batch stopped inside {sha}")
+    return head
 
 
 def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[tuple[str, bytes]]:
@@ -594,15 +614,7 @@ def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[
             for sha in shas:
                 process.stdin.write(f"{sha}\n".encode())
                 process.stdin.flush()
-                header = process.stdout.readline()
-                fields = header.split()
-                if len(fields) != 3 or fields[1] != b"blob":
-                    raise subprocess.SubprocessError(f"git cat-file --batch answered {header!r} for {sha}")
-                size = int(fields[2])
-                body = process.stdout.read(size + 1)
-                if len(body) != size + 1:
-                    raise subprocess.SubprocessError(f"git cat-file --batch stopped inside {sha}")
-                yield sha, body[:size]
+                yield sha, blob_head(process.stdout, sha)
         except (BrokenPipeError, subprocess.SubprocessError) as error:
             if expired.is_set():
                 raise subprocess.TimeoutExpired(command, timeout) from error
@@ -611,7 +623,25 @@ def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[
             timer.cancel()
 
 
-def blob_problem(content: bytes) -> str | None:
+def starts_as_wide_ascii(content: bytes, codec: str) -> bool:
+    head = content[: min(8, len(content) // 4 * 4)]
+    try:
+        return ASCII_TEXT.fullmatch(head.decode(codec)) is not None
+    except UnicodeDecodeError:
+        return False
+
+
+def wide_text(content: bytes) -> bool:
+    return (
+        content.startswith(WIDE_BOMS)
+        or any(digest in content for digest in WIDE_DIGESTS)
+        or any(starts_as_wide_ascii(content, codec) for codec in WIDE_CODECS)
+    )
+
+
+def blob_problem(path: str, content: bytes) -> str | None:
+    if not checked_as_text(path):
+        return WIDE_TEXT if wide_text(content) else None
     try:
         content.decode("utf-8")
     except UnicodeDecodeError:
@@ -619,6 +649,25 @@ def blob_problem(content: bytes) -> str | None:
     if b"\0" in content:
         return "has a NUL byte, which a file that can carry pins must not have"
     return None
+
+
+def image_scope(root: Path, deadline: float) -> set[bytes]:
+    empty = subprocess.run(
+        ["git", "hash-object", "-t", "tree", os.devnull],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=call_timeout(deadline),
+        check=True,
+    ).stdout.strip()
+    listing = subprocess.run(
+        ["git", "diff-tree", "-r", "-z", "--name-only", empty, "HEAD", "--", *IMAGE_PATHS],
+        cwd=root,
+        capture_output=True,
+        timeout=call_timeout(deadline),
+        check=True,
+    ).stdout
+    return {path for path in listing.split(b"\0") if path}
 
 
 def tree_errors(root: Path, deadline: float) -> list[str]:
@@ -629,6 +678,7 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
         timeout=call_timeout(deadline),
         check=True,
     ).stdout
+    scope = image_scope(root, deadline)
     errors = []
     blobs: dict[str, list[str]] = {}
     for entry in listing.split(b"\0"):
@@ -640,15 +690,14 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
         if mode == GITLINK_MODE:
             errors.append(f"{path}: is a submodule, and the pins inside it are not checked")
             continue
-        if not carries_pins(path):
+        if raw not in scope:
             continue
-        if int(size) > MAX_BLOB_BYTES:
+        if checked_as_text(path) and int(size) > MAX_BLOB_BYTES:
             errors.append(f"{path}: is {size} bytes, over the {MAX_BLOB_BYTES} byte limit for a file with pins")
             continue
         blobs.setdefault(sha, []).append(path)
-    for sha, content in blob_contents(root, blobs, deadline):
-        if problem := blob_problem(content):
-            errors += [f"{path}: {problem}" for path in blobs[sha]]
+    for sha, head in blob_contents(root, blobs, deadline):
+        errors += [f"{path}: {problem}" for path in blobs[sha] if (problem := blob_problem(path, head))]
     return errors
 
 
@@ -659,7 +708,7 @@ def site_errors(root: Path, deadline: float) -> list[str]:
             errors += dockerfile_errors(path, text)
     texts = {}
     unreadable: list[str] = []
-    for path in tracked(root, "*.yml", "*.yaml", ":(exclude).github", deadline=deadline):
+    for path in tracked(root, ":(icase)*.yml", ":(icase)*.yaml", ":(exclude).github", deadline=deadline):
         if (text := readable(root, path, unreadable)) is not None:
             texts[path] = text
     for path, text in texts.items():
@@ -680,7 +729,7 @@ def site_errors(root: Path, deadline: float) -> list[str]:
         if (text := readable(root, path, errors)) is not None:
             errors += yaml_errors(path, text) + workflow_errors(path, text)
     checkers = (":(exclude)scripts/verify_pins.py", ":(exclude)examples/live-run/kubectl_guard.py")
-    for path in tracked(root, "*.py", ":(exclude)tests", *checkers, deadline=deadline):
+    for path in tracked(root, ":(icase)*.py", ":(exclude)tests", *checkers, deadline=deadline):
         if (text := readable(root, path, errors)) is not None:
             errors += python_errors(path, text)
     return errors
@@ -725,7 +774,7 @@ def occurrences(
 
 
 def pins_at(root: Path, revision: str | None, deadline: float) -> tuple[Counter[tuple[str, Pin]], list[str]]:
-    image_lines = grep(root, revision, DIGEST.pattern, ".", ":(exclude)tests", deadline=deadline)
+    image_lines = grep(root, revision, DIGEST.pattern, *IMAGE_PATHS, deadline=deadline)
     images, image_errors = occurrences(image_lines, image_pins)
     actions, action_errors = occurrences(grep(root, revision, "^", ".github/workflows", deadline=deadline), action_pins)
     return images + actions, image_errors + action_errors

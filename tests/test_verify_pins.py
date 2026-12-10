@@ -1,6 +1,8 @@
+import gzip
 import itertools
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -2032,15 +2034,6 @@ def test_a_dockerfile_with_a_nul_byte_is_refused(repository, monkeypatch):
     assert "Dockerfile: has a NUL byte, which a file that can carry pins must not have" in errors
 
 
-def test_a_binary_file_that_cannot_carry_pins_is_not_read(repository, monkeypatch):
-    (repository / "docs").mkdir()
-    (repository / "docs" / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\xff\x00\xfe")
-    commit(repository, {})
-    recorded_resolutions(monkeypatch)
-    errors = verify_pins.site_errors(repository, later())
-    assert not any("logo.png" in error for error in errors), errors
-
-
 def test_an_oversize_file_that_can_carry_pins_is_refused_with_its_path(repository, monkeypatch):
     text = "#" * verify_pins.MAX_BLOB_BYTES + f"\nFROM python:3.13.18-slim@sha256:{NODE}\n"
     commit(repository, {"Dockerfile.big": text})
@@ -2048,6 +2041,78 @@ def test_an_oversize_file_that_can_carry_pins_is_refused_with_its_path(repositor
     errors = verify_pins.site_errors(repository, later())
     expected = f"Dockerfile.big: is {len(text)} bytes, over the {verify_pins.MAX_BLOB_BYTES} byte limit"
     assert any(error.startswith(expected) for error in errors), errors
+
+
+WIDE_PIN = f"docker run python:3.13.18-slim@sha256:{ARBITRARY}\n"
+WIDE_TEXT = "is UTF-16 or UTF-32 text, which git grep cannot search for pins"
+NOT_UTF8 = "is not valid UTF-8, so a pin inside it would not be found"
+WIDE_FILES = {
+    "json_utf16": (
+        ".devcontainer/devcontainer.json",
+        f'{{"image": "python:3.13.18-slim@sha256:{ARBITRARY}"}}\n'.encode("utf-16"),
+        WIDE_TEXT,
+    ),
+    "script_utf16": ("deploy/run.sh", WIDE_PIN.encode("utf-16"), WIDE_TEXT),
+    "upper_case_compose_yaml_utf16": (
+        "compose.YAML",
+        f"services:\n  a:\n    image: python:3.13.18-slim@sha256:{ARBITRARY}\n".encode("utf-16"),
+        NOT_UTF8,
+    ),
+    "script_utf16_without_bom": ("deploy/run.sh", WIDE_PIN.encode("utf-16-le"), WIDE_TEXT),
+    "script_utf32": ("deploy/run.sh", WIDE_PIN.encode("utf-32"), WIDE_TEXT),
+    "pin_after_non_ascii_utf16_without_bom": ("deploy/run.sh", ("\u00e9 " + WIDE_PIN).encode("utf-16-be"), WIDE_TEXT),
+    "nested_tests_directory": ("deploy/tests/run.sh", WIDE_PIN.encode("utf-16"), WIDE_TEXT),
+    "over_the_size_cap": (
+        "deploy/big.sh",
+        ("#" * verify_pins.MAX_BLOB_BYTES + "\n" + WIDE_PIN).encode("utf-16"),
+        WIDE_TEXT,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", WIDE_FILES)
+def test_a_wide_text_file_where_the_image_grep_looks_fails_the_check(name, repository, monkeypatch):
+    path, content, problem = WIDE_FILES[name]
+    commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
+    (repository / path).parent.mkdir(parents=True, exist_ok=True)
+    (repository / path).write_bytes(content)
+    commit(repository, {})
+    recorded_resolutions(monkeypatch)
+    resolve, calls = upstream({})
+    problems = verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve})
+    assert f"{path}: {problem}" in problems, problems
+    assert calls == []
+
+
+READABLE_FILES = {
+    "png": (
+        "docs/logo.png",
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x06\xff\x00\xfe",
+    ),
+    "gzip": ("docs/notes.gz", gzip.compress(WIDE_PIN.encode() * 50, mtime=0)),
+    "binary_over_the_size_cap": ("docs/blob.bin", random.Random(0).randbytes(verify_pins.MAX_BLOB_BYTES + 1)),
+    "latin1_script": ("deploy/run.sh", f"docker run python:3.13.18-slim@sha256:{NODE} # caf\xe9\n".encode("latin-1")),
+    "utf16_under_top_level_tests": ("tests/run.sh", WIDE_PIN.encode("utf-16")),
+}
+
+
+@pytest.mark.parametrize("name", READABLE_FILES)
+def test_a_file_the_image_grep_reads_or_skips_is_not_refused(name, repository, monkeypatch):
+    path, content = READABLE_FILES[name]
+    (repository / path).parent.mkdir(parents=True, exist_ok=True)
+    (repository / path).write_bytes(content)
+    commit(repository, {})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert not any(path in error for error in errors), errors
+
+
+def test_an_upper_case_compose_suffix_is_resolved_and_checked(repository, monkeypatch):
+    commit(repository, {"compose.YAML": "services:\n  a:\n    image: python:3\n"})
+    calls = recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert f"compose.YAML:3: {verify_pins.UNPINNED}: image: python:3" in errors
+    assert calls == ["compose.YAML"]
 
 
 def test_git_is_asked_for_the_next_blob_only_after_the_last_one_is_read(repository):
