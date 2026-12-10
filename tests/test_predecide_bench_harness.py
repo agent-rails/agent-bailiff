@@ -1,20 +1,33 @@
 import json
 import os
+import re
+import select
+import shutil
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
+from collections import namedtuple
 from pathlib import Path
 
+import predecide_bench_janitor
 import pytest
 import test_predecide_bench
 from test_predecide_bench import (
+    GO_DIRECTORY,
+    MAX_PLAN_BYTES,
     MIN_CALL_SECONDS,
     MIN_VICTIM_RESULTS,
     MIN_VICTIM_SUCCESS_RATE,
     NativeUpstream,
+    RecordedScanWorker,
     bench_gateway,
+    build_native,
+    check_plan_fits,
     requests_per_client,
+    scan_worker_records,
     start_gateway,
     summarize_group,
     unmet_gates,
@@ -23,30 +36,185 @@ from test_predecide_bench import (
 from test_redactor_gateway_load_bench import NOISY, VICTIM
 
 from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_config
+from agent_bailiff.custodian import scan_workers as scan_workers_module
+from agent_bailiff.custodian.scan_workers import ScanWorkers
 
 TESTS = Path(__file__).resolve().parent
 EXIT_SECONDS = 10
-GROUP_SCRIPT = """
-import os, shutil, signal, subprocess, sys
+PREAMBLE = """
+import multiprocessing, os, shutil, signal, subprocess, sys, time
 from pathlib import Path
+from predecide_bench_janitor import started_at
 from test_predecide_bench import ProcessGroup
 
-group = ProcessGroup(Path(sys.argv[1]))
-child = subprocess.Popen(["sleep", "60"], process_group=group.pgid)
-print(child.pid, flush=True)
-if sys.argv[3] == "gone":
-    shutil.rmtree(sys.argv[1])
-os.kill(os.getpid(), int(sys.argv[2]))
+workdir = Path(sys.argv[1])
+pipe = int(sys.argv[2])
+mode = sys.argv[3]
+fork = multiprocessing.get_context("fork")
+QUIET = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def quiet():
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+"""
+GROUP_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+child = subprocess.Popen(["sleep", "60"], stdout=pipe, process_group=group.pgid, **QUIET)
+print(child.pid, group.pgid, flush=True)
+if mode == "gone":
+    shutil.rmtree(workdir)
+if mode == "refused":
+    shutil.rmtree = lambda path: os.rmdir(path)
+os.kill(os.getpid(), int(sys.argv[4]))
 signal.pause()
 """
+)
+LEADER_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+child = subprocess.Popen(["sleep", "60"], stdout=pipe, process_group=group.pgid, **QUIET)
+os.close(pipe)
+print(child.pid, group.pgid, flush=True)
+os.kill(group.pgid, signal.SIGKILL)
+time.sleep(60)
+"""
+)
+CHILDREN_SCRIPT = (
+    PREAMBLE
+    + """
+marker = sys.argv[4]
 
 
-def gone(pid):
+def bystander():
+    quiet()
+    time.sleep(30)
+
+
+def own():
+    quiet()
+    signal.signal(signal.SIGTERM, lambda *_: (Path(marker).write_text("terminated"), os._exit(0)))
+    Path(marker + ".ready").touch()
+    time.sleep(30)
+
+
+group = ProcessGroup(workdir)
+mine, other = fork.Process(target=own), fork.Process(target=bystander)
+mine.start()
+other.start()
+group.track(mine)
+while not Path(marker + ".ready").exists():
+    time.sleep(0.01)
+print(mine.pid, other.pid, flush=True)
+os.kill(os.getpid(), signal.SIGTERM)
+signal.pause()
+"""
+)
+CHAIN_SCRIPT = (
+    PREAMBLE
+    + """
+mark = Path(sys.argv[4])
+
+
+def earlier(*_):
+    with mark.open("a") as file:
+        file.write("earlier handler\\n")
+
+
+def resignalling():
+    quiet()
+    signal.signal(signal.SIGTERM, lambda *_: (os.kill(os.getppid(), signal.SIGTERM), time.sleep(0.5), os._exit(0)))
+    Path(f"{mark}.ready").touch()
+    time.sleep(30)
+
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN if mode == "ignored" else earlier)
+group = ProcessGroup(workdir)
+if mode == "reentered":
+    child = fork.Process(target=resignalling)
+    child.start()
+    group.track(child)
+    while not Path(f"{mark}.ready").exists():
+        time.sleep(0.01)
+print(group.pgid, flush=True)
+os.kill(os.getpid(), signal.SIGTERM)
+time.sleep(1)
+print("survived", flush=True)
+"""
+)
+WORKER_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+worker = subprocess.Popen(["sleep", "60"], stdout=pipe, start_new_session=True, **QUIET)
+group.record_workers([(worker.pid, started_at(worker.pid))])
+print(worker.pid, group.pgid, flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+)
+LEADER_THEN_BENCH_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+member = subprocess.Popen(["sleep", "60"], process_group=group.pgid, **QUIET)
+worker = subprocess.Popen(["sleep", "60"], stdout=pipe, start_new_session=True, **QUIET)
+group.record_workers([(worker.pid, started_at(worker.pid))])
+print(worker.pid, group.pgid, flush=True)
+os.kill(group.pgid, signal.SIGKILL)
+member.wait()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+)
+UNRELATED_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+unrelated = subprocess.Popen(["sleep", "60"], stdout=pipe, start_new_session=True, **QUIET)
+group.record_workers([(unrelated.pid, "Thu Jan  1 00:00:00 1970")])
+print(unrelated.pid, group.pgid, flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+)
+JANITOR_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+print(group.janitor.pid, group.pgid, flush=True)
+time.sleep(60)
+"""
+)
+MIB = 1024 * 1024
+Usage = namedtuple("Usage", "total used free")
+
+
+def exited(descriptor):
+    deadline = time.monotonic() + EXIT_SECONDS
+    while True:
+        readable, _, _ = select.select([descriptor], [], [], max(deadline - time.monotonic(), 0))
+        if not readable:
+            return False
+        if not os.read(descriptor, 1):
+            return True
+
+
+def removed(path):
+    deadline = time.monotonic() + EXIT_SECONDS
+    while path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not path.exists()
+
+
+def ended(pid):
     deadline = time.monotonic() + EXIT_SECONDS
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        state = subprocess.run(
+            [predecide_bench_janitor.PS, "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5
+        ).stdout.strip()
+        if not state or state.startswith("Z"):
             return True
         time.sleep(0.05)
     return False
@@ -143,6 +311,19 @@ def test_an_upstream_that_prints_no_port_line_is_killed(tmp_path, monkeypatch, o
     assert process.returncode == -signal.SIGKILL
 
 
+@pytest.mark.parametrize("output", ["PORT 12\\nready\\n", "PORT 12\\nextra", "PORT 12\\n\\n\\n"])
+def test_an_upstream_that_prints_more_after_the_port_line_is_accepted(tmp_path, output):
+    upstream = tmp_path / "upstream"
+    upstream.write_text(f"#!/bin/sh\nprintf '{output}'\nexec sleep 60\n")
+    upstream.chmod(0o700)
+
+    running = NativeUpstream(upstream, tmp_path, None)
+    try:
+        assert running.port == 12
+    finally:
+        running.stop()
+
+
 def test_the_gateway_config_the_bench_starts_passes_check_config(tmp_path, monkeypatch):
     started = []
     monkeypatch.setattr(
@@ -157,33 +338,429 @@ def test_the_gateway_config_the_bench_starts_passes_check_config(tmp_path, monke
     assert not {"tracing", "metrics"} & set(config["config"])
 
 
-def run_grouped_bench(workdir, signum, workdir_state):
-    return subprocess.run(
-        [sys.executable, "-c", GROUP_SCRIPT, str(workdir), str(int(signum)), workdir_state],
-        cwd=TESTS,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+def start_bench(script, workdir, *arguments):
+    read, write = os.pipe()
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-c", script, str(workdir), str(write), *map(str, arguments)],
+            cwd=TESTS,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            pass_fds=(write,),
+        )
+    except BaseException:
+        os.close(read)
+        raise
+    finally:
+        os.close(write)
+    return process, read
+
+
+def finish(process, read, pids):
+    for pid in pids:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    process.kill()
+    process.communicate()
+    os.close(read)
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
 def test_the_bench_s_grouped_children_die_with_it(tmp_path, signum):
     workdir = tmp_path / "work"
     workdir.mkdir()
+    process, read = start_bench(GROUP_SCRIPT, workdir, "kept", int(signum))
+    try:
+        _child, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
 
-    bench = run_grouped_bench(workdir, signum, "kept")
+        assert process.returncode == -signum, process.stderr.read()
+        assert exited(read)
+    finally:
+        finish(process, read, [int(pgid)])
 
-    assert bench.returncode == -signum, bench.stderr
-    assert gone(int(bench.stdout))
-    assert workdir.exists() == (signum == signal.SIGKILL)
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
+def test_the_bench_s_workdir_is_removed_whichever_signal_ends_it(tmp_path, signum):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    (workdir / "kept").touch()
+    process, read = start_bench(GROUP_SCRIPT, workdir, "kept", int(signum))
+    try:
+        _child, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
+
+        assert removed(workdir)
+    finally:
+        finish(process, read, [int(pgid)])
 
 
 def test_the_bench_still_dies_by_sigterm_when_its_cleanup_fails(tmp_path):
     workdir = tmp_path / "work"
     workdir.mkdir()
+    process, read = start_bench(GROUP_SCRIPT, workdir, "gone", int(signal.SIGTERM))
+    try:
+        _child, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
 
-    bench = run_grouped_bench(workdir, signal.SIGTERM, "gone")
+        assert process.returncode == -signal.SIGTERM, process.stderr.read()
+        assert exited(read)
+    finally:
+        finish(process, read, [int(pgid)])
 
-    assert bench.returncode == -signal.SIGTERM, bench.stderr
-    assert gone(int(bench.stdout))
+
+def test_the_group_dies_when_its_leader_dies_before_the_bench(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(LEADER_SCRIPT, workdir, "kept")
+    try:
+        _child, pgid = process.stdout.readline().split()
+
+        assert exited(read)
+        assert process.poll() is None
+    finally:
+        finish(process, read, [int(pgid)])
+
+
+def test_the_janitor_still_cleans_up_when_the_leader_dies_before_the_bench(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(LEADER_THEN_BENCH_SCRIPT, workdir, "kept")
+    try:
+        worker, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == -signal.SIGKILL, process.stderr.read()
+        assert removed(workdir)
+        assert exited(read)
+    finally:
+        finish(process, read, [int(pgid), int(worker)])
+
+
+def test_the_watcher_never_signals_the_group_after_the_janitor_reaps_its_leader(monkeypatch):
+    waited, released = threading.Event(), threading.Event()
+    real_waitid, real_killpg = os.waitid, os.killpg
+    signalled = []
+
+    def paused_waitid(*arguments):
+        result = real_waitid(*arguments)
+        waited.set()
+        released.wait(EXIT_SECONDS)
+        return result
+
+    def recording_killpg(pgid, signum):
+        signalled.append(leader.reaped)
+        real_killpg(pgid, signum)
+
+    monkeypatch.setattr(predecide_bench_janitor.os, "waitid", paused_waitid)
+    monkeypatch.setattr(predecide_bench_janitor.os, "killpg", recording_killpg)
+    leader = predecide_bench_janitor.Leader()
+    watcher = threading.Thread(target=leader.watch)
+    watcher.start()
+    try:
+        os.kill(leader.pgid, signal.SIGKILL)
+        assert waited.wait(EXIT_SECONDS)
+        leader.stop()
+    finally:
+        released.set()
+        watcher.join(EXIT_SECONDS)
+
+    assert not watcher.is_alive()
+    assert signalled == [False]
+
+
+def test_the_group_leader_exits_when_the_janitor_is_killed(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(JANITOR_SCRIPT, workdir, "kept")
+    leader_ended = False
+    try:
+        janitor, pgid = map(int, process.stdout.readline().split())
+        os.kill(janitor, signal.SIGKILL)
+        leader_ended = ended(pgid)
+
+        assert leader_ended
+    finally:
+        finish(process, read, [] if leader_ended else [pgid])
+
+
+def test_a_scan_worker_the_bench_recorded_is_killed_with_it(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(WORKER_SCRIPT, workdir, "kept")
+    try:
+        worker, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
+
+        assert exited(read)
+    finally:
+        finish(process, read, [int(pgid), int(worker)])
+
+
+def test_a_recorded_pid_that_started_at_another_time_is_not_killed(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(UNRELATED_SCRIPT, workdir, "kept")
+    unrelated = None
+    try:
+        unrelated, pgid = map(int, process.stdout.readline().split())
+        process.wait(EXIT_SECONDS)
+
+        assert removed(workdir)
+        readable, _, _ = select.select([read], [], [], 1)
+        assert not readable
+    finally:
+        if unrelated is not None:
+            try:
+                os.kill(unrelated, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        finish(process, read, [])
+
+
+def test_a_ps_that_times_out_for_one_worker_still_lets_the_next_worker_be_killed(tmp_path, monkeypatch):
+    first = subprocess.Popen(["sleep", "60"])
+    second = subprocess.Popen(["sleep", "60"])
+    try:
+        workers = {process.pid: predecide_bench_janitor.started_at(process.pid) for process in (first, second)}
+        fake_ps = tmp_path / "ps"
+        fake_ps.write_text(f'#!/bin/sh\nif [ "$4" = {first.pid} ]; then exec sleep 5; fi\nexec /bin/ps "$@"\n')
+        fake_ps.chmod(0o700)
+        monkeypatch.setattr(predecide_bench_janitor, "PS", str(fake_ps))
+        monkeypatch.setattr(predecide_bench_janitor, "PS_SECONDS", 0.5)
+
+        with pytest.raises(ExceptionGroup) as failed:
+            predecide_bench_janitor.kill_workers(workers)
+
+        assert [type(error) for error in failed.value.exceptions] == [subprocess.TimeoutExpired]
+        assert second.wait(EXIT_SECONDS) == -signal.SIGKILL
+        assert first.poll() is None
+    finally:
+        for process in (first, second):
+            process.kill()
+            process.wait()
+
+
+def spawned_scan_workers(monkeypatch):
+    spawned = []
+
+    class RecordingPopen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            spawned.append(self)
+
+    monkeypatch.setattr(scan_workers_module.subprocess, "Popen", RecordingPopen)
+    return spawned
+
+
+def timed_out(pid):
+    raise subprocess.TimeoutExpired([predecide_bench_janitor.PS], predecide_bench_janitor.PS_SECONDS)
+
+
+@pytest.mark.parametrize(
+    ("lookup", "failure"), [(timed_out, subprocess.TimeoutExpired), (lambda pid: "", AssertionError)]
+)
+def test_a_scan_worker_whose_start_time_cannot_be_read_is_killed_and_reaped(monkeypatch, lookup, failure):
+    spawned = spawned_scan_workers(monkeypatch)
+    monkeypatch.setattr(test_predecide_bench, "started_at", lookup)
+
+    with pytest.raises(failure):
+        RecordedScanWorker(["sleep", "60"])
+
+    [process] = spawned
+    assert process.returncode == -signal.SIGKILL
+    assert process.stdin.closed and process.stdout.closed
+
+
+def test_the_bench_records_each_scan_worker_with_the_start_time_it_had_when_spawned(monkeypatch):
+    monkeypatch.setattr(scan_workers_module, "ScanWorker", RecordedScanWorker)
+    workers = ScanWorkers(2)
+    workers.start()
+    try:
+        records = scan_worker_records(workers)
+
+        assert len(records) == 2
+        for pid, started in records:
+            assert started
+            assert started == predecide_bench_janitor.started_at(pid)
+    finally:
+        workers.close()
+
+
+def test_a_sigterm_stops_only_the_children_the_bench_tracks_and_lets_them_clean_up(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    marker = tmp_path / "marker"
+    process, read = start_bench(CHILDREN_SCRIPT, workdir, "kept", marker)
+    bystander = None
+    try:
+        mine, bystander = map(int, process.stdout.readline().split())
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == -signal.SIGTERM, process.stderr.read()
+        assert marker.read_text() == "terminated"
+        os.kill(bystander, 0)
+    finally:
+        if bystander is not None:
+            try:
+                os.kill(bystander, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        finish(process, read, [])
+
+
+@pytest.mark.parametrize(
+    ("mode", "earlier_runs"), [("returned", ["earlier handler"]), ("ignored", []), ("reentered", ["earlier handler"])]
+)
+def test_a_sigterm_runs_the_earlier_handler_once_and_still_ends_the_bench(tmp_path, mode, earlier_runs):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    marker = tmp_path / "marker"
+    marker.touch()
+    process, read = start_bench(CHAIN_SCRIPT, workdir, mode, marker)
+    try:
+        pgid = int(process.stdout.readline())
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == -signal.SIGTERM, process.stderr.read()
+        assert marker.read_text().splitlines() == earlier_runs
+        assert not workdir.exists()
+    finally:
+        finish(process, read, [pgid])
+
+
+def test_the_janitor_removes_the_workdir_when_the_bench_cannot(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    (workdir / "kept").touch()
+    process, read = start_bench(GROUP_SCRIPT, workdir, "refused", int(signal.SIGTERM))
+    try:
+        _child, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == -signal.SIGTERM, process.stderr.read()
+        assert removed(workdir)
+    finally:
+        finish(process, read, [int(pgid)])
+
+
+def test_a_pipe_reports_a_child_exit_that_kill_zero_misses():
+    read, write = os.pipe()
+    child = subprocess.Popen(["true"], stdout=write)
+    os.close(write)
+    try:
+        assert exited(read)
+        os.kill(child.pid, 0)
+    finally:
+        child.wait()
+        os.close(read)
+
+
+def test_a_plan_over_the_byte_cap_is_refused_before_any_file_is_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_predecide_bench, "MAX_PLAN_BYTES", 1024)
+
+    with pytest.raises(AssertionError, match="byte cap"):
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, pause=0.05)])
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_plan_the_disk_cannot_hold_is_refused_before_any_file_is_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_predecide_bench, "free_disk", lambda directory: 1)
+
+    with pytest.raises(AssertionError, match="must stay free"):
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, pause=0.05)])
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_plan_with_more_clients_than_descriptors_is_refused_before_any_file_is_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_predecide_bench, "descriptor_limit", lambda: 100)
+    noisy = dict(NOISY, pause=0, clients=64)
+
+    with pytest.raises(AssertionError, match="descriptors"):
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [noisy])
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_bench_s_own_load_fits_and_ten_times_the_clients_and_seconds_does_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_predecide_bench, "free_disk", lambda directory: 1 << 40)
+    monkeypatch.setattr(test_predecide_bench, "descriptor_limit", lambda: 1 << 20)
+    victim = dict(VICTIM, pause=0.05)
+    noisy = dict(NOISY, pause=0)
+
+    check_plan_fits(tmp_path, 45, [victim, noisy])
+    with pytest.raises(AssertionError, match="byte cap"):
+        check_plan_fits(tmp_path, 450, [dict(victim, clients=20), dict(noisy, clients=640)])
+
+    assert MAX_PLAN_BYTES == 1024**3
+
+
+def go_satisfies_the_module():
+    if shutil.which("go") is None:
+        return False
+    needed = re.search(r"^go (\S+)$", (GO_DIRECTORY / "go.mod").read_text(), re.MULTILINE).group(1)
+    have = subprocess.run(["go", "env", "GOVERSION"], capture_output=True, text=True, check=True).stdout.strip()
+
+    def numbers(version):
+        return tuple(int(part) for part in re.findall(r"\d+", version))
+
+    return numbers(have.removeprefix("go")) >= numbers(needed)
+
+
+@pytest.fixture(scope="module")
+def native(tmp_path_factory):
+    return build_native(tmp_path_factory.mktemp("nativeload"))
+
+
+@pytest.mark.skipif(
+    os.environ.get("AGENT_BAILIFF_TEST_GO") != "1" and not go_satisfies_the_module(),
+    reason="needs a Go toolchain that satisfies benchmarks/nativeload/go.mod, or AGENT_BAILIFF_TEST_GO=1 to require it",
+)
+def test_the_upstream_drops_a_client_that_stops_reading_its_response(native, tmp_path):
+    size = 32 * MIB
+    (tmp_path / "victim.json").write_text(json.dumps({"x": "a" * size}))
+    (tmp_path / "noisy.json").write_text("{}")
+    upstream = subprocess.Popen(
+        [
+            native,
+            "upstream",
+            "-victim",
+            tmp_path / "victim.json",
+            "-noisy",
+            tmp_path / "noisy.json",
+            "-write-timeout",
+            "500ms",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        port = int(upstream.stdout.readline().split()[1])
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"arguments": {"ticket": "victim-1"}}}
+        )
+        client = socket.socket()
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        client.connect(("127.0.0.1", port))
+        head = f"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(body)}"
+        request = f"{head}\r\n\r\n{body}"
+        client.sendall(request.encode())
+        time.sleep(2)
+        client.settimeout(EXIT_SECONDS)
+        received = 0
+        try:
+            while chunk := client.recv(MIB):
+                received += len(chunk)
+        except (ConnectionResetError, TimeoutError):
+            pass
+        client.close()
+
+        assert received < size
+    finally:
+        upstream.kill()
+        upstream.wait()
+        upstream.stdout.close()

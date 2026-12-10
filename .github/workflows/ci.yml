@@ -30,8 +30,13 @@ jobs:
       - run: |
           python -m venv "$RUNNER_TEMP/aw030"
           "$RUNNER_TEMP/aw030/bin/python" -m pip install --require-hashes -r requirements-aw030.txt
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: benchmarks/nativeload/go.mod
+          cache: false
       - run: pytest -q
         env:
+          AGENT_BAILIFF_TEST_GO: "1"
           AGENT_BAILIFF_TEST_OTHER_USER: bailiff-other
           AW_030_VENV: ${{ runner.temp }}/aw030
 
