@@ -23,7 +23,7 @@ EGRESS = {
     "github-mcp-tls": {"egress"},
 }
 PUBLISHED = {"jaeger", "gitea-mcp-spike", "gateway"}
-LISTENER_ENVIRONMENT = {"ADMIN_ADDR", "STATS_ADDR", "READINESS_ADDR"}
+GATEWAY_IMAGE = re.compile(r"ghcr\.io/agentgateway/agentgateway(:[^@/]+)?(@[^@/]+)?")
 GITEA_MCP = ("gitea-mcp", "gitea-mcp-spike")
 GITEA_ONLY = (
     "gitea", "gitea-mcp-tls", "gitea-mcp", "gitea-secret", "gitea-admin", "bootstrap", "credential-put", "agent-key",
@@ -254,12 +254,15 @@ def test_the_gateway_reads_its_config_read_only(config):
         assert mounts["gateway-config"]["read_only"] is True
 
 
-def test_no_agentgateway_service_overrides_a_listener_address_from_its_environment(config):
-    image = config["services"]["gateway"]["image"]
-    gateways = {name: service for name, service in config["services"].items() if service.get("image") == image}
+def test_no_agentgateway_service_sets_an_environment(config):
+    gateways = {
+        name: service
+        for name, service in config["services"].items()
+        if GATEWAY_IMAGE.fullmatch(service.get("image", ""))
+    }
     assert gateways.keys() == {"gateway", "gitea-mcp-tls", "github-mcp-tls"}
     for name, service in gateways.items():
-        assert not LISTENER_ENVIRONMENT & set(service.get("environment") or {}), name
+        assert not service.get("environment"), name
 
 
 @pytest.mark.parametrize("name", GITEA_MCP)
