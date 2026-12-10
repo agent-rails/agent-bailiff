@@ -5,6 +5,7 @@ import functools
 import json
 import math
 import random
+import re
 import threading
 import time
 import urllib.parse
@@ -81,6 +82,8 @@ BINDING_PATHS = (
 BINDING_KINDS = ("cluster role binding", "role binding")
 REVIEWED_GROUPS = (None, "system:nodes", "system:masters")
 METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
+POD_NAME = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
+POD_NAME_MAX_LENGTH = 253
 Review = tuple[str, str, str | None, str | None, str | None, tuple[str, ...]]
 
 
@@ -404,7 +407,9 @@ def _shown_path(path: str) -> str:
     return f"{base} (next page)" if separator else base
 
 
-def _malformed_slice(endpoint_slice: Mapping[str, Any]) -> str | None:
+def _malformed_slice(endpoint_slice: object) -> str | None:
+    if not isinstance(endpoint_slice, dict):
+        return "an EndpointSlice that is not an object"
     metadata = endpoint_slice.get("metadata", {})
     if not isinstance(metadata, dict):
         return "an EndpointSlice whose metadata is not an object"
@@ -627,8 +632,8 @@ class WebhookAudit:
         problems.extend(self._access_reviews())
         return problems
 
-    def _list(self, path: str, kind: str, accept: str = "application/json") -> list[dict[str, Any]]:
-        listed: list[dict[str, Any]] = []
+    def _list(self, path: str, kind: str, accept: str = "application/json", objects_only: bool = True) -> list[Any]:
+        listed: list[Any] = []
         page_path = path
         for _ in range(MAX_PAGES):
             page = self._request("GET", page_path, accept=accept)
@@ -636,7 +641,7 @@ class WebhookAudit:
             metadata = page.get("metadata", {})
             if not isinstance(items, list) or not isinstance(metadata, dict):
                 raise ValueError(f"webhook audit API returned {kind} without items")
-            if not all(isinstance(item, dict) for item in items):
+            if objects_only and not all(isinstance(item, dict) for item in items):
                 raise ValueError(f"webhook audit API returned {kind} that are not objects")
             listed.extend(items)
             token = metadata.get("continue", "")
@@ -713,6 +718,7 @@ class WebhookAudit:
                 f"/apis/discovery.k8s.io/v1/namespaces/{self._webhook_namespace}/endpointslices"
                 f"?labelSelector=kubernetes.io%2Fservice-name%3D{NAME}&limit=500",
                 "EndpointSlices",
+                objects_only=False,
             )
         except ValueError as exc:
             raise _incomplete("EndpointSlice", exc) from None
@@ -721,13 +727,16 @@ class WebhookAudit:
                 f"endpoint: {exc}; grant the audit account list on EndpointSlices with "
                 "agent-bailiff effector manifests --webhook-namespace, then rerun audit"
             ]
-        for endpoint_slice in slices:
-            malformed = _malformed_slice(endpoint_slice)
-            if malformed:
-                return [f"endpoint: webhook audit API returned {malformed}; rerun audit"]
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
+            malformed = _malformed_slice(endpoint_slice)
+            if malformed:
+                problems.append(
+                    f"endpoint: webhook audit API returned {malformed}; inspect the EndpointSlices of Service "
+                    f"{self._webhook_namespace}/{NAME} and the API response that returned them, then rerun audit"
+                )
+                continue
             slice_name = endpoint_slice.get("metadata", {}).get("name", "<unnamed>")
             for endpoint in endpoint_slice.get("endpoints") or []:
                 addresses = endpoint.get("addresses") or []
@@ -737,6 +746,8 @@ class WebhookAudit:
                     reference.get("kind") != "Pod"
                     or reference.get("namespace") != self._webhook_namespace
                     or not isinstance(pod_name, str)
+                    or len(pod_name) > POD_NAME_MAX_LENGTH
+                    or not POD_NAME.fullmatch(pod_name)
                 ):
                     problems.append(
                         f"endpoint: {addresses} in EndpointSlice {self._webhook_namespace}/{slice_name} does not "

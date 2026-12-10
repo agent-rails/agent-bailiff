@@ -15,7 +15,13 @@ from agent_bailiff.decide.decider import DocketWriter, SuspensionCheck
 from agent_bailiff.docket.client import UNACKNOWLEDGED, DocketError
 from agent_bailiff.docket.entry import Entry, Record
 from agent_bailiff.effector.catalog import LABEL, CatalogOperation, KubernetesCall, OperationCatalog
-from agent_bailiff.effector.kubernetes import KubernetesClient, TokenExpired
+from agent_bailiff.effector.kubernetes import (
+    KubernetesClient,
+    RequestUnsent,
+    TokenExpired,
+    TokenUnchecked,
+    TokenUnusable,
+)
 from agent_bailiff.effector.release import CheckedCall, ReleaseCheck, ReleaseRefused
 from agent_bailiff.strict_json import parse_strict_json
 
@@ -72,15 +78,16 @@ class Effector:
         try:
             checked = self._check.verify(params.get("name"), params.get("arguments", {}), release_token, now)
             self._check.unclaimed(checked, now)
-            if self._client.token_expired():
-                event = {
-                    "event": "effector_token_expired",
-                    "op_id": checked.release.op_id,
-                    "tenant": checked.release.tenant,
-                    "task": checked.release.task,
-                }
-                logger.warning("%s", json.dumps(event, sort_keys=True))
+            token_state = self._client.token_state()
+            if token_state == "expired":
+                _log_token_refusal("token_expired", checked)
                 return _error("token_expired")
+            if token_state == "unusable":
+                _log_token_refusal("token_unusable", checked)
+                return _error("token_unusable")
+            if token_state != "usable":
+                _log_token_refusal("token_unchecked", checked)
+                return _error("token_unchecked")
             self._check.claim(checked, now)
         except ReleaseRefused as refusal:
             logger.warning("effector refused a call: %s", refusal.reason)
@@ -111,6 +118,18 @@ class Effector:
             logger.warning("effector refused a call: its cluster token has expired")
             self._refuse_outcome(checked, attempt, "token_expired", now)
             return _error("token_expired")
+        except TokenUnusable as exc:
+            logger.warning("effector refused a call: its cluster token cannot be used: %s", exc)
+            self._refuse_outcome(checked, attempt, "token_unusable", now)
+            return _error("token_unusable")
+        except TokenUnchecked:
+            logger.exception("effector refused a call: its clock could not be read before the send")
+            self._refuse_outcome(checked, attempt, "token_unchecked", now)
+            return _error("token_unchecked")
+        except RequestUnsent:
+            logger.exception("effector refused a call: its request could not be built")
+            self._refuse_outcome(checked, attempt, "request_unsent", now)
+            return _error("request_unsent")
         except Exception:
             logger.exception("kubernetes call failed; the outcome is unknown")
             self._record(
@@ -199,6 +218,16 @@ class Effector:
         if isinstance(record, Record) and record.entry == entry and record.writer == self._config.docket_writer:
             return "recorded"
         return "unacknowledged"
+
+
+def _log_token_refusal(reason: str, checked: CheckedCall) -> None:
+    event = {
+        "event": f"effector_{reason}",
+        "op_id": checked.release.op_id,
+        "tenant": checked.release.tenant,
+        "task": checked.release.task,
+    }
+    logger.warning("%s", json.dumps(event, sort_keys=True))
 
 
 def _error(reason: str) -> dict[str, Any]:

@@ -74,7 +74,7 @@ writer = test_agentgateway_e2e.writer
 
 bench = pytest.mark.skipif(
     os.environ.get("AGENT_BAILIFF_TEST_REDACTOR_BENCH") != "1" or test_agentgateway_e2e.BINARY is None,
-    reason="set AGENT_BAILIFF_TEST_REDACTOR_BENCH=1 and cache agentgateway v1.7.0 to load the redactor through it",
+    reason="set AGENT_BAILIFF_TEST_REDACTOR_BENCH=1 and cache agentgateway v1.8.1 to load the redactor through it",
 )
 
 ROUTES = ToolRoutes([ToolRoute("deploy", "create_ticket", "deploy.service", "env/staging/api")])
@@ -896,7 +896,7 @@ def test_redactor_load_through_agentgateway(binary, workdir, private, make_decid
         "host": recorded,
         "measured_at": (
             "BailiffClient threads in a separate process calling a non-idempotent create_ticket tool through "
-            "agentgateway v1.7.0 with decide, custodian and redactor processors; the upstream runs in the client "
+            "agentgateway v1.8.1 with decide, custodian and redactor processors; the upstream runs in the client "
             "process and counts each execution by ticket; decide, custodian, redactor and the docket sink share "
             "the test process"
         ),
@@ -1094,7 +1094,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         "recorded_at": now.isoformat(timespec="seconds"),
         "host": recorded,
         "measured_at": (
-            "two tenants calling a non-idempotent create_ticket tool through agentgateway v1.7.0 at the same time; "
+            "two tenants calling a non-idempotent create_ticket tool through agentgateway v1.8.1 at the same time; "
             "decide, custodian, redactor and the docket sink share the test process; the upstream runs in the client "
             "process and picks the result by tenant"
         ),
