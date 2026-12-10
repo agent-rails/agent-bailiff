@@ -203,6 +203,7 @@ class ProcessGroup:
         self.workdir = workdir
         self.children = []
         self.closed = False
+        self.terminating = False
         self.janitor = subprocess.Popen(
             [sys.executable, "-I", str(JANITOR), str(workdir)],
             stdin=subprocess.PIPE,
@@ -231,10 +232,13 @@ class ProcessGroup:
         self.janitor.stdin.flush()
 
     def terminated(self, signum, frame):
+        if self.terminating:
+            return
+        self.terminating = True
         try:
             self.stop_children()
-            self.close()
             shutil.rmtree(self.workdir)
+            self.close()
         finally:
             self.chain(signum, frame)
 
@@ -250,10 +254,11 @@ class ProcessGroup:
                 child.join()
 
     def chain(self, signum, frame):
-        signal.signal(signum, self.previous)
-        if callable(self.previous):
-            self.previous(signum, frame)
-        elif self.previous == signal.SIG_DFL:
+        try:
+            if callable(self.previous):
+                self.previous(signum, frame)
+        finally:
+            signal.signal(signum, signal.SIG_DFL)
             os.kill(os.getpid(), signum)
 
     def close(self):

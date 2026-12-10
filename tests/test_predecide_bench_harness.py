@@ -67,6 +67,8 @@ child = subprocess.Popen(["sleep", "60"], stdout=pipe, process_group=group.pgid,
 print(child.pid, group.pgid, flush=True)
 if mode == "gone":
     shutil.rmtree(workdir)
+if mode == "refused":
+    shutil.rmtree = lambda path: os.rmdir(path)
 os.kill(os.getpid(), int(sys.argv[4]))
 signal.pause()
 """
@@ -116,8 +118,28 @@ CHAIN_SCRIPT = (
     PREAMBLE
     + """
 mark = Path(sys.argv[4])
-signal.signal(signal.SIGTERM, lambda *_: mark.write_text("earlier handler"))
+
+
+def earlier(*_):
+    with mark.open("a") as file:
+        file.write("earlier handler\\n")
+
+
+def resignalling():
+    quiet()
+    signal.signal(signal.SIGTERM, lambda *_: (os.kill(os.getppid(), signal.SIGTERM), time.sleep(0.5), os._exit(0)))
+    Path(f"{mark}.ready").touch()
+    time.sleep(30)
+
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN if mode == "ignored" else earlier)
 group = ProcessGroup(workdir)
+if mode == "reentered":
+    child = fork.Process(target=resignalling)
+    child.start()
+    group.track(child)
+    while not Path(f"{mark}.ready").exists():
+        time.sleep(0.01)
 print(group.pgid, flush=True)
 os.kill(os.getpid(), signal.SIGTERM)
 time.sleep(1)
@@ -536,20 +558,39 @@ def test_a_sigterm_stops_only_the_children_the_bench_tracks_and_lets_them_clean_
         finish(process, read, [])
 
 
-def test_a_sigterm_runs_the_handler_that_was_installed_before_the_bench(tmp_path):
+@pytest.mark.parametrize(
+    ("mode", "earlier_runs"), [("returned", ["earlier handler"]), ("ignored", []), ("reentered", ["earlier handler"])]
+)
+def test_a_sigterm_runs_the_earlier_handler_once_and_still_ends_the_bench(tmp_path, mode, earlier_runs):
     workdir = tmp_path / "work"
     workdir.mkdir()
     marker = tmp_path / "marker"
-    process, read = start_bench(CHAIN_SCRIPT, workdir, "kept", marker)
+    marker.touch()
+    process, read = start_bench(CHAIN_SCRIPT, workdir, mode, marker)
     try:
         pgid = int(process.stdout.readline())
         process.wait(EXIT_SECONDS)
 
-        assert process.returncode == 0, process.stderr.read()
-        assert marker.read_text() == "earlier handler"
+        assert process.returncode == -signal.SIGTERM, process.stderr.read()
+        assert marker.read_text().splitlines() == earlier_runs
         assert not workdir.exists()
     finally:
         finish(process, read, [pgid])
+
+
+def test_the_janitor_removes_the_workdir_when_the_bench_cannot(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    (workdir / "kept").touch()
+    process, read = start_bench(GROUP_SCRIPT, workdir, "refused", int(signal.SIGTERM))
+    try:
+        _child, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == -signal.SIGTERM, process.stderr.read()
+        assert removed(workdir)
+    finally:
+        finish(process, read, [int(pgid)])
 
 
 def test_a_pipe_reports_a_child_exit_that_kill_zero_misses():
