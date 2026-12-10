@@ -13,12 +13,16 @@ from test_predecide_bench import (
     MIN_VICTIM_RESULTS,
     MIN_VICTIM_SUCCESS_RATE,
     NativeUpstream,
+    bench_gateway,
     requests_per_client,
+    start_gateway,
     summarize_group,
     unmet_gates,
     write_plan,
 )
 from test_redactor_gateway_load_bench import NOISY, VICTIM
+
+from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_config
 
 TESTS = Path(__file__).resolve().parent
 EXIT_SECONDS = 10
@@ -137,6 +141,20 @@ def test_an_upstream_that_prints_no_port_line_is_killed(tmp_path, monkeypatch, o
 
     [process] = started
     assert process.returncode == -signal.SIGKILL
+
+
+def test_the_gateway_config_the_bench_starts_passes_check_config(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(
+        test_predecide_bench, "Gateway", lambda binary, config, directory, process_group: started.append(config)
+    )
+    sockets = {name: tmp_path / f"{name}.sock" for name in ("decide", "custodian", "redactor")}
+    config, expected = bench_gateway(sockets, "http://127.0.0.1:8080/mcp")
+    start_gateway(tmp_path / "agentgateway", config, expected, tmp_path, 0)
+    [config] = started
+    assert validate_gateway_config(config, expected) == ()
+    assert "agentgateway.session" in config["frontendPolicies"]["accessLog"]["remove"]
+    assert not {"tracing", "metrics"} & set(config["config"])
 
 
 def run_grouped_bench(workdir, signum, workdir_state):

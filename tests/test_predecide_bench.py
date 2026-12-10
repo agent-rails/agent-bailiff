@@ -118,7 +118,10 @@ bench = pytest.mark.skipif(
     os.environ.get("AGENT_BAILIFF_TEST_PREDECIDE_BENCH") != "1"
     or test_agentgateway_e2e.BINARY is None
     or shutil.which("go") is None,
-    reason="set AGENT_BAILIFF_TEST_PREDECIDE_BENCH=1, cache agentgateway v1.7.0 and install Go to run this bench",
+    reason=(
+        f"set AGENT_BAILIFF_TEST_PREDECIDE_BENCH=1, cache agentgateway {test_agentgateway_e2e.VERSION}"
+        " and install Go to run this bench"
+    ),
 )
 
 
@@ -402,6 +405,16 @@ class NativeUpstream:
         self.process.stdout.close()
 
 
+def bench_gateway(sockets, upstream_url):
+    config = gateway_config(
+        sockets["decide"], sockets["custodian"], upstream_url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
+    )
+    expected = GatewayExpectations(
+        sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+    )
+    return config, expected
+
+
 def start_gateway(binary, config, expected, directory, pgid):
     for attempt in range(1, GATEWAY_START_ATTEMPTS + 1):
         admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
@@ -643,12 +656,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
         assert receive(custodian, custodian_process, CHILD_REPLY_SECONDS) == "ready"
         recorded = host()
         upstream = NativeUpstream(native, workdir, group.pgid)
-        config = gateway_config(
-            sockets["decide"], sockets["custodian"], upstream.url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
-        )
-        expected = GatewayExpectations(
-            sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
-        )
+        config, expected = bench_gateway(sockets, upstream.url)
         gateway = start_gateway(binary, config, expected, workdir, group.pgid)
         url = f"http://127.0.0.1:{gateway.port}/mcp"
         victim = dict(VICTIM, pause=VICTIM_PAUSE_SECONDS)
