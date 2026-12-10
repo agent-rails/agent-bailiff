@@ -32,8 +32,8 @@ jobs:
               exit 1
             fi
             trusted=$2
-            if [ "$trusted" != "$BASE_SHA" ] && ! git -C pr merge-base --is-ancestor "$BASE_SHA" "$trusted"; then
-              echo "pull request first parent $trusted is neither base commit $BASE_SHA nor a descendant of it" >&2
+            if [ "$trusted" != "$BASE_SHA" ]; then
+              echo "pull request first parent $trusted is not base commit $BASE_SHA" >&2
               exit 1
             fi
             set -- --base "$trusted"

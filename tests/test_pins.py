@@ -330,8 +330,8 @@ jobs:
               exit 1
             fi
             trusted=$2
-            if [ "$trusted" != "$BASE_SHA" ] && ! git -C pr merge-base --is-ancestor "$BASE_SHA" "$trusted"; then
-              echo "pull request first parent $trusted is neither base commit $BASE_SHA nor a descendant of it" >&2
+            if [ "$trusted" != "$BASE_SHA" ]; then
+              echo "pull request first parent $trusted is not base commit $BASE_SHA" >&2
               exit 1
             fi
             set -- --base "$trusted"
@@ -501,14 +501,6 @@ def test_a_pull_request_head_without_exactly_two_parents_fails_before_any_verifi
     assert not (tmp_path / "trusted").exists()
 
 
-def test_a_pull_request_whose_base_moved_on_after_the_event_still_runs_the_first_parents_verifier(tmp_path):
-    tip, _ = pin_check_repository(tmp_path, "main", "feature")
-    stale_base = pin_check_git(tmp_path / "pr", "rev-parse", f"{tip}~1")
-    result = run_pin_check(tmp_path, "pull_request", stale_base)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
-
-
 @pytest.mark.parametrize("base", ["unrelated", "unknown"])
 def test_a_pull_request_whose_first_parent_is_not_its_base_fails_before_any_verifier_runs(base, tmp_path):
     tip, _ = pin_check_repository(tmp_path, "main", "feature")
@@ -516,8 +508,40 @@ def test_a_pull_request_whose_first_parent_is_not_its_base_fails_before_any_veri
     result = run_pin_check(tmp_path, "pull_request", base_sha)
     assert result.returncode == 1
     assert result.stdout == ""
-    assert f"pull request first parent {tip} is neither base commit {base_sha} nor a descendant of it" in result.stderr
+    assert f"pull request first parent {tip} is not base commit {base_sha}" in result.stderr
     assert not (tmp_path / "trusted").exists()
+
+
+def test_a_pull_request_whose_base_moved_on_fails_with_full_history_before_any_verifier_runs(tmp_path):
+    tip, _ = pin_check_repository(tmp_path, "main", "feature")
+    stale_base = pin_check_git(tmp_path / "pr", "rev-parse", f"{tip}~1")
+    result = run_pin_check(tmp_path, "pull_request", stale_base)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert f"pull request first parent {tip} is not base commit {stale_base}" in result.stderr
+    assert not (tmp_path / "trusted").exists()
+
+
+def test_a_depth_2_checkout_runs_the_verifier_only_when_the_first_parent_is_the_base(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    tip, merge = pin_check_repository(source, "main", "feature")
+    pin_check_git(source / "pr", "update-ref", "refs/pull/1/merge", merge)
+    stale_base = pin_check_git(source / "pr", "rev-parse", f"{tip}~1")
+    shallow = tmp_path / "pr"
+    shallow.mkdir()
+    pin_check_git(shallow, "init", "--quiet")
+    pin_check_git(shallow, "fetch", "--quiet", "--depth", "2", f"file://{source / 'pr'}", "refs/pull/1/merge")
+    pin_check_git(shallow, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+    assert pin_check_git(shallow, "rev-parse", "--is-shallow-repository") == "true"
+    refused = run_pin_check(tmp_path, "pull_request", stale_base)
+    assert refused.returncode == 1
+    assert refused.stdout == ""
+    assert f"pull request first parent {tip} is not base commit {stale_base}" in refused.stderr
+    assert not (tmp_path / "trusted").exists()
+    result = run_pin_check(tmp_path, "pull_request", tip)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
 
 
 CODEOWNERS = ROOT / ".github" / "CODEOWNERS"
