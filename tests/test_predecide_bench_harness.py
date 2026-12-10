@@ -664,7 +664,8 @@ def native(tmp_path_factory):
 
 
 @pytest.mark.skipif(
-    not go_satisfies_the_module(), reason="needs a Go toolchain that satisfies benchmarks/nativeload/go.mod"
+    os.environ.get("AGENT_BAILIFF_TEST_GO") != "1" and not go_satisfies_the_module(),
+    reason="needs a Go toolchain that satisfies benchmarks/nativeload/go.mod, or AGENT_BAILIFF_TEST_GO=1 to require it",
 )
 def test_the_upstream_drops_a_client_that_stops_reading_its_response(native, tmp_path):
     size = 32 * MIB
