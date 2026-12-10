@@ -485,12 +485,31 @@ def test_a_suspension_set_after_the_checks_stops_the_call(token_file):
     ]
 
 
-def test_an_unreadable_token_file_is_recorded_as_outcome_unknown(token_file):
+def test_an_unreadable_token_file_is_refused_before_the_claim_and_not_sent(token_file, caplog):
     os.chmod(token_file, 0o644)
     instance, transport, docket = effector(token_file)
-    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_outcome_unknown"
+    release = release_for()
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unusable"
     assert transport.requests == []
-    assert docket.entries[-1].outcome == "outcome_unknown"
+    assert docket.entries == []
+    events = [json.loads(record.getMessage()) for record in caplog.records if record.name.endswith("server")]
+    assert [(event["event"], event["op_id"], event["tenant"]) for event in events] == [
+        ("effector_token_unusable", "op-scale_deployment-3", "tenant-a")
+    ]
+    assert set(events[0]) == {"event", "op_id", "tenant", "task"}
+    os.chmod(token_file, 0o600)
+    assert instance.call(scale_params(), release, NOW + 2)["isError"] is False
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("lifetime", [601, 3600, 0])
+def test_a_token_that_breaks_the_lifetime_rule_is_refused_before_the_claim(token_file, lifetime):
+    token_file.write_text(service_account_token("effector", issued_at=NOW + 2, lifetime=lifetime) + "\n")
+    instance, transport, docket = effector(token_file)
+    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_token_unusable"
+    assert transport.requests == []
+    assert docket.entries == []
 
 
 @pytest.mark.parametrize("age", [600, 601, 660])
@@ -519,14 +538,49 @@ def test_a_used_or_early_release_keeps_its_reason_while_the_token_is_expired(tok
     assert late.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_release_predates_start"
 
 
-def test_a_token_check_that_fails_before_the_claim_ends_as_outcome_unknown(token_file):
-    def broken_clock():
-        raise RuntimeError("clock")
+@pytest.mark.parametrize("damage", ["chmod", "partial_write"])
+def test_a_token_that_becomes_unusable_after_the_check_is_refused_without_a_send(token_file, monkeypatch, damage):
+    instance, transport, docket = effector(token_file)
+    token_state = instance._client.token_state
 
-    instance, transport, docket = effector(token_file, clock=broken_clock)
-    assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_outcome_unknown"
+    def checked_then_damaged():
+        state = token_state()
+        if damage == "chmod":
+            os.chmod(token_file, 0o644)
+        else:
+            token_file.write_text(EFFECTOR_TOKEN[: len(EFFECTOR_TOKEN) // 2])
+        return state
+
+    monkeypatch.setattr(instance._client, "token_state", checked_then_damaged)
+    release = release_for()
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unusable"
     assert transport.requests == []
-    assert docket.entries[-1].outcome == "outcome_unknown"
+    assert [(entry.decision, entry.outcome, entry.reason) for entry in docket.entries] == [
+        ("attempt", None, None),
+        ("outcome", "refused", "token_unusable"),
+    ]
+    assert docket.entries[1].performed is False
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_release_replayed"
+    assert transport.requests == []
+
+
+def broken_clock():
+    raise RuntimeError("clock")
+
+
+def test_a_token_check_that_fails_is_refused_before_the_claim(token_file, caplog):
+    instance, transport, docket = effector(token_file, clock=broken_clock)
+    with caplog.at_level(logging.WARNING):
+        assert instance.call(scale_params(), release_for(), NOW + 2)["content"][0]["text"] == "effector_token_unchecked"
+    assert transport.requests == []
+    assert docket.entries == []
+    events = [json.loads(record.getMessage()) for record in caplog.records if record.name.endswith("server")]
+    assert [(event["event"], event["op_id"]) for event in events] == [
+        ("effector_token_unchecked", "op-scale_deployment-3")
+    ]
+    [problem] = [record for record in caplog.records if record.name.endswith("kubernetes")]
+    assert "could not be checked" in problem.getMessage()
+    assert problem.exc_info is not None and str(problem.exc_info[1]) == "clock"
 
 
 class FailsOnce:
@@ -540,17 +594,76 @@ class FailsOnce:
         return NOW + 2
 
 
-@pytest.mark.parametrize("age, text, sent", [(599, None, 1), (600, "effector_token_expired", 0)])
-def test_a_token_check_that_fails_once_is_logged_and_leaves_the_send_check_in_force(
-    token_file, caplog, age, text, sent
-):
-    token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - age) + "\n")
-    instance, transport, _ = effector(token_file, clock=FailsOnce())
-    with caplog.at_level(logging.ERROR, logger="agent_bailiff.effector.kubernetes"):
-        result = instance.call(scale_params(), release_for(), NOW + 2)
-    assert (result["isError"], len(transport.requests)) == (text is not None, sent)
-    assert text is None or result["content"][0]["text"] == text
-    assert ["could not be checked" in record.getMessage() for record in caplog.records] == [True]
+def test_a_token_check_that_fails_once_leaves_the_release_unclaimed(token_file):
+    instance, transport, docket = effector(token_file, clock=FailsOnce())
+    release = release_for()
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unchecked"
+    assert (transport.requests, docket.entries) == ([], [])
+    assert instance.call(scale_params(), release, NOW + 2)["isError"] is False
+    assert len(transport.requests) == 1
+
+
+class FailsSecond:
+    def __init__(self):
+        self.reads = 0
+
+    def __call__(self):
+        self.reads += 1
+        if self.reads == 2:
+            raise RuntimeError("clock")
+        return NOW + 2
+
+
+def raises_while_building(*_args):
+    raise RuntimeError("build")
+
+
+@pytest.mark.parametrize("failure, reason", [("clock", "token_unchecked"), ("build", "request_unsent")])
+def test_a_failure_before_the_send_is_a_refused_outcome_and_not_sent(token_file, monkeypatch, failure, reason):
+    if failure == "clock":
+        instance, transport, docket = effector(token_file, clock=FailsSecond())
+    else:
+        monkeypatch.setattr("agent_bailiff.effector.kubernetes.request_path", raises_while_building)
+        instance, transport, docket = effector(token_file)
+    release = release_for()
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == f"effector_{reason}"
+    assert transport.requests == []
+    assert [(entry.decision, entry.outcome, entry.reason) for entry in docket.entries] == [
+        ("attempt", None, None),
+        ("outcome", "refused", reason),
+    ]
+    assert docket.entries[1].performed is False
+    monkeypatch.undo()
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_release_replayed"
+
+
+def test_a_broken_token_logs_its_traceback_once_per_change(token_file, caplog):
+    instance, _, _ = effector(token_file)
+
+    def call(replicas=3):
+        release = release_for(clearance_for(arguments={**SCALE_ARGS, "replicas": replicas}))
+        return instance.call(scale_params({**SCALE_ARGS, "replicas": replicas}), release, NOW + 2)
+
+    def tracebacks():
+        return [r for r in caplog.records if r.name.endswith("kubernetes") and r.exc_info is not None]
+
+    with caplog.at_level(logging.WARNING):
+        os.chmod(token_file, 0o644)
+        for _ in range(3):
+            assert call()["content"][0]["text"] == "effector_token_unusable"
+        assert len(tracebacks()) == 1
+        os.chmod(token_file, 0o600)
+        token_file.write_text(service_account_token("effector", issued_at=NOW + 2, lifetime=601) + "\n")
+        for _ in range(2):
+            assert call()["content"][0]["text"] == "effector_token_unusable"
+        assert len(tracebacks()) == 2
+        token_file.write_text(EFFECTOR_TOKEN + "\n")
+        assert call()["isError"] is False
+        os.chmod(token_file, 0o644)
+        assert call(4)["content"][0]["text"] == "effector_token_unusable"
+    assert len(tracebacks()) == 3
+    events = [json.loads(r.getMessage())["event"] for r in caplog.records if r.name.endswith("server")]
+    assert events == ["effector_token_unusable"] * 6
 
 
 def test_an_unverified_call_is_not_told_that_the_token_expired(token_file):

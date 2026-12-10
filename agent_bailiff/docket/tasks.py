@@ -24,6 +24,7 @@ VERIFIED = "verified"
 UNVERIFIED = "unverified"
 INVALID = "invalid"
 TASK_COLUMNS = ("tenant", "task", "root", "principal", "first", "last", "allows", "releases", "refusals", "state")
+LEDGER_COLUMNS = ("ledger", "check")
 MAX_TRACKED_BYTES = 1 << 30
 ROW_BYTES = 1024
 KEY_BYTES = 256
@@ -47,8 +48,13 @@ class TaskRow:
     granted: bool = False
     expires_at: int | None = None
     revoked_by: str | None = None
+    ledger_revoked: bool | None = None
     record: str | None = None
     record_line: int | None = None
+
+    @property
+    def ledger_mismatch(self) -> bool:
+        return self.ledger_revoked is not None and self.ledger_revoked != (self.revoked_by is not None)
 
 
 class TaskList:
@@ -200,12 +206,13 @@ def text_bytes(text: str | None) -> int:
     return 0 if text is None else sys.getsizeof(text)
 
 
-def task_header() -> str:
-    return "\t".join(column.upper() for column in TASK_COLUMNS)
+def task_header(ledger: bool = False) -> str:
+    columns = (*TASK_COLUMNS, *LEDGER_COLUMNS) if ledger else TASK_COLUMNS
+    return "\t".join(column.upper() for column in columns)
 
 
 def task_table_row(row: TaskRow) -> str:
-    values = (
+    values: tuple[str | None, ...] = (
         row.tenant,
         row.task,
         row.root_status,
@@ -217,6 +224,8 @@ def task_table_row(row: TaskRow) -> str:
         str(row.refusals),
         "revoked" if row.revoked_by else "-",
     )
+    if row.ledger_revoked is not None:
+        values = (*values, "revoked" if row.ledger_revoked else "-", "mismatch" if row.ledger_mismatch else "ok")
     return "\t".join(printable(value) for value in values)
 
 
@@ -241,4 +250,7 @@ def task_json_chunks(row: TaskRow) -> Iterator[str]:
         "record_line": row.record_line,
         "record": row.record,
     }
+    if row.ledger_revoked is not None:
+        document["ledger_revoked"] = row.ledger_revoked
+        document["ledger_mismatch"] = row.ledger_mismatch
     return json.JSONEncoder(sort_keys=True).iterencode(document)
