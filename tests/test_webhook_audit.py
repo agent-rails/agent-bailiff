@@ -2231,6 +2231,28 @@ def test_a_cut_inside_an_echoed_token_shows_no_part_of_it(part, inside):
     assert "webhook-ns/" + "a" * lead + "[redacted] does not target" in output
 
 
+def test_an_endpoint_slice_list_past_the_byte_budget_exits_2_before_any_review(tmp_path, monkeypatch, capsys):
+    padding = "p" * (audit_module.MAX_SLICE_BYTES // 2)
+    reviews = []
+
+    def answer(method, path, token):
+        if method == "POST":
+            reviews.append(path)
+        if "/endpointslices" not in path:
+            return None
+        endpoint_slice = {"metadata": {"name": "s", "annotations": {"pad": padding}}, "endpoints": []}
+        page = {"metadata": {"continue": "" if "continue=" in path else "next"}, "items": [endpoint_slice]}
+        return 200, json.dumps(page).encode()
+
+    code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert code == 2
+    assert out == ""
+    assert err.splitlines() == [
+        f"{SLICES} EndpointSlices larger than {audit_module.MAX_SLICE_BYTES} bytes; rerun audit",
+    ]
+    assert reviews == []
+
+
 class SizedLists(FakeApi):
     def __init__(self, manifests, sizes):
         super().__init__(manifests)

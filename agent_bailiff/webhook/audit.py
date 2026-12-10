@@ -76,6 +76,7 @@ THROTTLE_RETRIES = 5
 TOTAL_THROTTLE_RETRIES = 100
 MAX_LIST_OBJECTS = 25_000
 MAX_INVENTORY_OBJECTS = 50_000
+MAX_SLICE_BYTES = 1 << 20
 REVIEW_BATCH = 500
 RETRY_BASE_SECONDS = 0.5
 RETRY_MAX_SECONDS = 8.0
@@ -570,6 +571,16 @@ class WebhookAudit:
         stop: threading.Event | None = None,
         accept: str = "application/json",
     ) -> dict[str, Any]:
+        return self._parsed(self._response(method, path, body, stop, accept), path)
+
+    def _response(
+        self,
+        method: str,
+        path: str,
+        body: object | None = None,
+        stop: threading.Event | None = None,
+        accept: str = "application/json",
+    ) -> bytes:
         stop = stop or threading.Event()
         shown = self._shown_path(path)
         headers = {"Authorization": f"Bearer {self._token}", "Accept": accept}
@@ -610,11 +621,15 @@ class WebhookAudit:
             break
         if status not in (200, 201):
             raise RuntimeError(f"webhook audit API returned {status} for {shown}")
+        return response
+
+    def _parsed(self, response: bytes, path: str) -> dict[str, Any]:
         try:
             result = json.loads(response)
         except (ValueError, RecursionError):
             raise AuditIncomplete(
-                f"webhook audit incomplete, the API server returned a response that is not JSON for {shown}"
+                "webhook audit incomplete, the API server returned a response that is not JSON for "
+                f"{self._shown_path(path)}"
             ) from None
         if not isinstance(result, dict):
             raise RuntimeError("webhook audit API returned a non-object")
@@ -709,12 +724,18 @@ class WebhookAudit:
         keep: Callable[[Any], Kept],
         accept: str = "application/json",
         objects_only: bool = True,
+        max_bytes: float = math.inf,
     ) -> list[Kept]:
         listed: list[Kept] = []
         page_path = path
+        received = 0
         tokens: set[bytes] = set()
         for _ in range(MAX_PAGES):
-            page = self._request("GET", page_path, accept=accept)
+            response = self._response("GET", page_path, accept=accept)
+            received += len(response)
+            if received > max_bytes:
+                raise ValueError(f"webhook audit API returned {kind} larger than {max_bytes} bytes")
+            page = self._parsed(response, page_path)
             items = page.get("items")
             metadata = page.get("metadata", {})
             if not isinstance(items, list) or not isinstance(metadata, dict):
@@ -794,6 +815,7 @@ class WebhookAudit:
                 "EndpointSlices",
                 _whole,
                 objects_only=False,
+                max_bytes=MAX_SLICE_BYTES,
             )
         except ValueError as exc:
             raise _incomplete("EndpointSlice", exc) from None
