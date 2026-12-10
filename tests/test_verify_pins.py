@@ -2067,6 +2067,21 @@ WIDE_FILES = {
         ("#" * verify_pins.MAX_BLOB_BYTES + "\n" + WIDE_PIN).encode("utf-16"),
         WIDE_TEXT,
     ),
+    "pin_after_two_mib_of_binary": (
+        "docs/blob.bin",
+        b"\x80" * (2 * verify_pins.MAX_BLOB_BYTES) + WIDE_PIN.encode("utf-16-le"),
+        WIDE_TEXT,
+    ),
+    **{
+        f"pin_across_the_{boundary}_mib_boundary": (
+            "docs/blob.bin",
+            b"\x80" * (boundary * verify_pins.MAX_BLOB_BYTES - 5 - 2 * WIDE_PIN.index("@"))
+            + WIDE_PIN.encode("utf-16-le")
+            + b"\x80" * verify_pins.MAX_BLOB_BYTES,
+            WIDE_TEXT,
+        )
+        for boundary in (1, 2)
+    },
 }
 
 

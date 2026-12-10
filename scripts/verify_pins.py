@@ -41,6 +41,7 @@ IMAGE_PATHS = (".", ":(exclude)tests")
 WIDE_CODECS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
 WIDE_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)
 WIDE_DIGESTS = tuple("@sha256:".encode(codec) for codec in WIDE_CODECS)
+WIDE_DIGEST_OVERLAP = max(len(digest) for digest in WIDE_DIGESTS) - 1
 ASCII_TEXT = re.compile(r"[\t\n\r\x20-\x7e]+")
 WIDE_TEXT = "is UTF-16 or UTF-32 text, which git grep cannot search for pins"
 GITHUB_HOST = "github.com"
@@ -579,22 +580,37 @@ def checked_as_text(path: str) -> bool:
     )
 
 
-def blob_head(stdout: IO[bytes], sha: str) -> bytes:
+@dataclass(frozen=True)
+class Blob:
+    head: bytes
+    wide_digest: bool
+
+
+def has_wide_digest(content: bytes) -> bool:
+    return any(digest in content for digest in WIDE_DIGESTS)
+
+
+def blob_head(stdout: IO[bytes], sha: str) -> Blob:
     header = stdout.readline()
     fields = header.split()
     if len(fields) != 3 or fields[1] != b"blob":
         raise subprocess.SubprocessError(f"git cat-file --batch answered {header!r} for {sha}")
     size = int(fields[2])
     head = stdout.read(min(size, MAX_BLOB_BYTES))
-    left = size + 1 - len(head)
+    wide_digest = has_wide_digest(head)
+    tail = head[-WIDE_DIGEST_OVERLAP:]
+    left = size - len(head)
     while left > 0 and (chunk := stdout.read(min(left, MAX_BLOB_BYTES))):
         left -= len(chunk)
-    if left > 0:
+        window = tail + chunk
+        wide_digest = wide_digest or has_wide_digest(window)
+        tail = window[-WIDE_DIGEST_OVERLAP:]
+    if left > 0 or stdout.read(1) != b"\n":
         raise subprocess.SubprocessError(f"git cat-file --batch stopped inside {sha}")
-    return head
+    return Blob(head, wide_digest)
 
 
-def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[tuple[str, bytes]]:
+def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[tuple[str, Blob]]:
     command = ["git", "cat-file", "--batch"]
     timeout = call_timeout(deadline)
     expired = threading.Event()
@@ -636,17 +652,18 @@ def starts_as_wide_ascii(content: bytes, codec: str) -> bool:
         return False
 
 
-def wide_text(content: bytes) -> bool:
+def wide_text(blob: Blob) -> bool:
     return (
-        content.startswith(WIDE_BOMS)
-        or any(digest in content for digest in WIDE_DIGESTS)
-        or any(starts_as_wide_ascii(content, codec) for codec in WIDE_CODECS)
+        blob.wide_digest
+        or blob.head.startswith(WIDE_BOMS)
+        or any(starts_as_wide_ascii(blob.head, codec) for codec in WIDE_CODECS)
     )
 
 
-def blob_problem(path: str, content: bytes) -> str | None:
+def blob_problem(path: str, blob: Blob) -> str | None:
     if not checked_as_text(path):
-        return WIDE_TEXT if wide_text(content) else None
+        return WIDE_TEXT if wide_text(blob) else None
+    content = blob.head
     try:
         content.decode("utf-8")
     except UnicodeDecodeError:
@@ -701,8 +718,8 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
             errors.append(f"{path}: is {size} bytes, over the {MAX_BLOB_BYTES} byte limit for a file with pins")
             continue
         blobs.setdefault(sha, []).append(path)
-    for sha, head in blob_contents(root, blobs, deadline):
-        errors += [f"{path}: {problem}" for path in blobs[sha] if (problem := blob_problem(path, head))]
+    for sha, blob in blob_contents(root, blobs, deadline):
+        errors += [f"{path}: {problem}" for path in blobs[sha] if (problem := blob_problem(path, blob))]
     return errors
 
 
