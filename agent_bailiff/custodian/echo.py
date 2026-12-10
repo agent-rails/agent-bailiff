@@ -5,11 +5,14 @@ import binascii
 import json
 import math
 import re
-from collections.abc import Iterator, Sequence
+from bisect import bisect_right
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from itertools import accumulate, groupby
 from typing import Any
 from urllib.parse import quote, quote_plus
 
+from agent_bailiff.scan_worker import LOCATED_OFFSET
 from agent_bailiff.strict_json import parse_strict_json
 
 MIN_NEEDLE_LENGTH = 12
@@ -19,6 +22,10 @@ MAX_REDACTED_BYTES = 4 * 1024 * 1024
 BASE64_ENCODERS = (base64.b64encode, base64.urlsafe_b64encode)
 PREFIX_CHARACTERS = (0, 2, 3)
 PERCENT_ESCAPE = re.compile(r"%[0-9A-F]{2}")
+KEY_END = re.compile(r"[ \t\n\r]*:")
+OUTSIDE_STRINGS = re.compile(r'(?:[^"\\]++|"(?:[^"\\]++|\\.)*+")*+')
+DECODER = json.JSONDecoder()
+ENCODER = json.JSONEncoder()
 
 
 class UnreadableResult(Exception):
@@ -26,6 +33,10 @@ class UnreadableResult(Exception):
 
 
 class Oversize(Exception):
+    pass
+
+
+class BadTable(Exception):
     pass
 
 
@@ -43,7 +54,7 @@ def needles(header_value: str) -> tuple[str, ...]:
         upper = quote(form, safe="")
         found.update((form, upper, PERCENT_ESCAPE.sub(_lower_escape, upper), quote_plus(form)))
         found.update(_base64_needles(form.encode("utf-8")))
-    kept = (needle for needle in found if len(needle) >= MIN_NEEDLE_LENGTH)
+    kept = (needle for needle in found if len(needle) >= MIN_NEEDLE_LENGTH and "\0" not in needle)
     return tuple(sorted(kept, key=lambda needle: (-len(needle), needle)))
 
 
@@ -51,7 +62,10 @@ def redaction_problem(header_value: str) -> str | None:
     parts = header_value.split(None, 1)
     if len(parts) == 2 and parts[0].lower() == "basic" and len(_basic_forms(parts[1])) != 2:
         return "its basic token is not base64 of a UTF-8 user:password"
-    if any(len(form) < MIN_NEEDLE_LENGTH for form in _forms(header_value) if form):
+    forms = _forms(header_value)
+    if any("\0" in form for form in forms):
+        return "a form of it contains a NUL character"
+    if any(len(form) < MIN_NEEDLE_LENGTH for form in forms if form):
         return f"a form of it is shorter than {MIN_NEEDLE_LENGTH} characters"
     return None
 
@@ -69,6 +83,78 @@ def redact(result: bytes, needles: Sequence[str]) -> Redaction | None:
     if len(mutated) > MAX_REDACTED_BYTES:
         raise Oversize("redacted result exceeds the size cap")
     return Redaction(mutated, hits)
+
+
+def splice(result: bytes, strings: bytes, located: bytes, needles: Sequence[str]) -> Redaction | None:
+    if any("\0" in needle for needle in needles):
+        raise ValueError("a needle contains a NUL character")
+    if len(located) % LOCATED_OFFSET.size:
+        raise BadTable("locate table ends inside an entry")
+    try:
+        text = result.decode(json.detect_encoding(result))
+    except UnicodeDecodeError as error:
+        raise BadTable("result does not decode as the scan read it") from error
+    spans, values = _located_strings(text, located)
+    joined = "\0".join(values)
+    for needle in needles:
+        if joined.count(needle) != strings.count(needle.encode("utf-8", "surrogatepass")):
+            raise BadTable("locate table misses a string with an echo")
+    starts = list(accumulate((len(value) + 1 for value in values), initial=0))
+    marked = _merged(_occurrences(joined, needles))
+    if not marked:
+        return None
+    pieces: list[str] = []
+    cursor = 0
+    key_echoed = False
+    for index, intervals in groupby(marked, key=lambda interval: bisect_right(starts, interval[0]) - 1):
+        start, end = spans[index]
+        if OUTSIDE_STRINGS.fullmatch(text, cursor, start) is None:
+            raise BadTable("locate table has an echoed entry that does not open a string")
+        scrubbed = _marked(joined, intervals, starts[index], starts[index + 1] - 1)
+        pieces.extend((text[cursor:start], ENCODER.encode(scrubbed)))
+        cursor = end
+        key_echoed = key_echoed or KEY_END.match(text, end) is not None
+    pieces.append(text[cursor:])
+    spliced = "".join(pieces)
+    if key_echoed:
+        _refuse_colliding_keys(spliced)
+    mutated = spliced.encode("utf-8")
+    if len(mutated) > MAX_REDACTED_BYTES:
+        raise Oversize("redacted result exceeds the size cap")
+    return Redaction(mutated, len(marked))
+
+
+def _located_strings(text: str, located: bytes) -> tuple[list[tuple[int, int]], list[str]]:
+    spans: list[tuple[int, int]] = []
+    values: list[str] = []
+    cursor = 0
+    for (offset,) in LOCATED_OFFSET.iter_unpack(located):
+        if not cursor <= offset < len(text) or text[offset] != '"':
+            raise BadTable("locate table has an entry out of order or off a quote")
+        try:
+            value, end = DECODER.raw_decode(text, offset)
+        except ValueError as error:
+            raise BadTable("locate table has an entry that is not a string") from error
+        spans.append((offset, end))
+        values.append(value)
+        cursor = end
+    return spans, values
+
+
+def _refuse_colliding_keys(spliced: str) -> None:
+    try:
+        json.loads(spliced, object_pairs_hook=_keys_kept_apart)
+    except UnreadableResult:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise BadTable("spliced result is not JSON") from error
+
+
+def _keys_kept_apart(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    kept = dict(pairs)
+    if len(kept) != len(pairs):
+        raise UnreadableResult("redacted keys collide")
+    return kept
 
 
 def _forms(header_value: str) -> list[str]:
@@ -148,24 +234,30 @@ def _scrub_value(value: Any, needles: Sequence[str], pending: list[dict[str, Any
 
 
 def _scrub_text(text: str, needles: Sequence[str]) -> tuple[str, int]:
-    intervals = sorted(_occurrences(text, needles))
-    if not intervals:
+    merged = _merged(_occurrences(text, needles))
+    if not merged:
         return text, 0
-    merged = [intervals[0]]
-    for start, end in intervals[1:]:
-        last_start, last_end = merged[-1]
-        if start <= last_end:
-            merged[-1] = (last_start, max(last_end, end))
+    return _marked(text, merged, 0, len(text)), len(merged)
+
+
+def _merged(occurrences: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(occurrences):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
             merged.append((start, end))
-    parts: list[str] = []
-    cursor = 0
-    for start, end in merged:
-        parts.append(text[cursor:start])
-        parts.append(MARKER)
-        cursor = end
-    parts.append(text[cursor:])
-    return "".join(parts), len(merged)
+    return merged
+
+
+def _marked(text: str, merged: Iterable[tuple[int, int]], start: int, end: int) -> str:
+    kept: list[str] = []
+    cursor = start
+    for interval_start, interval_end in merged:
+        kept.append(text[cursor:interval_start])
+        cursor = interval_end
+    kept.append(text[cursor:end])
+    return MARKER.join(kept)
 
 
 def _occurrences(text: str, needles: Sequence[str]) -> Iterator[tuple[int, int]]:

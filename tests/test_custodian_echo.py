@@ -43,6 +43,7 @@ from agent_bailiff.custodian.custodian import (
 from agent_bailiff.custodian.echo import MARKER, MAX_REDACTED_BYTES, MAX_RESULT_BYTES
 from agent_bailiff.custodian.inflight import InflightRelease
 from agent_bailiff.custodian.scan_workers import ResultUnreadable, ScanWorkerFailed
+from agent_bailiff.scan_worker import LOCATED_OFFSET, locate_strings
 from agent_bailiff.signing import token_hash
 
 make_custodian = test_custodian.make_custodian
@@ -284,15 +285,20 @@ SECRET = DEPLOY_SECRET.decode()
 
 
 class FixedStrings:
-    def __init__(self, answer):
+    def __init__(self, answer, located=None):
         self.answer = answer
+        self.located = located
         self.results = []
 
-    def strings(self, result):
+    def scan(self, result, wanted):
         self.results.append(result)
         if isinstance(self.answer, Exception):
             raise self.answer
-        return self.answer
+        if not wanted(self.answer):
+            return self.answer, None
+        if isinstance(self.located, Exception):
+            raise self.located
+        return self.answer, locate_strings(result) if self.located is None else self.located
 
 
 def call_result(text, **extra):
@@ -423,7 +429,7 @@ def test_a_scan_of_more_bytes_than_the_input_cap_is_refused_unparsed(make_custod
     claim = custodian.claim_response(token, 0, NOW + 2)
     assert isinstance(claim, InflightRelease)
     parsed = []
-    monkeypatch.setattr(custodian_module, "redact", lambda result, needles: parsed.append(len(result)))
+    monkeypatch.setattr(custodian_module, "splice", lambda *arguments: parsed.append(len(arguments[0])))
     oversize = b"[" + b" " * MAX_RESULT_BYTES
     assert custodian.scan_response(claim, oversize, NOW + 2) == ResponseRefused("response_oversize")
     assert parsed == [] and strings.results == []
@@ -553,10 +559,10 @@ def test_an_oversize_redacted_result_is_refused(make_custodian, issue):
 def test_an_internal_error_is_refused(make_custodian, issue, workdir, monkeypatch, caplog):
     custodian, token, result = released(make_custodian, issue)
 
-    def explode(result, needles):
+    def explode(result, strings, located, needles):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(custodian_module, "redact", explode)
+    monkeypatch.setattr(custodian_module, "splice", explode)
     with caplog.at_level(logging.ERROR, logger="agent_bailiff.custodian.custodian"):
         assert check_response(custodian, token, call_result(SECRET), NOW + 2) == ResponseRefused(
             "response_internal_error"
@@ -569,14 +575,14 @@ def test_an_internal_error_is_refused(make_custodian, issue, workdir, monkeypatc
 def test_a_result_without_an_echo_passes_without_the_in_process_scan(make_custodian, issue, workdir, monkeypatch):
     strings = FixedStrings(b"content\0type\0text\0deployed")
     custodian, token, _ = released(make_custodian, issue, result_strings=strings)
-    monkeypatch.setattr(custodian_module, "redact", lambda result, needles: 1 / 0)
+    monkeypatch.setattr(custodian_module, "splice", lambda *arguments: 1 / 0)
     result = call_result("deployed")
     assert check_response(custodian, token, result, NOW + 2) == ResponseChecked(None)
     assert strings.results == [result]
     assert [entry.decision for entry in custodian_entries(workdir)] == ["release"]
 
 
-def test_an_echo_in_the_strings_runs_the_in_process_scan_on_the_result(make_custodian, issue, workdir):
+def test_an_echo_in_the_strings_splices_the_located_strings_of_the_result(make_custodian, issue, workdir):
     custodian, token, _ = released(make_custodian, issue, result_strings=FixedStrings(SECRET.encode()))
     checked = check_response(custodian, token, call_result(f"got {SECRET}"), NOW + 2)
     assert json.loads(checked.result)["content"][0]["text"] == f"got {MARKER}"
@@ -586,7 +592,7 @@ def test_an_echo_in_the_strings_runs_the_in_process_scan_on_the_result(make_cust
 def test_a_result_the_scan_workers_cannot_read_is_refused(make_custodian, issue, workdir, monkeypatch):
     strings = FixedStrings(ResultUnreadable("result is not a readable JSON object"))
     custodian, token, _ = released(make_custodian, issue, result_strings=strings)
-    monkeypatch.setattr(custodian_module, "redact", lambda result, needles: 1 / 0)
+    monkeypatch.setattr(custodian_module, "splice", lambda *arguments: 1 / 0)
     assert check_response(custodian, token, call_result(SECRET), NOW + 2) == ResponseRefused("response_unreadable")
     assert [entry.reason for entry in custodian_entries(workdir)] == ["ok", "response_unreadable"]
 
@@ -596,7 +602,7 @@ def test_a_failed_scan_worker_refuses_the_result_without_an_in_process_scan(
 ):
     strings = FixedStrings(ScanWorkerFailed("scan worker closed its output; the child was killed by signal 9"))
     custodian, token, result = released(make_custodian, issue, result_strings=strings)
-    monkeypatch.setattr(custodian_module, "redact", lambda result, needles: 1 / 0)
+    monkeypatch.setattr(custodian_module, "splice", lambda *arguments: 1 / 0)
     with caplog.at_level(logging.ERROR, logger="agent_bailiff.custodian.custodian"):
         assert check_response(custodian, token, call_result(SECRET), NOW + 2) == ResponseRefused(
             "response_internal_error"
@@ -844,3 +850,38 @@ def test_the_unmatched_gate_is_released_when_the_write_raises(make_custodian, wo
             assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_internal_error")
     assert custodian.claim_response(token, 0, NOW + 2) == ResponseRefused("response_unmatched")
     assert [entry.reason for entry in custodian_entries(workdir)] == ["response_unmatched"]
+
+
+@pytest.mark.parametrize(
+    "located",
+    [b"", LOCATED_OFFSET.pack(1), LOCATED_OFFSET.pack(2**32 - 1), b"\0"],
+    ids=["missing entry", "offset off a quote", "offset out of bounds", "cut entry"],
+)
+def test_a_bad_locate_table_is_refused_recorded_and_logged(make_custodian, issue, workdir, caplog, located):
+    strings = FixedStrings(SECRET.encode(), located)
+    custodian, token, result = released(make_custodian, issue, result_strings=strings)
+    with caplog.at_level(logging.ERROR, logger="agent_bailiff.custodian.custodian"):
+        assert check_response(custodian, token, call_result(f"got {SECRET}"), NOW + 2) == ResponseRefused(
+            "response_internal_error"
+        )
+    assert f"call result for op {result.op_id} has a bad locate table: " in caplog.text
+    assert "deploy-secret" not in caplog.text
+    assert [entry.reason for entry in custodian_entries(workdir)] == ["ok", "response_internal_error"]
+
+
+def test_a_scan_worker_failed_at_the_locate_refuses_the_result(make_custodian, issue, workdir, caplog):
+    failure = ScanWorkerFailed("scan worker closed its output; the child exited with status 7")
+    custodian, token, result = released(make_custodian, issue, result_strings=FixedStrings(SECRET.encode(), failure))
+    with caplog.at_level(logging.ERROR, logger="agent_bailiff.custodian.custodian"):
+        assert check_response(custodian, token, call_result(SECRET), NOW + 2) == ResponseRefused(
+            "response_internal_error"
+        )
+    assert f"call result for op {result.op_id} was not scanned: scan worker closed its output" in caplog.text
+    assert [entry.reason for entry in custodian_entries(workdir)] == ["ok", "response_internal_error"]
+
+
+def test_a_redacted_result_keeps_the_upstream_bytes_outside_the_echoed_string(make_custodian, issue):
+    custodian, token, _ = released(make_custodian, issue)
+    raw = '{ "content" : [ {"type":"text", "text": "got SECRET"} ],\n "note": "café" }'
+    checked = check_response(custodian, token, raw.replace("SECRET", SECRET).encode(), NOW + 2)
+    assert checked == ResponseChecked(raw.replace('"got SECRET"', f'"got {MARKER}"').encode())

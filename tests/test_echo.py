@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import random
 import string
 from urllib.parse import quote, quote_plus
@@ -12,6 +13,7 @@ from agent_bailiff.custodian.echo import (
     MAX_REDACTED_BYTES,
     MAX_RESULT_BYTES,
     MIN_NEEDLE_LENGTH,
+    BadTable,
     Oversize,
     Redaction,
     UnreadableResult,
@@ -19,8 +21,10 @@ from agent_bailiff.custodian.echo import (
     needles,
     redact,
     redaction_problem,
+    splice,
 )
-from agent_bailiff.scan_worker import Unreadable, collect_strings
+from agent_bailiff.scan_worker import LOCATED_OFFSET, Unreadable, collect_strings, locate_strings
+from agent_bailiff.strict_json import parse_strict_json
 
 TOKEN = "s3cr3t-T0ken/with+chars=="
 HEADER = f"Bearer {TOKEN}"
@@ -312,14 +316,25 @@ def scanned(raw, found_needles):
         return "oversize"
 
 
-def scanned_through_strings(raw, found_needles):
+def spliced(raw, found_needles):
     try:
         strings = collect_strings(raw)
     except Unreadable:
         return "unreadable"
     if not has_echo(strings, found_needles):
         return None
-    return scanned(raw, found_needles)
+    try:
+        return splice(raw, strings, locate_strings(raw), found_needles)
+    except UnreadableResult:
+        return "unreadable"
+    except Oversize:
+        return "oversize"
+
+
+def parsed(outcome):
+    if isinstance(outcome, Redaction):
+        return parse_strict_json(outcome.result), outcome.hits
+    return outcome
 
 
 def records(value):
@@ -364,8 +379,8 @@ EQUIVALENCE_CASES = {
 
 
 @pytest.mark.parametrize("raw", EQUIVALENCE_CASES.values(), ids=EQUIVALENCE_CASES.keys())
-def test_a_scan_through_collected_strings_gives_the_outcome_of_the_scan_alone(raw):
-    assert scanned_through_strings(raw, needles(HEADER)) == scanned(raw, needles(HEADER))
+def test_a_splice_of_the_located_strings_gives_the_outcome_of_the_whole_document_scan(raw):
+    assert parsed(spliced(raw, needles(HEADER))) == parsed(scanned(raw, needles(HEADER)))
 
 
 def test_the_equivalence_cases_cover_every_outcome():
@@ -417,13 +432,293 @@ def generated_object(chooser, found_needles, depth):
     return "{" + ",".join(members) + "}"
 
 
-def test_generated_documents_scan_the_same_through_collected_strings():
+def test_generated_documents_splice_to_the_outcome_of_the_whole_document_scan():
     chooser = random.Random(179)
     found_needles = needles(HEADER)
     outcomes = {"unreadable": 0, "passed": 0, "redacted": 0}
     for _ in range(2000):
-        raw = generated_object(chooser, found_needles, 0).encode()
+        raw = generated_object(chooser, found_needles, 0).encode(chooser.choice(["utf-8", "utf-16-le", "utf-32-be"]))
         direct = scanned(raw, found_needles)
-        assert scanned_through_strings(raw, found_needles) == direct, raw
+        assert parsed(spliced(raw, found_needles)) == parsed(direct), raw
         outcomes["redacted" if isinstance(direct, Redaction) else "passed" if direct is None else direct] += 1
     assert min(outcomes.values()) >= 100, outcomes
+
+
+def located(*offsets):
+    return b"".join(LOCATED_OFFSET.pack(offset) for offset in offsets)
+
+
+def honest_splice(raw, found_needles=None):
+    found_needles = needles(HEADER) if found_needles is None else found_needles
+    return splice(raw, collect_strings(raw), locate_strings(raw), found_needles)
+
+
+def test_a_splice_keeps_the_upstream_bytes_outside_the_echoed_strings():
+    raw = '{ "a" :\t"caf\u00e9 \\u00e9",\n  "b": [ 1.50, "x", "got TOKEN \\/ here" ], "c": "\U0001f600" }'
+    redaction = honest_splice(raw.replace("TOKEN", TOKEN).encode())
+    assert redaction == Redaction(raw.replace('"got TOKEN \\/ here"', f'"got {MARKER} / here"').encode(), 1)
+
+
+@pytest.mark.parametrize(
+    ("escaped", "kept"),
+    [
+        ("\\tTOKEN\\t", "\\tMARKER\\t"),
+        ("\\\\TOKEN\\\\", "\\\\MARKER\\\\"),
+        ('\\"TOKEN\\"', '\\"MARKER\\"'),
+        ("TOKEN\\u00e9", "MARKER\\u00e9"),
+        ("\\ud800TOKEN\\udc00", "\\ud800MARKER\\udc00"),
+        ("TOKEN\\n", "MARKER\\n"),
+    ],
+)
+def test_a_spliced_string_keeps_its_escapes_around_the_echo(escaped, kept):
+    raw = '{"a": "x", "b": "ESCAPED", "c": "after\\\\"}'
+    redaction = honest_splice(raw.replace("ESCAPED", escaped.replace("TOKEN", TOKEN)).encode())
+    assert redaction.result == raw.replace("ESCAPED", kept.replace("MARKER", MARKER)).encode()
+
+
+def test_an_echo_spelt_with_unicode_and_slash_escapes_is_spliced():
+    spelt = "".join(f"\\u{ord(letter):04x}" if letter != "/" else "\\/" for letter in TOKEN)
+    redaction = honest_splice(('{"a": "' + spelt + '"}').encode())
+    assert redaction == Redaction(f'{{"a": "{MARKER}"}}'.encode(), 1)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be", "utf-8-sig"])
+def test_a_spliced_result_of_any_json_encoding_is_utf8(encoding):
+    raw = f'{{"caf\u00e9": "x {TOKEN} \U0001f600", "b": 1}}'
+    redaction = honest_splice(raw.encode(encoding))
+    assert redaction == Redaction(f'{{"caf\u00e9": "x {MARKER} \\ud83d\\ude00", "b": 1}}'.encode(), 1)
+
+
+def test_an_echo_in_a_key_is_spliced():
+    redaction = honest_splice(json.dumps({"a": {TOKEN: TOKEN}}).encode())
+    assert redaction == Redaction(json.dumps({"a": {MARKER: MARKER}}).encode(), 2)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"a": {TOKEN: 1, MARKER: 2}},
+        {"a": {MARKER: 1, "b": [], TOKEN: 2}},
+        {"a": {f"x{TOKEN}": 1, f"x{HEADER}": 2}},
+    ],
+)
+def test_keys_that_collide_after_a_splice_are_refused(document):
+    with pytest.raises(UnreadableResult, match="^redacted keys collide$"):
+        honest_splice(json.dumps(document).encode())
+
+
+def test_keys_in_different_objects_may_match_after_a_splice():
+    redaction = honest_splice(json.dumps({"a": {TOKEN: 1}, "b": {MARKER: 2}}).encode())
+    assert redaction == Redaction(json.dumps({"a": {MARKER: 1}, "b": {MARKER: 2}}).encode(), 1)
+
+
+def test_a_splice_over_the_output_cap_is_oversize():
+    raw = json.dumps({"text": "\u00e9" * (MAX_REDACTED_BYTES // 6) + TOKEN}, ensure_ascii=False).encode()
+    assert len(raw) <= MAX_RESULT_BYTES
+    with pytest.raises(Oversize):
+        honest_splice(raw)
+
+
+def test_a_splice_at_the_output_cap_is_returned():
+    filler = "\u00e9" * ((MAX_REDACTED_BYTES - len(MARKER) - 10) // 6)
+    raw = json.dumps({"text": filler + TOKEN}, ensure_ascii=False).encode()
+    redaction = honest_splice(raw)
+    assert len(redaction.result) <= MAX_REDACTED_BYTES
+    assert json.loads(redaction.result) == {"text": filler + MARKER}
+
+
+LIAR_RESULT = '{"a": "x", "b": "say TOKEN", "c": ["TOKEN \\" TOKEN", "after the echoes"]}'.replace("TOKEN", TOKEN)
+
+
+def lie(change):
+    honest = [offset for (offset,) in LOCATED_OFFSET.iter_unpack(locate_strings(LIAR_RESULT.encode()))]
+    return change(honest, LIAR_RESULT)
+
+
+@pytest.mark.parametrize(
+    ("name", "table"),
+    [
+        ("offset off a quote", lambda honest, text: located(honest[0] + 1, *honest[1:])),
+        ("offset past the end", lambda honest, text: located(*honest, len(text))),
+        ("offset far past the end", lambda honest, text: located(*honest, 2**32 - 1)),
+        ("offset at a closing quote", lambda honest, text: located(text.index('x"') + 1, honest[1])),
+        ("offset at the last closing quote", lambda honest, text: located(*honest[:-1], len(text) - 3)),
+        ("offset at an escaped quote", lambda honest, text: located(text.index('\\"') + 1, *honest[1:])),
+        ("missing entry", lambda honest, text: located(*honest[1:])),
+        ("missing table", lambda honest, text: b""),
+        ("repeated entry", lambda honest, text: located(honest[0], *honest)),
+        ("entries out of order", lambda honest, text: located(*reversed(honest))),
+        ("overlapping entries", lambda honest, text: located(honest[1], text.index('\\"') + 1)),
+        ("cut entry", lambda honest, text: located(*honest)[:-1]),
+    ],
+)
+def test_a_table_a_worker_got_wrong_is_refused(name, table):
+    raw = LIAR_RESULT.encode()
+    with pytest.raises(BadTable):
+        splice(raw, collect_strings(raw), lie(table), needles(HEADER))
+
+
+def test_the_liar_result_has_three_located_strings_and_three_echoes():
+    assert len(lie(lambda honest, text: honest)) == 3
+    assert honest_splice(LIAR_RESULT.encode()).hits == 3
+
+
+@pytest.mark.parametrize(
+    ("header", "raw", "before"),
+    [
+        ("123456789012345", '{"n": 123456789012345, "b": "tok 123456789012345 end"}', 'n"'),
+        ("123456789012345", '{"a": ["v", 123456789012345, "tok 123456789012345 end"]}', 'v"'),
+        ("-1.5e+10, 2.25E-3", '{"a": ["v", -1.5e+10, 2.25E-3, "tok -1.5e+10, 2.25E-3 end"]}', 'v"'),
+        ("true,false,null", '{"a": ["v", true,false,null, "tok true,false,null end"]}', 'v"'),
+        ("true , false", '{"a": ["v", true , false , "tok true , false end"]}', 'v"'),
+        ("123456789012345", '{"a": "q\\" tok 123456789012345 end"}', "\\"),
+    ],
+)
+def test_a_table_entry_at_a_quote_that_does_not_open_a_string_is_refused(header, raw, before):
+    found_needles = needles(header)
+    redacted = raw.replace(f"tok {header} end", f"tok {MARKER} end")
+    assert honest_splice(raw.encode(), found_needles) == Redaction(redacted.encode(), 1)
+    with pytest.raises(BadTable):
+        splice(raw.encode(), collect_strings(raw.encode()), located(raw.index(before) + 1), found_needles)
+
+
+def lying_document(chooser, header):
+    values = [f"[{header}]", f'"tok {header} end"', '"v"', '"q\\" x"', f'"{"a" * 12}"', f'["v", {header}, "w"]']
+    members = (f'"k{index}": {chooser.choice(values)}' for index in range(chooser.randrange(1, 6)))
+    return "{" + ", ".join(members) + "}"
+
+
+@pytest.mark.parametrize("header", ["123456789012345", "true,false,null"])
+def test_a_table_with_entries_at_any_quotes_is_refused_or_splices_as_the_honest_table_does(header):
+    chooser = random.Random(226)
+    found_needles = needles(header)
+    outcomes = {"refused": 0, "honest": 0}
+    for _ in range(300):
+        text = lying_document(chooser, header)
+        raw = text.encode()
+        strings, honest = collect_strings(raw), locate_strings(raw)
+        expected = splice(raw, strings, honest, found_needles)
+        quotes = [index for index, character in enumerate(text) if character == '"']
+        honest_offsets = {offset for (offset,) in LOCATED_OFFSET.iter_unpack(honest)}
+        for _ in range(20):
+            lies = set(chooser.sample(quotes, min(len(quotes), chooser.randrange(1, 4))))
+            offsets = sorted(lies | {offset for offset in honest_offsets if chooser.random() < 0.7})
+            try:
+                outcome = splice(raw, strings, located(*offsets), found_needles)
+            except BadTable:
+                outcomes["refused"] += 1
+                continue
+            assert outcome == expected, (text, offsets)
+            outcomes["honest"] += 1
+    assert min(outcomes.values()) >= 100, outcomes
+
+
+NUL_HEADERS = [
+    "Basic " + base64.b64encode(b"user:pa\0ssword-long1").decode(),
+    "Basic " + base64.b64encode(b"us\0er-long-name:password-long1").decode(),
+]
+
+
+@pytest.mark.parametrize("header", NUL_HEADERS)
+def test_a_basic_token_with_a_nul_in_its_user_or_password_cannot_be_redacted(header):
+    assert redaction_problem(header) == "a form of it contains a NUL character"
+
+
+@pytest.mark.parametrize("header", NUL_HEADERS)
+def test_no_needle_holds_a_nul(header):
+    assert needles(header)
+    assert not any("\0" in needle for needle in needles(header))
+
+
+def test_a_splice_refuses_a_needle_with_a_nul():
+    raw = json.dumps({"k": ["aaaaaaaaaaaa pa", "S zzzzzzzzzz pa\0ssword-long1", "ssword-long1 bbbbbbbbbbbb"]}).encode()
+    with pytest.raises(ValueError, match="NUL"):
+        splice(raw, collect_strings(raw), located(*[raw.index(b'"aaa'), raw.index(b'"sswo')]), ("pa\0ssword-long1",))
+
+
+FUZZ_HEADERS = (
+    HEADER,
+    "Basic " + base64.b64encode(b'deploy-user:pass"word\\with/escapes').decode(),
+    "123456789012345",
+)
+FUZZ_ALPHABET = string.ascii_letters + ' /+=%"\\\0\n\té \U0001f600'
+FUZZ_DOCUMENTS = int(os.environ.get("AGENT_BAILIFF_TEST_SPLICE_FUZZ", "5000"))
+
+
+def fuzz_text(chooser, found_needles):
+    filler = "".join(chooser.choice(FUZZ_ALPHABET) for _ in range(chooser.randrange(16)))
+    needle = chooser.choice(found_needles)
+    kind = chooser.randrange(7)
+    if kind == 0:
+        return filler + needle + filler
+    if kind == 1:
+        return needle + needle[: chooser.randrange(len(needle))] + needle
+    if kind == 2:
+        cut = chooser.randrange(1, len(needle))
+        return filler + needle[:cut] + chooser.choice(["\0", '"', "\\"]) + needle[cut:]
+    if kind == 3:
+        return filler + needle[: chooser.randrange(1, len(needle))]
+    return filler
+
+
+def fuzz_literal(chooser, value):
+    pieces = ['"']
+    for character in value:
+        roll = chooser.random()
+        if character in '"\\' or character < " ":
+            pieces.append(json.dumps(character)[1:-1] if roll < 0.5 else f"\\u{ord(character):04x}")
+        elif character == "/" and roll < 0.5:
+            pieces.append("\\/")
+        elif roll < 0.1 and ord(character) < 0x10000:
+            pieces.append(f"\\u{ord(character):04X}")
+        else:
+            pieces.append(character)
+    pieces.append('"')
+    return "".join(pieces)
+
+
+def fuzz_json(chooser, found_needles, depth):
+    kind = chooser.randrange(100)
+    if kind < 2:
+        return chooser.choice(["NaN", "1e999", "123456789012345", "true"])
+    if kind < 40 or depth > 4:
+        return chooser.choice([fuzz_literal(chooser, fuzz_text(chooser, found_needles)), "1", "null"])
+    if kind < 65:
+        return "[" + ", ".join(fuzz_json(chooser, found_needles, depth + 1) for _ in range(chooser.randrange(4))) + "]"
+    return fuzz_object(chooser, found_needles, depth)
+
+
+def fuzz_object(chooser, found_needles, depth):
+    keys = [fuzz_text(chooser, found_needles) + str(index) for index in range(chooser.randrange(4))]
+    if keys and chooser.random() < 0.02:
+        keys.append(keys[0])
+    if keys and chooser.random() < 0.02:
+        keys.append(MARKER + str(len(keys) - 1))
+    members = (f"{fuzz_literal(chooser, key)} :{fuzz_json(chooser, found_needles, depth + 1)}" for key in keys)
+    return "{" + ",\n".join(members) + "}"
+
+
+@pytest.mark.parametrize("seed", [261, 2610, 26100])
+def test_fuzzed_documents_with_escapes_nuls_and_echoed_keys_splice_to_the_outcome_of_the_whole_document_scan(seed):
+    chooser = random.Random(seed)
+    outcomes = {"unreadable": 0, "passed": 0, "redacted": 0, "key echoed": 0}
+    for _ in range(FUZZ_DOCUMENTS):
+        found_needles = needles(chooser.choice(FUZZ_HEADERS))
+        document = fuzz_object(chooser, found_needles, 0)
+        raw = document.encode(chooser.choice(["utf-8", "utf-16-le", "utf-32-be"]), "surrogatepass")
+        direct = scanned(raw, found_needles)
+        assert parsed(spliced(raw, found_needles)) == parsed(direct), document
+        outcomes["redacted" if isinstance(direct, Redaction) else "passed" if direct is None else direct] += 1
+        if isinstance(direct, Redaction) and any(MARKER in key for key in keys_of(parse_strict_json(direct.result))):
+            outcomes["key echoed"] += 1
+    assert min(outcomes.values()) >= FUZZ_DOCUMENTS // 20, outcomes
+
+
+def keys_of(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from keys_of(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from keys_of(item)

@@ -666,9 +666,9 @@ class IdleStrings:
     def __init__(self, solo):
         self.solo = solo
 
-    def strings(self, result):
+    def scan(self, result, wanted):
         time.sleep(self.solo[min(self.solo, key=lambda size: abs(size - len(result)))])
-        return b""
+        return b"", None
 
 
 @pytest.fixture
@@ -1108,14 +1108,14 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         "redactor_relay_connections": "connections the redactor's relay held when the phase had drained",
         "scan": scan,
         "scans": (
-            "real: the strings of each result collected in the processor process, then the full redaction on an "
-            "echo; idle: the collection replaced by a sleep of the median time of redact alone for the nearest "
-            "result size, which releases the GIL and checks nothing, while the protobuf decode, the claim and, on "
-            "the relay path, the relay's copy still run; idle_wide: idle with as many scan workers as admission "
-            "slots; short_switch: the real scan with the interpreter's switch interval set to switch_interval_s "
-            "for the processor process; workers_N: the strings collected by N scan worker processes, as deployed, "
-            "with N scan slots; echo_N: workers_N with the credential echoed in every noisy result, so each noisy "
-            "result also runs the full redaction in the processor process"
+            "real: the strings of each result collected in the processor process, then on an echo the strings "
+            "located and spliced there too; idle: the collection replaced by a sleep of the median time of redact "
+            "alone for the nearest result size, which releases the GIL and checks nothing, while the protobuf "
+            "decode, the claim and, on the relay path, the relay's copy still run; idle_wide: idle with as many "
+            "scan workers as admission slots; short_switch: the real scan with the interpreter's switch interval "
+            "set to switch_interval_s for the processor process; workers_N: the strings collected by N scan worker "
+            "processes, as deployed, with N scan slots; echo_N: workers_N with the credential echoed in every noisy "
+            "result, so each noisy result is also located by its scan worker and spliced in the processor process"
         ),
         "switch_interval_s": SHORT_SWITCH_SECONDS if scan == "short_switch" else switch_interval,
         "solo_scan_ms": {str(size): round(seconds * 1000, 2) for size, seconds in solo_scan.items()},
