@@ -761,11 +761,11 @@ def run(*command: str, deadline: float, host: str, wait: Callable[[str, str, int
 
 def pause(attempt: int, command: tuple[str, ...], deadline: float, host: str, requested: float) -> float:
     delay = max(requested, 2 ** (attempt - 1) * (1 + JITTER()))
-    until, owned = COOLDOWNS.hold(host, delay)
     if time.monotonic() + delay >= deadline:
         raise TimeoutError(
             f"{' '.join(command)} not retried: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline would pass"
         )
+    until, owned = COOLDOWNS.hold(host, delay)
     if not owned:
         return 0.0
     time.sleep(delay)

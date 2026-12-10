@@ -1872,15 +1872,28 @@ def test_a_rate_limit_on_one_host_does_not_hold_back_another_host(monkeypatch):
 
 def test_a_lookup_to_a_host_cooling_past_the_deadline_is_not_started(monkeypatch):
     limited = (1, github(LIMITED_BODY, "403 Forbidden", [("Retry-After", "600")]), SECONDARY_LIMIT)
+    commands = recorded(
+        {CHECKOUT_REF: [limited, (0, github(fixture("checkout-v7.0.1-ref.json")), "")], CACHE_REF: cache_ref()},
+        monkeypatch,
+    )
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1", later()) == CHECKOUT
+    with pytest.raises(TimeoutError, match="repos/actions/cache/git/ref/tags/v6.1.0 not started"):
+        verify_pins.tag_commit("actions/cache", "v6.1.0", time.monotonic() + 100)
+    assert len(commands) == 2
+    assert sleeps == [600]
+
+
+def test_a_requested_wait_past_the_deadline_does_not_hold_back_the_host(monkeypatch):
+    limited = (1, github(LIMITED_BODY, "403 Forbidden", [("Retry-After", "600")]), SECONDARY_LIMIT)
     commands = recorded({CHECKOUT_REF: [limited], CACHE_REF: cache_ref()}, monkeypatch)
     sleeps = []
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
-    deadline = time.monotonic() + 100
     with pytest.raises(TimeoutError, match="lookup deadline would pass"):
-        verify_pins.tag_commit("actions/checkout", "v7.0.1", deadline)
-    with pytest.raises(TimeoutError, match="repos/actions/cache/git/ref/tags/v6.1.0 not started"):
-        verify_pins.tag_commit("actions/cache", "v6.1.0", deadline)
-    assert len(commands) == 1
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", time.monotonic() + 100)
+    assert verify_pins.tag_commit("actions/cache", "v6.1.0", later()) == "a" * 40
+    assert len(commands) == 2
     assert sleeps == []
 
 
