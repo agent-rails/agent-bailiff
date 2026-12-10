@@ -18,6 +18,7 @@ from agent_bailiff.strict_json import parse_strict_json
 
 SCAN_DEADLINE = 5.0
 START_DEADLINE = 2.0
+MIN_START_BUDGET = 0.3
 ADDRESS_SPACE_BYTES = 256 * 1024 * 1024
 MAX_READY_BYTES = 4096
 EXIT_WAIT = 0.2
@@ -248,14 +249,20 @@ class ScanWorkers:
             worker.reap()
 
     def _strings(self, result: bytes) -> bytes:
-        slot = self._borrowed()
+        deadline = time.monotonic() + self._deadline
+        slot = self._borrowed(deadline)
         try:
-            deadline = time.monotonic() + self._deadline
             if slot is not None and not slot.reusable():
                 stale, slot = slot, None
                 self._retire(stale)
                 self._report(f"idle scan worker was replaced before use; the child {stale.exit()}")
             if slot is None:
+                left = deadline - time.monotonic()
+                if left < MIN_START_BUDGET:
+                    raise ScanWorkerFailed(
+                        f"scan worker not started: {max(0.0, left) * 1000:.0f} ms of the deadline left, "
+                        f"under the {MIN_START_BUDGET * 1000:.0f} ms a start needs"
+                    )
                 slot = self._started(deadline)
             worker = slot
             try:
@@ -277,13 +284,21 @@ class ScanWorkers:
         if slot is not None:
             self._retire(slot)
 
-    def _borrowed(self) -> ScanWorker | None:
+    def _borrowed(self, deadline: float) -> ScanWorker | None:
         if self._closed:
             raise ScanWorkerFailed("scan workers are closed")
         try:
-            return self._idle.get(timeout=self._deadline)
+            slot = self._idle.get(timeout=max(0.0, deadline - time.monotonic()))
         except queue.Empty:
             raise ScanWorkerFailed("no scan worker became idle before the deadline") from None
+        try:
+            if time.monotonic() < deadline:
+                return slot
+        except BaseException:
+            self._give_back(slot)
+            raise
+        self._give_back(slot)
+        raise ScanWorkerFailed("no scan worker became idle before the deadline")
 
     def _started(self, deadline: float) -> ScanWorker:
         with self._lock:

@@ -1,6 +1,9 @@
 import json
+import os
 import re
 import subprocess
+import sys
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -297,6 +300,8 @@ PIN_CHECK_YML = r"""name: pins
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main]
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
@@ -311,6 +316,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: pr
           persist-credentials: false
           fetch-depth: 2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -318,10 +324,18 @@ jobs:
           python-version: "3.13"
       - run: |
           if [ "$EVENT" = pull_request ]; then
-            python scripts/verify_pins.py --base HEAD^1
+            set -- $(git -C pr rev-list --parents -n 1 HEAD)
+            if [ "$#" -ne 3 ]; then
+              echo "pull request HEAD $1 is not a merge commit with two parents" >&2
+              exit 1
+            fi
+            trusted=$2
+            set -- --base "$trusted"
           else
-            python scripts/verify_pins.py
+            trusted=$(git -C pr rev-parse --verify HEAD)
           fi
+          git -C pr worktree add --detach ../trusted "$trusted"
+          python trusted/scripts/verify_pins.py --root pr "$@"
         env:
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
@@ -351,9 +365,10 @@ def test_package_imports():
 CLAUDE_CLI = "@anthropic-ai/claude-code"
 CLAUDE_CLI_VERSION = "2.1.332"
 CLAUDE_CLI_INTEGRITY = "sha512-tvSh6bLvEbd97APD31AnojOrRC3AmcRj5R8sF8QIQitu3x2ucOb1kKmTkGDw41kjva+CGJfpkt+wYouk6yv56Q=="
-CLAUDE_CLI_LINUX_X64_INTEGRITY = (
-    "sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw=="
-)
+CLAUDE_CLI_LINUX_INTEGRITY = {
+    "x64": "sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw==",
+    "arm64": "sha512-BlHNEtK38KBPWU31F4lUSS9sHclCyfWbThT1CErvxxH8+XcljYLZlQwdyXBkTD62rw1TgfE1u1a+quMWS0NSJg==",
+}
 
 
 def test_the_live_run_claude_cli_is_pinned_by_lockfile():
@@ -362,8 +377,9 @@ def test_the_live_run_claude_cli_is_pinned_by_lockfile():
     packages = json.loads((live_run / "package-lock.json").read_text())["packages"]
     cli = packages[f"node_modules/{CLAUDE_CLI}"]
     assert (cli["version"], cli["integrity"]) == (CLAUDE_CLI_VERSION, CLAUDE_CLI_INTEGRITY)
-    linux_x64 = packages[f"node_modules/{CLAUDE_CLI}-linux-x64"]
-    assert (linux_x64["version"], linux_x64["integrity"]) == (CLAUDE_CLI_VERSION, CLAUDE_CLI_LINUX_X64_INTEGRITY)
+    for suffix, integrity in CLAUDE_CLI_LINUX_INTEGRITY.items():
+        native = packages[f"node_modules/{CLAUDE_CLI}-linux-{suffix}"]
+        assert (native["version"], native["integrity"]) == (CLAUDE_CLI_VERSION, integrity)
     for path, package in packages.items():
         if not path:
             continue
@@ -375,14 +391,105 @@ def test_the_live_run_claude_cli_is_pinned_by_lockfile():
 def test_the_live_run_image_pins_every_input_by_digest():
     dockerfile = (ROOT / "examples" / "live-run" / "Dockerfile").read_text()
     stages = re.findall(r"^FROM .*$", dockerfile, re.MULTILINE)
-    images = re.findall(r"^FROM --platform=linux/amd64 (\S+)", dockerfile, re.MULTILINE)
+    images = re.findall(r"^FROM (\S+)", dockerfile, re.MULTILINE)
     assert len(stages) == len(images) == 2
     for image in images:
         assert re.fullmatch(r"[\w.-]+:[\w.-]+@sha256:[0-9a-f]{64}", image), image
+    assert "--platform" not in dockerfile
     added = dict(re.findall(r"ADD --checksum=sha256:([0-9a-f]{64}) --chmod=0755 \\\n\s+(\S+)", dockerfile))
-    assert len(added) == 2
-    pins = (ROOT / "adapters" / "agentgateway" / "agentgateway-v1.7.0.sha256").read_text()
-    gateway = re.search(r"^([0-9a-f]{64})  agentgateway-linux-amd64$", pins, re.MULTILINE).group(1)
-    assert added[gateway].endswith("/v1.7.0/agentgateway-linux-amd64")
+    assert len(added) == 4
+    pins = (ROOT / "adapters" / "agentgateway" / "agentgateway-v1.8.1.sha256").read_text()
+    for architecture in ("amd64", "arm64"):
+        name = f"agentgateway-linux-{architecture}"
+        gateway = re.search(rf"^([0-9a-f]{{64}})  {name}$", pins, re.MULTILINE).group(1)
+        assert added[gateway].endswith(f"/v1.8.1/{name}")
+        kubectl = [url for url in added.values() if url.endswith(f"/bin/linux/{architecture}/kubectl")]
+        assert len(kubectl) == 1
     assert "npm ci" in dockerfile and "npm install" not in dockerfile
     assert "--require-hashes -r /tmp/requirements-ci.txt" in dockerfile
+
+
+def test_the_pin_check_reruns_when_a_pull_request_to_main_changes_or_is_retargeted():
+    text = PIN_CHECK.read_text()
+    assert "pull_request_target" not in text
+    assert "  pull_request:\n    types: [opened, synchronize, reopened, edited]\n    branches: [main]\n" in text
+
+
+def pin_check_git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
+        env={"PATH": os.environ["PATH"], "HOME": str(repo), "GIT_CONFIG_NOSYSTEM": "1"},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout.strip()
+
+
+def commit_verifier(repo, name):
+    (repo / "scripts").mkdir(exist_ok=True)
+    (repo / "scripts" / "verify_pins.py").write_text(f"import sys\nprint({name!r}, *sys.argv[1:])\n")
+    pin_check_git(repo, "add", "--all")
+    pin_check_git(repo, "commit", "--quiet", "--no-gpg-sign", "--message", name)
+    return pin_check_git(repo, "rev-parse", "HEAD")
+
+
+def pin_check_repository(tmp_path, *parents):
+    repo = tmp_path / "pr"
+    repo.mkdir()
+    pin_check_git(repo, "init", "--quiet", "--initial-branch", "main")
+    commit_verifier(repo, "merge-base")
+    pin_check_git(repo, "checkout", "--quiet", "-b", "feature")
+    commit_verifier(repo, "pull-request")
+    pin_check_git(repo, "checkout", "--quiet", "-b", "other", "main")
+    commit_verifier(repo, "other")
+    pin_check_git(repo, "checkout", "--quiet", "main")
+    tip = commit_verifier(repo, "base-tip")
+    tree = pin_check_git(repo, "rev-parse", "feature^{tree}")
+    flags = [flag for parent in parents for flag in ("-p", parent)]
+    merge = pin_check_git(repo, "commit-tree", tree, *flags, "-m", "merge")
+    pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
+    return tip, merge
+
+
+def run_pin_check(tmp_path, event):
+    text = PIN_CHECK.read_text()
+    assert text.count("actions/checkout@") == 1
+    script = textwrap.dedent(text.split("      - run: |\n", 1)[1].split("        env:\n", 1)[0])
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "EVENT": event,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("event", ["pull_request", "schedule"])
+def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_against_that_parent(event, tmp_path):
+    tip, merge = pin_check_repository(tmp_path, "main", "feature")
+    result = run_pin_check(tmp_path, event)
+    assert result.returncode == 0, result.stderr
+    trusted, expected = (
+        (tip, f"base-tip --root pr --base {tip}") if event == "pull_request" else (merge, "pull-request --root pr")
+    )
+    checked_out, ran = result.stdout.splitlines()
+    assert checked_out.startswith(f"HEAD is now at {trusted[:7]}")
+    assert ran == expected
+
+
+@pytest.mark.parametrize("parents", [("main",), ("main", "feature", "other")], ids=["one_parent", "three_parents"])
+def test_a_pull_request_head_without_exactly_two_parents_fails_before_any_verifier_runs(parents, tmp_path):
+    _, merge = pin_check_repository(tmp_path, *parents)
+    result = run_pin_check(tmp_path, "pull_request")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert f"pull request HEAD {merge} is not a merge commit with two parents" in result.stderr
+    assert not (tmp_path / "trusted").exists()
