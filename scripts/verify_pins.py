@@ -2,14 +2,15 @@ import argparse
 import ast
 import json
 import os
+import queue
 import random
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -72,6 +73,7 @@ REPOSITORY = r"(?!\.\.?@)[A-Za-z0-9_.-]{1,100}"
 ACTION = re.compile(rf"\s*(?:- )?uses: ({OWNER}/{REPOSITORY})@([0-9a-f]{{40}}) # (\w[\w.-]*)")
 
 Resolver = Callable[[str, str, float], str]
+Key = tuple[str, str, str]
 
 
 @dataclass(frozen=True, order=True)
@@ -615,7 +617,7 @@ def tag_commit(repository: str, tag: str, deadline: float) -> str:
 RESOLVERS: Mapping[str, Resolver] = {"image": image_digest, "action": tag_commit}
 
 
-def lookup(resolvers: Mapping[str, Resolver], key: tuple[str, str, str], deadline: float) -> str | Exception:
+def lookup(resolvers: Mapping[str, Resolver], key: Key, deadline: float) -> str | Exception:
     kind, name, tag = key
     if remaining(deadline) <= 0:
         return TimeoutError(f"the {LOOKUP_DEADLINE_SECONDS} s lookup deadline passed before this lookup started")
@@ -640,12 +642,47 @@ def lookup(resolvers: Mapping[str, Resolver], key: tuple[str, str, str], deadlin
         return RuntimeError(f"unexpected {type(error).__name__}: {error}")
 
 
+def work(
+    resolvers: Mapping[str, Resolver],
+    pending: queue.SimpleQueue[Key],
+    answers: queue.SimpleQueue[tuple[Key, str | Exception]],
+    deadline: float,
+) -> None:
+    while True:
+        try:
+            key = pending.get_nowait()
+        except queue.Empty:
+            return
+        answers.put((key, lookup(resolvers, key, deadline)))
+
+
+def resolve_all(resolvers: Mapping[str, Resolver], keys: list[Key], deadline: float) -> dict[Key, str | Exception]:
+    pending: queue.SimpleQueue[Key] = queue.SimpleQueue()
+    for key in keys:
+        pending.put(key)
+    answers: queue.SimpleQueue[tuple[Key, str | Exception]] = queue.SimpleQueue()
+    for _ in range(min(WORKERS, len(keys))):
+        threading.Thread(target=work, args=(resolvers, pending, answers, deadline), daemon=True).start()
+    found: dict[Key, str | Exception] = {}
+    while len(found) < len(keys):
+        try:
+            key, answer = answers.get(timeout=max(0.0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        found[key] = answer
+    return {
+        key: found[key]
+        if key in found
+        else TimeoutError(f"no answer within the {LOOKUP_DEADLINE_SECONDS} s lookup deadline")
+        for key in keys
+    }
+
+
 def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver], deadline: float) -> list[str]:
     problems = []
     ordered = sorted(pins)
     keys = sorted({(pin.kind, pin.name, pin.tag) for pin in ordered})
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        lookups = dict(zip(keys, pool.map(lambda key: lookup(resolvers, key, deadline), keys), strict=True))
+    lookups = resolve_all(resolvers, keys, deadline)
     for pin in ordered:
         upstream = lookups[pin.kind, pin.name, pin.tag]
         if isinstance(upstream, Exception):

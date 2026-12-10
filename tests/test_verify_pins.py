@@ -989,6 +989,16 @@ def test_a_retry_that_would_sleep_past_the_deadline_stops_at_once(monkeypatch):
     assert sleeps == [1]
 
 
+def test_an_answer_that_arrives_after_the_deadline_is_refused():
+    def late(name, tag, deadline):
+        time.sleep(max(0.0, deadline - time.monotonic()) + 0.1)
+        return NODE
+
+    answer = verify_pins.lookup({"image": late}, ("image", "a", "1"), time.monotonic() + 0.2)
+    assert isinstance(answer, TimeoutError)
+    assert str(answer) == f"the answer arrived after the {verify_pins.LOOKUP_DEADLINE_SECONDS} s lookup deadline"
+
+
 def test_an_answer_that_arrives_after_the_deadline_is_a_per_pin_problem():
     pin = Pin("image", "a", "1", NODE)
 
@@ -997,7 +1007,7 @@ def test_an_answer_that_arrives_after_the_deadline_is_a_per_pin_problem():
         return NODE
 
     assert verify_pins.mismatches({pin}, {"image": late}, time.monotonic() + 0.2) == [
-        f"{pin}: cannot resolve 1: the answer arrived after the {verify_pins.LOOKUP_DEADLINE_SECONDS} s lookup deadline"
+        f"{pin}: cannot resolve 1: no answer within the {verify_pins.LOOKUP_DEADLINE_SECONDS} s lookup deadline"
     ]
 
 
@@ -1061,6 +1071,50 @@ def test_a_command_timing_out_inside_the_site_checks_is_reported_not_raised(repo
     assert len(problems) == 1
     assert "TimeoutError" in problems[0]
     assert "deadline passed before this command started" in problems[0]
+
+
+def test_a_lookup_that_hangs_in_python_is_reported_at_the_deadline(capsys):
+    pins = {Pin("image", "a", "1", NODE), Pin("image", "b", "1", NODE)}
+    stop = threading.Event()
+    timer = threading.Timer(5, stop.set)
+    timer.start()
+
+    def resolve(name, tag, deadline):
+        while name == "b" and not stop.is_set():
+            pass
+        return NODE
+
+    started = time.monotonic()
+    try:
+        problems = verify_pins.mismatches(pins, {"image": resolve}, started + 0.5)
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        timer.cancel()
+    assert elapsed < 2
+    assert problems == [
+        f"b:1@sha256:{NODE}: cannot resolve 1: "
+        f"no answer within the {verify_pins.LOOKUP_DEADLINE_SECONDS} s lookup deadline"
+    ]
+    assert capsys.readouterr().out.splitlines() == [f"ok a:1@sha256:{NODE}"]
+
+
+def test_the_process_exits_at_the_deadline_while_a_lookup_hangs_in_python():
+    script = (
+        "import sys, time\n"
+        f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+        "import verify_pins\n"
+        "def hang(name, tag, deadline):\n"
+        "    while True:\n"
+        "        pass\n"
+        f"pins = {{verify_pins.Pin('image', 'a', '1', {NODE!r})}}\n"
+        "print(verify_pins.mismatches(pins, {'image': hang}, time.monotonic() + 0.5))\n"
+    )
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15, check=False)
+    assert time.monotonic() - started < 10
+    assert result.returncode == 0, result.stderr
+    assert "no answer within" in result.stdout
 
 
 def test_concurrent_checks_each_keep_their_own_deadline():
