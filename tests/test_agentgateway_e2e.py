@@ -218,13 +218,15 @@ def free_ports(count):
 
 
 class Gateway:
-    def __init__(self, binary, config, directory):
+    def __init__(self, binary, config, directory, process_group=None):
         self.port = config["gateways"]["default"]["port"] if "gateways" in config else config["mcp"]["port"]
         self.config_path = directory / "gateway.json"
         self.config_path.write_text(json.dumps(config))
         self.log_path = directory / "gateway.log"
         with open(self.log_path, "wb") as log:
-            self.process = subprocess.Popen([str(binary), "-f", str(self.config_path)], stdout=log, stderr=log)
+            self.process = subprocess.Popen(
+                [str(binary), "-f", str(self.config_path)], stdout=log, stderr=log, process_group=process_group
+            )
         try:
             self.wait_listening()
         except BaseException:
