@@ -4,6 +4,10 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Added
+
+- `docket tasks --ledger PATH --ledger-uid UID --ledger-group GID` reads decide's ledger read-only after the docket scan and adds its revocation state to each row. A task whose docket STATE and ledger state differ is flagged `mismatch` and the command exits 5, so a revocation a control key recorded without changing the ledger no longer reads as revoked. See [docs/DOCKET.md](docs/DOCKET.md).
+
 ### Fixed
 
 - Webhook audit: one deadline now covers the whole audit, not only the access reviews. The live-object, Pod, EndpointSlice, node and binding requests count against it, each request's socket timeout is the time left (at most 10 s), and a retry whose wait would reach the deadline fails the audit at once. Before, those requests had no deadline, and a 30 s `Retry-After` on every attempt held one of them for about 150 s. Node and role binding lists stop after 200 pages and report a finding, so a `continue` token that never ends no longer loops forever. The deadline never passes the audit token's `exp` less 5 s, so a token with 5 s or less left fails the audit before any request ([#251](https://github.com/agent-rails/agent-bailiff/issues/251)).
