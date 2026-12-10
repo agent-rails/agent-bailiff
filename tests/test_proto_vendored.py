@@ -168,7 +168,7 @@ def test_the_image_scan_ignores_a_secret_config_in_the_checkout():
 def excluded_from_the_changes():
     diff = re.search(
         r"^changed=\"\$\(git diff --name-only HEAD\^1 HEAD -- \. \\\n((?:  ':\(exclude\)[^']+'(?: \\|\)\")\n)+)",
-        changes_script(),
+        changes_script(IMAGE_SCAN.read_text()),
         re.MULTILINE,
     )
     assert diff
@@ -197,10 +197,10 @@ def test_the_image_scan_runs_on_every_pull_request_and_scans_unless_it_changes_o
     assert "  scan:\n    needs: db\n" in text
 
 
-def changes_script():
+def changes_script(text):
     block = re.search(
         r"^      - id: diff\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)",
-        IMAGE_SCAN.read_text(),
+        text,
         re.MULTILINE,
     )
     assert block
@@ -255,7 +255,7 @@ def run_changes(repo, event):
     output = repo.parent / f"{repo.name}-{event}.output"
     output.touch()
     result = subprocess.run(
-        ["bash", "-e", "-c", changes_script()],
+        ["bash", "-e", "-c", changes_script(IMAGE_SCAN.read_text())],
         cwd=repo,
         env={"PATH": os.environ["PATH"], "HOME": str(repo), "EVENT": event, "GITHUB_OUTPUT": str(output)},
         capture_output=True,
@@ -418,53 +418,165 @@ def test_every_python_stage_installs_the_fixed_debian_packages():
 
 
 CHECK_STEPS = ["Check libzstd1", "Check openssl", "Check glibc"]
-SKIP_KEYS = ("if", "continue-on-error")
+WORKFLOW_KEYS = ["name", "on", "permissions", "concurrency", "env", "jobs"]
+JOB_KEYS = {
+    "changes": ["runs-on", "timeout-minutes", "outputs", "steps"],
+    "db": ["needs", "if", "runs-on", "timeout-minutes", "outputs", "steps"],
+    "scan": ["needs", "runs-on", "timeout-minutes", "strategy", "env", "steps"],
+    "image-scan": ["if", "needs", "runs-on", "timeout-minutes", "steps"],
+}
+CHANGES_SCRIPT = """\
+if [ "$EVENT" != pull_request ]; then
+  echo "images=true" >> "$GITHUB_OUTPUT"
+  exit 0
+fi
+changed="$(git diff --name-only HEAD^1 HEAD -- . \\
+  ':(exclude)docs' \\
+  ':(exclude)tests')"
+echo "$changed"
+if [ -n "$changed" ]; then
+  echo "images=true" >> "$GITHUB_OUTPUT"
+else
+  echo "images=false" >> "$GITHUB_OUTPUT"
+fi
+"""
+SCAN_ENV = (
+    "    env:\n"
+    "      IMAGE: agent-bailiff-${{ matrix.image }}:scan\n"
+    f"      LIBZSTD_FLOOR: {LIBZSTD_FLOOR}\n"
+    f"      OPENSSL_FLOOR: {OPENSSL_FLOOR}\n"
+    f"      GLIBC_FLOOR: {GLIBC_FLOOR}\n"
+    "    steps:\n"
+)
+UNGATING = re.compile(r"\|\||&&|!|\b(?:exit|set|trap|true|false|if)\b")
+GLIBC = r"^      - name: Check glibc\n"
+SCAN_NEEDS = r"^  scan:\n    needs: db\n"
+RESULTS = r"^          RESULTS: .*\n"
+MUTATIONS = {
+    "if_false": [(GLIBC, "\\g<0>        if: false\n")],
+    "if_before_name": [(GLIBC, "      - if: false\n        name: Check glibc\n")],
+    "if_space_colon": [(GLIBC, "\\g<0>        if : false\n")],
+    "quoted_key": [(GLIBC, '\\g<0>        "if": false\n')],
+    "continue_on_error": [(GLIBC, "\\g<0>        continue-on-error: true\n")],
+    "dup_name_later": [
+        (
+            r"^(      - name: Check glibc\n)((?:        .*\n)+)(      - name: Scan image\n)",
+            '\\1        if: false\n\\2      - name: Check glibc\n        run: "true"\n\\3',
+        )
+    ],
+    "multiline_flow": [(GLIBC + r"(?: {8}.*\n)+", '      - { name: Check glibc\n        , if: false, run: "true" }\n')],
+    "single_flow": [(GLIBC + r"(?: {8}.*\n)+", '      - {name: Check glibc, if: false, run: "true"}\n')],
+    "anchor_merge": [
+        (r"^      IMAGE: agent", "      X: &off {if: false}\n\\g<0>"),
+        (GLIBC, "      - <<: *off\n        name: Check glibc\n"),
+    ],
+    "or_true": [(r'ge "\$GLIBC_FLOOR"$', "\\g<0> || true")],
+    "exit_zero_first": [(r"^      - name: Check libzstd1\n        run: \|\n", "\\g<0>          exit 0\n")],
+    "set_plus_e": [(r"^      - name: Check openssl\n        run: \|\n", "\\g<0>          set +e\n")],
+    "shell_true": [(GLIBC, "\\g<0>        shell: true {0}\n")],
+    "shell_no_e": [(GLIBC, "\\g<0>        shell: bash {0}\n")],
+    "step_env_floor": [(GLIBC, '\\g<0>        env:\n          GLIBC_FLOOR: "0"\n')],
+    "job_env_floor": [(r"^      GLIBC_FLOOR: .*\n", '\\g<0>      GLIBC_FLOOR: "0"\n')],
+    "dup_name_other_job": [
+        (r"^      - name: Install trivy\n        if: ", '      - name: Check glibc\n        run: "true"\n\\g<0>')
+    ],
+    "renamed_check": [(GLIBC, "      - name: Check libc\n")],
+    "unlisted_check": [
+        (
+            r"^      - name: Scan image\n",
+            '      - name: Check curl\n        if: false\n        run: dpkg --compare-versions "$V" ge "$F"\n\\g<0>',
+        )
+    ],
+    "scan_job_if": [(SCAN_NEEDS, "\\g<0>    if: false\n")],
+    "scan_job_continue_on_error": [(SCAN_NEEDS, "\\g<0>    continue-on-error: true\n")],
+    "scan_job_merge_key": [(SCAN_NEEDS, "\\g<0>    <<: {continue-on-error: true}\n")],
+    "job_defaults_shell": [(SCAN_NEEDS, "\\g<0>    defaults:\n      run:\n        shell: bash {0}\n")],
+    "workflow_defaults_shell": [(r"^jobs:\n", "defaults:\n  run:\n    shell: bash {0}\n\n\\g<0>")],
+    "changes_false": [(r'^          if \[ -n "\$changed" \]; then$', "          if false; then")],
+    "diff_step_shell": [(r"^      - id: diff\n", "\\g<0>        shell: bash {0}\n")],
+    "images_output_constant": [
+        (r"^      images: \$\{\{ steps\.diff\.outputs\.images \}\}$", "      images: ${{ 'false' }}")
+    ],
+    "job_if_dependent_db": [(r"^    if: needs\.changes\.outputs\.images == 'true'$", "    if: false")],
+    "aggregator_step_if": [(RESULTS, "\\g<0>        if: false\n")],
+    "aggregator_step_continue_on_error": [(RESULTS, "\\g<0>        continue-on-error: true\n")],
+    "aggregator_job_continue_on_error": [
+        (r"^  image-scan:\n    if: always\(\)\n", "\\g<0>    continue-on-error: true\n")
+    ],
+}
 
 
-def skipping_keys(text, job, steps):
+def mapping_keys(lines, indent):
+    keys = []
+    for line in lines:
+        stripped = line.lstrip(" ")
+        depth = len(line) - len(stripped)
+        if not stripped or depth > indent:
+            continue
+        assert depth == indent, line
+        key = re.fullmatch(r"([a-z][a-z-]*):(?: .*)?", stripped)
+        assert key, line
+        keys.append(key.group(1))
+    return keys
+
+
+def job_lines(text, job):
     lines = text.splitlines()
-    start = lines.index(f"  {job}:")
-    end = next((i for i in range(start + 1, len(lines)) if re.match(r"  \S", lines[i])), len(lines))
-    blocks = [[]]
-    for line in lines[start + 1 : end]:
-        if re.match(r"      - \S", line):
-            blocks.append([line[8:]])
-        elif re.match(r"        \S", line):
-            blocks[-1].append(line.strip())
-        elif re.match(r"    \S", line) and len(blocks) == 1:
-            blocks[0].append(line.strip())
-    named = {f"job {job}": blocks[0]}
-    for block in blocks[1:]:
-        name = next((key[6:] for key in block if key.startswith("name: ")), None)
-        named[name] = block
-    assert all(name in named for name in steps), sorted(map(str, named))
-    skipping = {name: [key for key in named[name] if key.split(":")[0] in SKIP_KEYS] for name in [f"job {job}", *steps]}
-    return {name: keys for name, keys in skipping.items() if keys}
+    assert lines.count(f"  {job}:") == 1, job
+    start = lines.index(f"  {job}:") + 1
+    end = next((i for i in range(start, len(lines)) if re.match(r" {0,2}\S", lines[i])), len(lines))
+    return lines[start:end]
 
 
-def test_no_image_check_step_or_its_job_can_be_skipped_or_allowed_to_fail():
-    assert skipping_keys(IMAGE_SCAN.read_text(), "scan", CHECK_STEPS) == {}
+def job_steps(text, job):
+    block = job_lines(text, job)
+    assert mapping_keys(block, 4) == JOB_KEYS[job], job
+    steps = []
+    for line in block[block.index("    steps:") + 1 :]:
+        if line.startswith("      - "):
+            steps.append([" " * 8 + line[8:]])
+        else:
+            assert steps, line
+            steps[-1].append(line)
+    return steps
 
 
-@pytest.mark.parametrize("step", CHECK_STEPS)
-@pytest.mark.parametrize("key", ["if: false", "continue-on-error: true"])
-def test_the_skip_scan_finds_a_key_added_to_a_check_step(step, key):
-    text = IMAGE_SCAN.read_text().replace(f"      - name: {step}\n", f"      - name: {step}\n        {key}\n")
-    assert skipping_keys(text, "scan", CHECK_STEPS) == {step: [key]}
+def assert_the_image_checks_gate(text):
+    lines = text.splitlines()
+    assert mapping_keys(lines, 0) == WORKFLOW_KEYS
+    assert mapping_keys(lines[lines.index("jobs:") + 1 :], 2) == list(JOB_KEYS)
+    steps = {job: job_steps(text, job) for job in JOB_KEYS}
+    checks = [
+        (step, name.group(1))
+        for step in steps["scan"]
+        for name in [re.search(r"^        name: (Check .*)$", "\n".join(step), re.MULTILINE)]
+        if name
+    ]
+    assert [name for _, name in checks] == CHECK_STEPS
+    for step, name in checks:
+        assert text.count(name) == 1, name
+        assert mapping_keys(step, 8) == ["name", "run"], step
+        assert step[:2] == [f"        name: {name}", "        run: |"], step
+        assert not UNGATING.search("\n".join(step[2:])), step
+    assert SCAN_ENV in "\n".join(job_lines(text, "scan")) + "\n"
+    assert "  scan:\n    needs: db\n" in text
+    assert "  db:\n    needs: changes\n    if: needs.changes.outputs.images == 'true'\n" in text
+    assert "    outputs:\n      images: ${{ steps.diff.outputs.images }}\n    steps:\n" in text
+    assert [mapping_keys(step, 8) for step in steps["changes"]] == [["uses", "with"], ["id", "env", "run"]]
+    assert text.count("      - id: diff\n") == 1
+    assert changes_script(text) == CHANGES_SCRIPT
+    assert [mapping_keys(step, 8) for step in steps["image-scan"]] == [["run", "env"]]
 
 
-@pytest.mark.parametrize("step", CHECK_STEPS)
-def test_the_skip_scan_finds_a_key_written_before_the_step_name(step):
-    text = IMAGE_SCAN.read_text().replace(f"      - name: {step}\n", f"      - if: false\n        name: {step}\n")
-    assert skipping_keys(text, "scan", CHECK_STEPS) == {step: ["if: false"]}
+def test_every_image_check_step_and_its_route_to_the_required_check_gates_the_build():
+    assert_the_image_checks_gate(IMAGE_SCAN.read_text())
 
 
-@pytest.mark.parametrize("key", ["if: false", "continue-on-error: true"])
-def test_the_skip_scan_finds_a_key_added_to_the_scan_job(key):
-    text = IMAGE_SCAN.read_text().replace("\n  scan:\n", f"\n  scan:\n    {key}\n", 1)
-    assert skipping_keys(text, "scan", CHECK_STEPS) == {"job scan": [key]}
-
-
-def test_the_skip_scan_ignores_a_key_in_another_step_or_job():
-    text = IMAGE_SCAN.read_text().replace("      - name: Scan image\n", "      - name: Scan image\n        if: false\n")
-    assert skipping_keys(text, "scan", CHECK_STEPS) == {}
+@pytest.mark.parametrize("mutation", MUTATIONS.values(), ids=MUTATIONS.keys())
+def test_the_gate_check_refuses_a_change_that_stops_an_image_check_gating_the_build(mutation):
+    text = IMAGE_SCAN.read_text()
+    for pattern, replacement in mutation:
+        text, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
+        assert count == 1, pattern
+    with pytest.raises(AssertionError):
+        assert_the_image_checks_gate(text)
