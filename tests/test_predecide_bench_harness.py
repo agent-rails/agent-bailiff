@@ -521,6 +521,29 @@ def test_a_recorded_pid_that_started_at_another_time_is_not_killed(tmp_path):
         finish(process, read, [])
 
 
+def test_a_ps_that_times_out_for_one_worker_still_lets_the_next_worker_be_killed(tmp_path, monkeypatch):
+    first = subprocess.Popen(["sleep", "60"])
+    second = subprocess.Popen(["sleep", "60"])
+    try:
+        workers = {process.pid: predecide_bench_janitor.started_at(process.pid) for process in (first, second)}
+        fake_ps = tmp_path / "ps"
+        fake_ps.write_text(f'#!/bin/sh\nif [ "$4" = {first.pid} ]; then exec sleep 5; fi\nexec /bin/ps "$@"\n')
+        fake_ps.chmod(0o700)
+        monkeypatch.setattr(predecide_bench_janitor, "PS", str(fake_ps))
+        monkeypatch.setattr(predecide_bench_janitor, "PS_SECONDS", 0.5)
+
+        with pytest.raises(ExceptionGroup) as failed:
+            predecide_bench_janitor.kill_workers(workers)
+
+        assert [type(error) for error in failed.value.exceptions] == [subprocess.TimeoutExpired]
+        assert second.wait(EXIT_SECONDS) == -signal.SIGKILL
+        assert first.poll() is None
+    finally:
+        for process in (first, second):
+            process.kill()
+            process.wait()
+
+
 def test_the_bench_records_each_scan_worker_with_the_start_time_it_had_when_spawned(monkeypatch):
     monkeypatch.setattr(scan_workers_module, "ScanWorker", RecordedScanWorker)
     workers = ScanWorkers(2)

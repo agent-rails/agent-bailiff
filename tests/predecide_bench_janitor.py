@@ -110,8 +110,14 @@ def main(workdir):
 
 
 def kill_workers(workers):
+    failures = []
     for pid, started in workers.items():
-        kill_worker(pid, started)
+        try:
+            kill_worker(pid, started)
+        except Exception as error:
+            failures.append(error)
+    if failures:
+        raise ExceptionGroup("could not kill every recorded scan worker", failures)
 
 
 if __name__ == "__main__":
