@@ -168,7 +168,7 @@ def test_the_image_scan_ignores_a_secret_config_in_the_checkout():
 def excluded_from_the_changes():
     diff = re.search(
         r"^changed=\"\$\(git diff --name-only HEAD\^1 HEAD -- \. \\\n((?:  ':\(exclude\)[^']+'(?: \\|\)\")\n)+)",
-        changes_script(IMAGE_SCAN.read_text()),
+        changes_script(),
         re.MULTILINE,
     )
     assert diff
@@ -197,10 +197,10 @@ def test_the_image_scan_runs_on_every_pull_request_and_scans_unless_it_changes_o
     assert "  scan:\n    needs: db\n" in text
 
 
-def changes_script(text):
+def changes_script():
     block = re.search(
         r"^      - id: diff\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)",
-        text,
+        IMAGE_SCAN.read_text(),
         re.MULTILINE,
     )
     assert block
@@ -255,7 +255,7 @@ def run_changes(repo, event):
     output = repo.parent / f"{repo.name}-{event}.output"
     output.touch()
     result = subprocess.run(
-        ["bash", "-e", "-c", changes_script(IMAGE_SCAN.read_text())],
+        ["bash", "-e", "-c", changes_script()],
         cwd=repo,
         env={"PATH": os.environ["PATH"], "HOME": str(repo), "EVENT": event, "GITHUB_OUTPUT": str(output)},
         capture_output=True,
@@ -418,158 +418,250 @@ def test_every_python_stage_installs_the_fixed_debian_packages():
 
 
 CHECK_STEPS = ["Check libzstd1", "Check openssl", "Check glibc"]
-WORKFLOW_KEYS = ["name", "on", "permissions", "concurrency", "env", "jobs"]
-JOB_KEYS = {
-    "changes": ["runs-on", "timeout-minutes", "outputs", "steps"],
-    "db": ["needs", "if", "runs-on", "timeout-minutes", "outputs", "steps"],
-    "scan": ["needs", "runs-on", "timeout-minutes", "strategy", "env", "steps"],
-    "image-scan": ["if", "needs", "runs-on", "timeout-minutes", "steps"],
-}
-CHANGES_SCRIPT = """\
-if [ "$EVENT" != pull_request ]; then
-  echo "images=true" >> "$GITHUB_OUTPUT"
-  exit 0
-fi
-changed="$(git diff --name-only HEAD^1 HEAD -- . \\
-  ':(exclude)docs' \\
-  ':(exclude)tests')"
-echo "$changed"
-if [ -n "$changed" ]; then
-  echo "images=true" >> "$GITHUB_OUTPUT"
-else
-  echo "images=false" >> "$GITHUB_OUTPUT"
-fi
+WORKFLOW_HEADER = r"""name: image-scan
+
+on:
+  pull_request:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRIVY_VERSION: 0.76.2
+  TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+
+jobs:
 """
-SCAN_ENV = (
-    "    env:\n"
-    "      IMAGE: agent-bailiff-${{ matrix.image }}:scan\n"
-    f"      LIBZSTD_FLOOR: {LIBZSTD_FLOOR}\n"
-    f"      OPENSSL_FLOOR: {OPENSSL_FLOOR}\n"
-    f"      GLIBC_FLOOR: {GLIBC_FLOOR}\n"
-    "    steps:\n"
+CHANGES_JOB = r"""  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.diff.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "images=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only HEAD^1 HEAD -- . \
+            ':(exclude)docs' \
+            ':(exclude)tests')"
+          echo "$changed"
+          if [ -n "$changed" ]; then
+            echo "images=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "images=false" >> "$GITHUB_OUTPUT"
+          fi
+"""
+DB_JOB_HEADER = r"""  db:
+    needs: changes
+    if: needs.changes.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    steps:
+"""
+SCAN_JOB = (
+    r"""  scan:
+    needs: db
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: quickstart
+            build: --file examples/quickstart/Dockerfile --target quickstart
+          - image: quickstart-trace
+            build: --file examples/quickstart/Dockerfile --target quickstart --build-arg"""
+    r""" REQUIREMENTS=examples/quickstart/trace-requirements.txt
+          - image: webhook
+            build: --file deploy/kubernetes/Dockerfile.webhook
+          - image: minter
+            build: --file deploy/gke/Dockerfile.minter
+          - image: live-run
+            build: --file examples/live-run/Dockerfile
+    env:
+      IMAGE: agent-bailiff-${{ matrix.image }}:scan
+      LIBZSTD_FLOOR: 1.5.7+dfsg-1+deb13u1
+      OPENSSL_FLOOR: 3.5.10-1~deb13u1
+      GLIBC_FLOOR: 2.41-12+deb13u6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install trivy
+        run: |
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/"""
+    r"""v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          printf '%s  %s\n' "$TRIVY_SHA256" "$archive" > "$RUNNER_TEMP/trivy.sha256"
+          sha256sum --check --strict "$RUNNER_TEMP/trivy.sha256"
+          tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trivy-cache/db
+          key: ${{ needs.db.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Build image
+        env:
+          BUILD: ${{ matrix.build }}
+        run: |
+          read -ra build <<< "$BUILD"
+          docker build "${build[@]}" --tag "$IMAGE" .
+      - name: Check libzstd1
+        run: |
+          status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
+    r""" --showformat='${db:Status-Abbrev} ${Version}\n' libzstd1)"
+          echo "libzstd1 $status"
+          test "$(wc -l <<< "$status")" -eq 1
+          test "${status:0:4}" = "ii  "
+          dpkg --compare-versions "${status:4}" ge "$LIBZSTD_FLOOR"
+      - name: Check openssl
+        run: |
+          for package in libssl3t64 openssl openssl-provider-legacy; do
+            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
+    r""" --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
+            echo "$package $status"
+            test "$(wc -l <<< "$status")" -eq 1
+            test "${status:0:4}" = "ii  "
+            dpkg --compare-versions "${status:4}" ge "$OPENSSL_FLOOR"
+          done
+      - name: Check glibc
+        run: |
+          for package in libc6 libc-bin; do
+            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
+    r""" --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
+            echo "$package $status"
+            test "$(wc -l <<< "$status")" -eq 1
+            test "${status:0:4}" = "ii  "
+            dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"
+          done
+      - name: Scan image
+        run: >-
+          "$RUNNER_TEMP/trivy" image --config /dev/null --secret-config "" --cache-dir"""
+    r""" "$RUNNER_TEMP/trivy-cache" --skip-db-update --skip-java-db-update
+          --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore.yaml --show-suppressed
+          --exit-code 1 --no-progress "$IMAGE"
+"""
 )
-UNGATING = re.compile(r"\|\||&&|!|\b(?:exit|set|trap|true|false|if)\b")
-GLIBC = r"^      - name: Check glibc\n"
+AGGREGATOR_JOB = (
+    r"""  image-scan:
+    if: always()
+    needs: [changes, db, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "$RESULTS" = "success true success success" || test "$RESULTS" = "success false skipped"""
+    r""" skipped"
+        env:
+          RESULTS: ${{ needs.changes.result }} ${{ needs.changes.outputs.images }} ${{ needs.db.result }}"""
+    r""" ${{ needs.scan.result }}
+"""
+)
+DB_STEPS = r"(?:(?: {6}[ -~]*)?\n)+"
+GLIBC = r"^      - name: Check glibc\n        run: \|\n"
+GLIBC_COMPARISON = r'^            dpkg --compare-versions "\$\{status:4\}" ge "\$GLIBC_FLOOR"$'
+BUILD = r'^          docker build "\$\{build\[@\]\}" --tag "\$IMAGE" \.\n'
 SCAN_NEEDS = r"^  scan:\n    needs: db\n"
-RESULTS = r"^          RESULTS: .*\n"
+DB_LAST_LINE = r"^          DB_MAX_AGE_SECONDS: 172800\n"
 MUTATIONS = {
-    "if_false": [(GLIBC, "\\g<0>        if: false\n")],
-    "if_before_name": [(GLIBC, "      - if: false\n        name: Check glibc\n")],
-    "if_space_colon": [(GLIBC, "\\g<0>        if : false\n")],
-    "quoted_key": [(GLIBC, '\\g<0>        "if": false\n')],
-    "continue_on_error": [(GLIBC, "\\g<0>        continue-on-error: true\n")],
-    "dup_name_later": [
-        (
-            r"^(      - name: Check glibc\n)((?:        .*\n)+)(      - name: Scan image\n)",
-            '\\1        if: false\n\\2      - name: Check glibc\n        run: "true"\n\\3',
-        )
-    ],
-    "multiline_flow": [(GLIBC + r"(?: {8}.*\n)+", '      - { name: Check glibc\n        , if: false, run: "true" }\n')],
-    "single_flow": [(GLIBC + r"(?: {8}.*\n)+", '      - {name: Check glibc, if: false, run: "true"}\n')],
-    "anchor_merge": [
-        (r"^      IMAGE: agent", "      X: &off {if: false}\n\\g<0>"),
-        (GLIBC, "      - <<: *off\n        name: Check glibc\n"),
-    ],
-    "or_true": [(r'ge "\$GLIBC_FLOOR"$', "\\g<0> || true")],
-    "exit_zero_first": [(r"^      - name: Check libzstd1\n        run: \|\n", "\\g<0>          exit 0\n")],
-    "set_plus_e": [(r"^      - name: Check openssl\n        run: \|\n", "\\g<0>          set +e\n")],
-    "shell_true": [(GLIBC, "\\g<0>        shell: true {0}\n")],
-    "shell_no_e": [(GLIBC, "\\g<0>        shell: bash {0}\n")],
-    "step_env_floor": [(GLIBC, '\\g<0>        env:\n          GLIBC_FLOOR: "0"\n')],
-    "job_env_floor": [(r"^      GLIBC_FLOOR: .*\n", '\\g<0>      GLIBC_FLOOR: "0"\n')],
-    "dup_name_other_job": [
-        (r"^      - name: Install trivy\n        if: ", '      - name: Check glibc\n        run: "true"\n\\g<0>')
-    ],
-    "renamed_check": [(GLIBC, "      - name: Check libc\n")],
-    "unlisted_check": [
-        (
-            r"^      - name: Scan image\n",
-            '      - name: Check curl\n        if: false\n        run: dpkg --compare-versions "$V" ge "$F"\n\\g<0>',
-        )
-    ],
-    "scan_job_if": [(SCAN_NEEDS, "\\g<0>    if: false\n")],
-    "scan_job_continue_on_error": [(SCAN_NEEDS, "\\g<0>    continue-on-error: true\n")],
-    "scan_job_merge_key": [(SCAN_NEEDS, "\\g<0>    <<: {continue-on-error: true}\n")],
-    "job_defaults_shell": [(SCAN_NEEDS, "\\g<0>    defaults:\n      run:\n        shell: bash {0}\n")],
+    "workflow_env_bash_env": [(r"^  TRIVY_SHA256: .*\n", "\\g<0>  BASH_ENV: .github/check-env\n")],
     "workflow_defaults_shell": [(r"^jobs:\n", "defaults:\n  run:\n    shell: bash {0}\n\n\\g<0>")],
+    "workflow_key_after_jobs": [(r"\Z", "defaults:\n  run:\n    shell: bash {0}\n")],
+    "changes_checkout_ref": [(r"^          fetch-depth: 2\n", "\\g<0>          ref: 0420623\n")],
+    "changes_event_constant": [(r"^          EVENT: \$\{\{ github\.event_name \}\}$", "          EVENT: pull_request")],
+    "changes_env_extra": [(r"^          EVENT: .*\n", "\\g<0>          GIT_DIR: /nonexistent\n")],
     "changes_false": [(r'^          if \[ -n "\$changed" \]; then$', "          if false; then")],
-    "diff_step_shell": [(r"^      - id: diff\n", "\\g<0>        shell: bash {0}\n")],
-    "images_output_constant": [
+    "changes_output_constant": [
         (r"^      images: \$\{\{ steps\.diff\.outputs\.images \}\}$", "      images: ${{ 'false' }}")
     ],
-    "job_if_dependent_db": [(r"^    if: needs\.changes\.outputs\.images == 'true'$", "    if: false")],
-    "aggregator_step_if": [(RESULTS, "\\g<0>        if: false\n")],
-    "aggregator_step_continue_on_error": [(RESULTS, "\\g<0>        continue-on-error: true\n")],
+    "db_if_false": [(r"^    if: needs\.changes\.outputs\.images == 'true'$", "    if: false")],
+    "db_job_key_after_steps": [(DB_LAST_LINE, "\\g<0>    continue-on-error: true\n")],
+    "db_unicode_line_break": [
+        (DB_LAST_LINE, "          DB_MAX_AGE_SECONDS: 172800\u2028    continue-on-error: true\n")
+    ],
+    "scan_job_if": [(SCAN_NEEDS, "\\g<0>    if: false\n")],
+    "scan_job_defaults_shell": [(SCAN_NEEDS, "\\g<0>    defaults:\n      run:\n        shell: bash {0}\n")],
+    "scan_env_second_floor": [(r"^      GLIBC_FLOOR: .*\n", '\\g<0>      GLIBC_FLOOR: "0"\n')],
+    "matrix_drops_an_image": [(r"^          - image: live-run\n            build: .*\n", "")],
+    "matrix_builds_another_file": [(r"Dockerfile\.minter$", "Dockerfile.webhook")],
+    "build_quoted_if": [(r"^      - name: Build image\n", '\\g<0>        "if": false\n')],
+    "build_writes_bash_env": [
+        (
+            BUILD,
+            '\\g<0>          echo "dpkg() { :; }" > "$RUNNER_TEMP/e"\n'
+            '          echo "BASH_ENV=$RUNNER_TEMP/e" >> "$GITHUB_ENV"\n',
+        )
+    ],
+    "build_writes_floor": [(BUILD, '\\g<0>          echo "GLIBC_FLOOR=0" >> "$GITHUB_ENV"\n')],
+    "build_writes_image": [(BUILD, '\\g<0>          echo "IMAGE=debian:trixie" >> "$GITHUB_ENV"\n')],
+    "build_writes_path": [(BUILD, '\\g<0>          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"\n')],
+    "check_if_false": [(GLIBC, "      - name: Check glibc\n        if: false\n        run: |\n")],
+    "check_continue_on_error": [
+        (GLIBC, "      - name: Check glibc\n        continue-on-error: true\n        run: |\n")
+    ],
+    "check_shell_no_e": [(GLIBC, "      - name: Check glibc\n        shell: bash {0}\n        run: |\n")],
+    "check_or_true": [(GLIBC_COMPARISON, "\\g<0> || true")],
+    "check_pipe_cat": [(GLIBC_COMPARISON, "\\g<0> | cat")],
+    "check_background": [(GLIBC_COMPARISON, "\\g<0> &")],
+    "check_leading_comment": [
+        (GLIBC_COMPARISON, '            # dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"')
+    ],
+    "check_trailing_comment": [
+        (GLIBC_COMPARISON, '            echo checked # dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"')
+    ],
+    "check_until": [
+        (GLIBC_COMPARISON, '            until dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"; do break; done')
+    ],
+    "check_command_substitution": [
+        (GLIBC_COMPARISON, '            echo "$(dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR")"')
+    ],
+    "check_exec_first": [(GLIBC, "\\g<0>          exec echo ok\n")],
+    "check_dpkg_function": [(GLIBC, "\\g<0>          dpkg() { :; }\n")],
+    "check_test_function": [(GLIBC, "\\g<0>          test() { :; }\n")],
+    "scan_image_continue_on_error": [(r"^      - name: Scan image\n", "\\g<0>        continue-on-error: true\n")],
+    "scan_image_exit_code_zero": [(r"--exit-code 1 ", "--exit-code 0 ")],
+    "aggregator_step_if": [(r"^          RESULTS: .*\n", "\\g<0>        if: false\n")],
     "aggregator_job_continue_on_error": [
         (r"^  image-scan:\n    if: always\(\)\n", "\\g<0>    continue-on-error: true\n")
     ],
 }
 
 
-def mapping_keys(lines, indent):
-    keys = []
-    for line in lines:
-        stripped = line.lstrip(" ")
-        depth = len(line) - len(stripped)
-        if not stripped or depth > indent:
-            continue
-        assert depth == indent, line
-        key = re.fullmatch(r"([a-z][a-z-]*):(?: .*)?", stripped)
-        assert key, line
-        keys.append(key.group(1))
-    return keys
-
-
-def job_lines(text, job):
-    lines = text.splitlines()
-    assert lines.count(f"  {job}:") == 1, job
-    start = lines.index(f"  {job}:") + 1
-    end = next((i for i in range(start, len(lines)) if re.match(r" {0,2}\S", lines[i])), len(lines))
-    return lines[start:end]
-
-
-def job_steps(text, job):
-    block = job_lines(text, job)
-    assert mapping_keys(block, 4) == JOB_KEYS[job], job
-    steps = []
-    for line in block[block.index("    steps:") + 1 :]:
-        if line.startswith("      - "):
-            steps.append([" " * 8 + line[8:]])
-        else:
-            assert steps, line
-            steps[-1].append(line)
-    return steps
-
-
 def assert_the_image_checks_gate(text):
-    lines = text.splitlines()
-    assert mapping_keys(lines, 0) == WORKFLOW_KEYS
-    assert mapping_keys(lines[lines.index("jobs:") + 1 :], 2) == list(JOB_KEYS)
-    steps = {job: job_steps(text, job) for job in JOB_KEYS}
-    checks = [
-        (step, name.group(1))
-        for step in steps["scan"]
-        for name in [re.search(r"^        name: (Check .*)$", "\n".join(step), re.MULTILINE)]
-        if name
-    ]
-    assert [name for _, name in checks] == CHECK_STEPS
-    for step, name in checks:
-        assert text.count(name) == 1, name
-        assert mapping_keys(step, 8) == ["name", "run"], step
-        assert step[:2] == [f"        name: {name}", "        run: |"], step
-        assert not UNGATING.search("\n".join(step[2:])), step
-    assert SCAN_ENV in "\n".join(job_lines(text, "scan")) + "\n"
-    assert "  scan:\n    needs: db\n" in text
-    assert "  db:\n    needs: changes\n    if: needs.changes.outputs.images == 'true'\n" in text
-    assert "    outputs:\n      images: ${{ steps.diff.outputs.images }}\n    steps:\n" in text
-    assert [mapping_keys(step, 8) for step in steps["changes"]] == [["uses", "with"], ["id", "env", "run"]]
-    assert text.count("      - id: diff\n") == 1
-    assert changes_script(text) == CHANGES_SCRIPT
-    assert [mapping_keys(step, 8) for step in steps["image-scan"]] == [["run", "env"]]
+    workflow = "\n".join(line.rstrip(" \t") for line in text.split("\n"))
+    head = WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB_HEADER
+    tail = SCAN_JOB + "\n" + AGGREGATOR_JOB
+    assert re.fullmatch(re.escape(head) + DB_STEPS + re.escape(tail), workflow)
+
+
+def test_the_pinned_scan_job_runs_every_image_check_as_a_plain_step():
+    assert re.findall(r"^      - name: (Check .*)\n        run: \|\n", SCAN_JOB, re.MULTILINE) == CHECK_STEPS
+    assert re.findall(r"^ *(?:- )?name: (Check .*)$", SCAN_JOB, re.MULTILINE) == CHECK_STEPS
 
 
 def test_every_image_check_step_and_its_route_to_the_required_check_gates_the_build():
     assert_the_image_checks_gate(IMAGE_SCAN.read_text())
+
+
+def test_the_gate_check_ignores_trailing_whitespace():
+    assert_the_image_checks_gate(IMAGE_SCAN.read_text().replace("\n", " \t\n"))
 
 
 @pytest.mark.parametrize("mutation", MUTATIONS.values(), ids=MUTATIONS.keys())
