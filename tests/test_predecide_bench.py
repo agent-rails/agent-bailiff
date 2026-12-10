@@ -279,7 +279,13 @@ def terminate_child(signum, frame):
 class RecordedScanWorker(ScanWorker):
     def __init__(self, command):
         super().__init__(command)
-        self.started = started_at(self._process.pid)
+        try:
+            self.started = started_at(self._process.pid)
+            if not self.started:
+                raise AssertionError(f"no start time for scan worker {self._process.pid}")
+        except BaseException:
+            self.discard()
+            raise
 
 
 def scan_worker_records(scan_workers):

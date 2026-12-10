@@ -544,6 +544,37 @@ def test_a_ps_that_times_out_for_one_worker_still_lets_the_next_worker_be_killed
             process.wait()
 
 
+def spawned_scan_workers(monkeypatch):
+    spawned = []
+
+    class RecordingPopen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            spawned.append(self)
+
+    monkeypatch.setattr(scan_workers_module.subprocess, "Popen", RecordingPopen)
+    return spawned
+
+
+def timed_out(pid):
+    raise subprocess.TimeoutExpired([predecide_bench_janitor.PS], predecide_bench_janitor.PS_SECONDS)
+
+
+@pytest.mark.parametrize(
+    ("lookup", "failure"), [(timed_out, subprocess.TimeoutExpired), (lambda pid: "", AssertionError)]
+)
+def test_a_scan_worker_whose_start_time_cannot_be_read_is_killed_and_reaped(monkeypatch, lookup, failure):
+    spawned = spawned_scan_workers(monkeypatch)
+    monkeypatch.setattr(test_predecide_bench, "started_at", lookup)
+
+    with pytest.raises(failure):
+        RecordedScanWorker(["sleep", "60"])
+
+    [process] = spawned
+    assert process.returncode == -signal.SIGKILL
+    assert process.stdin.closed and process.stdout.closed
+
+
 def test_the_bench_records_each_scan_worker_with_the_start_time_it_had_when_spawned(monkeypatch):
     monkeypatch.setattr(scan_workers_module, "ScanWorker", RecordedScanWorker)
     workers = ScanWorkers(2)
