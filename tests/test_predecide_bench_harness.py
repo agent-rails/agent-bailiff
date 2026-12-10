@@ -127,6 +127,19 @@ print(worker.pid, group.pgid, flush=True)
 os.kill(os.getpid(), signal.SIGKILL)
 """
 )
+LEADER_THEN_BENCH_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+member = subprocess.Popen(["sleep", "60"], process_group=group.pgid, **QUIET)
+worker = subprocess.Popen(["sleep", "60"], stdout=pipe, start_new_session=True, **QUIET)
+group.record_workers([worker.pid])
+print(worker.pid, group.pgid, flush=True)
+os.kill(group.pgid, signal.SIGKILL)
+member.wait()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+)
 MIB = 1024 * 1024
 Usage = namedtuple("Usage", "total used free")
 
@@ -351,6 +364,21 @@ def test_the_group_dies_when_its_leader_dies_before_the_bench(tmp_path):
         assert process.poll() is None
     finally:
         finish(process, read, [int(pgid)])
+
+
+def test_the_janitor_still_cleans_up_when_the_leader_dies_before_the_bench(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(LEADER_THEN_BENCH_SCRIPT, workdir, "kept")
+    try:
+        worker, pgid = process.stdout.readline().split()
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == -signal.SIGKILL, process.stderr.read()
+        assert removed(workdir)
+        assert exited(read)
+    finally:
+        finish(process, read, [int(pgid), int(worker)])
 
 
 def test_a_scan_worker_the_bench_recorded_is_killed_with_it(tmp_path):

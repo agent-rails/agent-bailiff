@@ -1,3 +1,4 @@
+import contextlib
 import os
 import shutil
 import signal
@@ -15,7 +16,7 @@ REMOVE_PAUSE_SECONDS = 0.2
 def kill_group(pgid):
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
@@ -65,19 +66,31 @@ def main(workdir):
     threading.Thread(target=watch_leader, daemon=True).start()
     workers = {}
     finished = False
-    for line in sys.stdin.buffer:
-        word, _, value = line.decode().strip().partition(" ")
-        if word == "done":
-            finished = True
-            break
-        if word == "worker":
-            workers[int(value)] = started_at(int(value))
-    kill_group(pgid)
+
+    def stop_leader():
+        kill_group(pgid)
+        leader.wait()
+
+    def remove_unless_finished():
+        if not finished:
+            remove(workdir)
+
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(remove_unless_finished)
+        cleanup.callback(kill_workers, workers)
+        cleanup.callback(stop_leader)
+        for line in sys.stdin.buffer:
+            word, _, value = line.decode().strip().partition(" ")
+            if word == "done":
+                finished = True
+                break
+            if word == "worker":
+                workers[int(value)] = started_at(int(value))
+
+
+def kill_workers(workers):
     for pid, started in workers.items():
         kill_worker(pid, started)
-    if not finished:
-        remove(workdir)
-    leader.wait()
 
 
 main(Path(sys.argv[1]))
