@@ -14,6 +14,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
@@ -24,11 +25,14 @@ JITTER = random.random
 NO_PULL = ("build", "never")
 COMPOSE_ENVIRONMENT = ("PATH", "HOME")
 STATUS = r"(?:429|5\d\d)"
+GITHUB_LIMIT = r"^gh: .*(?:(?i:rate limit).*\(HTTP 403\)|\(HTTP 429\))$"
+GITHUB_LIMITED = re.compile(GITHUB_LIMIT, re.MULTILINE)
 TRANSIENT = re.compile(
     rf"^(?:gh: )?HTTP {STATUS}\b|\(HTTP {STATUS}\)$|unexpected (?:status from [A-Z]+ request to|[A-Z]+ status code)"
-    rf" \S+: {STATUS} [A-Z]",
+    rf" \S+: {STATUS} [A-Z]|{GITHUB_LIMIT}|(?:^|\s)(?i:toomanyrequests): ",
     re.MULTILINE,
 )
+SECONDARY_WAIT_SECONDS = 60
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 TAG_DEPTH = 5
 DIGEST_SHAPES = {"image": re.compile(r"[0-9a-f]{64}"), "action": re.compile(r"[0-9a-f]{40}")}
@@ -550,7 +554,11 @@ def pins_at(root: Path, revision: str | None, deadline: float) -> tuple[set[Pin]
     return images | actions, image_errors + action_errors
 
 
-def run(*command: str, deadline: float) -> str:
+def no_wait(stdout: str, stderr: str, attempt: int) -> float:
+    return 0.0
+
+
+def run(*command: str, deadline: float, wait: Callable[[str, str, int], float] = no_wait) -> str:
     for attempt in range(1, ATTEMPTS + 1):
         timeout = remaining(deadline)
         if timeout <= 0:
@@ -562,23 +570,56 @@ def run(*command: str, deadline: float) -> str:
         except subprocess.TimeoutExpired:
             if attempt == ATTEMPTS or timeout < TIMEOUT_SECONDS:
                 raise
-            pause(attempt, command, deadline)
+            pause(attempt, command, deadline, 0.0)
             continue
         if result.returncode == 0:
             return result.stdout
         if attempt == ATTEMPTS or not TRANSIENT.search(result.stderr):
             raise RuntimeError(f"{' '.join(command)} failed: {result.stderr.strip()}")
-        pause(attempt, command, deadline)
+        pause(attempt, command, deadline, wait(result.stdout, result.stderr, attempt))
     raise RuntimeError(f"{' '.join(command)} made no attempt")
 
 
-def pause(attempt: int, command: tuple[str, ...], deadline: float) -> None:
-    delay = 2 ** (attempt - 1) * (1 + JITTER())
+def pause(attempt: int, command: tuple[str, ...], deadline: float, requested: float) -> None:
+    delay = max(requested, 2 ** (attempt - 1) * (1 + JITTER()))
     if time.monotonic() + delay >= deadline:
         raise TimeoutError(
             f"{' '.join(command)} not retried: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline would pass"
         )
     time.sleep(delay)
+
+
+def http_headers(stdout: str) -> dict[str, str]:
+    lines = stdout.partition("\n\n")[0].splitlines()
+    if not lines or not lines[0].startswith("HTTP/"):
+        return {}
+    return {name.strip().lower(): value.strip() for name, _, value in (line.partition(":") for line in lines[1:])}
+
+
+def header_seconds(headers: Mapping[str, str], name: str) -> float:
+    value = headers[name]
+    if not value.isdecimal():
+        raise ValueError(f"cannot read the {name} header: {value!r}")
+    return float(value)
+
+
+def github_wait(stdout: str, stderr: str, attempt: int) -> float:
+    headers = http_headers(stdout)
+    if "retry-after" in headers:
+        return header_seconds(headers, "retry-after")
+    if headers.get("x-ratelimit-remaining") == "0":
+        return header_seconds(headers, "x-ratelimit-reset") - time.time()
+    if GITHUB_LIMITED.search(stderr):
+        return float(SECONDARY_WAIT_SECONDS * 2 ** (attempt - 1))
+    return 0.0
+
+
+def github_api(path: str, deadline: float) -> Any:
+    stdout = run("gh", "api", "--include", path, deadline=deadline, wait=github_wait)
+    status, separator, body = stdout.partition("\n\n")
+    if not status.startswith("HTTP/") or not separator:
+        raise ValueError(f"gh api {path} answered without an HTTP status line")
+    return json.loads(body)
 
 
 def image_digest(name: str, tag: str, deadline: float) -> str:
@@ -599,14 +640,12 @@ def image_digest(name: str, tag: str, deadline: float) -> str:
 
 
 def tag_commit(repository: str, tag: str, deadline: float) -> str:
-    target = json.loads(run("gh", "api", f"repos/{repository}/git/ref/tags/{tag}", deadline=deadline))["object"]
+    target = github_api(f"repos/{repository}/git/ref/tags/{tag}", deadline)["object"]
     depth = 0
     while target["type"] == "tag":
         if depth == TAG_DEPTH:
             raise ValueError(f"{repository} {tag} nests more than {TAG_DEPTH} annotated tags")
-        target = json.loads(run("gh", "api", f"repos/{repository}/git/tags/{target['sha']}", deadline=deadline))[
-            "object"
-        ]
+        target = github_api(f"repos/{repository}/git/tags/{target['sha']}", deadline)["object"]
         depth += 1
     if target["type"] != "commit":
         raise ValueError(f"{repository} {tag} points to a {target['type']}, not a commit")

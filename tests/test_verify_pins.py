@@ -666,6 +666,13 @@ def fixture(name):
     return (FIXTURES / name).read_text()
 
 
+def github(body, status="200 OK", headers=()):
+    return "\n".join([f"HTTP/2.0 {status}", *(f"{name}: {value}" for name, value in headers)]) + "\n\n" + body
+
+
+CHECKOUT_REF = ("gh", "api", "--include", "repos/actions/checkout/git/ref/tags/v7.0.1")
+
+
 def test_the_image_digest_is_the_index_digest_for_the_tag(monkeypatch):
     command = (
         "docker",
@@ -688,9 +695,11 @@ def test_an_annotated_tag_resolves_to_the_commit_it_tags(monkeypatch):
     repository = "repos/pypa/gh-action-pypi-publish/git"
     commands = recorded(
         {
-            ("gh", "api", f"{repository}/ref/tags/v1.14.3"): fixture("gh-action-pypi-publish-v1.14.3-ref.json"),
-            ("gh", "api", f"{repository}/tags/aef6c9b6e301dc803e1bc9133e9ce67ae9b0906b"): fixture(
-                "gh-action-pypi-publish-v1.14.3-tag.json"
+            ("gh", "api", "--include", f"{repository}/ref/tags/v1.14.3"): github(
+                fixture("gh-action-pypi-publish-v1.14.3-ref.json")
+            ),
+            ("gh", "api", "--include", f"{repository}/tags/aef6c9b6e301dc803e1bc9133e9ce67ae9b0906b"): github(
+                fixture("gh-action-pypi-publish-v1.14.3-tag.json")
             ),
         },
         monkeypatch,
@@ -702,7 +711,7 @@ def test_an_annotated_tag_resolves_to_the_commit_it_tags(monkeypatch):
 
 def test_a_lightweight_tag_resolves_to_its_commit(monkeypatch):
     commands = recorded(
-        {("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1"): fixture("checkout-v7.0.1-ref.json")},
+        {CHECKOUT_REF: github(fixture("checkout-v7.0.1-ref.json"))},
         monkeypatch,
     )
     assert verify_pins.tag_commit("actions/checkout", "v7.0.1", later()) == CHECKOUT
@@ -712,12 +721,9 @@ def test_a_lightweight_tag_resolves_to_its_commit(monkeypatch):
 def test_a_tag_that_does_not_point_to_a_commit_is_refused(monkeypatch):
     ref = json.loads(fixture("checkout-v7.0.1-ref.json"))
     ref["object"]["type"] = "tree"
-    recorded({("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1"): json.dumps(ref)}, monkeypatch)
+    recorded({CHECKOUT_REF: github(json.dumps(ref))}, monkeypatch)
     with pytest.raises(ValueError, match="actions/checkout v7.0.1 points to a tree"):
         verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
-
-
-CHECKOUT_REF = ("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1")
 
 
 @pytest.mark.parametrize(
@@ -733,7 +739,7 @@ CHECKOUT_REF = ("gh", "api", "repos/actions/checkout/git/ref/tags/v7.0.1")
 )
 def test_a_throttled_or_failing_upstream_is_retried_and_recovers(stderr, monkeypatch):
     commands = recorded(
-        {CHECKOUT_REF: [(1, "", stderr), (1, "", stderr), (0, fixture("checkout-v7.0.1-ref.json"), "")]},
+        {CHECKOUT_REF: [(1, "", stderr), (1, "", stderr), (0, github(fixture("checkout-v7.0.1-ref.json")), "")]},
         monkeypatch,
     )
     sleeps = []
@@ -748,7 +754,9 @@ def test_a_lookup_throttled_on_every_attempt_fails_after_three(monkeypatch):
     commands = recorded({CHECKOUT_REF: [throttled] * 4}, monkeypatch)
     sleeps = []
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
-    with pytest.raises(RuntimeError, match="gh api repos/actions/checkout/git/ref/tags/v7.0.1 failed: HTTP 429"):
+    with pytest.raises(
+        RuntimeError, match="gh api --include repos/actions/checkout/git/ref/tags/v7.0.1 failed: HTTP 429"
+    ):
         verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
     assert len(commands) == 3
     assert sleeps == [1, 2]
@@ -772,6 +780,8 @@ def test_a_lookup_that_fails_for_another_reason_is_not_retried(monkeypatch):
         "ERROR: manifest unknown: 503 layers missing",
         "digest lookup failed: 500 Internal bytes missing",
         "gh: Not Found (HTTP 404): body said (HTTP 503) earlier",
+        "ERROR: evil.example/toomanyrequests:1: not found",
+        "ERROR: evil.example/x/toomanyrequests: not found",
     ],
 )
 def test_a_lookup_whose_error_only_mentions_a_throttling_code_is_not_retried(stderr, monkeypatch):
@@ -786,7 +796,9 @@ def test_a_lookup_whose_error_only_mentions_a_throttling_code_is_not_retried(std
 
 def test_a_lookup_that_times_out_is_retried_and_recovers(monkeypatch):
     timeout = subprocess.TimeoutExpired(list(CHECKOUT_REF), verify_pins.TIMEOUT_SECONDS)
-    commands = recorded({CHECKOUT_REF: [timeout, timeout, (0, fixture("checkout-v7.0.1-ref.json"), "")]}, monkeypatch)
+    commands = recorded(
+        {CHECKOUT_REF: [timeout, timeout, (0, github(fixture("checkout-v7.0.1-ref.json")), "")]}, monkeypatch
+    )
     sleeps = []
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
     assert verify_pins.tag_commit("actions/checkout", "v7.0.1", later()) == CHECKOUT
@@ -807,8 +819,9 @@ def test_a_chain_of_annotated_tags_longer_than_the_cap_is_refused(monkeypatch):
     loop = json.dumps({"object": {"type": "tag", "sha": ARBITRARY[:40]}})
     commands = recorded(
         {
-            CHECKOUT_REF: loop,
-            ("gh", "api", f"repos/actions/checkout/git/tags/{ARBITRARY[:40]}"): [(0, loop, "")] * 10,
+            CHECKOUT_REF: github(loop),
+            ("gh", "api", "--include", f"repos/actions/checkout/git/tags/{ARBITRARY[:40]}"): [(0, github(loop), "")]
+            * 10,
         },
         monkeypatch,
     )
@@ -817,7 +830,105 @@ def test_a_chain_of_annotated_tags_longer_than_the_cap_is_refused(monkeypatch):
     assert len(commands) == 1 + verify_pins.TAG_DEPTH
 
 
+SECONDARY_LIMIT = (
+    "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. "
+    "If you reach out to GitHub Support for help, please include the request ID 6857:381179. (HTTP 403)"
+)
+LIMITED_BODY = '{"message": "You have exceeded a secondary rate limit.", "status": "403"}'
+
+
+def test_a_github_secondary_rate_limit_is_retried_after_the_time_it_asks_for(monkeypatch):
+    limited = (1, github(LIMITED_BODY, "403 Forbidden", [("Retry-After", "7")]), SECONDARY_LIMIT)
+    commands = recorded({CHECKOUT_REF: [limited, (0, github(fixture("checkout-v7.0.1-ref.json")), "")]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1", later()) == CHECKOUT
+    assert len(commands) == 2
+    assert sleeps == [7]
+
+
+def test_a_github_rate_limit_with_no_requests_left_waits_for_the_reset(monkeypatch):
+    headers = [("X-Ratelimit-Remaining", "0"), ("X-Ratelimit-Reset", "1030")]
+    limited = (1, github(LIMITED_BODY, "403 Forbidden", headers), "gh: API rate limit exceeded for user. (HTTP 403)")
+    recorded({CHECKOUT_REF: [limited, (0, github(fixture("checkout-v7.0.1-ref.json")), "")]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    monkeypatch.setattr(verify_pins.time, "time", lambda: 1000.0)
+    assert verify_pins.tag_commit("actions/checkout", "v7.0.1", later()) == CHECKOUT
+    assert sleeps == [30]
+
+
+def test_a_github_secondary_rate_limit_without_a_wait_header_waits_a_minute_then_longer(monkeypatch):
+    limited = (1, github(LIMITED_BODY, "403 Forbidden"), SECONDARY_LIMIT)
+    commands = recorded({CHECKOUT_REF: [limited] * 3}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="secondary rate limit"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
+    assert len(commands) == 3
+    assert sleeps == [60, 120]
+
+
+def test_a_requested_wait_that_would_pass_the_deadline_stops_at_once(monkeypatch):
+    limited = (1, github(LIMITED_BODY, "403 Forbidden", [("Retry-After", "600")]), SECONDARY_LIMIT)
+    commands = recorded({CHECKOUT_REF: [limited]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(TimeoutError, match="lookup deadline would pass"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", time.monotonic() + 100)
+    assert len(commands) == 1
+    assert sleeps == []
+
+
+def test_a_retry_after_that_is_not_a_number_of_seconds_is_refused(monkeypatch):
+    limited = (1, github(LIMITED_BODY, "403 Forbidden", [("Retry-After", "soon")]), SECONDARY_LIMIT)
+    commands = recorded({CHECKOUT_REF: [limited]}, monkeypatch)
+    with pytest.raises(ValueError, match="cannot read the retry-after header: 'soon'"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
+    assert len(commands) == 1
+
+
+def test_a_forbidden_lookup_that_is_not_a_rate_limit_is_not_retried(monkeypatch):
+    forbidden = (
+        1,
+        github('{"message": "Resource not accessible"}', "403 Forbidden"),
+        "gh: Resource not accessible (HTTP 403)",
+    )
+    commands = recorded({CHECKOUT_REF: [forbidden]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
+    assert len(commands) == 1
+    assert sleeps == []
+
+
+def test_a_github_answer_without_its_headers_is_refused(monkeypatch):
+    recorded({CHECKOUT_REF: fixture("checkout-v7.0.1-ref.json")}, monkeypatch)
+    with pytest.raises(ValueError, match="answered without an HTTP status line"):
+        verify_pins.tag_commit("actions/checkout", "v7.0.1", later())
+
+
 IMAGE_COMMAND = ("docker", "buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", "python:3.13.18-slim")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ERROR: toomanyrequests: You have reached your pull rate limit.",
+        "ERROR: failed to authorize: TOOMANYREQUESTS: too many requests",
+    ],
+)
+def test_a_registry_that_answers_toomanyrequests_is_retried_and_recovers(stderr, monkeypatch):
+    digest = fixture("agentgateway-v1.8.1-index.json")
+    commands = recorded({IMAGE_COMMAND: [(1, "", stderr), (1, "", stderr), (0, digest, "")]}, monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
+    assert verify_pins.image_digest("python", "3.13.18-slim", later()) == json.loads(digest)["digest"].removeprefix(
+        "sha256:"
+    )
+    assert len(commands) == 3
+    assert sleeps == [1, 2]
 
 
 @pytest.mark.parametrize(
@@ -826,9 +937,9 @@ IMAGE_COMMAND = ("docker", "buildx", "imagetools", "inspect", "--format", "{{jso
         ({IMAGE_COMMAND: "null"}, "image"),
         ({IMAGE_COMMAND: "[]"}, "image"),
         ({IMAGE_COMMAND: '{"digest": 5}'}, "image"),
-        ({CHECKOUT_REF: "null"}, "action"),
-        ({CHECKOUT_REF: '{"object": []}'}, "action"),
-        ({CHECKOUT_REF: '{"object": {"type": "commit", "sha": 5}}'}, "action"),
+        ({CHECKOUT_REF: github("null")}, "action"),
+        ({CHECKOUT_REF: github('{"object": []}')}, "action"),
+        ({CHECKOUT_REF: github('{"object": {"type": "commit", "sha": 5}}')}, "action"),
     ],
 )
 def test_a_malformed_upstream_answer_is_reported_as_a_problem(responses, kind, monkeypatch):
