@@ -46,30 +46,40 @@ def remove(workdir):
             time.sleep(REMOVE_PAUSE_SECONDS)
 
 
-def main(workdir):
-    leader = subprocess.Popen(
-        [sys.executable, "-I", "-c", LEADER],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        process_group=0,
-    )
-    pgid = leader.pid
-    print(pgid, flush=True)
+class Leader:
+    def __init__(self):
+        self.process = subprocess.Popen(
+            [sys.executable, "-I", "-c", LEADER],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            process_group=0,
+        )
+        self.pgid = self.process.pid
+        self.lock = threading.Lock()
+        self.reaped = False
 
-    def watch_leader():
+    def watch(self):
         try:
-            os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT)
+            os.waitid(os.P_PID, self.pgid, os.WEXITED | os.WNOWAIT)
         except ChildProcessError:
             return
-        kill_group(pgid)
+        with self.lock:
+            if not self.reaped:
+                kill_group(self.pgid)
 
-    threading.Thread(target=watch_leader, daemon=True).start()
+    def stop(self):
+        with self.lock:
+            kill_group(self.pgid)
+            self.process.wait()
+            self.reaped = True
+
+
+def main(workdir):
+    leader = Leader()
+    print(leader.pgid, flush=True)
+    threading.Thread(target=leader.watch, daemon=True).start()
     workers = {}
     finished = False
-
-    def stop_leader():
-        kill_group(pgid)
-        leader.wait()
 
     def remove_unless_finished():
         if not finished:
@@ -78,7 +88,7 @@ def main(workdir):
     with contextlib.ExitStack() as cleanup:
         cleanup.callback(remove_unless_finished)
         cleanup.callback(kill_workers, workers)
-        cleanup.callback(stop_leader)
+        cleanup.callback(leader.stop)
         for line in sys.stdin.buffer:
             word, _, value = line.decode().strip().partition(" ")
             if word == "done":
@@ -93,4 +103,5 @@ def kill_workers(workers):
         kill_worker(pid, started)
 
 
-main(Path(sys.argv[1]))
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

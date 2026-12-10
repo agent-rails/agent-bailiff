@@ -7,10 +7,12 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections import namedtuple
 from pathlib import Path
 
+import predecide_bench_janitor
 import pytest
 import test_predecide_bench
 from test_predecide_bench import (
@@ -379,6 +381,38 @@ def test_the_janitor_still_cleans_up_when_the_leader_dies_before_the_bench(tmp_p
         assert exited(read)
     finally:
         finish(process, read, [int(pgid), int(worker)])
+
+
+def test_the_watcher_never_signals_the_group_after_the_janitor_reaps_its_leader(monkeypatch):
+    waited, released = threading.Event(), threading.Event()
+    real_waitid, real_killpg = os.waitid, os.killpg
+    signalled = []
+
+    def paused_waitid(*arguments):
+        result = real_waitid(*arguments)
+        waited.set()
+        released.wait(EXIT_SECONDS)
+        return result
+
+    def recording_killpg(pgid, signum):
+        signalled.append(leader.reaped)
+        real_killpg(pgid, signum)
+
+    monkeypatch.setattr(predecide_bench_janitor.os, "waitid", paused_waitid)
+    monkeypatch.setattr(predecide_bench_janitor.os, "killpg", recording_killpg)
+    leader = predecide_bench_janitor.Leader()
+    watcher = threading.Thread(target=leader.watch)
+    watcher.start()
+    try:
+        os.kill(leader.pgid, signal.SIGKILL)
+        assert waited.wait(EXIT_SECONDS)
+        leader.stop()
+    finally:
+        released.set()
+        watcher.join(EXIT_SECONDS)
+
+    assert not watcher.is_alive()
+    assert signalled == [False]
 
 
 def test_a_scan_worker_the_bench_recorded_is_killed_with_it(tmp_path):
