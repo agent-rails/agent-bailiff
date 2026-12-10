@@ -32,6 +32,10 @@ jobs:
               exit 1
             fi
             trusted=$2
+            if [ "$trusted" != "$BASE_SHA" ] && ! git -C pr merge-base --is-ancestor "$BASE_SHA" "$trusted"; then
+              echo "pull request first parent $trusted is neither base commit $BASE_SHA nor a descendant of it" >&2
+              exit 1
+            fi
             set -- --base "$trusted"
           else
             trusted=$(git -C pr rev-parse --verify HEAD)
@@ -40,4 +44,5 @@ jobs:
           python trusted/scripts/verify_pins.py --root pr "$@"
         env:
           EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
