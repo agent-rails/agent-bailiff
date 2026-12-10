@@ -1417,7 +1417,6 @@ def test_a_wrong_pin_on_a_line_that_is_not_utf8_is_still_checked(repository, mon
     commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
     resolve, _ = upstream({("python", "3.13.18-slim"): NODE, ("docker.io/library/busybox", "1.37.0"): NODE})
     assert verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve}) == [
-        "deploy/run.sh: is not valid UTF-8, so a pin inside it would not be found",
         f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}",
     ]
 
@@ -1999,13 +1998,57 @@ def test_a_gitlink_named_like_a_dockerfile_is_refused_without_being_read(reposit
     assert "Dockerfile.sub: is a submodule, and the pins inside it are not checked" in errors
 
 
-def test_a_blob_committed_in_utf16_is_refused(repository, monkeypatch):
-    (repository / "deploy").mkdir()
-    (repository / "deploy" / "pod.json").write_bytes(f'{{"image": "python:3@sha256:{ARBITRARY}"}}'.encode("utf-16"))
+def blob_sha(repo, path):
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", f"HEAD:{path}"], capture_output=True, text=True, check=True, timeout=30
+    ).stdout.strip()
+
+
+def test_a_dockerfile_committed_in_utf16_is_refused(repository, monkeypatch):
+    (repository / "Dockerfile.utf16").write_bytes(f"FROM python:3.13.18-slim@sha256:{ARBITRARY}\n".encode("utf-16"))
     commit(repository, {})
     recorded_resolutions(monkeypatch)
     errors = verify_pins.site_errors(repository, later())
-    assert "deploy/pod.json: is not valid UTF-8, so a pin inside it would not be found" in errors
+    assert "Dockerfile.utf16: is not valid UTF-8, so a pin inside it would not be found" in errors
+
+
+def test_a_dockerfile_with_a_nul_byte_is_refused(repository, monkeypatch):
+    commit(repository, {"Dockerfile": f"FROM python:3.13.18-slim@sha256:{NODE}\n# \0\n"})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert "Dockerfile: has a NUL byte, which a file that can carry pins must not have" in errors
+
+
+def test_a_binary_file_that_cannot_carry_pins_is_not_read(repository, monkeypatch):
+    (repository / "docs").mkdir()
+    (repository / "docs" / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\xff\x00\xfe")
+    commit(repository, {})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert not any("logo.png" in error for error in errors), errors
+
+
+def test_an_oversize_file_that_can_carry_pins_is_refused_with_its_path(repository, monkeypatch):
+    text = "#" * verify_pins.MAX_BLOB_BYTES + f"\nFROM python:3.13.18-slim@sha256:{NODE}\n"
+    commit(repository, {"Dockerfile.big": text})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    expected = f"Dockerfile.big: is {len(text)} bytes, over the {verify_pins.MAX_BLOB_BYTES} byte limit"
+    assert any(error.startswith(expected) for error in errors), errors
+
+
+def test_git_is_asked_for_the_next_blob_only_after_the_last_one_is_read(repository):
+    first, second = blob_sha(repository, "Dockerfile"), blob_sha(repository, "kubernetes.py")
+    read = []
+
+    def requested():
+        yield first
+        assert read == [first]
+        yield second
+
+    for sha, _ in verify_pins.blob_contents(repository, requested(), later()):
+        read.append(sha)
+    assert read == [first, second]
 
 
 def test_a_repository_of_utf8_blobs_has_no_encoding_errors(repository, monkeypatch):

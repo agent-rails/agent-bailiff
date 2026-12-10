@@ -35,6 +35,7 @@ TRANSIENT = re.compile(
 SECONDARY_WAIT_SECONDS = 60
 STDERR_LIMIT = 500
 GITLINK_MODE = "160000"
+MAX_BLOB_BYTES = 1_048_576
 GITHUB_HOST = "github.com"
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 TAG_DEPTH = 5
@@ -561,27 +562,68 @@ def readable(root: Path, path: str, errors: list[str]) -> str | None:
         return None
 
 
-def blob_contents(root: Path, shas: Collection[str], deadline: float) -> Iterator[tuple[str, bytes]]:
-    result = subprocess.run(
-        ["git", "cat-file", "--batch"],
-        cwd=root,
-        input="".join(f"{sha}\n" for sha in shas).encode(),
-        capture_output=True,
-        timeout=call_timeout(deadline),
-        check=True,
+def carries_pins(path: str) -> bool:
+    if path.startswith("tests/"):
+        return False
+    lowered = path.lower()
+    return (
+        "dockerfile" in lowered
+        or "containerfile" in lowered
+        or path.endswith((".py", ".yml", ".yaml"))
+        or path.startswith(".github/workflows/")
     )
-    position = 0
-    for _ in shas:
-        header_end = result.stdout.index(b"\n", position)
-        sha, _, size = result.stdout[position:header_end].decode().split()
-        body_end = header_end + 1 + int(size)
-        yield sha, result.stdout[header_end + 1 : body_end]
-        position = body_end + 1
+
+
+def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[tuple[str, bytes]]:
+    command = ["git", "cat-file", "--batch"]
+    timeout = call_timeout(deadline)
+    with subprocess.Popen(
+        command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    ) as process:
+        if process.stdin is None or process.stdout is None:
+            raise subprocess.SubprocessError("git cat-file --batch started without pipes")
+        expired = threading.Event()
+
+        def expire() -> None:
+            expired.set()
+            process.kill()
+
+        timer = threading.Timer(timeout, expire)
+        timer.start()
+        try:
+            for sha in shas:
+                process.stdin.write(f"{sha}\n".encode())
+                process.stdin.flush()
+                header = process.stdout.readline()
+                fields = header.split()
+                if len(fields) != 3 or fields[1] != b"blob":
+                    raise subprocess.SubprocessError(f"git cat-file --batch answered {header!r} for {sha}")
+                size = int(fields[2])
+                body = process.stdout.read(size + 1)
+                if len(body) != size + 1:
+                    raise subprocess.SubprocessError(f"git cat-file --batch stopped inside {sha}")
+                yield sha, body[:size]
+        except (BrokenPipeError, subprocess.SubprocessError) as error:
+            if expired.is_set():
+                raise subprocess.TimeoutExpired(command, timeout) from error
+            raise
+        finally:
+            timer.cancel()
+
+
+def blob_problem(content: bytes) -> str | None:
+    try:
+        content.decode("utf-8")
+    except UnicodeDecodeError:
+        return "is not valid UTF-8, so a pin inside it would not be found"
+    if b"\0" in content:
+        return "has a NUL byte, which a file that can carry pins must not have"
+    return None
 
 
 def tree_errors(root: Path, deadline: float) -> list[str]:
     listing = subprocess.run(
-        ["git", "ls-tree", "-r", "-z", "HEAD"],
+        ["git", "ls-tree", "-r", "-l", "-z", "HEAD"],
         cwd=root,
         capture_output=True,
         timeout=call_timeout(deadline),
@@ -593,17 +635,20 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
         if not entry:
             continue
         meta, _, raw = entry.partition(b"\t")
-        mode, _, sha = meta.decode().split()
+        mode, _, sha, size = meta.decode().split()
         path = raw.decode("utf-8", errors="replace")
         if mode == GITLINK_MODE:
             errors.append(f"{path}: is a submodule, and the pins inside it are not checked")
             continue
+        if not carries_pins(path):
+            continue
+        if int(size) > MAX_BLOB_BYTES:
+            errors.append(f"{path}: is {size} bytes, over the {MAX_BLOB_BYTES} byte limit for a file with pins")
+            continue
         blobs.setdefault(sha, []).append(path)
-    for sha, content in blob_contents(root, list(blobs), deadline):
-        try:
-            content.decode("utf-8")
-        except UnicodeDecodeError:
-            errors += [f"{path}: is not valid UTF-8, so a pin inside it would not be found" for path in blobs[sha]]
+    for sha, content in blob_contents(root, blobs, deadline):
+        if problem := blob_problem(content):
+            errors += [f"{path}: {problem}" for path in blobs[sha]]
     return errors
 
 
