@@ -21,7 +21,7 @@ FRONTEND_KEYS = frozenset({"accessLog", "http"})
 MAX_BUFFER_SIZE = 2 * 1024 * 1024
 GATEWAY_LISTENER_KEYS = frozenset({"port", "tls"})
 GATEWAY_TLS_KEYS = frozenset({"cert", "key"})
-CONFIG_KEYS = frozenset({"adminAddr", "statsAddr", "readinessAddr", "logging", "tracing", "metrics", "workerThreads"})
+CONFIG_KEYS = frozenset({"adminAddr", "statsAddr", "readinessAddr", "logging", "workerThreads"})
 LOGGING_KEYS = frozenset({"level", "format"})
 MCP_KEYS = frozenset(
     {"port", "targets", "policies", "statefulMode", "prefixMode", "failureMode", "server", "sseKeepAlive"}
@@ -51,6 +51,7 @@ CHAIN_HEADER_PREFIX = "x-bailiff-"
 REMOVE_PATH = "$.mcp.policies.requestHeaderModifier.remove"
 CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
+SESSION_LOG_FIELD = "agentgateway.session"
 
 REFUSAL_SHAPE = (
     "has(mcp.result.isError) && mcp.result.isError == true"
@@ -104,7 +105,6 @@ def validate_gateway_config(document: object, expected: GatewayExpectations) -> 
     if isinstance(config, dict):
         _only_keys(problems, "config", config, CONFIG_KEYS)
         _check_logging(problems, config.get("logging", {}))
-        _check_telemetry_fields(problems, config)
     else:
         problems.append("config must be an object")
     mcp = document.get("mcp")
@@ -153,16 +153,6 @@ def _check_logging(problems: list[str], logging: object) -> None:
         )
 
 
-def _check_telemetry_fields(problems: list[str], config: Mapping[str, Any]) -> None:
-    for key in ("tracing", "metrics"):
-        telemetry = config.get(key, {})
-        if not isinstance(telemetry, dict) or "fields" in telemetry:
-            problems.append(
-                f"config.{key} must be an object without fields; added fields can carry upstream error text "
-                "that frontendPolicies.accessLog does not remove"
-            )
-
-
 def _check_access_log(problems: list[str], frontend: object) -> None:
     access_log = frontend.get("accessLog") if isinstance(frontend, dict) else None
     remove = access_log.get("remove") if isinstance(access_log, dict) else None
@@ -186,6 +176,12 @@ def _check_access_log(problems: list[str], frontend: object) -> None:
         problems.append(
             f"frontendPolicies.accessLog.remove is missing {', '.join(missing)}; "
             "upstream error text can echo a released credential"
+        )
+    if SESSION_LOG_FIELD not in remove:
+        problems.append(
+            f"frontendPolicies.accessLog.remove must include {SESSION_LOG_FIELD}; "
+            "agentgateway logs it from a header the agent sets, so an agent could write a value of its choosing "
+            "into the access log"
         )
 
 
@@ -222,6 +218,11 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
             _only_keys(problems, f"mcp target {name!r} policies", policies, TARGET_POLICY_KEYS)
             if "backendTLS" in policies:
                 _check_backend_tls(problems, name, policies["backendTLS"])
+    for name in sorted(set(seen) - expected.services):
+        problems.append(
+            f"mcp target {name!r} is not a gateway-bound service; check-config validates the transport "
+            "only of services the routes name, so this target's transport is not checked"
+        )
     for service in sorted(expected.services):
         target = seen.get(service)
         if target is None:

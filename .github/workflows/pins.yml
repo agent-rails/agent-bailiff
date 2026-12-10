@@ -2,6 +2,8 @@ name: pins
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main]
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
@@ -16,6 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: pr
           persist-credentials: false
           fetch-depth: 2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -23,10 +26,18 @@ jobs:
           python-version: "3.13"
       - run: |
           if [ "$EVENT" = pull_request ]; then
-            python scripts/verify_pins.py --base HEAD^1
+            set -- $(git -C pr rev-list --parents -n 1 HEAD)
+            if [ "$#" -ne 3 ]; then
+              echo "pull request HEAD $1 is not a merge commit with two parents" >&2
+              exit 1
+            fi
+            trusted=$2
+            set -- --base "$trusted"
           else
-            python scripts/verify_pins.py
+            trusted=$(git -C pr rev-parse --verify HEAD)
           fi
+          git -C pr worktree add --detach ../trusted "$trusted"
+          python trusted/scripts/verify_pins.py --root pr "$@"
         env:
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
