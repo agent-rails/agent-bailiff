@@ -1888,6 +1888,20 @@ def test_a_malformed_endpoint_slice_item_is_one_finding_not_a_traceback(malforme
     assert audit_problems(break_slices) == [f"endpoint: webhook audit API returned {message}; {SLICE_REMEDY}"]
 
 
+@pytest.mark.parametrize(
+    ("malformed", "message"),
+    [(malformed, message) for malformed, message in MALFORMED_SLICES if message.startswith("EndpointSlice s ")],
+)
+def test_a_long_name_on_a_malformed_endpoint_slice_is_cut_to_the_field_bound(malformed, message):
+    long_named = {**malformed, "metadata": {"name": "n" * 10_000}}
+    cut = message.replace("EndpointSlice s ", "EndpointSlice " + "n" * 253 + "...[cut 9747 more characters] ")
+
+    def break_slices(api):
+        api.objects[api.slices_path]["items"].append(long_named)
+
+    assert audit_problems(break_slices) == [f"endpoint: webhook audit API returned {cut}; {SLICE_REMEDY}"]
+
+
 def test_audit_cli_exits_1_with_a_finding_for_a_malformed_endpoint_slice_item(tmp_path, monkeypatch, capsys):
     manifests = manifests_in("webhook-ns")
 

@@ -450,31 +450,6 @@ def _binding_groups(kind: str, binding: Mapping[str, Any]) -> list[str]:
     return names
 
 
-def _malformed_slice(endpoint_slice: object) -> str | None:
-    if not isinstance(endpoint_slice, dict):
-        return "an EndpointSlice that is not an object"
-    metadata = endpoint_slice.get("metadata", {})
-    if not isinstance(metadata, dict):
-        return "an EndpointSlice whose metadata is not an object"
-    name = metadata.get("name", "<unnamed>")
-    if not isinstance(name, str):
-        return "an EndpointSlice whose name is not a string"
-    endpoints = endpoint_slice.get("endpoints") or []
-    if not isinstance(endpoints, list):
-        return f"EndpointSlice {name} whose endpoints are not a list"
-    for endpoint in endpoints:
-        if not isinstance(endpoint, dict):
-            return f"EndpointSlice {name} with an endpoint that is not an object"
-        addresses = endpoint.get("addresses") or []
-        if not isinstance(addresses, list) or not all(isinstance(address, str) for address in addresses):
-            return f"EndpointSlice {name} with endpoint addresses that are not a list of strings"
-        if not isinstance(endpoint.get("conditions") or {}, dict):
-            return f"EndpointSlice {name} with endpoint conditions that are not an object"
-        if not isinstance(endpoint.get("targetRef") or {}, dict):
-            return f"EndpointSlice {name} with an endpoint targetRef that is not an object"
-    return None
-
-
 def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
     if retry_after is None:
         return random.uniform(0, min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2**attempt))
@@ -560,6 +535,31 @@ class WebhookAudit:
         base, separator, _ = path.partition("&continue=")
         shown = self._field(base, PATH_LIMIT)
         return f"{shown} (next page)" if separator else shown
+
+    def _malformed_slice(self, endpoint_slice: object) -> str | None:
+        if not isinstance(endpoint_slice, dict):
+            return "an EndpointSlice that is not an object"
+        metadata = endpoint_slice.get("metadata", {})
+        if not isinstance(metadata, dict):
+            return "an EndpointSlice whose metadata is not an object"
+        name = metadata.get("name", "<unnamed>")
+        if not isinstance(name, str):
+            return "an EndpointSlice whose name is not a string"
+        shown = self._field(name)
+        endpoints = endpoint_slice.get("endpoints") or []
+        if not isinstance(endpoints, list):
+            return f"EndpointSlice {shown} whose endpoints are not a list"
+        for endpoint in endpoints:
+            if not isinstance(endpoint, dict):
+                return f"EndpointSlice {shown} with an endpoint that is not an object"
+            addresses = endpoint.get("addresses") or []
+            if not isinstance(addresses, list) or not all(isinstance(address, str) for address in addresses):
+                return f"EndpointSlice {shown} with endpoint addresses that are not a list of strings"
+            if not isinstance(endpoint.get("conditions") or {}, dict):
+                return f"EndpointSlice {shown} with endpoint conditions that are not an object"
+            if not isinstance(endpoint.get("targetRef") or {}, dict):
+                return f"EndpointSlice {shown} with an endpoint targetRef that is not an object"
+        return None
 
     def _request(
         self,
@@ -799,7 +799,7 @@ class WebhookAudit:
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
-            malformed = _malformed_slice(endpoint_slice)
+            malformed = self._malformed_slice(endpoint_slice)
             if malformed:
                 problems.append(
                     f"endpoint: webhook audit API returned {malformed}; inspect the EndpointSlices of Service "
