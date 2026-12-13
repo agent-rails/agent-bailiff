@@ -330,6 +330,10 @@ jobs:
               exit 1
             fi
             trusted=$2
+            if [ "$trusted" != "$BASE_SHA" ]; then
+              echo "pull request first parent $trusted is not base commit $BASE_SHA" >&2
+              exit 1
+            fi
             set -- --base "$trusted"
           else
             trusted=$(git -C pr rev-parse --verify HEAD)
@@ -338,6 +342,7 @@ jobs:
           python trusted/scripts/verify_pins.py --root pr "$@"
         env:
           EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
 """
 
@@ -452,7 +457,7 @@ def pin_check_repository(tmp_path, *parents):
     return tip, merge
 
 
-def run_pin_check(tmp_path, event):
+def run_pin_check(tmp_path, event, base_sha=""):
     text = PIN_CHECK.read_text()
     assert text.count("actions/checkout@") == 1
     script = textwrap.dedent(text.split("      - run: |\n", 1)[1].split("        env:\n", 1)[0])
@@ -464,6 +469,7 @@ def run_pin_check(tmp_path, event):
             "HOME": str(tmp_path),
             "GIT_CONFIG_NOSYSTEM": "1",
             "EVENT": event,
+            "BASE_SHA": base_sha,
         },
         capture_output=True,
         text=True,
@@ -475,7 +481,7 @@ def run_pin_check(tmp_path, event):
 @pytest.mark.parametrize("event", ["pull_request", "schedule"])
 def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_against_that_parent(event, tmp_path):
     tip, merge = pin_check_repository(tmp_path, "main", "feature")
-    result = run_pin_check(tmp_path, event)
+    result = run_pin_check(tmp_path, event, tip)
     assert result.returncode == 0, result.stderr
     trusted, expected = (
         (tip, f"base-tip --root pr --base {tip}") if event == "pull_request" else (merge, "pull-request --root pr")
@@ -487,9 +493,63 @@ def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_again
 
 @pytest.mark.parametrize("parents", [("main",), ("main", "feature", "other")], ids=["one_parent", "three_parents"])
 def test_a_pull_request_head_without_exactly_two_parents_fails_before_any_verifier_runs(parents, tmp_path):
-    _, merge = pin_check_repository(tmp_path, *parents)
-    result = run_pin_check(tmp_path, "pull_request")
+    tip, merge = pin_check_repository(tmp_path, *parents)
+    result = run_pin_check(tmp_path, "pull_request", tip)
     assert result.returncode == 1
     assert result.stdout == ""
     assert f"pull request HEAD {merge} is not a merge commit with two parents" in result.stderr
     assert not (tmp_path / "trusted").exists()
+
+
+@pytest.mark.parametrize("base", ["unrelated", "unknown"])
+def test_a_pull_request_whose_first_parent_is_not_its_base_fails_before_any_verifier_runs(base, tmp_path):
+    tip, _ = pin_check_repository(tmp_path, "main", "feature")
+    base_sha = pin_check_git(tmp_path / "pr", "rev-parse", "other") if base == "unrelated" else "f" * 40
+    result = run_pin_check(tmp_path, "pull_request", base_sha)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert f"pull request first parent {tip} is not base commit {base_sha}" in result.stderr
+    assert not (tmp_path / "trusted").exists()
+
+
+def test_a_pull_request_whose_base_moved_on_fails_with_full_history_before_any_verifier_runs(tmp_path):
+    tip, _ = pin_check_repository(tmp_path, "main", "feature")
+    stale_base = pin_check_git(tmp_path / "pr", "rev-parse", f"{tip}~1")
+    result = run_pin_check(tmp_path, "pull_request", stale_base)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert f"pull request first parent {tip} is not base commit {stale_base}" in result.stderr
+    assert not (tmp_path / "trusted").exists()
+
+
+def test_a_depth_2_checkout_runs_the_verifier_only_when_the_first_parent_is_the_base(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    tip, merge = pin_check_repository(source, "main", "feature")
+    pin_check_git(source / "pr", "update-ref", "refs/pull/1/merge", merge)
+    stale_base = pin_check_git(source / "pr", "rev-parse", f"{tip}~1")
+    shallow = tmp_path / "pr"
+    shallow.mkdir()
+    pin_check_git(shallow, "init", "--quiet")
+    pin_check_git(shallow, "fetch", "--quiet", "--depth", "2", f"file://{source / 'pr'}", "refs/pull/1/merge")
+    pin_check_git(shallow, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+    assert pin_check_git(shallow, "rev-parse", "--is-shallow-repository") == "true"
+    refused = run_pin_check(tmp_path, "pull_request", stale_base)
+    assert refused.returncode == 1
+    assert refused.stdout == ""
+    assert f"pull request first parent {tip} is not base commit {stale_base}" in refused.stderr
+    assert not (tmp_path / "trusted").exists()
+    result = run_pin_check(tmp_path, "pull_request", tip)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
+
+
+CODEOWNERS = ROOT / ".github" / "CODEOWNERS"
+
+
+def test_nested_attribute_files_and_submodule_config_need_the_owner():
+    entries = [line.split() for line in CODEOWNERS.read_text().splitlines() if line]
+    patterns = {pattern for pattern, *_ in entries}
+    assert {"**/.gitattributes", "/.gitmodules"} <= patterns
+    assert "/.gitattributes" not in patterns
+    assert all(owners == ["@voltagebots"] for _, *owners in entries)
