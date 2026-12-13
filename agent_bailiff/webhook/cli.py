@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import math
@@ -128,6 +129,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "audit":
         if args.review_workers < 1:
             parser.error("--review-workers must be at least 1")
+        if not 1 <= args.kube_port <= 65535:
+            parser.error("--kube-port must be between 1 and 65535")
+        try:
+            address = ipaddress.ip_address(args.kube_host)
+        except ValueError:
+            parser.error("--kube-host must be an IP address: a host name is resolved without a deadline")
+        if getattr(address, "scope_id", None) is not None:
+            parser.error("--kube-host must not have an IPv6 zone ID: the zone is resolved without a deadline")
+        target = getattr(address, "ipv4_mapped", None) or address
+        if target.is_unspecified or target.is_multicast or target == ipaddress.IPv4Address("255.255.255.255"):
+            parser.error("--kube-host must be a unicast address")
         if not math.isfinite(args.deadline) or args.deadline <= 0:
             parser.error("--deadline must be a positive number of seconds")
         manifest = _pins(args.manifest)

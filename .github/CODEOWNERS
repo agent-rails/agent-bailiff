@@ -1,6 +1,7 @@
 /.trivyignore.yaml @voltagebots
 /.github/workflows/ @voltagebots
-/.gitattributes @voltagebots
+**/.gitattributes @voltagebots
+/.gitmodules @voltagebots
 /.github/CODEOWNERS @voltagebots
 **/Dockerfile* @voltagebots
 **/Containerfile* @voltagebots
