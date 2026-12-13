@@ -1846,6 +1846,77 @@ def test_the_audit_redacts_its_token_from_every_finding_and_error(tmp_path, monk
     assert token.split(".")[2] not in out + err
 
 
+class IdleAudit:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def check(self):
+        return []
+
+
+@pytest.fixture
+def idle_audit(monkeypatch):
+    opened = []
+
+    class RecordingTransport:
+        def __init__(self, host, port, ca, size):
+            opened.append(host)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(webhook_cli, "WebhookAudit", IdleAudit)
+    monkeypatch.setattr(webhook_cli, "PooledTransport", RecordingTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: "token")
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: {})
+    return opened
+
+
+@pytest.mark.parametrize("host", ["kubernetes.default.svc", "localhost", "10.0.0.1:443", "10.0.0.256", ""])
+def test_audit_cli_refuses_an_api_server_host_that_is_not_an_ip_address(tmp_path, capsys, idle_audit, host):
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path, "--kube-host", host))
+    assert exited.value.code == 2
+    assert "--kube-host must be an IP address" in capsys.readouterr().err
+    assert idle_audit == []
+
+
+@pytest.mark.parametrize("host", ["10.0.0.1", "::1"])
+def test_audit_cli_accepts_an_ip_address_api_server_host(tmp_path, idle_audit, host):
+    assert webhook_cli.main(audit_argv(tmp_path, "--kube-host", host)) == 0
+    assert idle_audit == [host]
+
+
+@pytest.mark.parametrize("host", ["::1%lo0", "fe80::1%en0", "::1%☃", "fe80::1%a b"])
+def test_audit_cli_refuses_an_api_server_address_with_a_zone_id(tmp_path, capsys, idle_audit, host):
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path, "--kube-host", host))
+    assert exited.value.code == 2
+    assert "--kube-host must not have an IPv6 zone ID" in capsys.readouterr().err
+    assert idle_audit == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["0.0.0.0", "::", "::ffff:0.0.0.0", "255.255.255.255", "::ffff:255.255.255.255", "224.0.0.1", "ff02::1"],
+)
+def test_audit_cli_refuses_an_api_server_address_that_is_not_unicast(tmp_path, capsys, idle_audit, host):
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path, "--kube-host", host))
+    assert exited.value.code == 2
+    assert "--kube-host must be a unicast address" in capsys.readouterr().err
+    assert idle_audit == []
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "99999"])
+def test_audit_cli_refuses_an_api_server_port_out_of_range(tmp_path, capsys, idle_audit, port):
+    with pytest.raises(SystemExit) as exited:
+        webhook_cli.main(audit_argv(tmp_path, "--kube-port", port))
+    assert exited.value.code == 2
+    assert "--kube-port must be between 1 and 65535" in capsys.readouterr().err
+    assert idle_audit == []
+
+
 SLICE_REMEDY = (
     f"inspect the EndpointSlices of Service webhook-ns/{NAME} and the API response that returned them, then rerun audit"
 )

@@ -1,5 +1,6 @@
 import argparse
 import ast
+import codecs
 import json
 import os
 import queue
@@ -14,7 +15,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SECONDS = 60
@@ -26,13 +27,24 @@ NO_PULL = ("build", "never")
 COMPOSE_ENVIRONMENT = ("PATH", "HOME")
 STATUS = r"(?:429|5\d\d)"
 GITHUB_LIMIT = r"^gh: .*(?:(?i:rate limit).*\(HTTP 403\)|\(HTTP 429\))$"
-GITHUB_LIMITED = re.compile(GITHUB_LIMIT, re.MULTILINE)
+GITHUB_STATUS = re.compile(r"HTTP/\S+ (\d{3})")
 TRANSIENT = re.compile(
     rf"^(?:gh: )?HTTP {STATUS}\b|\(HTTP {STATUS}\)$|unexpected (?:status from [A-Z]+ request to|[A-Z]+ status code)"
     rf" \S+: {STATUS} [A-Z]|{GITHUB_LIMIT}|(?:^|\s)(?i:toomanyrequests): ",
     re.MULTILINE,
 )
 SECONDARY_WAIT_SECONDS = 60
+STDERR_LIMIT = 500
+GITLINK_MODE = "160000"
+MAX_BLOB_BYTES = 1_048_576
+IMAGE_PATHS = (".", ":(exclude)tests")
+WIDE_CODECS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+WIDE_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)
+WIDE_DIGESTS = tuple("@sha256:".encode(codec) for codec in WIDE_CODECS)
+WIDE_DIGEST_OVERLAP = max(len(digest) for digest in WIDE_DIGESTS) - 1
+ASCII_TEXT = re.compile(r"[\t\n\r\x20-\x7e]+")
+WIDE_TEXT = "is UTF-16 or UTF-32 text, which git grep cannot search for pins"
+GITHUB_HOST = "github.com"
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 TAG_DEPTH = 5
 DIGEST_SHAPES = {"image": re.compile(r"[0-9a-f]{64}"), "action": re.compile(r"[0-9a-f]{40}")}
@@ -76,6 +88,40 @@ OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 REPOSITORY = r"(?!\.\.?@)[A-Za-z0-9_.-]{1,100}"
 ACTION = re.compile(rf"\s*(?:- )?uses: ({OWNER}/{REPOSITORY})@([0-9a-f]{{40}}) # (\w[\w.-]*)")
 
+
+class Cooldowns:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.until: dict[str, float] = {}
+
+    def clear(self) -> None:
+        with self.lock:
+            self.until.clear()
+
+    def hold(self, host: str, delay: float) -> tuple[float, bool]:
+        with self.lock:
+            target = time.monotonic() + delay
+            current = self.until.get(host, 0.0)
+            self.until[host] = max(current, target)
+            return self.until[host], target >= current
+
+    def wait(self, host: str, deadline: float, command: tuple[str, ...], settled: float = 0.0) -> None:
+        while True:
+            with self.lock:
+                until = self.until.get(host, 0.0)
+            pause = until - time.monotonic()
+            if until == settled or pause <= 0:
+                return
+            if until >= deadline:
+                raise TimeoutError(
+                    f"{' '.join(command)} not started: {host} is rate limited past the {LOOKUP_DEADLINE_SECONDS} s"
+                    " lookup deadline"
+                )
+            time.sleep(pause)
+            settled = until
+
+
+COOLDOWNS = Cooldowns()
 Resolver = Callable[[str, str, float], str]
 Key = tuple[str, str, str]
 
@@ -189,6 +235,13 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
     return errors
 
 
+def excerpt(stderr: str) -> str:
+    text = stderr.strip()
+    if len(text) <= STDERR_LIMIT:
+        return text
+    return f"{text[:STDERR_LIMIT]}... ({len(text) - STDERR_LIMIT} more characters)"
+
+
 def remaining(deadline: float) -> float:
     return min(TIMEOUT_SECONDS, deadline - time.monotonic())
 
@@ -226,7 +279,7 @@ def compose_services(root: Path, path: str, deadline: float) -> Mapping[str, Map
         check=False,
     )
     if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or f"docker compose exited {result.returncode}")
+        raise RuntimeError(excerpt(result.stderr) or f"docker compose exited {result.returncode}")
     services = json.loads(result.stdout).get("services")
     if not isinstance(services, dict):
         raise RuntimeError("docker compose config has no services")
@@ -348,7 +401,8 @@ def build_errors(root: Path, path: str, name: str, build: object, seen: set[str]
     if relative in seen:
         return errors
     seen.add(relative)
-    return errors + dockerfile_errors(f"{path}: {relative}", file.read_text())
+    text = readable(root, relative, errors)
+    return errors if text is None else errors + dockerfile_errors(f"{path}: {relative}", text)
 
 
 def compose_errors(
@@ -464,7 +518,11 @@ def one_literal(node: ast.expr | None, text: str, prefix: str) -> bool:
 
 
 def python_errors(path: str, text: str) -> list[str]:
-    tree = ast.parse(text, path)
+    try:
+        tree = ast.parse(text, path)
+    except SyntaxError as error:
+        place = f"{path}:{error.lineno}" if error.lineno else path
+        return [f"{place}: cannot parse the file: {error.msg}"]
     stores = Counter(
         node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
     )
@@ -497,17 +555,184 @@ def tracked(root: Path, *paths: str, deadline: float) -> list[str]:
     return [path for path in result.stdout.split("\0") if path]
 
 
-def site_errors(root: Path, deadline: float) -> list[str]:
+def readable(root: Path, path: str, errors: list[str]) -> str | None:
+    real = (root / path).resolve()
+    if not real.is_relative_to(root.resolve()):
+        errors.append(f"{path}: is a link to a file outside the repository")
+        return None
+    if not real.is_file():
+        errors.append(f"{path}: is not a regular file")
+        return None
+    try:
+        return real.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        errors.append(f"{path}: is not valid UTF-8 in the checkout: {error.reason} at byte {error.start}")
+        return None
+
+
+def checked_as_text(path: str) -> bool:
+    lowered = path.lower()
+    return (
+        "dockerfile" in lowered
+        or "containerfile" in lowered
+        or lowered.endswith((".py", ".yml", ".yaml"))
+        or path.startswith(".github/workflows/")
+    )
+
+
+@dataclass(frozen=True)
+class Blob:
+    head: bytes
+    wide_digest: bool
+
+
+def has_wide_digest(content: bytes) -> bool:
+    return any(digest in content for digest in WIDE_DIGESTS)
+
+
+def blob_head(stdout: IO[bytes], sha: str) -> Blob:
+    header = stdout.readline()
+    fields = header.split()
+    if len(fields) != 3 or fields[1] != b"blob":
+        raise subprocess.SubprocessError(f"git cat-file --batch answered {header!r} for {sha}")
+    size = int(fields[2])
+    head = stdout.read(min(size, MAX_BLOB_BYTES))
+    wide_digest = has_wide_digest(head)
+    tail = head[-WIDE_DIGEST_OVERLAP:]
+    left = size - len(head)
+    while left > 0 and (chunk := stdout.read(min(left, MAX_BLOB_BYTES))):
+        left -= len(chunk)
+        window = tail + chunk
+        wide_digest = wide_digest or has_wide_digest(window)
+        tail = window[-WIDE_DIGEST_OVERLAP:]
+    if left > 0 or stdout.read(1) != b"\n":
+        raise subprocess.SubprocessError(f"git cat-file --batch stopped inside {sha}")
+    return Blob(head, wide_digest)
+
+
+def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[tuple[str, Blob]]:
+    command = ["git", "cat-file", "--batch"]
+    timeout = call_timeout(deadline)
+    expired = threading.Event()
+    try:
+        with subprocess.Popen(
+            command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        ) as process:
+            if process.stdin is None or process.stdout is None:
+                raise subprocess.SubprocessError("git cat-file --batch started without pipes")
+
+            def expire() -> None:
+                expired.set()
+                process.kill()
+
+            timer = threading.Timer(timeout, expire)
+            timer.start()
+            try:
+                for sha in shas:
+                    process.stdin.write(f"{sha}\n".encode())
+                    process.stdin.flush()
+                    yield sha, blob_head(process.stdout, sha)
+            finally:
+                timer.cancel()
+    except (BrokenPipeError, subprocess.SubprocessError) as error:
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(command, timeout) from error
+        if isinstance(error, BrokenPipeError):
+            raise subprocess.SubprocessError(
+                f"git cat-file --batch exited before it read every request: {error}"
+            ) from error
+        raise
+
+
+def starts_as_wide_ascii(content: bytes, codec: str) -> bool:
+    head = content[: min(8, len(content) // 4 * 4)]
+    try:
+        return ASCII_TEXT.fullmatch(head.decode(codec)) is not None
+    except UnicodeDecodeError:
+        return False
+
+
+def wide_text(blob: Blob) -> bool:
+    return (
+        blob.wide_digest
+        or blob.head.startswith(WIDE_BOMS)
+        or any(starts_as_wide_ascii(blob.head, codec) for codec in WIDE_CODECS)
+    )
+
+
+def blob_problem(path: str, blob: Blob) -> str | None:
+    if not checked_as_text(path):
+        return WIDE_TEXT if wide_text(blob) else None
+    content = blob.head
+    try:
+        content.decode("utf-8")
+    except UnicodeDecodeError:
+        return "is not valid UTF-8, so a pin inside it would not be found"
+    if b"\0" in content:
+        return "has a NUL byte, which a file that can carry pins must not have"
+    return None
+
+
+def image_scope(root: Path, deadline: float) -> set[bytes]:
+    empty = subprocess.run(
+        ["git", "hash-object", "-t", "tree", os.devnull],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=call_timeout(deadline),
+        check=True,
+    ).stdout.strip()
+    listing = subprocess.run(
+        ["git", "diff-tree", "-r", "-z", "--name-only", empty, "HEAD", "--", *IMAGE_PATHS],
+        cwd=root,
+        capture_output=True,
+        timeout=call_timeout(deadline),
+        check=True,
+    ).stdout
+    return {path for path in listing.split(b"\0") if path}
+
+
+def tree_errors(root: Path, deadline: float) -> list[str]:
+    listing = subprocess.run(
+        ["git", "ls-tree", "-r", "-l", "-z", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        timeout=call_timeout(deadline),
+        check=True,
+    ).stdout
+    scope = image_scope(root, deadline)
     errors = []
-    for path in tracked(root, ":(icase)*dockerfile*", ":(icase)*containerfile*", ":(exclude)tests", deadline=deadline):
-        errors += dockerfile_errors(path, (root / path).read_text())
-    texts = {}
-    unreadable = []
-    for path in tracked(root, "*.yml", "*.yaml", ":(exclude).github", deadline=deadline):
-        if not (root / path).resolve().is_relative_to(root.resolve()):
-            unreadable.append(f"{path}: is a link to a file outside the repository")
+    blobs: dict[str, list[str]] = {}
+    for entry in listing.split(b"\0"):
+        if not entry:
             continue
-        texts[path] = (root / path).read_text()
+        meta, _, raw = entry.partition(b"\t")
+        mode, _, sha, size = meta.decode().split()
+        path = raw.decode("utf-8", errors="replace")
+        if mode == GITLINK_MODE:
+            errors.append(f"{path}: is a submodule, and the pins inside it are not checked")
+            continue
+        if raw not in scope:
+            continue
+        if checked_as_text(path) and int(size) > MAX_BLOB_BYTES:
+            errors.append(f"{path}: is {size} bytes, over the {MAX_BLOB_BYTES} byte limit for a file with pins")
+            continue
+        blobs.setdefault(sha, []).append(path)
+    for sha, blob in blob_contents(root, blobs, deadline):
+        errors += [f"{path}: {problem}" for path in blobs[sha] if (problem := blob_problem(path, blob))]
+    return errors
+
+
+def site_errors(root: Path, deadline: float) -> list[str]:
+    errors = tree_errors(root, deadline)
+    for path in tracked(root, ":(icase)*dockerfile*", ":(icase)*containerfile*", ":(exclude)tests", deadline=deadline):
+        if (text := readable(root, path, errors)) is not None:
+            errors += dockerfile_errors(path, text)
+    texts = {}
+    unreadable: list[str] = []
+    for path in tracked(root, ":(icase)*.yml", ":(icase)*.yaml", ":(exclude).github", deadline=deadline):
+        if (text := readable(root, path, unreadable)) is not None:
+            texts[path] = text
     for path, text in texts.items():
         unreadable += yaml_errors(path, text) + link_errors(root, path, text, texts)
     errors += unreadable
@@ -523,18 +748,19 @@ def site_errors(root: Path, deadline: float) -> list[str]:
             resolver = unresolved
         errors += compose_errors(root, path, text, resolver)
     for path in tracked(root, ".github/workflows", deadline=deadline):
-        errors += yaml_errors(path, (root / path).read_text())
-        errors += workflow_errors(path, (root / path).read_text())
+        if (text := readable(root, path, errors)) is not None:
+            errors += yaml_errors(path, text) + workflow_errors(path, text)
     checkers = (":(exclude)scripts/verify_pins.py", ":(exclude)examples/live-run/kubectl_guard.py")
-    for path in tracked(root, "*.py", ":(exclude)tests", *checkers, deadline=deadline):
-        errors += python_errors(path, (root / path).read_text())
+    for path in tracked(root, ":(icase)*.py", ":(exclude)tests", *checkers, deadline=deadline):
+        if (text := readable(root, path, errors)) is not None:
+            errors += python_errors(path, text)
     return errors
 
 
-def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> list[str]:
+def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> list[tuple[str, str]]:
     tree = [revision] if revision else []
     result = subprocess.run(
-        ["git", "grep", "-a", "-h", "-E", pattern, *tree, "--", *paths],
+        ["git", "grep", "-a", "-z", "-E", pattern, *tree, "--", *paths],
         cwd=root,
         env={**os.environ, "LC_ALL": "C"},
         capture_output=True,
@@ -544,22 +770,46 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: 
         check=False,
     )
     if result.returncode not in (0, 1):
-        raise RuntimeError(f"git grep failed: {result.stderr.strip()}")
-    return result.stdout.splitlines()
+        raise RuntimeError(f"git grep failed: {excerpt(result.stderr)}")
+    prefix = f"{revision}:" if revision else ""
+    found = []
+    for record in result.stdout.split("\n"):
+        if not record:
+            continue
+        path, separator, text = record.partition("\0")
+        if not separator:
+            raise RuntimeError(f"git grep printed a line without its file name: {excerpt(record)}")
+        found += [(path.removeprefix(prefix), line) for line in text.splitlines()]
+    return found
 
 
-def pins_at(root: Path, revision: str | None, deadline: float) -> tuple[set[Pin], list[str]]:
-    images, image_errors = image_pins(grep(root, revision, DIGEST.pattern, ".", ":(exclude)tests", deadline=deadline))
-    actions, action_errors = action_pins(grep(root, revision, "^", ".github/workflows", deadline=deadline))
-    return images | actions, image_errors + action_errors
+def occurrences(
+    lines: list[tuple[str, str]], read: Callable[[Iterable[str]], tuple[set[Pin], list[str]]]
+) -> tuple[Counter[tuple[str, Pin]], list[str]]:
+    found: Counter[tuple[str, Pin]] = Counter()
+    errors = []
+    for path, line in lines:
+        pins, line_errors = read([line])
+        found.update((path, pin) for pin in pins)
+        errors += line_errors
+    return found, errors
+
+
+def pins_at(root: Path, revision: str | None, deadline: float) -> tuple[Counter[tuple[str, Pin]], list[str]]:
+    image_lines = grep(root, revision, DIGEST.pattern, *IMAGE_PATHS, deadline=deadline)
+    images, image_errors = occurrences(image_lines, image_pins)
+    actions, action_errors = occurrences(grep(root, revision, "^", ".github/workflows", deadline=deadline), action_pins)
+    return images + actions, image_errors + action_errors
 
 
 def no_wait(stdout: str, stderr: str, attempt: int) -> float:
     return 0.0
 
 
-def run(*command: str, deadline: float, wait: Callable[[str, str, int], float] = no_wait) -> str:
+def run(*command: str, deadline: float, host: str, wait: Callable[[str, str, int], float] = no_wait) -> str:
+    settled = 0.0
     for attempt in range(1, ATTEMPTS + 1):
+        COOLDOWNS.wait(host, deadline, command, settled)
         timeout = remaining(deadline)
         if timeout <= 0:
             raise TimeoutError(
@@ -570,23 +820,27 @@ def run(*command: str, deadline: float, wait: Callable[[str, str, int], float] =
         except subprocess.TimeoutExpired:
             if attempt == ATTEMPTS or timeout < TIMEOUT_SECONDS:
                 raise
-            pause(attempt, command, deadline, 0.0)
+            settled = pause(attempt, command, deadline, host, 0.0)
             continue
         if result.returncode == 0:
             return result.stdout
         if attempt == ATTEMPTS or not TRANSIENT.search(result.stderr):
-            raise RuntimeError(f"{' '.join(command)} failed: {result.stderr.strip()}")
-        pause(attempt, command, deadline, wait(result.stdout, result.stderr, attempt))
+            raise RuntimeError(f"{' '.join(command)} failed: {excerpt(result.stderr)}")
+        settled = pause(attempt, command, deadline, host, wait(result.stdout, result.stderr, attempt))
     raise RuntimeError(f"{' '.join(command)} made no attempt")
 
 
-def pause(attempt: int, command: tuple[str, ...], deadline: float, requested: float) -> None:
+def pause(attempt: int, command: tuple[str, ...], deadline: float, host: str, requested: float) -> float:
     delay = max(requested, 2 ** (attempt - 1) * (1 + JITTER()))
     if time.monotonic() + delay >= deadline:
         raise TimeoutError(
             f"{' '.join(command)} not retried: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline would pass"
         )
+    until, owned = COOLDOWNS.hold(host, delay)
+    if not owned:
+        return 0.0
     time.sleep(delay)
+    return until
 
 
 def http_headers(stdout: str) -> dict[str, str]:
@@ -603,23 +857,36 @@ def header_seconds(headers: Mapping[str, str], name: str) -> float:
     return float(value)
 
 
+def secondary_limit(stdout: str) -> bool:
+    status = GITHUB_STATUS.match(stdout)
+    if status is None:
+        return False
+    body = stdout.partition("\n\n")[2].lower()
+    return status.group(1) == "429" or (status.group(1) == "403" and "rate limit" in body)
+
+
 def github_wait(stdout: str, stderr: str, attempt: int) -> float:
     headers = http_headers(stdout)
     if "retry-after" in headers:
         return header_seconds(headers, "retry-after")
     if headers.get("x-ratelimit-remaining") == "0":
         return header_seconds(headers, "x-ratelimit-reset") - time.time()
-    if GITHUB_LIMITED.search(stderr):
+    if secondary_limit(stdout):
         return float(SECONDARY_WAIT_SECONDS * 2 ** (attempt - 1))
     return 0.0
 
 
 def github_api(path: str, deadline: float) -> Any:
-    stdout = run("gh", "api", "--include", path, deadline=deadline, wait=github_wait)
+    stdout = run("gh", "api", "--include", path, deadline=deadline, host=GITHUB_HOST, wait=github_wait)
     status, separator, body = stdout.partition("\n\n")
     if not status.startswith("HTTP/") or not separator:
         raise ValueError(f"gh api {path} answered without an HTTP status line")
     return json.loads(body)
+
+
+def registry_host(name: str) -> str:
+    first, separator, _ = name.partition("/")
+    return first if separator and ("." in first or ":" in first or first == "localhost") else "docker.io"
 
 
 def image_digest(name: str, tag: str, deadline: float) -> str:
@@ -633,6 +900,7 @@ def image_digest(name: str, tag: str, deadline: float) -> str:
             "{{json .Manifest}}",
             f"{name}:{tag}",
             deadline=deadline,
+            host=registry_host(name),
         )
     )
     digest: str = manifest["digest"]
@@ -738,13 +1006,13 @@ def mismatches(pins: Iterable[Pin], resolvers: Mapping[str, Resolver], deadline:
 def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> list[str]:
     deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
     try:
-        pins, errors = pins_at(root, "HEAD", deadline)
+        found, errors = pins_at(root, "HEAD", deadline)
         errors += site_errors(root, deadline)
-        if not pins:
+        if not found:
             return [*errors, "found no pins"]
         if base:
-            pins -= pins_at(root, base, deadline)[0]
-        return errors + mismatches(pins, resolvers, deadline)
+            found -= pins_at(root, base, deadline)[0]
+        return errors + mismatches({pin for _, pin in found}, resolvers, deadline)
     except (subprocess.SubprocessError, TimeoutError) as error:
         return [f"cannot finish the checks: {type(error).__name__}: {error}"]
 
