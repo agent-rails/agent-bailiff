@@ -86,6 +86,10 @@ REVIEWED_GROUPS = (None, "system:nodes", "system:masters")
 METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
 POD_NAME = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
 POD_NAME_MAX_LENGTH = 253
+SLICE_RBAC = (
+    "grant the audit account list on EndpointSlices with agent-bailiff effector manifests --webhook-namespace, "
+    "then rerun audit"
+)
 Review = tuple[str, str, str | None, str | None, str | None, tuple[str, ...]]
 
 
@@ -394,6 +398,18 @@ class AuditDeadlineExceeded(AuditIncomplete):
     pass
 
 
+class RequestRefused(RuntimeError):
+    def __init__(self, status: int, shown: str) -> None:
+        super().__init__(f"webhook audit API returned {status} for {shown}")
+        self.status = status
+
+
+class NextPageFailed(RuntimeError):
+    def __init__(self, failure: RuntimeError) -> None:
+        super().__init__(str(failure))
+        self.status = failure.status if isinstance(failure, RequestRefused) else None
+
+
 def _incomplete(inventory: str, problem: object, remedy: str = "rerun audit") -> AuditIncomplete:
     return AuditIncomplete(f"webhook audit incomplete, cannot read the {inventory} list: {problem}; {remedy}")
 
@@ -573,7 +589,7 @@ class WebhookAudit:
                 raise RuntimeError(f"webhook audit request for {shown} failed: {exc}") from None
             break
         if status not in (200, 201):
-            raise RuntimeError(f"webhook audit API returned {status} for {shown}")
+            raise RequestRefused(status, shown)
         try:
             result = json.loads(response)
         except (ValueError, RecursionError):
@@ -659,7 +675,12 @@ class WebhookAudit:
         listed: list[Any] = []
         page_path = path
         for _ in range(MAX_PAGES):
-            page = self._request("GET", page_path, accept=accept)
+            try:
+                page = self._request("GET", page_path, accept=accept)
+            except RuntimeError as exc:
+                if page_path == path:
+                    raise
+                raise NextPageFailed(exc) from None
             items = page.get("items")
             metadata = page.get("metadata", {})
             if not isinstance(items, list) or not isinstance(metadata, dict):
@@ -745,11 +766,10 @@ class WebhookAudit:
             )
         except ValueError as exc:
             raise _incomplete("EndpointSlice", exc) from None
+        except NextPageFailed as exc:
+            raise _incomplete("EndpointSlice", exc, SLICE_RBAC if exc.status == 403 else "rerun audit") from None
         except RuntimeError as exc:
-            return [
-                f"endpoint: {exc}; grant the audit account list on EndpointSlices with "
-                "agent-bailiff effector manifests --webhook-namespace, then rerun audit"
-            ]
+            return [f"endpoint: {exc}; {SLICE_RBAC}"]
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
