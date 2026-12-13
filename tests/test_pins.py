@@ -170,7 +170,10 @@ def test_lock_satisfies_pyproject_and_build_requirements():
 
 def setuptools_specifiers(requirements):
     parsed = [Requirement(text) for text in requirements]
-    return [str(requirement.specifier) for requirement in parsed if canonicalize_name(requirement.name) == "setuptools"]
+    found = [requirement for requirement in parsed if canonicalize_name(requirement.name) == "setuptools"]
+    for requirement in found:
+        assert (requirement.marker, requirement.extras, requirement.url) == (None, set(), None), str(requirement)
+    return [str(requirement.specifier) for requirement in found]
 
 
 def test_the_dev_extra_requires_setuptools_exactly_as_the_build_does():
