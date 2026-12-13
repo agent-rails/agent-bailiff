@@ -430,6 +430,7 @@ def _escape_character(character: str) -> str:
 
 
 def _escaped(text: str) -> str:
+    text = text.replace("\\", "\\\\")
     return "".join(character if character.isprintable() else _escape_character(character) for character in text)
 
 

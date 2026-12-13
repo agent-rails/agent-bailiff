@@ -2150,8 +2150,14 @@ def test_a_long_address_list_in_a_finding_is_cut_to_253_characters():
     assert max(len(problem) for problem in problems) < 1000
 
 
-def test_an_escaped_string_stays_escaped_once():
-    assert audit_module._escaped("a\\x0ab") == "a\\x0ab"
+def test_a_backslash_is_escaped_so_a_literal_escape_and_a_control_character_print_differently():
+    literal = rogue_slice_problems("a\\x0ab")
+    control = rogue_slice_problems("a\nb")
+    [shown_literal] = [problem for problem in literal if "EndpointSlice webhook-ns/a" in problem]
+    [shown_control] = [problem for problem in control if "EndpointSlice webhook-ns/a" in problem]
+    assert "webhook-ns/a\\\\x0ab does not target" in shown_literal
+    assert "webhook-ns/a\\x0ab does not target" in shown_control
+    assert shown_literal != shown_control
 
 
 SLICE_RBAC = (
