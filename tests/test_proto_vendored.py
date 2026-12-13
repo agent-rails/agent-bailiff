@@ -705,6 +705,43 @@ def test_the_gate_check_ignores_trailing_whitespace():
     assert_the_image_checks_gate(IMAGE_SCAN.read_text().replace("\n", " \t\n"))
 
 
+REQUIRED_IMAGE_CHECK = "image-scan"
+CHECK_NAME_REUSES = [
+    rf"""(?:^|[{{,])\s*["']?{REQUIRED_IMAGE_CHECK}["']?\s*:""",
+    rf"""\bname\s*:\s*["']?{REQUIRED_IMAGE_CHECK}["']?\s*(?:[,}}#]|$)""",
+]
+SHADOW_WORKFLOWS = {
+    "job_id": "jobs:\n  image-scan:\n    runs-on: ubuntu-latest\n",
+    "quoted_job_id": 'jobs:\n  "image-scan":\n    runs-on: ubuntu-latest\n',
+    "job_name": "jobs:\n  other:\n    name: image-scan\n    runs-on: ubuntu-latest\n",
+    "quoted_job_name": "jobs:\n  other:\n    name: 'image-scan' # required\n    runs-on: ubuntu-latest\n",
+    "flow_job_id": "jobs: {image-scan: {runs-on: ubuntu-latest}}\n",
+    "flow_job_name": "jobs: {other: {name: image-scan, runs-on: ubuntu-latest}}\n",
+    "upper_case_job_id": "jobs:\n  Image-Scan:\n    runs-on: ubuntu-latest\n",
+}
+
+
+def assert_no_other_workflow_reuses_the_image_check_name(workflows):
+    for path in sorted(workflows.rglob("*")):
+        if path.is_file() and path != workflows / IMAGE_SCAN.name:
+            text = path.read_text()
+            for reuse in CHECK_NAME_REUSES:
+                assert not re.search(reuse, text, re.MULTILINE | re.IGNORECASE), path
+
+
+def test_no_other_workflow_reuses_the_required_image_check_name():
+    assert_no_other_workflow_reuses_the_image_check_name(IMAGE_SCAN.parent)
+
+
+@pytest.mark.parametrize("shadow", SHADOW_WORKFLOWS.values(), ids=SHADOW_WORKFLOWS.keys())
+def test_the_check_name_check_refuses_another_workflow_that_reuses_it(tmp_path, shadow):
+    workflows = tmp_path / "workflows"
+    shutil.copytree(IMAGE_SCAN.parent, workflows)
+    (workflows / "shadow.yml").write_text(f"name: shadow\non:\n  pull_request:\n{shadow}")
+    with pytest.raises(AssertionError):
+        assert_no_other_workflow_reuses_the_image_check_name(workflows)
+
+
 @pytest.mark.parametrize("mutation", MUTATIONS.values(), ids=MUTATIONS.keys())
 def test_the_gate_check_refuses_a_change_that_stops_an_image_check_gating_the_build(mutation):
     text = IMAGE_SCAN.read_text()
