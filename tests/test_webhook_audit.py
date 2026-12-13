@@ -2212,6 +2212,18 @@ def test_audit_cli_exits_2_when_an_endpoint_slice_continue_page_has_expired(tmp_
     assert sent[0].reviews == []
 
 
+@pytest.mark.parametrize(
+    ("malformed", "message"),
+    [case for case in MALFORMED_SLICES if isinstance(case[0], dict) and case[0]["metadata"] == {"name": "s"}],
+)
+def test_a_long_name_on_a_malformed_endpoint_slice_is_cut_to_the_field_bound(malformed, message):
+    def break_slices(api):
+        api.objects[api.slices_path]["items"].append({**malformed, "metadata": {"name": "n" * 10_000}})
+
+    shown = message.replace("EndpointSlice s ", "EndpointSlice " + "n" * 253 + "...[cut 9747 more characters] ")
+    assert audit_problems(break_slices) == [f"endpoint: webhook audit API returned {shown}; {SLICE_REMEDY}"]
+
+
 LONG_SIGNATURE_TOKEN = (
     AUDIT_TOKEN.rsplit(".", 1)[0] + "." + base64.urlsafe_b64encode(bytes(range(48))).rstrip(b"=").decode()
 )

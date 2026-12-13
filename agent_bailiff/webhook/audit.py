@@ -525,19 +525,20 @@ class WebhookAudit:
         name = metadata.get("name", "<unnamed>")
         if not isinstance(name, str):
             return "an EndpointSlice whose name is not a string"
+        shown = self._field(name)
         endpoints = endpoint_slice.get("endpoints") or []
         if not isinstance(endpoints, list):
-            return f"EndpointSlice {name} whose endpoints are not a list"
+            return f"EndpointSlice {shown} whose endpoints are not a list"
         for endpoint in endpoints:
             if not isinstance(endpoint, dict):
-                return f"EndpointSlice {name} with an endpoint that is not an object"
+                return f"EndpointSlice {shown} with an endpoint that is not an object"
             addresses = endpoint.get("addresses") or []
             if not isinstance(addresses, list) or not all(isinstance(address, str) for address in addresses):
-                return f"EndpointSlice {name} with endpoint addresses that are not a list of strings"
+                return f"EndpointSlice {shown} with endpoint addresses that are not a list of strings"
             if not isinstance(endpoint.get("conditions") or {}, dict):
-                return f"EndpointSlice {name} with endpoint conditions that are not an object"
+                return f"EndpointSlice {shown} with endpoint conditions that are not an object"
             if not isinstance(endpoint.get("targetRef") or {}, dict):
-                return f"EndpointSlice {name} with an endpoint targetRef that is not an object"
+                return f"EndpointSlice {shown} with an endpoint targetRef that is not an object"
         return None
 
     def _request(
