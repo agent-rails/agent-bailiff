@@ -609,6 +609,8 @@ GLIBC_COMPARISON = r'^            dpkg --compare-versions "\$\{status:4\}" ge "\
 BUILD = r'^          docker build "\$\{build\[@\]\}" --tag "\$IMAGE" \.\n'
 SCAN_NEEDS = r"^  scan:\n    needs: db\n"
 DB_LAST_LINE = r"^          DB_MAX_AGE_SECONDS: 172800\n"
+CHANGES_HEAD_CONTINUATION = r"^          changed=.* \\$"
+CHANGES_DOCS_CONTINUATION = r"^            ':\(exclude\)docs' \\$"
 DB_FRESH = r"^      - name: Check the vulnerability database is fresh\n"
 DB_FRESH_TEST = r'^          test "\$\(date -u -d "\$updated" \+%s\)" .*$'
 MUTATIONS = {
@@ -627,6 +629,10 @@ MUTATIONS = {
     "db_unicode_line_break": [
         (DB_LAST_LINE, "          DB_MAX_AGE_SECONDS: 172800\u2028    continue-on-error: true\n")
     ],
+    "changes_space_after_head_continuation": [(CHANGES_HEAD_CONTINUATION, "\\g<0> ")],
+    "changes_tab_after_head_continuation": [(CHANGES_HEAD_CONTINUATION, "\\g<0>\t")],
+    "changes_space_after_docs_continuation": [(CHANGES_DOCS_CONTINUATION, "\\g<0> ")],
+    "changes_tab_after_docs_continuation": [(CHANGES_DOCS_CONTINUATION, "\\g<0>\t")],
     "db_fresh_or_true": [(DB_FRESH_TEST, "\\g<0> || true")],
     "db_fresh_continue_on_error": [(DB_FRESH, "\\g<0>        continue-on-error: true\n")],
     "db_fresh_if_false": [(DB_FRESH, "\\g<0>        if: false\n")],
@@ -688,8 +694,7 @@ MUTATIONS = {
 
 
 def assert_the_image_checks_gate(text):
-    workflow = "\n".join(line.rstrip(" \t") for line in text.split("\n"))
-    assert workflow == WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB + "\n" + SCAN_JOB + "\n" + AGGREGATOR_JOB
+    assert text == WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB + "\n" + SCAN_JOB + "\n" + AGGREGATOR_JOB
 
 
 def test_the_pinned_scan_job_runs_every_image_check_as_a_plain_step():
@@ -699,10 +704,6 @@ def test_the_pinned_scan_job_runs_every_image_check_as_a_plain_step():
 
 def test_every_image_check_step_and_its_route_to_the_required_check_gates_the_build():
     assert_the_image_checks_gate(IMAGE_SCAN.read_text())
-
-
-def test_the_gate_check_ignores_trailing_whitespace():
-    assert_the_image_checks_gate(IMAGE_SCAN.read_text().replace("\n", " \t\n"))
 
 
 REQUIRED_IMAGE_CHECK = "image-scan"
