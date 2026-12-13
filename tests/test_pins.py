@@ -18,7 +18,7 @@ PINS = {
     "toolcall-authz==0.3.0",
     "cryptography==51.0.1",
     "grpcio==1.86.0",
-    "protobuf==7.36.2",
+    "protobuf==7.37.0",
 }
 PINNED_NAMES = ("agent-warrant", "toolcall-authz", "cryptography", "grpcio", "protobuf")
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
