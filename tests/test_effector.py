@@ -983,6 +983,34 @@ def test_the_transport_refuses_an_oversized_2xx_body(monkeypatch, tmp_path):
         kubernetes.HttpsTransport("127.0.0.1", 6443, tmp_path / "ca.crt").request("GET", "/api", {}, None)
 
 
+@pytest.mark.parametrize("pooled_transport", [False, True])
+def test_the_transport_reports_a_host_http_client_refuses_as_unavailable(monkeypatch, tmp_path, pooled_transport):
+    from agent_bailiff.effector import kubernetes
+
+    monkeypatch.setattr(kubernetes.ssl, "create_default_context", lambda cafile: None)
+    transport = (
+        kubernetes.PooledTransport("10.0.0.1 ", 6443, tmp_path / "ca.crt", 1)
+        if pooled_transport
+        else kubernetes.HttpsTransport("10.0.0.1 ", 6443, tmp_path / "ca.crt")
+    )
+    with pytest.raises(KubernetesUnavailable, match="control characters"):
+        transport.request("GET", "/api", {}, None)
+
+
+@pytest.mark.parametrize("pooled_transport", [False, True])
+def test_the_transport_reports_a_host_it_cannot_encode_as_unavailable(monkeypatch, tmp_path, pooled_transport):
+    from agent_bailiff.effector import kubernetes
+
+    monkeypatch.setattr(kubernetes.ssl, "create_default_context", lambda cafile: None)
+    transport = (
+        kubernetes.PooledTransport("\ud800", 6443, tmp_path / "ca.crt", 1)
+        if pooled_transport
+        else kubernetes.HttpsTransport("\ud800", 6443, tmp_path / "ca.crt")
+    )
+    with pytest.raises(KubernetesUnavailable, match="idna"):
+        transport.request("GET", "/api", {}, None)
+
+
 class PooledResponse:
     def __init__(self, status=200, body=b"{}", will_close=False, headers=None):
         self.status, self.body, self.will_close, self.headers = status, body, will_close, headers or {}

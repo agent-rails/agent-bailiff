@@ -19,12 +19,13 @@ from agent_bailiff.custodian.claims import ClaimsStore, ClaimsUnavailable
 from agent_bailiff.custodian.config import CustodianConfig
 from agent_bailiff.custodian.echo import (
     MAX_RESULT_BYTES,
+    BadTable,
     Oversize,
     UnreadableResult,
     has_echo,
     needles,
-    redact,
     redaction_problem,
+    splice,
 )
 from agent_bailiff.custodian.inflight import InflightFull, InflightRelease, InflightReleases
 from agent_bailiff.custodian.inflight import Reservation as InflightReservation
@@ -152,7 +153,7 @@ class _UnacknowledgedRelease(_Refusal):
 
 
 class ResultStrings(Protocol):
-    def strings(self, result: bytes) -> bytes: ...
+    def scan(self, result: bytes, wanted: Callable[[bytes], bool]) -> tuple[bytes, bytes | None]: ...
 
 
 class Custodian:
@@ -247,23 +248,26 @@ class Custodian:
             return self._refuse_response(release, "response_oversize", now)
         echoes = needles(release.header_value)
         try:
-            strings = self._result_strings.strings(result)
+            strings, located = self._result_strings.scan(result, lambda found: has_echo(found, echoes))
         except ResultUnreadable:
             logger.warning("call result for op %s is not a readable JSON object", op_id)
             return self._refuse_response(release, "response_unreadable", now)
         except ScanWorkerFailed as failure:
             logger.error("call result for op %s was not scanned: %s", op_id, failure)
             return self._refuse_response(release, "response_internal_error", now)
-        if not has_echo(strings, echoes):
+        if located is None:
             return ResponseChecked(None)
         try:
-            redaction = redact(result, echoes)
+            redaction = splice(result, strings, located, echoes)
         except UnreadableResult:
             logger.warning("call result for op %s is not a readable JSON object", op_id)
             return self._refuse_response(release, "response_unreadable", now)
         except Oversize:
             logger.warning("redacted call result for op %s is over the size cap", op_id)
             return self._refuse_response(release, "response_oversize", now)
+        except BadTable as error:
+            logger.error("call result for op %s has a bad locate table: %s", op_id, error)
+            return self._refuse_response(release, "response_internal_error", now)
         except Exception:
             logger.exception("custodian response check for op %s failed with an internal error", op_id)
             return self._refuse_response(release, "response_internal_error", now)

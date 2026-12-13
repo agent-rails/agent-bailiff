@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import resource
 import signal
 import struct
@@ -13,11 +14,19 @@ from agent_bailiff.core_dumps import turn_off_dumping
 from agent_bailiff.strict_json import parse_strict_json
 
 MAX_RESULT_BYTES = 2 * 1024 * 1024
+MIN_LOCATED_LENGTH = 12
+SCAN = b"S"
+LOCATE = b"L"
 READY = b"R"
 TEXT = b"T"
+LOCATED = b"P"
 UNREADABLE = b"U"
 LENGTH = struct.Struct(">I")
-REPLY_HEAD_BYTES = 1 + LENGTH.size
+LOCATED_OFFSET = struct.Struct(">I")
+MAX_LOCATED_BYTES = LOCATED_OFFSET.size * (MAX_RESULT_BYTES // (MIN_LOCATED_LENGTH + 3))
+HEAD_BYTES = 1 + LENGTH.size
+DECODER = json.JSONDecoder()
+JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
 OOM_SCORE_ADJ = "/proc/self/oom_score_adj"
 OOM_SCORE_FIRST_TO_DIE = "1000"
 
@@ -31,12 +40,7 @@ class BadFrame(Exception):
 
 
 def collect_strings(result: bytes) -> bytes:
-    try:
-        document = parse_strict_json(result)
-    except (ValueError, RecursionError) as error:
-        raise Unreadable("result is not strict JSON") from error
-    if not isinstance(document, dict):
-        raise Unreadable("result is not a JSON object")
+    document = _parsed(result)
     strings: list[str] = []
     pending: list[dict[str, Any] | list[Any]] = [document]
     while pending:
@@ -55,19 +59,46 @@ def collect_strings(result: bytes) -> bytes:
     return "\0".join(strings).encode("utf-8", "surrogatepass")
 
 
-def read_frame(stream: BinaryIO, limit: int) -> bytes | None:
-    head = stream.read(LENGTH.size)
+def locate_strings(result: bytes) -> bytes:
+    try:
+        text = result.decode(json.detect_encoding(result))
+    except UnicodeDecodeError as error:
+        raise Unreadable("result is not strict JSON") from error
+    _parsed(text)
+    offsets = bytearray()
+    for match in JSON_STRING.finditer(text):
+        start, end = match.span()
+        if end - start - 2 >= MIN_LOCATED_LENGTH and len(DECODER.raw_decode(text, start)[0]) >= MIN_LOCATED_LENGTH:
+            offsets += LOCATED_OFFSET.pack(start)
+    return bytes(offsets)
+
+
+def _parsed(result: bytes | str) -> dict[str, Any]:
+    try:
+        document = parse_strict_json(result)
+    except (ValueError, RecursionError) as error:
+        raise Unreadable("result is not strict JSON") from error
+    if not isinstance(document, dict):
+        raise Unreadable("result is not a JSON object")
+    return document
+
+
+def read_frame(stream: BinaryIO, limit: int) -> tuple[bytes, bytes] | None:
+    head = stream.read(HEAD_BYTES)
     if not head:
         return None
-    if len(head) != LENGTH.size:
-        raise BadFrame("frame length cut short")
-    (length,) = LENGTH.unpack(head)
+    if len(head) != HEAD_BYTES:
+        raise BadFrame("frame head cut short")
+    kind = head[:1]
+    if kind not in (SCAN, LOCATE):
+        raise BadFrame("frame of an unknown kind")
+    (length,) = LENGTH.unpack(head[1:])
     if length > limit:
         raise BadFrame("frame exceeds the size cap")
     body = stream.read(length)
     if len(body) != length:
         raise BadFrame("frame body cut short")
-    return body
+    return kind, body
 
 
 def write_frame(stream: BinaryIO, status: bytes, body: bytes) -> None:
@@ -88,18 +119,18 @@ def serve(requests: BinaryIO, replies: BinaryIO, deadline: float) -> int:
     write_frame(replies, READY, json.dumps(parse_limits()).encode("utf-8"))
     while True:
         try:
-            result = read_frame(requests, MAX_RESULT_BYTES)
+            request = read_frame(requests, MAX_RESULT_BYTES)
         except BadFrame:
             return 1
-        if result is None:
+        if request is None:
             return 0
+        kind, result = request
         signal.setitimer(signal.ITIMER_REAL, deadline + 1)
         try:
-            strings = collect_strings(result)
+            answer = (TEXT, collect_strings(result)) if kind == SCAN else (LOCATED, locate_strings(result))
         except Unreadable:
-            write_frame(replies, UNREADABLE, b"")
-        else:
-            write_frame(replies, TEXT, strings)
+            answer = (UNREADABLE, b"")
+        write_frame(replies, *answer)
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
