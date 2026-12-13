@@ -467,7 +467,8 @@ CHANGES_JOB = r"""  changes:
             echo "images=false" >> "$GITHUB_OUTPUT"
           fi
 """
-DB_JOB_HEADER = r"""  db:
+DB_JOB = (
+    r"""  db:
     needs: changes
     if: needs.changes.outputs.images == 'true'
     runs-on: ubuntu-latest
@@ -475,7 +476,36 @@ DB_JOB_HEADER = r"""  db:
     outputs:
       key: ${{ steps.key.outputs.key }}
     steps:
+      - id: key
+        run: echo "key=trivy-db-${TRIVY_VERSION}-$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trivy-cache/db
+          key: ${{ steps.key.outputs.key }}
+      - name: Install trivy
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/"""
+    r"""v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          printf '%s  %s\n' "$TRIVY_SHA256" "$archive" > "$RUNNER_TEMP/trivy.sha256"
+          sha256sum --check --strict "$RUNNER_TEMP/trivy.sha256"
+          tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
+      - name: Download the vulnerability database
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: '"$RUNNER_TEMP/trivy" image --config /dev/null --download-db-only --cache-dir"""
+    r""" "$RUNNER_TEMP/trivy-cache" --no-progress'
+      - name: Check the vulnerability database is fresh
+        run: |
+          metadata="$RUNNER_TEMP/trivy-cache/db/metadata.json"
+          jq . "$metadata"
+          updated="$(jq -er .UpdatedAt "$metadata")"
+          test "$(date -u -d "$updated" +%s)" -ge "$(( $(date -u +%s) - DB_MAX_AGE_SECONDS ))"
+        env:
+          DB_MAX_AGE_SECONDS: 172800
 """
+)
 SCAN_JOB = (
     r"""  scan:
     needs: db
@@ -574,12 +604,13 @@ AGGREGATOR_JOB = (
     r""" ${{ needs.scan.result }}
 """
 )
-DB_STEPS = r"(?:(?: {6}[ -~]*)?\n)+"
 GLIBC = r"^      - name: Check glibc\n        run: \|\n"
 GLIBC_COMPARISON = r'^            dpkg --compare-versions "\$\{status:4\}" ge "\$GLIBC_FLOOR"$'
 BUILD = r'^          docker build "\$\{build\[@\]\}" --tag "\$IMAGE" \.\n'
 SCAN_NEEDS = r"^  scan:\n    needs: db\n"
 DB_LAST_LINE = r"^          DB_MAX_AGE_SECONDS: 172800\n"
+DB_FRESH = r"^      - name: Check the vulnerability database is fresh\n"
+DB_FRESH_TEST = r'^          test "\$\(date -u -d "\$updated" \+%s\)" .*$'
 MUTATIONS = {
     "workflow_env_bash_env": [(r"^  TRIVY_SHA256: .*\n", "\\g<0>  BASH_ENV: .github/check-env\n")],
     "workflow_defaults_shell": [(r"^jobs:\n", "defaults:\n  run:\n    shell: bash {0}\n\n\\g<0>")],
@@ -595,6 +626,18 @@ MUTATIONS = {
     "db_job_key_after_steps": [(DB_LAST_LINE, "\\g<0>    continue-on-error: true\n")],
     "db_unicode_line_break": [
         (DB_LAST_LINE, "          DB_MAX_AGE_SECONDS: 172800\u2028    continue-on-error: true\n")
+    ],
+    "db_fresh_or_true": [(DB_FRESH_TEST, "\\g<0> || true")],
+    "db_fresh_continue_on_error": [(DB_FRESH, "\\g<0>        continue-on-error: true\n")],
+    "db_fresh_if_false": [(DB_FRESH, "\\g<0>        if: false\n")],
+    "db_max_age_raised": [(DB_LAST_LINE, "          DB_MAX_AGE_SECONDS: 999999999\n")],
+    "db_key_old_date": [(r"\$\(date -u \+%F\)", "2026-01-01")],
+    "db_fresh_removed": [(DB_FRESH + r"(?:        .*\n)+", "")],
+    "db_overwrite_after_fresh": [
+        (DB_LAST_LINE, '\\g<0>      - run: cp "$RUNNER_TEMP/old.db" "$RUNNER_TEMP/trivy-cache/db/trivy.db"\n')
+    ],
+    "db_install_unchecked": [
+        (r'^          sha256sum --check --strict "\$RUNNER_TEMP/trivy\.sha256"\n(?=.*\n      - name: Download)', "")
     ],
     "scan_job_if": [(SCAN_NEEDS, "\\g<0>    if: false\n")],
     "scan_job_defaults_shell": [(SCAN_NEEDS, "\\g<0>    defaults:\n      run:\n        shell: bash {0}\n")],
@@ -646,9 +689,7 @@ MUTATIONS = {
 
 def assert_the_image_checks_gate(text):
     workflow = "\n".join(line.rstrip(" \t") for line in text.split("\n"))
-    head = WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB_HEADER
-    tail = SCAN_JOB + "\n" + AGGREGATOR_JOB
-    assert re.fullmatch(re.escape(head) + DB_STEPS + re.escape(tail), workflow)
+    assert workflow == WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB + "\n" + SCAN_JOB + "\n" + AGGREGATOR_JOB
 
 
 def test_the_pinned_scan_job_runs_every_image_check_as_a_plain_step():
