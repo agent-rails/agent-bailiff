@@ -23,7 +23,7 @@ agent-bailiff-webhook = "agent_bailiff.webhook.cli:main"
 Repository = "https://github.com/agent-rails/agent-bailiff"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "grpcio-tools==1.85.3"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "grpcio-tools==1.85.3", "setuptools>=77"]
 otel = ["opentelemetry-exporter-otlp-proto-http==1.45.3", "opentelemetry-sdk==1.45.3"]
 
 [build-system]
