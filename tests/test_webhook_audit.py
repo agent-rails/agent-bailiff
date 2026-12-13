@@ -2309,3 +2309,31 @@ def test_a_later_page_that_stays_throttled_gives_its_remedy_once(monkeypatch, pa
         f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned 429 for "
         f"{path} (next page) after 5 retries; lower --review-workers, then rerun audit"
     )
+
+
+class LongTransportFailure(FakeApi):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path == NODES_PATH:
+            raise KubernetesUnavailable(f"BadStatusLine {AUDIT_TOKEN} " + "x" * 65_000 + AUDIT_TOKEN)
+        return super().request(method, path, headers, body)
+
+
+def test_a_long_transport_failure_is_redacted_then_cut_to_the_field_bound():
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        LongTransportFailure(manifests),
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        clock=lambda: NOW,
+    )
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    shown = "BadStatusLine [redacted] " + "x" * 228 + "...[cut 64782 more characters]"
+    assert str(raised.value) == (
+        f"webhook audit incomplete, cannot read the node list: webhook audit request for {NODES_PATH} failed: "
+        f"{shown}; {NODE_RBAC}"
+    )

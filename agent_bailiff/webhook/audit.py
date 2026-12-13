@@ -599,7 +599,7 @@ class WebhookAudit:
             except DeadlinePassed:
                 raise self._overrun() from None
             except KubernetesUnavailable as exc:
-                raise RuntimeError(f"webhook audit request for {shown} failed: {exc}") from None
+                raise RuntimeError(f"webhook audit request for {shown} failed: {self._field(exc)}") from None
             break
         if status not in (200, 201):
             raise RequestRefused(status, shown)
