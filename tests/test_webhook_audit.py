@@ -2091,3 +2091,61 @@ def test_an_endpoint_slice_list_that_cannot_be_read_aborts_the_audit_before_any_
         audit.check()
     assert str(raised.value) == message
     assert api.reviews == []
+
+
+SLICE_RBAC = (
+    "grant the audit account list on EndpointSlices with agent-bailiff effector manifests --webhook-namespace, "
+    "then rerun audit"
+)
+
+
+class FailedSlicePage(PagedSlices):
+    status = 410
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path == self.slices_path + "&continue=a%2Fb%2Bc%3D":
+            self.slice_gets.append(path)
+            return self.status, b""
+        return super().request(method, path, headers, body)
+
+
+@pytest.mark.parametrize(("status", "remedy"), [(410, "rerun audit"), (500, "rerun audit"), (403, SLICE_RBAC)])
+def test_a_failed_endpoint_slice_continue_page_aborts_the_audit_before_any_review(status, remedy):
+    manifests = manifests_in("webhook-ns")
+    api = FailedSlicePage(manifests)
+    api.status = status
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        f"webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned {status} for "
+        f"{api.slices_path} (next page); {remedy}"
+    )
+    assert api.slice_gets == [api.slices_path, api.slices_path + "&continue=a%2Fb%2Bc%3D"]
+    assert api.reviews == []
+
+
+def test_audit_cli_exits_2_when_an_endpoint_slice_continue_page_has_expired(tmp_path, monkeypatch, capsys):
+    manifests = manifests_in("webhook-ns")
+    sent = []
+
+    class ExpiredTransport(FailedSlicePage):
+        def __init__(self, host, port, ca, size):
+            super().__init__(manifests)
+            sent.append(self)
+
+        def close(self):
+            pass
+
+    token = service_account_token("effector-audit", issued_at=int(time.time()))
+    monkeypatch.setattr(webhook_cli, "PooledTransport", ExpiredTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: token)
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
+    assert webhook_cli.main(audit_argv(tmp_path)) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 410 for "
+        f"{sent[0].slices_path} (next page); rerun audit"
+    ]
+    assert sent[0].reviews == []
