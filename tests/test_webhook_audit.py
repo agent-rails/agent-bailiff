@@ -1825,8 +1825,7 @@ def test_audit_cli_never_prints_a_token_the_api_server_echoes_as_a_continue_toke
     assert code == 2
     assert err.splitlines() == [
         "webhook audit incomplete, cannot read the node list: webhook audit API returned 500 "
-        "for /api/v1/nodes?limit=500 (next page); grant the audit account list on nodes with "
-        "agent-bailiff effector manifests, then rerun audit"
+        "for /api/v1/nodes?limit=500 (next page); rerun audit"
     ]
     assert token not in out + err
     assert token.split(".")[2] not in out + err
@@ -2252,3 +2251,61 @@ def test_a_cut_inside_an_echoed_token_shows_no_part_of_it(segment):
     leaked = [part[start : start + 8] for part in parts for start in range(len(part) - 7)]
     assert [piece for piece in leaked if piece in printed] == []
     assert "webhook-ns/" + "n" * (253 - inside) + "[redacted]" in printed
+
+
+NODE_RBAC = "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit"
+BINDING_RBAC = "grant the audit account list on role bindings with agent-bailiff effector manifests, then rerun audit"
+INVENTORY_LISTS = [
+    (NODES_PATH, "node", NODE_RBAC),
+    (BINDING_PATHS[0], "cluster role binding", BINDING_RBAC),
+    (BINDING_PATHS[1], "role binding", BINDING_RBAC),
+]
+
+
+class FailedNextPage(FakeApi):
+    def __init__(self, manifests, path, failure):
+        super().__init__(manifests)
+        self.objects[path] = {**self.objects[path], "metadata": {"continue": "next"}}
+        self.next_page = path + "&continue=next"
+        self.failure = failure
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path != self.next_page:
+            return super().request(method, path, headers, body)
+        if self.failure == 429:
+            raise Throttled(0.0)
+        return self.failure, b""
+
+
+def next_page_failure(path, failure):
+    manifests = manifests_in("webhook-ns")
+    api = FailedNextPage(manifests, path, failure)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert api.reviews == []
+    return str(raised.value)
+
+
+@pytest.mark.parametrize(("path", "inventory", "grant"), INVENTORY_LISTS)
+@pytest.mark.parametrize("status", [410, 403])
+def test_a_failed_later_page_of_an_inventory_list_names_the_grant_only_for_a_403(path, inventory, grant, status):
+    remedy = grant if status == 403 else "rerun audit"
+    assert next_page_failure(path, status) == (
+        f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned {status} for "
+        f"{path} (next page); {remedy}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "inventory"),
+    [(NODES_PATH, "node"), ("endpointslices", "EndpointSlice")],
+)
+def test_a_later_page_that_stays_throttled_gives_its_remedy_once(monkeypatch, path, inventory):
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: low)
+    if path == "endpointslices":
+        path = FakeApi(manifests_in("webhook-ns")).slices_path
+    assert next_page_failure(path, 429) == (
+        f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned 429 for "
+        f"{path} (next page) after 5 retries; lower --review-workers, then rerun audit"
+    )

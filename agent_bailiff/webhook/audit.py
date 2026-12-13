@@ -86,6 +86,8 @@ REVIEWED_GROUPS = (None, "system:nodes", "system:masters")
 METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
 POD_NAME = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
 POD_NAME_MAX_LENGTH = 253
+NODE_RBAC = "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit"
+BINDING_RBAC = "grant the audit account list on role bindings with agent-bailiff effector manifests, then rerun audit"
 SLICE_RBAC = (
     "grant the audit account list on EndpointSlices with agent-bailiff effector manifests --webhook-namespace, "
     "then rerun audit"
@@ -404,14 +406,26 @@ class RequestRefused(RuntimeError):
         self.status = status
 
 
+class ThrottleExhausted(RuntimeError):
+    pass
+
+
 class NextPageFailed(RuntimeError):
     def __init__(self, failure: RuntimeError) -> None:
         super().__init__(str(failure))
-        self.status = failure.status if isinstance(failure, RequestRefused) else None
+        self.failure = failure
+
+    def remedy(self, grant: str) -> str | None:
+        if isinstance(self.failure, ThrottleExhausted):
+            return None
+        if isinstance(self.failure, RequestRefused) and self.failure.status == 403:
+            return grant
+        return "rerun audit"
 
 
-def _incomplete(inventory: str, problem: object, remedy: str = "rerun audit") -> AuditIncomplete:
-    return AuditIncomplete(f"webhook audit incomplete, cannot read the {inventory} list: {problem}; {remedy}")
+def _incomplete(inventory: str, problem: object, remedy: str | None = "rerun audit") -> AuditIncomplete:
+    message = f"webhook audit incomplete, cannot read the {inventory} list: {problem}"
+    return AuditIncomplete(f"{message}; {remedy}" if remedy else message)
 
 
 def _review_failure(failure: BaseException) -> BaseException:
@@ -570,7 +584,7 @@ class WebhookAudit:
                 )
             except Throttled as exc:
                 if attempt == THROTTLE_RETRIES:
-                    raise RuntimeError(
+                    raise ThrottleExhausted(
                         f"webhook audit API returned 429 for {shown} after {THROTTLE_RETRIES} retries; "
                         "lower --review-workers, then rerun audit"
                     ) from None
@@ -700,12 +714,10 @@ class WebhookAudit:
             nodes = self._list(NODES_PATH, "nodes", METADATA_LIST)
         except ValueError as exc:
             raise _incomplete("node", exc) from None
+        except NextPageFailed as exc:
+            raise _incomplete("node", exc, exc.remedy(NODE_RBAC)) from None
         except RuntimeError as exc:
-            raise _incomplete(
-                "node",
-                exc,
-                "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit",
-            ) from None
+            raise _incomplete("node", exc, NODE_RBAC) from None
         for node in nodes:
             metadata = node.get("metadata")
             name = metadata.get("name") if isinstance(metadata, dict) else None
@@ -719,13 +731,10 @@ class WebhookAudit:
                 bindings = self._list(path, f"{kind}s")
             except ValueError as exc:
                 raise _incomplete(kind, exc) from None
+            except NextPageFailed as exc:
+                raise _incomplete(kind, exc, exc.remedy(BINDING_RBAC)) from None
             except RuntimeError as exc:
-                raise _incomplete(
-                    kind,
-                    exc,
-                    "grant the audit account list on role bindings with agent-bailiff effector manifests, "
-                    "then rerun audit",
-                ) from None
+                raise _incomplete(kind, exc, BINDING_RBAC) from None
             for binding in bindings:
                 subjects = binding.get("subjects", [])
                 if not isinstance(subjects, list) or not all(isinstance(subject, dict) for subject in subjects):
@@ -766,7 +775,7 @@ class WebhookAudit:
         except ValueError as exc:
             raise _incomplete("EndpointSlice", exc) from None
         except NextPageFailed as exc:
-            raise _incomplete("EndpointSlice", exc, SLICE_RBAC if exc.status == 403 else "rerun audit") from None
+            raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
         except RuntimeError as exc:
             return [f"endpoint: {exc}; {SLICE_RBAC}"]
         problems: list[str] = []
