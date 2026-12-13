@@ -1,7 +1,7 @@
 import json
 import math
-import multiprocessing
 import os
+import resource
 import select
 import shutil
 import signal
@@ -20,6 +20,7 @@ import test_agentgateway_e2e
 from agent_warrant.ledger import TaskLedger
 from agent_warrant.resolver import PinnedResolver
 from agent_warrant.trust import IssuerAllowance, IssuerTrustPolicy, TenantAllowance
+from predecide_bench_janitor import started_at
 from test_agentgateway_config import gateway_config
 from test_agentgateway_e2e import CREDENTIAL_HEADERS, Gateway, free_ports
 from test_custodian import (
@@ -90,8 +91,9 @@ from agent_bailiff.custodian import (
     CustodianConfig,
     LocalBackend,
 )
+from agent_bailiff.custodian import scan_workers as scan_workers_module
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS
-from agent_bailiff.custodian.scan_workers import ScanWorkers
+from agent_bailiff.custodian.scan_workers import ScanWorker, ScanWorkers
 from agent_bailiff.decide import Decider, DeciderConfig, PolicyRef, TargetBinding
 from agent_bailiff.docket import DocketClient, DocketSink
 
@@ -112,7 +114,13 @@ PORT_LINE_BYTES = 64
 LOAD_GRACE_SECONDS = 300
 GATEWAY_START_ATTEMPTS = 5
 GROUP_EXIT_SECONDS = 30
-GROUP_LEADER = "import os, signal, sys\nsys.stdin.buffer.read()\nos.killpg(0, signal.SIGKILL)\n"
+CHILD_STOP_SECONDS = 10
+JANITOR = Path(__file__).resolve().parent / "predecide_bench_janitor.py"
+MAX_PLAN_BYTES = 1024**3
+DISK_RESERVE_BYTES = 1024**3
+PLAN_BYTES_MARGIN = 1.1
+FD_RESERVE = 64
+FDS_PER_CLIENT = 2
 
 bench = pytest.mark.skipif(
     os.environ.get("AGENT_BAILIFF_TEST_PREDECIDE_BENCH") != "1"
@@ -193,27 +201,96 @@ class StampingDecide:
 class ProcessGroup:
     def __init__(self, workdir):
         self.workdir = workdir
-        self.leader = subprocess.Popen(
-            [sys.executable, "-I", "-c", GROUP_LEADER], stdin=subprocess.PIPE, process_group=0
+        self.children = []
+        self.closed = False
+        self.terminating = False
+        self.janitor = subprocess.Popen(
+            [sys.executable, "-I", str(JANITOR), str(workdir)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            process_group=0,
         )
-        self.pgid = self.leader.pid
-        self.previous = signal.signal(signal.SIGTERM, self.terminated)
+        try:
+            self.pgid = self.read_group()
+        except BaseException:
+            self.janitor.kill()
+            self.janitor.wait()
+            raise
+        self.previous = signal.signal(signal.SIGTERM, self.terminated) or signal.SIG_DFL
+
+    def read_group(self):
+        stdout = self.janitor.stdout.fileno()
+        readable, _, _ = select.select([stdout], [], [], GROUP_EXIT_SECONDS)
+        assert readable, f"the group janitor printed no group id within {GROUP_EXIT_SECONDS} s"
+        return int(self.janitor.stdout.readline())
+
+    def track(self, process):
+        self.children.append(process)
+
+    def record_workers(self, workers):
+        self.janitor.stdin.write("".join(f"worker {pid} {started}\n" for pid, started in workers).encode())
+        self.janitor.stdin.flush()
 
     def terminated(self, signum, frame):
+        if self.terminating:
+            return
+        self.terminating = True
         try:
+            self.stop_children()
+            shutil.rmtree(self.workdir)
             self.close()
-            for child in multiprocessing.active_children():
+        finally:
+            self.chain(signum, frame)
+
+    def stop_children(self):
+        alive = [child for child in self.children if child.is_alive()]
+        for child in alive:
+            child.terminate()
+        deadline = time.monotonic() + CHILD_STOP_SECONDS
+        for child in alive:
+            child.join(max(deadline - time.monotonic(), 0))
+            if child.is_alive():
                 child.kill()
                 child.join()
-            shutil.rmtree(self.workdir)
+
+    def chain(self, signum, frame):
+        try:
+            if callable(self.previous):
+                self.previous(signum, frame)
         finally:
             signal.signal(signum, signal.SIG_DFL)
             os.kill(os.getpid(), signum)
 
     def close(self):
+        if self.closed:
+            return
+        self.closed = True
         signal.signal(signal.SIGTERM, self.previous)
-        self.leader.stdin.close()
-        self.leader.wait(GROUP_EXIT_SECONDS)
+        self.janitor.stdin.write(b"done\n")
+        self.janitor.stdin.close()
+        self.janitor.wait(GROUP_EXIT_SECONDS)
+        self.janitor.stdout.close()
+
+
+def terminate_child(signum, frame):
+    sys.exit(128 + signum)
+
+
+class RecordedScanWorker(ScanWorker):
+    def __init__(self, command):
+        super().__init__(command)
+        try:
+            self.started = started_at(self._process.pid)
+            if not self.started:
+                raise AssertionError(f"no start time for scan worker {self._process.pid}")
+        except BaseException:
+            self.discard()
+            raise
+
+
+def scan_worker_records(scan_workers):
+    with scan_workers._lock:
+        return sorted((worker._process.pid, worker.started) for worker in scan_workers._tracked)
 
 
 def serve_sink(connection):
@@ -272,8 +349,10 @@ def serve_decide(connection):
 
 
 def serve_custodian(connection):
+    signal.signal(signal.SIGTERM, terminate_child)
     setup = connection.recv()
     os.setpgid(0, setup["pgid"])
+    scan_workers_module.ScanWorker = RecordedScanWorker
     state_dir = setup["state"]
     docket_state = setup["workdir"] / "custodian-child-state"
     docket_state.mkdir(mode=0o700)
@@ -331,12 +410,18 @@ def serve_custodian(connection):
     try:
         for server in servers:
             server.start()
-        connection.send("ready")
+        connection.send({"scan_workers": scan_worker_records(scan_workers)})
         while connection.recv() is not None:
             deadline = time.monotonic() + setup["drain_seconds"]
             while redactor.active and time.monotonic() < deadline:
                 time.sleep(0.05)
-            connection.send({"scans_active": redactor.active, "inflight": len(custodian._inflight._slots)})
+            connection.send(
+                {
+                    "scans_active": redactor.active,
+                    "inflight": len(custodian._inflight._slots),
+                    "scan_workers": scan_worker_records(scan_workers),
+                }
+            )
     finally:
         for server in servers:
             server.close()
@@ -385,15 +470,16 @@ class NativeUpstream:
         deadline = time.monotonic() + UPSTREAM_START_SECONDS
         stdout = self.process.stdout.fileno()
         line = b""
-        while not line.endswith(b"\n"):
+        while b"\n" not in line:
             assert len(line) < PORT_LINE_BYTES, f"the native upstream printed no port line: {line[:80]!r}"
             readable, _, _ = select.select([stdout], [], [], max(deadline - time.monotonic(), 0))
             assert readable, f"the native upstream printed no port line within {UPSTREAM_START_SECONDS} s: {line!r}"
             chunk = os.read(stdout, PORT_LINE_BYTES - len(line))
             assert chunk, f"the native upstream exited with no port line: {line!r}"
             line += chunk
-        assert line.startswith(b"PORT "), line
-        return int(line.split()[1])
+        first = line.split(b"\n", 1)[0]
+        assert first.startswith(b"PORT "), first
+        return int(first.split()[1])
 
     def take(self):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/_take", timeout=UPSTREAM_START_SECONDS) as response:
@@ -436,27 +522,64 @@ def requests_per_client(group, seconds):
     return math.ceil(seconds / shortest_call) + 1
 
 
-def write_client_requests(path, group, name, count):
+def client_holder(group, name):
     root = make_root(budget=TENANT_BUDGET, task_id=name, tenant_id=group["tenant"])
-    holder = Holder(root.encode(), (), AGENT_KEY, DECIDER_ID)
+    return Holder(root.encode(), (), AGENT_KEY, DECIDER_ID)
+
+
+def request_line(holder, name, number):
+    ticket = f"{name}-{number}"
+    prepared = prepare_call(
+        holder,
+        ROUTES,
+        "deploy",
+        "create_ticket",
+        {"ticket": ticket},
+        request_id=number + 1,
+        now=NOW,
+        token_bytes=os.urandom,
+    )
+    request = {"ticket": ticket, "headers": dict(prepared.headers), "body": prepared.body.decode()}
+    return json.dumps(request) + "\n"
+
+
+def write_client_requests(path, group, name, count):
+    holder = client_holder(group, name)
     with path.open("w") as requests:
         for number in range(count):
-            ticket = f"{name}-{number}"
-            prepared = prepare_call(
-                holder,
-                ROUTES,
-                "deploy",
-                "create_ticket",
-                {"ticket": ticket},
-                request_id=number + 1,
-                now=NOW,
-                token_bytes=os.urandom,
-            )
-            request = {"ticket": ticket, "headers": dict(prepared.headers), "body": prepared.body.decode()}
-            requests.write(json.dumps(request) + "\n")
+            requests.write(request_line(holder, name, number))
+
+
+def free_disk(directory):
+    return shutil.disk_usage(directory).free
+
+
+def descriptor_limit():
+    return resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+
+
+def check_plan_fits(directory, seconds, groups):
+    line_bytes = len(request_line(client_holder(groups[0], "sample"), "sample", 0).encode())
+    clients = sum(group["clients"] for group in groups)
+    requests = sum(group["clients"] * requests_per_client(group, seconds) for group in groups)
+    plan_bytes = math.ceil(requests * line_bytes * PLAN_BYTES_MARGIN)
+    assert plan_bytes <= MAX_PLAN_BYTES, (
+        f"the request plans would take {plan_bytes} bytes for {clients} clients over {seconds} s,"
+        f" over the {MAX_PLAN_BYTES} byte cap: lower the clients or the seconds"
+    )
+    free = free_disk(directory)
+    assert plan_bytes + DISK_RESERVE_BYTES <= free, (
+        f"the request plans need {plan_bytes} bytes and {DISK_RESERVE_BYTES} must stay free, but {free} are free"
+    )
+    limit = descriptor_limit()
+    needed = FDS_PER_CLIENT * clients + FD_RESERVE
+    assert limit == resource.RLIM_INFINITY or needed <= limit, (
+        f"{clients} clients need {needed} descriptors but the hard limit is {limit}"
+    )
 
 
 def write_plan(directory, url, tag, seconds, groups):
+    check_plan_fits(directory, seconds, groups)
     plan = {"url": url, "seconds": seconds, "groups": []}
     for group in groups:
         count = requests_per_client(group, seconds)
@@ -625,9 +748,11 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
     phases = {}
     try:
         sink, sink_process = start_driver(serve_sink)
+        group.track(sink_process)
         sink.send({"workdir": workdir, "pgid": group.pgid})
         assert receive(sink, sink_process, CHILD_REPLY_SECONDS) == "ready"
         decide, decide_process = start_driver(serve_decide)
+        group.track(decide_process)
         decide.send(
             {
                 "ledger": ledger_path,
@@ -639,6 +764,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
         )
         assert receive(decide, decide_process, CHILD_REPLY_SECONDS) == "ready"
         custodian, custodian_process = start_driver(serve_custodian)
+        group.track(custodian_process)
         custodian.send(
             {
                 "ledger": ledger_path,
@@ -653,7 +779,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
                 "drain_seconds": 60,
             }
         )
-        assert receive(custodian, custodian_process, CHILD_REPLY_SECONDS) == "ready"
+        group.record_workers(receive(custodian, custodian_process, CHILD_REPLY_SECONDS)["scan_workers"])
         recorded = host()
         upstream = NativeUpstream(native, workdir, group.pgid)
         config, expected = bench_gateway(sockets, upstream.url)
@@ -672,6 +798,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
             executions = upstream.take()
             custodian.send("drain")
             drained = receive(custodian, custodian_process, CHILD_REPLY_SECONDS)
+            group.record_workers(drained.pop("scan_workers"))
             decide.send("take")
             marks = receive(decide, decide_process, CHILD_REPLY_SECONDS)
             phases[phase] = {

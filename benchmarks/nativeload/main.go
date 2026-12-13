@@ -75,6 +75,7 @@ func upstream(args []string) {
 	victim := flags.String("victim", "", "")
 	noisy := flags.String("noisy", "", "")
 	closeEach := flags.Bool("close", false, "")
+	writeTimeout := flags.Duration("write-timeout", 30*time.Second, "")
 	flags.Parse(args)
 	state := &upstreamState{results: map[string][]byte{}, executions: map[string]int{}}
 	for name, path := range map[string]string{"victim": *victim, "noisy": *noisy} {
@@ -169,7 +170,7 @@ func upstream(args []string) {
 	})
 	fmt.Printf("PORT %d\n", listener.Addr().(*net.TCPAddr).Port)
 	os.Stdout.Sync()
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 10 * time.Minute}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: *writeTimeout, IdleTimeout: 10 * time.Minute}
 	server.Serve(listener)
 }
 
