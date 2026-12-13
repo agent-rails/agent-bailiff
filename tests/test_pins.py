@@ -168,6 +168,18 @@ def test_lock_satisfies_pyproject_and_build_requirements():
     assert {f"{name}=={versions[name]}" for name in PINNED_NAMES} == PINS
 
 
+def setuptools_specifiers(requirements):
+    parsed = [Requirement(text) for text in requirements]
+    return [str(requirement.specifier) for requirement in parsed if canonicalize_name(requirement.name) == "setuptools"]
+
+
+def test_the_dev_extra_requires_setuptools_exactly_as_the_build_does():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    build = setuptools_specifiers(data["build-system"]["requires"])
+    assert len(build) == 1
+    assert setuptools_specifiers(data["project"]["optional-dependencies"]["dev"]) == build
+
+
 INSTALLER = re.compile(r"\b(pip3?|uv|pipx|poetry|conda|easy_install)\b")
 
 
