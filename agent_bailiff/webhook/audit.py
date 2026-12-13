@@ -420,13 +420,6 @@ def _review_failure(failure: BaseException) -> BaseException:
     return failure
 
 
-def _field(value: object, limit: int = FIELD_LIMIT) -> str:
-    text = str(value)
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}...[cut {len(text) - limit} more characters]"
-
-
 def _escape_character(character: str) -> str:
     code = ord(character)
     if code < 0x100:
@@ -438,37 +431,6 @@ def _escape_character(character: str) -> str:
 
 def _escaped(text: str) -> str:
     return "".join(character if character.isprintable() else _escape_character(character) for character in text)
-
-
-def _shown_path(path: str) -> str:
-    base, separator, _ = path.partition("&continue=")
-    shown = _field(base, PATH_LIMIT)
-    return f"{shown} (next page)" if separator else shown
-
-
-def _malformed_slice(endpoint_slice: object) -> str | None:
-    if not isinstance(endpoint_slice, dict):
-        return "an EndpointSlice that is not an object"
-    metadata = endpoint_slice.get("metadata", {})
-    if not isinstance(metadata, dict):
-        return "an EndpointSlice whose metadata is not an object"
-    name = metadata.get("name", "<unnamed>")
-    if not isinstance(name, str):
-        return "an EndpointSlice whose name is not a string"
-    endpoints = endpoint_slice.get("endpoints") or []
-    if not isinstance(endpoints, list):
-        return f"EndpointSlice {name} whose endpoints are not a list"
-    for endpoint in endpoints:
-        if not isinstance(endpoint, dict):
-            return f"EndpointSlice {name} with an endpoint that is not an object"
-        addresses = endpoint.get("addresses") or []
-        if not isinstance(addresses, list) or not all(isinstance(address, str) for address in addresses):
-            return f"EndpointSlice {name} with endpoint addresses that are not a list of strings"
-        if not isinstance(endpoint.get("conditions") or {}, dict):
-            return f"EndpointSlice {name} with endpoint conditions that are not an object"
-        if not isinstance(endpoint.get("targetRef") or {}, dict):
-            return f"EndpointSlice {name} with an endpoint targetRef that is not an object"
-    return None
 
 
 def _retry_delay(attempt: int, retry_after: float | None, path: str) -> float:
@@ -543,6 +505,41 @@ class WebhookAudit:
             [port for container in containers for port in container.get("ports", [])], "containerPort"
         )
 
+    def _field(self, value: object, limit: int = FIELD_LIMIT) -> str:
+        text = self._redact(str(value))
+        if len(text) <= limit:
+            return text
+        return f"{text[:limit]}...[cut {len(text) - limit} more characters]"
+
+    def _shown_path(self, path: str) -> str:
+        base, separator, _ = path.partition("&continue=")
+        shown = self._field(base, PATH_LIMIT)
+        return f"{shown} (next page)" if separator else shown
+
+    def _malformed_slice(self, endpoint_slice: object) -> str | None:
+        if not isinstance(endpoint_slice, dict):
+            return "an EndpointSlice that is not an object"
+        metadata = endpoint_slice.get("metadata", {})
+        if not isinstance(metadata, dict):
+            return "an EndpointSlice whose metadata is not an object"
+        name = metadata.get("name", "<unnamed>")
+        if not isinstance(name, str):
+            return "an EndpointSlice whose name is not a string"
+        endpoints = endpoint_slice.get("endpoints") or []
+        if not isinstance(endpoints, list):
+            return f"EndpointSlice {name} whose endpoints are not a list"
+        for endpoint in endpoints:
+            if not isinstance(endpoint, dict):
+                return f"EndpointSlice {name} with an endpoint that is not an object"
+            addresses = endpoint.get("addresses") or []
+            if not isinstance(addresses, list) or not all(isinstance(address, str) for address in addresses):
+                return f"EndpointSlice {name} with endpoint addresses that are not a list of strings"
+            if not isinstance(endpoint.get("conditions") or {}, dict):
+                return f"EndpointSlice {name} with endpoint conditions that are not an object"
+            if not isinstance(endpoint.get("targetRef") or {}, dict):
+                return f"EndpointSlice {name} with an endpoint targetRef that is not an object"
+        return None
+
     def _request(
         self,
         method: str,
@@ -552,7 +549,7 @@ class WebhookAudit:
         accept: str = "application/json",
     ) -> dict[str, Any]:
         stop = stop or threading.Event()
-        shown = _shown_path(path)
+        shown = self._shown_path(path)
         headers = {"Authorization": f"Bearer {self._token}", "Accept": accept}
         data = None if body is None else json.dumps(body).encode()
         if data is not None:
@@ -773,14 +770,14 @@ class WebhookAudit:
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
-            malformed = _malformed_slice(endpoint_slice)
+            malformed = self._malformed_slice(endpoint_slice)
             if malformed:
                 problems.append(
                     f"endpoint: webhook audit API returned {malformed}; inspect the EndpointSlices of Service "
                     f"{self._webhook_namespace}/{NAME} and the API response that returned them, then rerun audit"
                 )
                 continue
-            slice_name = _field(endpoint_slice.get("metadata", {}).get("name", "<unnamed>"))
+            slice_name = self._field(endpoint_slice.get("metadata", {}).get("name", "<unnamed>"))
             for endpoint in endpoint_slice.get("endpoints") or []:
                 addresses = endpoint.get("addresses") or []
                 reference = endpoint.get("targetRef") or {}
@@ -793,7 +790,7 @@ class WebhookAudit:
                     or not POD_NAME.fullmatch(pod_name)
                 ):
                     problems.append(
-                        f"endpoint: {_field(addresses)} in EndpointSlice {self._webhook_namespace}/{slice_name} "
+                        f"endpoint: {self._field(addresses)} in EndpointSlice {self._webhook_namespace}/{slice_name} "
                         "does not target a webhook pod; delete the EndpointSlice, find who created it, then rerun audit"
                     )
                     continue
@@ -804,7 +801,7 @@ class WebhookAudit:
                     continue
                 if not _is_webhook_pod(pod, template, addresses):
                     problems.append(
-                        f"endpoint: pod {self._webhook_namespace}/{_field(pod_name)} serves the webhook Service "
+                        f"endpoint: pod {self._webhook_namespace}/{self._field(pod_name)} serves the webhook Service "
                         "but does not match the generated pod template; delete the pod, find who created it, "
                         "then rerun audit"
                     )
@@ -916,7 +913,7 @@ class WebhookAudit:
                     }
                     shown = f"{resource}/{subresource}" if subresource else resource
                     problem = (
-                        f"access: {user} may {verb} {shown}/{_field(target) if target else '*'} "
+                        f"access: {user} may {verb} {shown}/{self._field(target) if target else '*'} "
                         f"in {scope or 'cluster scope'}; "
                         "remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit"
                     )

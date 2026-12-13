@@ -1,3 +1,4 @@
+import base64
 import copy
 import json
 import subprocess
@@ -2209,3 +2210,27 @@ def test_audit_cli_exits_2_when_an_endpoint_slice_continue_page_has_expired(tmp_
         f"{sent[0].slices_path} (next page); rerun audit"
     ]
     assert sent[0].reviews == []
+
+
+LONG_SIGNATURE_TOKEN = (
+    AUDIT_TOKEN.rsplit(".", 1)[0] + "." + base64.urlsafe_b64encode(bytes(range(48))).rstrip(b"=").decode()
+)
+
+
+@pytest.mark.parametrize("segment", [0, 1, 2], ids=["header", "payload", "signature"])
+def test_a_cut_inside_an_echoed_token_shows_no_part_of_it(segment):
+    parts = LONG_SIGNATURE_TOKEN.split(".")
+    inside = sum(len(part) + 1 for part in parts[:segment]) + 12
+    name = "n" * (253 - inside) + LONG_SIGNATURE_TOKEN
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects[api.slices_path]["items"].append(
+        {"metadata": {"name": name}, "endpoints": [{"addresses": ["10.9.9.9"], "targetRef": {"kind": "Node"}}]}
+    )
+    problems = WebhookAudit(
+        api, LONG_SIGNATURE_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    printed = "\n".join(problems)
+    leaked = [part[start : start + 8] for part in parts for start in range(len(part) - 7)]
+    assert [piece for piece in leaked if piece in printed] == []
+    assert "webhook-ns/" + "n" * (253 - inside) + "[redacted]" in printed
