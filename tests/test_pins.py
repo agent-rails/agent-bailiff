@@ -18,7 +18,7 @@ PINS = {
     "toolcall-authz==0.3.0",
     "cryptography==51.0.1",
     "grpcio==1.86.0",
-    "protobuf==7.36.2",
+    "protobuf==7.37.0",
 }
 PINNED_NAMES = ("agent-warrant", "toolcall-authz", "cryptography", "grpcio", "protobuf")
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -168,6 +168,21 @@ def test_lock_satisfies_pyproject_and_build_requirements():
     assert {f"{name}=={versions[name]}" for name in PINNED_NAMES} == PINS
 
 
+def setuptools_specifiers(requirements):
+    parsed = [Requirement(text) for text in requirements]
+    found = [requirement for requirement in parsed if canonicalize_name(requirement.name) == "setuptools"]
+    for requirement in found:
+        assert (requirement.marker, requirement.extras, requirement.url) == (None, set(), None), str(requirement)
+    return [str(requirement.specifier) for requirement in found]
+
+
+def test_the_dev_extra_requires_setuptools_exactly_as_the_build_does():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    build = setuptools_specifiers(data["build-system"]["requires"])
+    assert len(build) == 1
+    assert setuptools_specifiers(data["project"]["optional-dependencies"]["dev"]) == build
+
+
 INSTALLER = re.compile(r"\b(pip3?|uv|pipx|poetry|conda|easy_install)\b")
 
 
@@ -242,7 +257,7 @@ jobs:
           version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           test "$TAG" = "v$version"
           grep -Eq "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md
-      - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --out-dir dist
+      - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --require-hashes --out-dir dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
