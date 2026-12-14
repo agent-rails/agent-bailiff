@@ -2596,6 +2596,23 @@ def test_a_later_page_that_stays_throttled_gives_its_remedy_once(monkeypatch, pa
     )
 
 
+@pytest.mark.parametrize(
+    ("path", "inventory"),
+    [(NODES_PATH, "node"), ("endpointslices", "EndpointSlice")],
+)
+def test_a_later_page_that_spends_the_shared_retry_budget_gives_its_remedy_once(monkeypatch, path, inventory):
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: low)
+    monkeypatch.setattr(audit_module, "TOTAL_THROTTLE_RETRIES", 2)
+    if path == "endpointslices":
+        path = FakeApi(manifests_in("webhook-ns")).slices_path
+    message = next_page_failure(path, 429)
+    assert message == (
+        f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned 429 for "
+        f"{path} (next page) after the audit used its 2 retries; lower --review-workers, then rerun audit"
+    )
+    assert message.count("rerun audit") == 1
+
+
 class LongTransportFailure(FakeApi):
     def request(self, method, path, headers, body, timeout=None, deadline=None):
         if path == NODES_PATH:

@@ -669,7 +669,7 @@ class WebhookAudit:
     def _spend_retry(self, shown: str) -> None:
         with self._retry_lock:
             if self._retries_used >= TOTAL_THROTTLE_RETRIES:
-                raise RuntimeError(
+                raise ThrottleExhausted(
                     f"webhook audit API returned 429 for {shown} after the audit used its {TOTAL_THROTTLE_RETRIES} "
                     "retries; lower --review-workers, then rerun audit"
                 ) from None
