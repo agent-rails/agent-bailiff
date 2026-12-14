@@ -2388,6 +2388,74 @@ def test_a_list_keeps_one_page_of_objects_at_a_time(monkeypatch):
     assert max(alive) <= 3
 
 
+GROUP = {"apiGroup": "rbac.authorization.k8s.io", "kind": "Group"}
+
+
+def binding_naming(names):
+    return {"items": [{"metadata": {"name": "many"}, "subjects": [{**GROUP, "name": name} for name in names]}]}
+
+
+def test_a_node_name_at_the_dns_subdomain_limit_is_reviewed():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    name = "n" * 253
+    api.objects[NODES_PATH] = {"items": [{"metadata": {"name": name}}]}
+    audit_over(api, manifests).check()
+    assert ("authentication.k8s.io", None, "nodes", None, name, "impersonate:arbitrary-node") in reviewed_with_groups(
+        api
+    )
+
+
+def test_a_node_name_past_the_dns_subdomain_limit_fails_before_any_review():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects[NODES_PATH] = {"items": [{"metadata": {"name": "n" * 254}}]}
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit_over(api, manifests).check()
+    assert str(raised.value) == f"{NODES} a node name longer than 253 characters; rerun audit"
+    assert api.reviews == []
+
+
+def test_a_group_name_at_the_group_name_limit_is_reviewed():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    name = "g" * 1024
+    api.objects[BINDING_PATHS[1]] = binding_naming([name])
+    audit_over(api, manifests).check()
+    assert ("", None, "groups", None, name, "impersonate") in reviewed_with_groups(api)
+
+
+def test_a_group_name_past_the_group_name_limit_fails_before_any_review():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects[BINDING_PATHS[1]] = binding_naming(["g" * 1025])
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit_over(api, manifests).check()
+    assert str(raised.value) == f"{BINDINGS} a group subject name longer than 1024 characters; rerun audit"
+    assert api.reviews == []
+
+
+def test_bindings_that_together_name_more_than_the_group_cap_fail_before_any_review():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects[BINDING_PATHS[0]] = binding_naming([f"group-{index}" for index in range(3000)])
+    api.objects[BINDING_PATHS[1]] = binding_naming([f"group-{index}" for index in range(2000, 5001)])
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit_over(api, manifests).check()
+    assert str(raised.value) == f"{BINDINGS} bindings that name more than 5000 groups; rerun audit"
+    assert api.reviews == []
+
+
+def test_a_group_named_many_times_counts_once_against_the_group_cap():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects[BINDING_PATHS[0]] = binding_naming(["ops-admins"] * 6000)
+    api.objects[BINDING_PATHS[1]] = binding_naming(["ops-admins"] * 6000)
+    audit = audit_over(api, manifests)
+    audit.check()
+    assert audit._groups == {"ops-admins"}
+
+
 def test_access_reviews_are_generated_in_bounded_batches(monkeypatch):
     manifests = manifests_in("webhook-ns")
     api = SizedLists(manifests, {NODES_PATH: 1000})

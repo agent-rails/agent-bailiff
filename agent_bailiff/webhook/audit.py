@@ -77,6 +77,9 @@ TOTAL_THROTTLE_RETRIES = 100
 MAX_LIST_OBJECTS = 25_000
 MAX_INVENTORY_OBJECTS = 50_000
 MAX_SLICE_BYTES = 1 << 20
+MAX_BOUND_GROUPS = 5_000
+NODE_NAME_MAX_LENGTH = 253
+GROUP_NAME_MAX_LENGTH = 1024
 REVIEW_BATCH = 500
 RETRY_BASE_SECONDS = 0.5
 RETRY_MAX_SECONDS = 8.0
@@ -465,6 +468,8 @@ def _node_name(node: Mapping[str, Any]) -> str:
     name = metadata.get("name") if isinstance(metadata, dict) else None
     if not isinstance(name, str) or not name:
         raise ValueError("webhook audit API returned a node without a name")
+    if len(name) > NODE_NAME_MAX_LENGTH:
+        raise ValueError(f"webhook audit API returned a node name longer than {NODE_NAME_MAX_LENGTH} characters")
     return name
 
 
@@ -479,6 +484,10 @@ def _binding_groups(kind: str, binding: Mapping[str, Any]) -> list[str]:
         name = subject.get("name")
         if not isinstance(name, str) or not name:
             raise ValueError("webhook audit API returned a group subject without a name")
+        if len(name) > GROUP_NAME_MAX_LENGTH:
+            raise ValueError(
+                f"webhook audit API returned a group subject name longer than {GROUP_NAME_MAX_LENGTH} characters"
+            )
         names.append(name)
     return names
 
@@ -812,14 +821,18 @@ class WebhookAudit:
     def _bound_groups(self) -> None:
         for kind, path in zip(BINDING_KINDS, BINDING_PATHS, strict=True):
             try:
-                groups = self._list(path, f"{kind}s", functools.partial(_binding_groups, kind))
+                self._list(path, f"{kind}s", functools.partial(self._keep_groups, kind))
             except ValueError as exc:
                 raise _incomplete(kind, exc) from None
             except NextPageFailed as exc:
                 raise _incomplete(kind, exc, exc.remedy(BINDING_RBAC)) from None
             except RuntimeError as exc:
                 raise _incomplete(kind, exc, BINDING_RBAC) from None
-            self._groups.update(name for names in groups for name in names)
+
+    def _keep_groups(self, kind: str, binding: Mapping[str, Any]) -> None:
+        self._groups.update(_binding_groups(kind, binding))
+        if len(self._groups) > MAX_BOUND_GROUPS:
+            raise ValueError(f"webhook audit API returned bindings that name more than {MAX_BOUND_GROUPS} groups")
 
     def _rollout(self, live: Mapping[str, Any]) -> list[str]:
         status = live.get("status")
