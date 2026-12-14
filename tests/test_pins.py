@@ -345,7 +345,7 @@ jobs:
               exit 1
             fi
             trusted=$2
-            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$trusted...main" --jq .status)
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$trusted...refs/heads/main" --jq .status)
             if [ "$status" != ahead ] && [ "$status" != identical ]; then
               echo "pull request first parent $trusted is not on main: compare status $status" >&2
               exit 1
@@ -479,6 +479,7 @@ with open(os.environ["GH_FAKE_LOG"], "a") as log:
 prefix = "repos/agent-rails/agent-bailiff/compare/"
 assert args[0] == "api" and args[1].startswith(prefix) and args[2:] == ["--jq", ".status"], args
 base, head = args[1].removeprefix(prefix).split("...")
+assert head == "refs/heads/main", head
 
 
 def git(*command):
@@ -543,7 +544,7 @@ def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_again
     checked_out, ran = result.stdout.splitlines()
     assert checked_out.startswith(f"HEAD is now at {trusted[:7]}")
     assert ran == expected
-    calls = [f"api repos/agent-rails/agent-bailiff/compare/{tip}...main --jq .status"]
+    calls = [f"api repos/agent-rails/agent-bailiff/compare/{tip}...refs/heads/main --jq .status"]
     assert gh_calls(tmp_path) == (calls if event == "pull_request" else [])
 
 
@@ -624,7 +625,7 @@ def test_a_depth_2_checkout_asks_github_whether_the_first_parent_is_on_main(tmp_
     result = run_pin_check(tmp_path, "pull_request", source / "pr", merge_base)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
-    assert gh_calls(tmp_path) == [f"api repos/agent-rails/agent-bailiff/compare/{tip}...main --jq .status"]
+    assert gh_calls(tmp_path) == [f"api repos/agent-rails/agent-bailiff/compare/{tip}...refs/heads/main --jq .status"]
 
 
 CODEOWNERS = ROOT / ".github" / "CODEOWNERS"
