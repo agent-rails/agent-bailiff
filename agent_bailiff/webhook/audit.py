@@ -831,9 +831,10 @@ class WebhookAudit:
                 raise _incomplete(kind, exc, BINDING_RBAC) from None
 
     def _keep_groups(self, kind: str, binding: Mapping[str, Any]) -> None:
-        self._groups.update(_binding_groups(kind, binding))
-        if len(self._groups) > MAX_BOUND_GROUPS:
+        new = set(_binding_groups(kind, binding)) - self._groups
+        if len(self._groups) + len(new) > MAX_BOUND_GROUPS:
             raise ValueError(f"webhook audit API returned bindings that name more than {MAX_BOUND_GROUPS} groups")
+        self._groups.update(new)
 
     def _rollout(self, live: Mapping[str, Any]) -> list[str]:
         status = live.get("status")

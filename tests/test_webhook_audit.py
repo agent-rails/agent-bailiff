@@ -2479,6 +2479,48 @@ def test_bindings_that_together_name_more_than_the_group_cap_fail_before_any_rev
     assert api.reviews == []
 
 
+def test_one_binding_past_the_group_cap_is_refused_before_its_groups_are_kept():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects[BINDING_PATHS[0]] = binding_naming([f"group-{index}" for index in range(5001)])
+    audit = audit_over(api, manifests)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == f"{CLUSTER_BINDINGS} bindings that name more than 5000 groups; rerun audit"
+    assert len(audit._groups) <= 5000
+    assert api.reviews == []
+
+
+@pytest.mark.parametrize(
+    ("path", "page", "message"),
+    [
+        (
+            NODES_PATH,
+            {"items": [{"metadata": {"name": "n" * 254}}]},
+            f"{NODES} a node name longer than 253 characters; rerun audit",
+        ),
+        (
+            BINDING_PATHS[1],
+            binding_naming(["g" * 1025]),
+            f"{BINDINGS} a group subject name longer than 1024 characters; rerun audit",
+        ),
+    ],
+    ids=["node", "group"],
+)
+def test_audit_cli_exits_2_without_quoting_a_name_past_its_limit(tmp_path, monkeypatch, capsys, path, page, message):
+    def answer(method, request_path, token):
+        if request_path == path:
+            return 200, json.dumps(page).encode()
+        return None
+
+    code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert code == 2
+    assert out == ""
+    assert err.splitlines() == [message]
+    assert "n" * 254 not in err
+    assert "g" * 1025 not in err
+
+
 def test_a_group_named_many_times_counts_once_against_the_group_cap():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
