@@ -1830,8 +1830,7 @@ def test_audit_cli_never_prints_a_token_the_api_server_echoes_as_a_continue_toke
     assert code == 2
     assert err.splitlines() == [
         "webhook audit incomplete, cannot read the node list: webhook audit API returned 500 "
-        "for /api/v1/nodes?limit=500 (next page); grant the audit account list on nodes with "
-        "agent-bailiff effector manifests, then rerun audit"
+        "for /api/v1/nodes?limit=500 (next page); rerun audit"
     ]
     assert token not in out + err
     assert token.split(".")[2] not in out + err
@@ -1960,20 +1959,6 @@ def test_a_malformed_endpoint_slice_item_is_one_finding_not_a_traceback(malforme
         api.objects[api.slices_path]["items"].append(malformed)
 
     assert audit_problems(break_slices) == [f"endpoint: webhook audit API returned {message}; {SLICE_REMEDY}"]
-
-
-@pytest.mark.parametrize(
-    ("malformed", "message"),
-    [(malformed, message) for malformed, message in MALFORMED_SLICES if message.startswith("EndpointSlice s ")],
-)
-def test_a_long_name_on_a_malformed_endpoint_slice_is_cut_to_the_field_bound(malformed, message):
-    long_named = {**malformed, "metadata": {"name": "n" * 10_000}}
-    cut = message.replace("EndpointSlice s ", "EndpointSlice " + "n" * 253 + "...[cut 9747 more characters] ")
-
-    def break_slices(api):
-        api.objects[api.slices_path]["items"].append(long_named)
-
-    assert audit_problems(break_slices) == [f"endpoint: webhook audit API returned {cut}; {SLICE_REMEDY}"]
 
 
 def test_audit_cli_exits_1_with_a_finding_for_a_malformed_endpoint_slice_item(tmp_path, monkeypatch, capsys):
@@ -2268,38 +2253,10 @@ def test_a_long_address_list_in_a_finding_is_cut_to_253_characters():
     assert max(len(problem) for problem in problems) < 1000
 
 
-def test_an_escaped_string_stays_escaped_once():
-    assert audit_module._escaped("a\\x0ab") == "a\\x0ab"
-
-
-def test_a_name_that_grows_when_escaped_is_cut_after_escaping():
+def test_a_name_that_grows_when_escaped_is_cut_before_escaping():
     problems = rogue_slice_problems("\x1b" * 5000)
     [cut] = [problem for problem in problems if "EndpointSlice webhook-ns/\\x1b" in problem]
-    assert "webhook-ns/" + ("\\x1b" * 5000)[:253] + "...[cut 19747 more characters] does not target" in cut
-
-
-SIGNED_TOKEN = f"{AUDIT_TOKEN.rsplit('.', 1)[0]}.{base64.urlsafe_b64encode(bytes(range(256))).rstrip(b'=').decode()}"
-
-
-@pytest.mark.parametrize(("part", "inside"), [(0, 12), (1, 20), (2, 20)], ids=["header", "payload", "signature"])
-def test_a_cut_inside_an_echoed_token_shows_no_part_of_it(part, inside):
-    parts = SIGNED_TOKEN.split(".")
-    lead = audit_module.FIELD_LIMIT - sum(len(earlier) + 1 for earlier in parts[:part]) - inside
-    manifests = manifests_in("webhook-ns")
-    api = FakeApi(manifests)
-    api.objects[api.slices_path]["items"].append(
-        {
-            "metadata": {"name": "a" * lead + SIGNED_TOKEN},
-            "endpoints": [{"addresses": ["10.9.9.9"], "targetRef": {"kind": "Node", "name": "x"}}],
-        }
-    )
-    output = "\n".join(
-        WebhookAudit(
-            api, SIGNED_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
-        ).check()
-    )
-    assert parts[part][:inside] not in output
-    assert "webhook-ns/" + "a" * lead + "[redacted] does not target" in output
+    assert "webhook-ns/" + "\\x1b" * 253 + "...[cut 4747 more characters] does not target" in cut
 
 
 def test_an_endpoint_slice_list_past_the_byte_budget_exits_2_before_any_review(tmp_path, monkeypatch, capsys):
@@ -2475,3 +2432,193 @@ def test_throttle_retries_share_one_budget_across_workers(fast_retries):
     ):
         audit_over(api, manifests, review_workers=4).check()
     assert len(api.seen) >= audit_module.TOTAL_THROTTLE_RETRIES
+
+
+def test_a_backslash_is_escaped_so_a_literal_escape_and_a_control_character_print_differently():
+    literal = rogue_slice_problems("a\\x0ab")
+    control = rogue_slice_problems("a\nb")
+    [shown_literal] = [problem for problem in literal if "EndpointSlice webhook-ns/a" in problem]
+    [shown_control] = [problem for problem in control if "EndpointSlice webhook-ns/a" in problem]
+    assert "webhook-ns/a\\\\x0ab does not target" in shown_literal
+    assert "webhook-ns/a\\x0ab does not target" in shown_control
+    assert shown_literal != shown_control
+
+
+SLICE_RBAC = (
+    "grant the audit account list on EndpointSlices with agent-bailiff effector manifests --webhook-namespace, "
+    "then rerun audit"
+)
+
+
+class FailedSlicePage(PagedSlices):
+    status = 410
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path == self.slices_path + "&continue=a%2Fb%2Bc%3D":
+            self.slice_gets.append(path)
+            return self.status, b""
+        return super().request(method, path, headers, body)
+
+
+@pytest.mark.parametrize(("status", "remedy"), [(410, "rerun audit"), (500, "rerun audit"), (403, SLICE_RBAC)])
+def test_a_failed_endpoint_slice_continue_page_aborts_the_audit_before_any_review(status, remedy):
+    manifests = manifests_in("webhook-ns")
+    api = FailedSlicePage(manifests)
+    api.status = status
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        f"webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned {status} for "
+        f"{api.slices_path} (next page); {remedy}"
+    )
+    assert api.slice_gets == [api.slices_path, api.slices_path + "&continue=a%2Fb%2Bc%3D"]
+    assert api.reviews == []
+
+
+def test_audit_cli_exits_2_when_an_endpoint_slice_continue_page_has_expired(tmp_path, monkeypatch, capsys):
+    manifests = manifests_in("webhook-ns")
+    sent = []
+
+    class ExpiredTransport(FailedSlicePage):
+        def __init__(self, host, port, ca, size):
+            super().__init__(manifests)
+            sent.append(self)
+
+        def close(self):
+            pass
+
+    token = service_account_token("effector-audit", issued_at=int(time.time()))
+    monkeypatch.setattr(webhook_cli, "PooledTransport", ExpiredTransport)
+    monkeypatch.setattr(webhook_cli, "read_token", lambda path: token)
+    monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
+    assert webhook_cli.main(audit_argv(tmp_path)) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 410 for "
+        f"{sent[0].slices_path} (next page); rerun audit"
+    ]
+    assert sent[0].reviews == []
+
+
+@pytest.mark.parametrize(
+    ("malformed", "message"),
+    [case for case in MALFORMED_SLICES if isinstance(case[0], dict) and case[0]["metadata"] == {"name": "s"}],
+)
+def test_a_long_name_on_a_malformed_endpoint_slice_is_cut_to_the_field_bound(malformed, message):
+    def break_slices(api):
+        api.objects[api.slices_path]["items"].append({**malformed, "metadata": {"name": "n" * 10_000}})
+
+    shown = message.replace("EndpointSlice s ", "EndpointSlice " + "n" * 253 + "...[cut 9747 more characters] ")
+    assert audit_problems(break_slices) == [f"endpoint: webhook audit API returned {shown}; {SLICE_REMEDY}"]
+
+
+LONG_SIGNATURE_TOKEN = (
+    AUDIT_TOKEN.rsplit(".", 1)[0] + "." + base64.urlsafe_b64encode(bytes(range(48))).rstrip(b"=").decode()
+)
+
+
+@pytest.mark.parametrize("segment", [0, 1, 2], ids=["header", "payload", "signature"])
+def test_a_cut_inside_an_echoed_token_shows_no_part_of_it(segment):
+    parts = LONG_SIGNATURE_TOKEN.split(".")
+    inside = sum(len(part) + 1 for part in parts[:segment]) + 12
+    name = "n" * (253 - inside) + LONG_SIGNATURE_TOKEN
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects[api.slices_path]["items"].append(
+        {"metadata": {"name": name}, "endpoints": [{"addresses": ["10.9.9.9"], "targetRef": {"kind": "Node"}}]}
+    )
+    problems = WebhookAudit(
+        api, LONG_SIGNATURE_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    printed = "\n".join(problems)
+    leaked = [part[start : start + 8] for part in parts for start in range(len(part) - 7)]
+    assert [piece for piece in leaked if piece in printed] == []
+    assert "webhook-ns/" + "n" * (253 - inside) + "[redacted]" in printed
+
+
+NODE_RBAC = "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit"
+BINDING_RBAC = "grant the audit account list on role bindings with agent-bailiff effector manifests, then rerun audit"
+INVENTORY_LISTS = [
+    (NODES_PATH, "node", NODE_RBAC),
+    (BINDING_PATHS[0], "cluster role binding", BINDING_RBAC),
+    (BINDING_PATHS[1], "role binding", BINDING_RBAC),
+]
+
+
+class FailedNextPage(FakeApi):
+    def __init__(self, manifests, path, failure):
+        super().__init__(manifests)
+        self.objects[path] = {**self.objects[path], "metadata": {"continue": "next"}}
+        self.next_page = path + "&continue=next"
+        self.failure = failure
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path != self.next_page:
+            return super().request(method, path, headers, body)
+        if self.failure == 429:
+            raise Throttled(0.0)
+        return self.failure, b""
+
+
+def next_page_failure(path, failure):
+    manifests = manifests_in("webhook-ns")
+    api = FailedNextPage(manifests, path, failure)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert api.reviews == []
+    return str(raised.value)
+
+
+@pytest.mark.parametrize(("path", "inventory", "grant"), INVENTORY_LISTS)
+@pytest.mark.parametrize("status", [410, 403])
+def test_a_failed_later_page_of_an_inventory_list_names_the_grant_only_for_a_403(path, inventory, grant, status):
+    remedy = grant if status == 403 else "rerun audit"
+    assert next_page_failure(path, status) == (
+        f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned {status} for "
+        f"{path} (next page); {remedy}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "inventory"),
+    [(NODES_PATH, "node"), ("endpointslices", "EndpointSlice")],
+)
+def test_a_later_page_that_stays_throttled_gives_its_remedy_once(monkeypatch, path, inventory):
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: low)
+    if path == "endpointslices":
+        path = FakeApi(manifests_in("webhook-ns")).slices_path
+    assert next_page_failure(path, 429) == (
+        f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned 429 for "
+        f"{path} (next page) after 5 retries; lower --review-workers, then rerun audit"
+    )
+
+
+class LongTransportFailure(FakeApi):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path == NODES_PATH:
+            raise KubernetesUnavailable(f"BadStatusLine {AUDIT_TOKEN} " + "x" * 65_000 + AUDIT_TOKEN)
+        return super().request(method, path, headers, body)
+
+
+def test_a_long_transport_failure_is_redacted_then_cut_to_the_field_bound():
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        LongTransportFailure(manifests),
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        clock=lambda: NOW,
+    )
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    shown = "BadStatusLine [redacted] " + "x" * 228 + "...[cut 64782 more characters]"
+    assert str(raised.value) == (
+        f"webhook audit incomplete, cannot read the node list: webhook audit request for {NODES_PATH} failed: "
+        f"{shown}; {NODE_RBAC}"
+    )

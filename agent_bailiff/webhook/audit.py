@@ -93,6 +93,12 @@ REVIEWED_GROUPS = (None, "system:nodes", "system:masters")
 METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
 POD_NAME = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
 POD_NAME_MAX_LENGTH = 253
+NODE_RBAC = "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit"
+BINDING_RBAC = "grant the audit account list on role bindings with agent-bailiff effector manifests, then rerun audit"
+SLICE_RBAC = (
+    "grant the audit account list on EndpointSlices with agent-bailiff effector manifests --webhook-namespace, "
+    "then rerun audit"
+)
 Review = tuple[str, str, str | None, str | None, str | None, tuple[str, ...]]
 Kept = TypeVar("Kept")
 
@@ -402,8 +408,32 @@ class AuditDeadlineExceeded(AuditIncomplete):
     pass
 
 
-def _incomplete(inventory: str, problem: object, remedy: str = "rerun audit") -> AuditIncomplete:
-    return AuditIncomplete(f"webhook audit incomplete, cannot read the {inventory} list: {problem}; {remedy}")
+class RequestRefused(RuntimeError):
+    def __init__(self, status: int, shown: str) -> None:
+        super().__init__(f"webhook audit API returned {status} for {shown}")
+        self.status = status
+
+
+class ThrottleExhausted(RuntimeError):
+    pass
+
+
+class NextPageFailed(RuntimeError):
+    def __init__(self, failure: RuntimeError) -> None:
+        super().__init__(str(failure))
+        self.failure = failure
+
+    def remedy(self, grant: str) -> str | None:
+        if isinstance(self.failure, ThrottleExhausted):
+            return None
+        if isinstance(self.failure, RequestRefused) and self.failure.status == 403:
+            return grant
+        return "rerun audit"
+
+
+def _incomplete(inventory: str, problem: object, remedy: str | None = "rerun audit") -> AuditIncomplete:
+    message = f"webhook audit incomplete, cannot read the {inventory} list: {problem}"
+    return AuditIncomplete(f"{message}; {remedy}" if remedy else message)
 
 
 def _review_failure(failure: BaseException) -> BaseException:
@@ -422,6 +452,7 @@ def _escape_character(character: str) -> str:
 
 
 def _escaped(text: str) -> str:
+    text = text.replace("\\", "\\\\")
     return "".join(character if character.isprintable() else _escape_character(character) for character in text)
 
 
@@ -528,7 +559,7 @@ class WebhookAudit:
         )
 
     def _field(self, value: object, limit: int = FIELD_LIMIT) -> str:
-        text = _escaped(self._redact(str(value)))
+        text = self._redact(str(value))
         if len(text) <= limit:
             return text
         return f"{text[:limit]}...[cut {len(text) - limit} more characters]"
@@ -601,7 +632,7 @@ class WebhookAudit:
                 )
             except Throttled as exc:
                 if attempt == THROTTLE_RETRIES:
-                    raise RuntimeError(
+                    raise ThrottleExhausted(
                         f"webhook audit API returned 429 for {shown} after {THROTTLE_RETRIES} retries; "
                         "lower --review-workers, then rerun audit"
                     ) from None
@@ -617,10 +648,10 @@ class WebhookAudit:
             except DeadlinePassed:
                 raise self._overrun() from None
             except KubernetesUnavailable as exc:
-                raise RuntimeError(f"webhook audit request for {shown} failed: {exc}") from None
+                raise RuntimeError(f"webhook audit request for {shown} failed: {self._field(exc)}") from None
             break
         if status not in (200, 201):
-            raise RuntimeError(f"webhook audit API returned {status} for {shown}")
+            raise RequestRefused(status, shown)
         return response
 
     def _parsed(self, response: bytes, path: str) -> dict[str, Any]:
@@ -731,11 +762,16 @@ class WebhookAudit:
         received = 0
         tokens: set[bytes] = set()
         for _ in range(MAX_PAGES):
-            response = self._response("GET", page_path, accept=accept)
-            received += len(response)
-            if received > max_bytes:
-                raise ValueError(f"webhook audit API returned {kind} larger than {max_bytes} bytes")
-            page = self._parsed(response, page_path)
+            try:
+                response = self._response("GET", page_path, accept=accept)
+                received += len(response)
+                if received > max_bytes:
+                    raise ValueError(f"webhook audit API returned {kind} larger than {max_bytes} bytes")
+                page = self._parsed(response, page_path)
+            except RuntimeError as exc:
+                if page_path == path:
+                    raise
+                raise NextPageFailed(exc) from None
             items = page.get("items")
             metadata = page.get("metadata", {})
             if not isinstance(items, list) or not isinstance(metadata, dict):
@@ -767,12 +803,10 @@ class WebhookAudit:
             nodes = self._list(NODES_PATH, "nodes", _node_name, METADATA_LIST)
         except ValueError as exc:
             raise _incomplete("node", exc) from None
+        except NextPageFailed as exc:
+            raise _incomplete("node", exc, exc.remedy(NODE_RBAC)) from None
         except RuntimeError as exc:
-            raise _incomplete(
-                "node",
-                exc,
-                "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit",
-            ) from None
+            raise _incomplete("node", exc, NODE_RBAC) from None
         self._nodes.update(nodes)
 
     def _bound_groups(self) -> None:
@@ -781,13 +815,10 @@ class WebhookAudit:
                 groups = self._list(path, f"{kind}s", functools.partial(_binding_groups, kind))
             except ValueError as exc:
                 raise _incomplete(kind, exc) from None
+            except NextPageFailed as exc:
+                raise _incomplete(kind, exc, exc.remedy(BINDING_RBAC)) from None
             except RuntimeError as exc:
-                raise _incomplete(
-                    kind,
-                    exc,
-                    "grant the audit account list on role bindings with agent-bailiff effector manifests, "
-                    "then rerun audit",
-                ) from None
+                raise _incomplete(kind, exc, BINDING_RBAC) from None
             self._groups.update(name for names in groups for name in names)
 
     def _rollout(self, live: Mapping[str, Any]) -> list[str]:
@@ -819,11 +850,10 @@ class WebhookAudit:
             )
         except ValueError as exc:
             raise _incomplete("EndpointSlice", exc) from None
+        except NextPageFailed as exc:
+            raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
         except RuntimeError as exc:
-            return [
-                f"endpoint: {exc}; grant the audit account list on EndpointSlices with "
-                "agent-bailiff effector manifests --webhook-namespace, then rerun audit"
-            ]
+            return [f"endpoint: {exc}; {SLICE_RBAC}"]
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
