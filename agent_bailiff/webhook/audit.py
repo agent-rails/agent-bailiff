@@ -79,6 +79,7 @@ MAX_INVENTORY_OBJECTS = 50_000
 MAX_SLICE_BYTES = 1 << 20
 MAX_BOUND_GROUPS = 5_000
 NODE_NAME_MAX_LENGTH = 253
+LONG_NODE_NAME = f"webhook audit API returned a node name longer than {NODE_NAME_MAX_LENGTH} characters"
 GROUP_NAME_MAX_LENGTH = 1024
 REVIEW_BATCH = 500
 RETRY_BASE_SECONDS = 0.5
@@ -469,7 +470,7 @@ def _node_name(node: Mapping[str, Any]) -> str:
     if not isinstance(name, str) or not name:
         raise ValueError("webhook audit API returned a node without a name")
     if len(name) > NODE_NAME_MAX_LENGTH:
-        raise ValueError(f"webhook audit API returned a node name longer than {NODE_NAME_MAX_LENGTH} characters")
+        raise ValueError(LONG_NODE_NAME)
     return name
 
 
@@ -909,6 +910,11 @@ class WebhookAudit:
                 self._serving_pods.add(pod_name)
                 node = pod["spec"].get("nodeName")
                 if isinstance(node, str) and node:
+                    if len(node) > NODE_NAME_MAX_LENGTH:
+                        raise AuditIncomplete(
+                            f"webhook audit incomplete, cannot read the node of Pod {self._webhook_namespace}/"
+                            f"{self._field(pod_name)}: {LONG_NODE_NAME}; rerun audit"
+                        )
                     self._nodes.add(node)
                 if (endpoint.get("conditions") or {}).get("ready") is not False:
                     ready += 1

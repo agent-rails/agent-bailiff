@@ -2416,6 +2416,39 @@ def test_a_node_name_past_the_dns_subdomain_limit_fails_before_any_review():
     assert api.reviews == []
 
 
+LONG_POD_NODE = (
+    f"webhook audit incomplete, cannot read the node of Pod webhook-ns/{NAME}-abc-0: webhook audit API returned "
+    "a node name longer than 253 characters; rerun audit"
+)
+
+
+def test_a_serving_pod_on_a_node_name_past_the_dns_subdomain_limit_fails_before_any_review():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.pod()["spec"]["nodeName"] = "n" * 254
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit_over(api, manifests).check()
+    assert str(raised.value) == LONG_POD_NODE
+    assert api.reviews == []
+
+
+def test_audit_cli_exits_2_without_quoting_a_serving_pod_node_name_past_the_limit(tmp_path, monkeypatch, capsys):
+    long_node = "n" * 254
+
+    def answer(method, path, token):
+        if path.endswith(f"/pods/{NAME}-abc-0"):
+            pod = FakeApi(manifests_in("webhook-ns")).pod()
+            pod["spec"]["nodeName"] = long_node
+            return 200, json.dumps(pod).encode()
+        return None
+
+    code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert code == 2
+    assert out == ""
+    assert err.splitlines() == [LONG_POD_NODE]
+    assert long_node not in err
+
+
 def test_a_group_name_at_the_group_name_limit_is_reviewed():
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
