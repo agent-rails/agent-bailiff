@@ -345,8 +345,9 @@ jobs:
               exit 1
             fi
             trusted=$2
-            if [ "$trusted" != "$BASE_SHA" ]; then
-              echo "pull request first parent $trusted is not base commit $BASE_SHA" >&2
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$trusted...refs/heads/main" --jq .status)
+            if [ "$status" != ahead ] && [ "$status" != identical ]; then
+              echo "pull request first parent $trusted is not on main: compare status $status" >&2
               exit 1
             fi
             set -- --base "$trusted"
@@ -357,8 +358,8 @@ jobs:
           python trusted/scripts/verify_pins.py --root pr "$@"
         env:
           EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
+        shell: bash
 """
 
 
@@ -472,19 +473,55 @@ def pin_check_repository(tmp_path, *parents):
     return tip, merge
 
 
-def run_pin_check(tmp_path, event, base_sha=""):
+FAKE_GH = """import os, subprocess, sys
+args = sys.argv[1:]
+with open(os.environ["GH_FAKE_LOG"], "a") as log:
+    print(*args, file=log)
+prefix = "repos/agent-rails/agent-bailiff/compare/"
+assert args[0] == "api" and args[1].startswith(prefix) and args[2:] == ["--jq", ".status"], args
+base, head = args[1].removeprefix(prefix).split("...")
+assert head == "refs/heads/main", head
+
+
+def git(*command):
+    return subprocess.run(["git", "-C", os.environ["GH_FAKE_REPO"], *command], capture_output=True, text=True)
+
+
+if git("cat-file", "-e", f"{base}^{{commit}}").returncode:
+    sys.exit("gh: Not Found (HTTP 404)")
+if git("rev-parse", base).stdout == git("rev-parse", head).stdout:
+    print("identical")
+elif not git("merge-base", "--is-ancestor", base, head).returncode:
+    print("ahead")
+elif not git("merge-base", "--is-ancestor", head, base).returncode:
+    print("behind")
+else:
+    print("diverged")
+"""
+
+
+def run_pin_check(tmp_path, event, main_repo, base_sha=""):
     text = PIN_CHECK.read_text()
     assert text.count("actions/checkout@") == 1
+    assert text.endswith("          GH_TOKEN: ${{ github.token }}\n        shell: bash\n")
     script = textwrap.dedent(text.split("      - run: |\n", 1)[1].split("        env:\n", 1)[0])
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir(exist_ok=True)
+    gh = fake_bin / "gh"
+    gh.write_text(f"#!{sys.executable}\n{FAKE_GH}")
+    gh.chmod(0o755)
     return subprocess.run(
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
         cwd=tmp_path,
         env={
-            "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+            "PATH": os.pathsep.join((str(fake_bin), str(Path(sys.executable).parent), os.environ["PATH"])),
             "HOME": str(tmp_path),
             "GIT_CONFIG_NOSYSTEM": "1",
             "EVENT": event,
             "BASE_SHA": base_sha,
+            "GITHUB_REPOSITORY": "agent-rails/agent-bailiff",
+            "GH_FAKE_REPO": str(main_repo),
+            "GH_FAKE_LOG": str(tmp_path / "gh.log"),
         },
         capture_output=True,
         text=True,
@@ -493,10 +530,15 @@ def run_pin_check(tmp_path, event, base_sha=""):
     )
 
 
+def gh_calls(tmp_path):
+    log = tmp_path / "gh.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
 @pytest.mark.parametrize("event", ["pull_request", "schedule"])
 def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_against_that_parent(event, tmp_path):
     tip, merge = pin_check_repository(tmp_path, "main", "feature")
-    result = run_pin_check(tmp_path, event, tip)
+    result = run_pin_check(tmp_path, event, tmp_path / "pr", tip)
     assert result.returncode == 0, result.stderr
     trusted, expected = (
         (tip, f"base-tip --root pr --base {tip}") if event == "pull_request" else (merge, "pull-request --root pr")
@@ -504,59 +546,88 @@ def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_again
     checked_out, ran = result.stdout.splitlines()
     assert checked_out.startswith(f"HEAD is now at {trusted[:7]}")
     assert ran == expected
+    calls = [f"api repos/agent-rails/agent-bailiff/compare/{tip}...refs/heads/main --jq .status"]
+    assert gh_calls(tmp_path) == (calls if event == "pull_request" else [])
 
 
 @pytest.mark.parametrize("parents", [("main",), ("main", "feature", "other")], ids=["one_parent", "three_parents"])
 def test_a_pull_request_head_without_exactly_two_parents_fails_before_any_verifier_runs(parents, tmp_path):
     tip, merge = pin_check_repository(tmp_path, *parents)
-    result = run_pin_check(tmp_path, "pull_request", tip)
+    result = run_pin_check(tmp_path, "pull_request", tmp_path / "pr", tip)
     assert result.returncode == 1
     assert result.stdout == ""
     assert f"pull request HEAD {merge} is not a merge commit with two parents" in result.stderr
     assert not (tmp_path / "trusted").exists()
+    assert gh_calls(tmp_path) == []
 
 
-@pytest.mark.parametrize("base", ["unrelated", "unknown"])
-def test_a_pull_request_whose_first_parent_is_not_its_base_fails_before_any_verifier_runs(base, tmp_path):
+@pytest.mark.parametrize(
+    ("first_parent", "second_parent", "status"),
+    [("other", "feature", "diverged"), ("feature", "other", "diverged"), ("ahead", "feature", "behind")],
+    ids=["unrelated_branch", "pull_request_branch", "descendant_of_main"],
+)
+def test_a_pull_request_whose_first_parent_is_not_on_main_fails_before_any_verifier_runs(
+    first_parent, second_parent, status, tmp_path
+):
     tip, _ = pin_check_repository(tmp_path, "main", "feature")
-    base_sha = pin_check_git(tmp_path / "pr", "rev-parse", "other") if base == "unrelated" else "f" * 40
-    result = run_pin_check(tmp_path, "pull_request", base_sha)
+    repo = tmp_path / "pr"
+    pin_check_git(repo, "checkout", "--quiet", "-b", "ahead", "main")
+    commit_verifier(repo, "ahead")
+    parent = pin_check_git(repo, "rev-parse", first_parent)
+    tree = pin_check_git(repo, "rev-parse", "feature^{tree}")
+    merge = pin_check_git(repo, "commit-tree", tree, "-p", parent, "-p", second_parent, "-m", "merge")
+    pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
+    result = run_pin_check(tmp_path, "pull_request", repo, tip)
     assert result.returncode == 1
     assert result.stdout == ""
-    assert f"pull request first parent {tip} is not base commit {base_sha}" in result.stderr
+    assert f"pull request first parent {parent} is not on main: compare status {status}" in result.stderr
     assert not (tmp_path / "trusted").exists()
 
 
-def test_a_pull_request_whose_base_moved_on_fails_with_full_history_before_any_verifier_runs(tmp_path):
+def test_a_pull_request_whose_first_parent_github_does_not_know_fails_before_any_verifier_runs(tmp_path):
     tip, _ = pin_check_repository(tmp_path, "main", "feature")
-    stale_base = pin_check_git(tmp_path / "pr", "rev-parse", f"{tip}~1")
-    result = run_pin_check(tmp_path, "pull_request", stale_base)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    pin_check_git(empty, "init", "--quiet")
+    result = run_pin_check(tmp_path, "pull_request", empty, tip)
     assert result.returncode == 1
     assert result.stdout == ""
-    assert f"pull request first parent {tip} is not base commit {stale_base}" in result.stderr
+    assert "gh: Not Found (HTTP 404)" in result.stderr
     assert not (tmp_path / "trusted").exists()
 
 
-def test_a_depth_2_checkout_runs_the_verifier_only_when_the_first_parent_is_the_base(tmp_path):
+@pytest.mark.parametrize("main_moved_again", [False, True], ids=["main_at_first_parent", "main_past_first_parent"])
+def test_a_pull_request_whose_head_lacks_mains_tip_runs_the_verifier_of_the_first_parent(main_moved_again, tmp_path):
+    tip, merge = pin_check_repository(tmp_path, "main", "feature")
+    repo = tmp_path / "pr"
+    merge_base = pin_check_git(repo, "merge-base", "main", "feature")
+    if main_moved_again:
+        pin_check_git(repo, "checkout", "--quiet", "main")
+        commit_verifier(repo, "later")
+        pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
+    result = run_pin_check(tmp_path, "pull_request", repo, merge_base)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
+
+
+def test_a_depth_2_checkout_asks_github_whether_the_first_parent_is_on_main(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     tip, merge = pin_check_repository(source, "main", "feature")
     pin_check_git(source / "pr", "update-ref", "refs/pull/1/merge", merge)
-    stale_base = pin_check_git(source / "pr", "rev-parse", f"{tip}~1")
+    merge_base = pin_check_git(source / "pr", "merge-base", "main", "feature")
     shallow = tmp_path / "pr"
     shallow.mkdir()
     pin_check_git(shallow, "init", "--quiet")
     pin_check_git(shallow, "fetch", "--quiet", "--depth", "2", f"file://{source / 'pr'}", "refs/pull/1/merge")
     pin_check_git(shallow, "checkout", "--quiet", "--detach", "FETCH_HEAD")
     assert pin_check_git(shallow, "rev-parse", "--is-shallow-repository") == "true"
-    refused = run_pin_check(tmp_path, "pull_request", stale_base)
-    assert refused.returncode == 1
-    assert refused.stdout == ""
-    assert f"pull request first parent {tip} is not base commit {stale_base}" in refused.stderr
-    assert not (tmp_path / "trusted").exists()
-    result = run_pin_check(tmp_path, "pull_request", tip)
+    with pytest.raises(subprocess.CalledProcessError):
+        pin_check_git(shallow, "cat-file", "-e", f"{merge_base}^{{commit}}")
+    result = run_pin_check(tmp_path, "pull_request", source / "pr", merge_base)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
+    assert gh_calls(tmp_path) == [f"api repos/agent-rails/agent-bailiff/compare/{tip}...refs/heads/main --jq .status"]
 
 
 CODEOWNERS = ROOT / ".github" / "CODEOWNERS"
