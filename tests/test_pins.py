@@ -359,6 +359,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
+        shell: bash
 """
 
 
@@ -502,6 +503,7 @@ else:
 def run_pin_check(tmp_path, event, main_repo, base_sha=""):
     text = PIN_CHECK.read_text()
     assert text.count("actions/checkout@") == 1
+    assert text.endswith("          GH_TOKEN: ${{ github.token }}\n        shell: bash\n")
     script = textwrap.dedent(text.split("      - run: |\n", 1)[1].split("        env:\n", 1)[0])
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir(exist_ok=True)
