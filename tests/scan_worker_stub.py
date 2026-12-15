@@ -222,6 +222,7 @@ BEHAVIOURS = {
         wrong_probe_answer,
         unreadable_probe,
         silent_at_probe,
+        serve,
     )
 }
 

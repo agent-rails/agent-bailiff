@@ -34,6 +34,8 @@ ADDRESS_SPACE_BYTES = 256 * 1024 * 1024
 MAX_READY_BYTES = 4096
 EXIT_WAIT = 0.2
 FAILURE_LOG_INTERVAL = 10.0
+REPLACE_BACKOFF = 0.125
+MAX_REPLACE_DOUBLINGS = 4
 START_PROBE = b'{"probe": ["start"]}'
 START_PROBE_STRINGS = b"probe\0start"
 FRAME_NAMES = {READY: "ready", TEXT: "text", LOCATED: "located"}
@@ -232,6 +234,10 @@ class ScanWorkers:
         self._lock = threading.Lock()
         self._started_all = threading.Condition(self._lock)
         self._starting = 0
+        self._replaced = threading.Condition(self._lock)
+        self._replacing = 0
+        self._replace_failures = 0
+        self._closing = threading.Event()
         self._closed = False
         self._tracked: set[ScanWorker] = set()
         self._idle: queue.SimpleQueue[ScanWorker | None] = queue.SimpleQueue()
@@ -258,10 +264,13 @@ class ScanWorkers:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._closing.set()
             self._started_all.wait_for(lambda: self._starting == 0)
             tracked = list(self._tracked)
         for worker in tracked:
             worker.terminate()
+        with self._lock:
+            self._replaced.wait_for(lambda: self._replacing == 0)
         while True:
             try:
                 slot = self._idle.get_nowait()
@@ -275,6 +284,7 @@ class ScanWorkers:
     def _scanned(self, result: bytes, wanted: Callable[[bytes], bool]) -> tuple[bytes, bytes | None]:
         deadline = time.monotonic() + self._deadline
         slot = self._borrowed(deadline)
+        used = False
         try:
             if slot is not None and not slot.reusable():
                 stale, slot = slot, None
@@ -289,17 +299,72 @@ class ScanWorkers:
                     )
                 slot = self._started(deadline)
             worker = slot
+            used = True
             try:
                 strings = worker.strings(result, deadline)
                 return strings, worker.locate(result, deadline) if wanted(strings) else None
-            except ResultUnreadable:
-                raise
-            except BaseException:
-                slot = None
-                self._retire(worker)
-                raise
+            finally:
+                try:
+                    self._retire(worker)
+                finally:
+                    self._replace()
         finally:
-            self._give_back(slot)
+            if not used:
+                self._give_back(slot)
+
+    def _replace(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._replacing += 1
+        claim = threading.Lock()
+        try:
+            threading.Thread(target=self._replacement, args=(claim,), daemon=True).start()
+        except RuntimeError as error:
+            self._abandon(claim)
+            self._report(f"scan worker replacement not started: {error}")
+        except BaseException:
+            self._abandon(claim)
+            raise
+
+    def _abandon(self, claim: threading.Lock) -> None:
+        if claim.acquire(blocking=False):
+            self._replacement_ended(None)
+
+    def _replacement(self, claim: threading.Lock) -> None:
+        if not claim.acquire(blocking=False):
+            return
+        worker = None
+        try:
+            worker = self._replacement_started()
+        finally:
+            self._replacement_ended(worker)
+
+    def _replacement_started(self) -> ScanWorker | None:
+        with self._lock:
+            failures = self._replace_failures
+        if failures and self._closing.wait(_replace_backoff(failures)):
+            return None
+        try:
+            worker = self._started(time.monotonic() + self._start_deadline)
+        except ScanWorkerFailed as error:
+            with self._lock:
+                self._replace_failures += 1
+                closed = self._closed
+            if not closed:
+                self._report(str(error))
+            return None
+        with self._lock:
+            self._replace_failures = 0
+        return worker
+
+    def _replacement_ended(self, worker: ScanWorker | None) -> None:
+        try:
+            self._give_back(worker)
+        finally:
+            with self._lock:
+                self._replacing -= 1
+                self._replaced.notify_all()
 
     def _give_back(self, slot: ScanWorker | None) -> None:
         with self._lock:
@@ -364,3 +429,7 @@ class ScanWorkers:
 
 def _nothing_wanted(strings: bytes) -> bool:
     return False
+
+
+def _replace_backoff(failures: int) -> float:
+    return REPLACE_BACKOFF * 2.0 ** min(failures - 1, MAX_REPLACE_DOUBLINGS)
