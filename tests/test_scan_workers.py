@@ -250,7 +250,7 @@ def test_closing_while_a_replacement_starts_returns_once_it_ends_without_a_warni
 ):
     workers = stubbed("serve", "hang")
     assert workers.strings(SMALL) == b"a\0b"
-    eventually(lambda: started(runs) == 2)
+    eventually(lambda: started(runs) == 2 and notes(runs, 1))
     began = time.monotonic()
     workers.close()
     assert time.monotonic() - began < SLACK
