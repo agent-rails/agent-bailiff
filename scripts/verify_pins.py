@@ -646,6 +646,9 @@ def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[
                     process.stdin.write(f"{sha}\n".encode())
                     process.stdin.flush()
                     yield sha, blob_head(process.stdout, sha)
+                process.stdin.close()
+                if process.wait() != 0:
+                    raise subprocess.SubprocessError(f"git cat-file --batch exited {process.returncode}")
             finally:
                 timer.cancel()
     except (BrokenPipeError, subprocess.SubprocessError) as error:

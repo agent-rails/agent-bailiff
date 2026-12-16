@@ -2300,6 +2300,14 @@ def test_git_cat_file_exiting_before_it_reads_a_request_is_a_check_that_cannot_f
     ), problems
 
 
+def test_a_cat_file_that_answers_every_request_and_then_fails_fails_the_check(repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f'"{shutil.which("git")}" "$@"; exit 3')
+    recorded_resolutions(monkeypatch)
+    assert verify_pins.verify(repository, None, {}) == [
+        "cannot finish the checks: SubprocessError: git cat-file --batch exited 3"
+    ]
+
+
 def test_a_timer_kill_while_a_request_is_written_is_a_timeout(repository, monkeypatch):
     started = cat_file_processes(monkeypatch, wait=False)
     monkeypatch.setattr(verify_pins, "call_timeout", lambda deadline: 0.5)
