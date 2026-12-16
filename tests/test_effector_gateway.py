@@ -1,7 +1,10 @@
+import contextlib
+import copy
 import json
 import os
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -23,12 +26,13 @@ from agent_bailiff.custodian.bindings import EffectorBinding
 from agent_bailiff.custodian.release import RELEASE_HEADER, ReleaseSigner
 from agent_bailiff.decide.config import TargetBinding
 from agent_bailiff.decide.costs import CostTable
-from agent_bailiff.effector.catalog import OperationCatalog
-from agent_bailiff.effector.kubernetes import KubernetesClient
+from agent_bailiff.effector.catalog import RESTART_OP, OperationCatalog
+from agent_bailiff.effector.kubernetes import KubernetesClient, KubernetesUnavailable
 from agent_bailiff.effector.release import ReleaseCheck, ReleaseCheckConfig
 from agent_bailiff.effector.server import Effector, EffectorConfig, EffectorServer, _Handler
 from agent_bailiff.routes import routes_from_catalog
 from agent_bailiff.service.init import DEFAULT_CATALOG
+from agent_bailiff.webhook.admission import Admission
 
 pytestmark = test_agentgateway_e2e.pytestmark
 binary = test_agentgateway_e2e.binary
@@ -59,6 +63,7 @@ EFFECTOR_BINDINGS = tuple(
 COSTS = CostTable(1, dict.fromkeys(TOOLS, 1))
 SCOPE = {"permissions": [{"tools": ["k8s.*"], "resources": ["k8s/staging/*"], "max_cost_per_call": 5}]}
 SCALE = {"namespace": "staging", "name": "api", "replicas": 3}
+RESTART = {"namespace": "staging", "name": "api"}
 RETRY_WINDOW_SECONDS = 3
 
 
@@ -188,10 +193,8 @@ def token_file(tmp_path):
     return path
 
 
-@pytest.fixture
-def stack(binary, workdir, private, make_decider, make_custodian, token_file):
-    transport = FakeTransport()
-    transport.token_file = token_file
+@contextlib.contextmanager
+def running_stack(transport, binary, workdir, private, make_decider, make_custodian):
     effector_docket = RecordingDocket()
     suspension, rbac = Suspended(False), Verified(True)
     effector = effector_server(transport, effector_docket, suspension, rbac)
@@ -212,6 +215,106 @@ def stack(binary, workdir, private, make_decider, make_custodian, token_file):
         for server in servers.values():
             server.close()
         effector.close()
+
+
+@pytest.fixture
+def stack(binary, workdir, private, make_decider, make_custodian, token_file):
+    transport = FakeTransport()
+    transport.token_file = token_file
+    with running_stack(transport, binary, workdir, private, make_decider, make_custodian) as running:
+        yield running
+
+
+class WebhookCluster:
+    def __init__(self, token_file):
+        self.token_file = token_file
+        self.admission = Admission(
+            ReleaseCheckConfig(
+                effector_id=EFFECTOR_ID,
+                custodian_id=CUSTODIAN_ID,
+                decider_id=test_custodian.DECIDER_ID,
+                custodian_keys={"release-1": RELEASE_KEY.public_key()},
+                decide_keys={"decide-1": DECIDE_KEY.public_key()},
+                skew_seconds=2,
+                max_clearance_lifetime=test_custodian.MAX_PROOF_AGE,
+            ),
+            CATALOG,
+            enforce=True,
+            restart_min_interval=300,
+        )
+        self.deployment = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"namespace": "staging", "name": "api", "resourceVersion": "1", "generation": 1},
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": {"app": "api"}},
+                "template": {
+                    "metadata": {"labels": {"app": "api"}},
+                    "spec": {"containers": [{"name": "api", "image": "api:v1"}]},
+                },
+            },
+        }
+        self.reach = "committed"
+        self.admitted = []
+
+    def request(self, method, path, headers, body):
+        if self.reach == "unreachable":
+            raise KubernetesUnavailable("the PATCH never reached the API server")
+        extra = {
+            urllib.parse.unquote(name.removeprefix("Impersonate-Extra-")): [value]
+            for name, value in headers.items()
+            if name.startswith("Impersonate-Extra-")
+        }
+        old = self.deployment
+        new = copy.deepcopy(old)
+        template = new["spec"]["template"]["metadata"]
+        template["annotations"] = {
+            **template.get("annotations", {}),
+            **json.loads(body)["spec"]["template"]["metadata"]["annotations"],
+        }
+        new["metadata"]["resourceVersion"] = str(int(old["metadata"]["resourceVersion"]) + 1)
+        new["metadata"]["generation"] = old["metadata"]["generation"] + 1
+        review = {
+            "apiVersion": "admission.k8s.io/v1",
+            "kind": "AdmissionReview",
+            "request": {
+                "uid": f"uid-{len(self.admitted)}",
+                "kind": {"group": "apps", "version": "v1", "kind": "Deployment"},
+                "resource": {"group": "apps", "version": "v1", "resource": "deployments"},
+                "operation": "UPDATE",
+                "namespace": "staging",
+                "name": "api",
+                "userInfo": {"username": headers["Impersonate-User"], "extra": extra},
+                "object": new,
+                "oldObject": old,
+            },
+        }
+        allowed = self.admission.review(json.dumps(review).encode(), NOW + 2)["response"]["allowed"]
+        self.admitted.append(allowed)
+        if not allowed:
+            return 403, b""
+        self.deployment = new
+        if self.reach == "cut":
+            raise KubernetesUnavailable("the response was cut after the API server committed the PATCH")
+        return 200, json.dumps({**new, "status": {"observedGeneration": old["metadata"]["generation"]}}).encode()
+
+    def restart_op(self):
+        return self.deployment["spec"]["template"]["metadata"].get("annotations", {}).get(RESTART_OP)
+
+
+@pytest.fixture
+def webhook_stack(binary, workdir, private, make_decider, make_custodian, token_file):
+    with running_stack(WebhookCluster(token_file), binary, workdir, private, make_decider, make_custodian) as running:
+        yield running
+
+
+def restart(stack, nonce):
+    request = request_for("restart_deployment", RESTART, nonce=nonce)
+    status, body = stack["agent"].call("restart_deployment", RESTART, headers_for(request))
+    outcome = classify(_Exchange(status, {}, body))
+    assert isinstance(outcome, Result), body
+    return outcome.effector_error
 
 
 def request_for(name, arguments, nonce="n-1"):
@@ -361,6 +464,34 @@ def test_the_gateway_does_not_retry_a_failed_effector_call(binary, workdir, priv
             server.close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_a_fresh_clearance_cannot_repeat_a_restart_that_landed(webhook_stack):
+    cluster = webhook_stack["transport"]
+    cluster.reach = "cut"
+    assert restart(webhook_stack, "n-first") == "effector_outcome_unknown"
+    landed = cluster.restart_op()
+    assert landed is not None and cluster.deployment["metadata"]["generation"] == 2
+    cluster.reach = "committed"
+    assert restart(webhook_stack, "n-second") == "effector_kubernetes_403"
+    assert restart(webhook_stack, "n-third") == "effector_kubernetes_403"
+    assert effector_error_action("effector_kubernetes_403") == "stop"
+    assert cluster.admitted == [True, False, False]
+    assert cluster.deployment["metadata"]["generation"] == 2 and cluster.restart_op() == landed
+    outcomes = [entry.outcome for entry in webhook_stack["docket"].entries if entry.decision == "outcome"]
+    assert outcomes == ["outcome_unknown", "refused", "refused"]
+
+
+def test_a_fresh_clearance_restarts_when_the_first_restart_never_landed(webhook_stack):
+    cluster = webhook_stack["transport"]
+    cluster.reach = "unreachable"
+    assert restart(webhook_stack, "n-first") == "effector_outcome_unknown"
+    assert cluster.admitted == [] and cluster.deployment["metadata"]["generation"] == 1
+    cluster.reach = "committed"
+    assert restart(webhook_stack, "n-second") is None
+    assert cluster.admitted == [True] and cluster.deployment["metadata"]["generation"] == 2
+    outcomes = [entry.outcome for entry in webhook_stack["docket"].entries if entry.decision == "outcome"]
+    assert outcomes == ["outcome_unknown", "done"]
 
 
 def test_the_effector_token_reaches_neither_the_agent_nor_the_gateway_log(stack):
