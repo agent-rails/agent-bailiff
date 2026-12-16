@@ -39,10 +39,30 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  verify:
+  attest:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  verify:
+    needs: attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,9 +80,18 @@ jobs:
         run: |
           name=agent_bailiff-${TAG#v}
           test "$(ls dist | sort)" = "$(printf '%s\n' "$name-py3-none-any.whl" "$name.tar.gz")"
+      - name: Check each file was attested by this workflow run's commit and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
       - run: |
           python -m venv "$RUNNER_TEMP/release"
-          "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes -r requirements-ci.txt
+          "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
           "$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl
           "$RUNNER_TEMP/release/bin/python" -m pip check
           "$RUNNER_TEMP/release/bin/agent-bailiff" --help
@@ -83,3 +112,5 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true

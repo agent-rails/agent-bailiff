@@ -24,7 +24,7 @@ PINNED_NAMES = ("agent-warrant", "toolcall-authz", "cryptography", "grpcio", "pr
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 PIN_CHECK = ROOT / ".github" / "workflows" / "pins.yml"
-SETUP_UV_STEPS = {"ci.yml": 2, "release.yml": 1}
+SETUP_UV_STEPS = {"ci.yml": 3, "release.yml": 1}
 WORKFLOWS = sorted(path for path in (ROOT / ".github" / "workflows").iterdir() if path.suffix in {".yml", ".yaml"})
 EXPORTS = (
     "requirements-ci.txt",
@@ -98,6 +98,16 @@ def test_every_setup_uv_requires_a_checksum(workflow):
     for step in steps:
         assert 'version: "0.12.3"' in step
         assert "require-checksums: true" in step
+
+
+PLAIN_RUN = re.compile(r"^ *(?:- )?run: (?![|>\"'])(\S.*)$", re.MULTILINE)
+
+
+def test_no_plain_run_command_holds_a_yaml_mapping_or_comment_indicator():
+    commands = [command for workflow in WORKFLOWS for command in PLAIN_RUN.findall(workflow.read_text())]
+    assert "mypy" in commands
+    for command in commands:
+        assert ": " not in command and " #" not in command and not command.endswith(":"), command
 
 
 def test_ci_fails_when_an_export_disagrees_with_the_uv_lock():
@@ -184,6 +194,36 @@ def test_the_dev_extra_requires_setuptools_exactly_as_the_build_does():
 
 
 INSTALLER = re.compile(r"\b(pip3?|uv|pipx|poetry|conda|easy_install)\b")
+RELEASE_BUILD = "uv build --no-python-downloads --build-constraints requirements-ci.txt --require-hashes --out-dir dist"
+RELEASE_BUILD_JOB = r"""  release-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.3"
+          enable-cache: false
+          require-checksums: true
+      - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --require-hashes --out-dir dist
+      - name: Check dist holds exactly this version's wheel and sdist
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          name=agent_bailiff-$version
+          test "$(ls dist | sort)" = "$(printf '%s\n' "$name-py3-none-any.whl" "$name.tar.gz")"
+      - run: |
+          python -m venv "$RUNNER_TEMP/release"
+          "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
+          "$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl
+          "$RUNNER_TEMP/release/bin/python" -m pip check
+          "$RUNNER_TEMP/release/bin/agent-bailiff" --help
+          "$RUNNER_TEMP/release/bin/agent-bailiff-webhook" --help
+"""
 
 
 JOB = re.compile(r"^  [a-z][a-z0-9-]*:$")
@@ -198,26 +238,40 @@ def test_every_ci_job_installs_from_the_hash_lock_and_the_smoke_job_only_adds_uv
         elif INSTALLER.search(line):
             assert current is not None, line
             current.append(line.strip().removeprefix("- run:").strip())
-    assert set(jobs) == {"test", "lock-exports", "install-smoke", "quickstart-integration", "live-run-image"}
+    assert set(jobs) == {
+        "test",
+        "lock-exports",
+        "install-smoke",
+        "release-build",
+        "quickstart-integration",
+        "live-run-image",
+    }
     assert jobs.pop("lock-exports") == [f"- uses: {SETUP_UV} # v10.4.2"]
     assert jobs.pop("install-smoke") == [
         f"- uses: {SETUP_UV} # v10.4.2",
-        "python -m pip install --require-hashes -r requirements-ci.txt",
+        '"python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt"',
+    ]
+    assert jobs.pop("release-build") == [
+        f"- uses: {SETUP_UV} # v10.4.2",
+        RELEASE_BUILD,
+        '"$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt',
+        '"$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl',
+        '"$RUNNER_TEMP/release/bin/python" -m pip check',
     ]
     locked = [
-        "python -m pip install --require-hashes -r requirements-ci.txt",
+        '"python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt"',
         "python -m pip install --no-deps --no-build-isolation -e .",
         "python -m pip check",
     ]
     assert jobs.pop("quickstart-integration") == [
         *locked,
-        "/opt/bailiff-agent/bin/python -m pip install --require-hashes -r requirements-ci.txt",
+        "/opt/bailiff-agent/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt",
         "/opt/bailiff-agent/bin/python -m pip install --no-deps --no-build-isolation .",
         "/opt/bailiff-agent/bin/python -m pip check",
     ]
     assert jobs.pop("test") == [
         *locked,
-        '"$RUNNER_TEMP/aw030/bin/python" -m pip install --require-hashes -r requirements-aw030.txt',
+        '"$RUNNER_TEMP/aw030/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-aw030.txt',
     ]
     for name, installs in jobs.items():
         assert installs == locked, name
@@ -264,10 +318,30 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  verify:
+  attest:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  verify:
+    needs: attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -285,9 +359,18 @@ jobs:
         run: |
           name=agent_bailiff-${TAG#v}
           test "$(ls dist | sort)" = "$(printf '%s\n' "$name-py3-none-any.whl" "$name.tar.gz")"
+      - name: Check each file was attested by this workflow run's commit and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
       - run: |
           python -m venv "$RUNNER_TEMP/release"
-          "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes -r requirements-ci.txt
+          "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
           "$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl
           "$RUNNER_TEMP/release/bin/python" -m pip check
           "$RUNNER_TEMP/release/bin/agent-bailiff" --help
@@ -308,6 +391,8 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true
 """
 
 
@@ -371,6 +456,50 @@ def test_release_publishes_only_from_the_pypi_environment_after_building_within_
     assert RELEASE.read_text() == RELEASE_YML
 
 
+def test_release_attests_the_build_and_verifies_it_before_it_publishes():
+    body = RELEASE.read_text().split("\njobs:\n", 1)[1]
+    jobs = re.findall(r"^  ([a-z-]+):\n(?:    needs: (\S+)\n)?", body, re.MULTILINE)
+    assert jobs == [("build", ""), ("attest", "build"), ("verify", "attest"), ("publish", "verify")]
+
+
+def test_ci_runs_the_release_build_and_checks_what_it_built():
+    workflow = WORKFLOW.read_text()
+    assert f"\n\n{RELEASE_BUILD_JOB}\n" in workflow
+    assert f"      - run: {RELEASE_BUILD}\n" in RELEASE.read_text()
+    release_check = re.search(r"\n          (test \"\$\(ls dist.*\n)", RELEASE.read_text())
+    assert release_check
+    assert release_check.group(1) in RELEASE_BUILD_JOB
+
+
+def hash_pinned_installs():
+    tracked = subprocess.run(
+        ["git", "ls-files", ".github/workflows/*.yml", ":(icase)*dockerfile*"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    return [
+        (path, line.strip())
+        for path in tracked
+        for line in (ROOT / path).read_text().splitlines()
+        if re.search(r"\bpip3? install\b.*--require-hashes", line)
+    ]
+
+
+def test_every_hash_pinned_install_takes_only_wheels():
+    installs = hash_pinned_installs()
+    assert {path for path, _ in installs} == {
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        "deploy/kubernetes/Dockerfile.webhook",
+        "examples/live-run/Dockerfile",
+        "examples/quickstart/Dockerfile",
+    }
+    for path, line in installs:
+        assert " --only-binary=:all: " in line, (path, line)
+
+
 def test_the_install_smoke_resolves_runtime_and_build_deps_within_the_ci_lock():
     command = test_install_smoke.install_command("HEAD")
     assert command[command.index("--constraints") + 1] == str(test_install_smoke.LOCK)
@@ -427,7 +556,7 @@ def test_the_live_run_image_pins_every_input_by_digest():
         kubectl = [url for url in added.values() if url.endswith(f"/bin/linux/{architecture}/kubectl")]
         assert len(kubectl) == 1
     assert "npm ci" in dockerfile and "npm install" not in dockerfile
-    assert "--require-hashes -r /tmp/requirements-ci.txt" in dockerfile
+    assert "--require-hashes --only-binary=:all: -r /tmp/requirements-ci.txt" in dockerfile
 
 
 def test_the_pin_check_reruns_when_a_pull_request_to_main_changes_or_is_retargeted():

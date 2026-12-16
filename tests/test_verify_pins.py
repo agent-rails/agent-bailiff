@@ -33,6 +33,7 @@ REPOSITORY_IMAGES = {
     "registry.k8s.io/pause",
 }
 REPOSITORY_ACTIONS = {
+    "actions/attest",
     "actions/checkout",
     "actions/setup-python",
     "actions/setup-go",
