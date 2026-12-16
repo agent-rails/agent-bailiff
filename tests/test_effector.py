@@ -738,6 +738,42 @@ def test_token_refusals_past_the_tracking_limit_are_logged_on_every_call(token_f
     ]
 
 
+class CountingRefusals(dict):
+    def __init__(self):
+        super().__init__()
+        self.examined = 0
+
+    def items(self):
+        for item in super().items():
+            self.examined += 1
+            yield item
+
+    def values(self):
+        for value in super().values():
+            self.examined += 1
+            yield value
+
+
+def test_a_full_table_of_live_token_refusals_is_swept_only_once_an_entry_expires(token_file, caplog, monkeypatch):
+    monkeypatch.setattr("agent_bailiff.effector.server.MAX_TRACKED_RELEASES", 2)
+    os.chmod(token_file, 0o644)
+    instance, _, _ = effector(token_file)
+    instance._token_refusals = CountingRefusals()
+    later = release_for(clearance_for(op_id="op-later", iat=NOW + 10, exp=NOW + 70), now=NOW + 11)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        for index in range(52):
+            release = release_for(clearance_for(op_id=f"op-{index}"))
+            assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unusable"
+        assert instance._token_refusals.examined == 0
+        for _ in range(2):
+            assert instance.call(scale_params(), later, NOW + 12)["content"][0]["text"] == "effector_token_unusable"
+    assert instance._token_refusals.examined == 2
+    assert [event["op_id"] for event in token_refusal_events(caplog)] == [
+        *(f"op-{index}" for index in range(52)),
+        "op-later",
+    ]
+
+
 def test_a_success_read_before_a_failure_does_not_clear_it_after(token_file, caplog, monkeypatch):
     instance, _, _ = effector(token_file)
     client = instance._client

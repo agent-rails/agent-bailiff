@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -67,6 +68,7 @@ class Effector:
         self._docket = docket
         self._rbac = rbac
         self._token_refusals: dict[tuple[str, str], int] = {}
+        self._token_refusals_due: float = math.inf
         self._token_refusals_lock = threading.Lock()
 
     def tools(self) -> list[dict[str, Any]]:
@@ -165,11 +167,13 @@ class Effector:
         with self._token_refusals_lock:
             if self._token_refusals.get(key, now) > now:
                 return
-            if len(self._token_refusals) >= MAX_TRACKED_RELEASES:
+            if len(self._token_refusals) >= MAX_TRACKED_RELEASES and self._token_refusals_due <= now:
                 for stale in [item for item, expiry in self._token_refusals.items() if expiry <= now]:
                     del self._token_refusals[stale]
+                self._token_refusals_due = min(self._token_refusals.values(), default=math.inf)
             if len(self._token_refusals) < MAX_TRACKED_RELEASES:
                 self._token_refusals[key] = checked.release.exp
+                self._token_refusals_due = min(self._token_refusals_due, checked.release.exp)
         event = {
             "event": f"effector_{reason}",
             "op_id": checked.release.op_id,
