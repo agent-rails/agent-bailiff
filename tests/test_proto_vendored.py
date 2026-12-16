@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_pins import CI_YML, PIN_CHECK_YML, RELEASE_YML
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "adapters" / "agentgateway" / "scripts" / "generate_proto.sh"
@@ -777,6 +778,7 @@ def test_the_gate_check_refuses_the_workflow_with_other_line_endings(tmp_path, e
 
 
 REQUIRED_IMAGE_CHECK = "image-scan"
+OTHER_WORKFLOWS = {"ci.yml": CI_YML, "pins.yml": PIN_CHECK_YML, "release.yml": RELEASE_YML}
 CHECK_NAME_REUSES = [
     rf"""(?:^|[{{,])\s*["']?{REQUIRED_IMAGE_CHECK}["']?\s*:""",
     rf"""\bname\s*:\s*["']?{REQUIRED_IMAGE_CHECK}["']?\s*(?:[,}}#]|$)""",
@@ -793,11 +795,15 @@ SHADOW_WORKFLOWS = {
 
 
 def assert_no_other_workflow_reuses_the_image_check_name(workflows):
-    for path in sorted(workflows.rglob("*")):
-        if path.is_file() and path != workflows / IMAGE_SCAN.name:
-            text = path.read_text()
-            for reuse in CHECK_NAME_REUSES:
-                assert not re.search(reuse, text, re.MULTILINE | re.IGNORECASE), path
+    others = {
+        path.relative_to(workflows).as_posix(): path.read_bytes()
+        for path in sorted(workflows.rglob("*"))
+        if path.is_file() and path != workflows / IMAGE_SCAN.name
+    }
+    assert others == {name: pin.encode() for name, pin in OTHER_WORKFLOWS.items()}
+    for name, pin in OTHER_WORKFLOWS.items():
+        for reuse in CHECK_NAME_REUSES:
+            assert not re.search(reuse, pin, re.MULTILINE | re.IGNORECASE), name
 
 
 def test_no_other_workflow_reuses_the_required_image_check_name():
@@ -809,6 +815,30 @@ def test_the_check_name_check_refuses_another_workflow_that_reuses_it(tmp_path, 
     workflows = tmp_path / "workflows"
     shutil.copytree(IMAGE_SCAN.parent, workflows)
     (workflows / "shadow.yml").write_text(f"name: shadow\non:\n  pull_request:\n{shadow}")
+    with pytest.raises(AssertionError):
+        assert_no_other_workflow_reuses_the_image_check_name(workflows)
+
+
+RESOLVED_SHADOW_JOBS = {
+    "escaped_dash_job_id": '  "image\\x2dscan":\n    runs-on: ubuntu-latest\n',
+    "escaped_dash_name": '  shadow:\n    name: "image\\x2dscan"\n    runs-on: ubuntu-latest\n',
+    "folded_name": "  shadow:\n    name: >-\n      image-scan\n    runs-on: ubuntu-latest\n",
+    "anchored_name": "  shadow:\n    name: &check image-scan\n    runs-on: ubuntu-latest\n",
+    "tagged_name": "  shadow:\n    name: !!str image-scan\n    runs-on: ubuntu-latest\n",
+    "expression_name": "  shadow:\n    name: ${{ 'image-scan' }}\n    runs-on: ubuntu-latest\n",
+    "matrix_name": (
+        "  shadow:\n    strategy:\n      matrix:\n        check: [image-scan]\n"
+        "    name: ${{ matrix.check }}\n    runs-on: ubuntu-latest\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("job", RESOLVED_SHADOW_JOBS.values(), ids=RESOLVED_SHADOW_JOBS.keys())
+def test_the_check_name_check_refuses_a_ci_job_that_resolves_to_it(tmp_path, job):
+    workflows = tmp_path / "workflows"
+    shutil.copytree(IMAGE_SCAN.parent, workflows)
+    ci = workflows / "ci.yml"
+    ci.write_bytes(ci.read_bytes() + b"\n" + job.encode())
     with pytest.raises(AssertionError):
         assert_no_other_workflow_reuses_the_image_check_name(workflows)
 

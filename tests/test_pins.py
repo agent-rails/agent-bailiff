@@ -363,6 +363,182 @@ jobs:
 """
 
 
+CI_YML = (
+    r"""name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --require-hashes -r requirements-ci.txt
+      - run: python -m pip install --no-deps --no-build-isolation -e .
+      - run: python -m pip check
+      - run: ruff check
+      - run: ruff format --check
+      - run: mypy
+      - run: sh adapters/agentgateway/scripts/fetch_gateway.sh
+      - run: sudo useradd --no-create-home --groups "$(id -gn)" bailiff-other
+      - run: |
+          python -m venv "$RUNNER_TEMP/aw030"
+          "$RUNNER_TEMP/aw030/bin/python" -m pip install --require-hashes -r requirements-aw030.txt
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: benchmarks/nativeload/go.mod
+          cache: false
+      - run: pytest -q
+        env:
+          AGENT_BAILIFF_TEST_GO: "1"
+          AGENT_BAILIFF_TEST_OTHER_USER: bailiff-other
+          AW_030_VENV: ${{ runner.temp }}/aw030
+
+  lock-exports:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.3"
+          enable-cache: false
+          require-checksums: true
+      - run: sh scripts/export-requirements.sh
+      - run: git diff --exit-code
+
+  install-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.3"
+          enable-cache: false
+          require-checksums: true
+      - run: python -m pip install --require-hashes -r requirements-ci.txt
+      - run: pytest -q -rs tests/test_install_smoke.py | tee "$RUNNER_TEMP/pytest.out"
+        env:
+          AGENT_BAILIFF_TEST_INSTALL: "1"
+      - run: "! grep -q skipped \"$RUNNER_TEMP/pytest.out\""
+
+  quickstart-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMPOSE_FILE: examples/quickstart/compose.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --require-hashes -r requirements-ci.txt
+      - run: python -m pip install --no-deps --no-build-isolation -e .
+      - run: python -m pip check
+      - run: sh adapters/agentgateway/scripts/fetch_gateway.sh
+      - run: sudo useradd --no-create-home --user-group bailiff-agent
+      - run: |
+          sudo install -d -o "$(id -un)" -m 0755 /opt/bailiff-agent
+          python -m venv /opt/bailiff-agent
+          /opt/bailiff-agent/bin/python -m pip install --require-hashes -r requirements-ci.txt
+          /opt/bailiff-agent/bin/python -m pip install --no-deps --no-build-isolation .
+          /opt/bailiff-agent/bin/python -m pip check
+      - run: pytest -q -rs tests/test_quickstart_default.py tests/test_adopt_stack.py"""
+    r""" tests/test_quickstart_tls.py tests/test_quickstart_github.py | tee "$RUNNER_TEMP/pytest.out"
+        env:
+          AGENT_BAILIFF_TEST_QUICKSTART: "1"
+          AGENT_BAILIFF_TEST_AGENT_USER: bailiff-agent
+          AGENT_BAILIFF_TEST_AGENT_PYTHON: /opt/bailiff-agent/bin/python
+      - run: docker compose --profile gitea --profile spike up --detach --wait
+        env:
+          UPSTREAM: gitea
+      - run: |
+          docker compose --profile gitea exec -T gitea gitea admin user create --username agentops \
+            --password "$(openssl rand -hex 16)" --email agentops@example.invalid"""
+    r""" --must-change-password=false
+          umask 077
+          docker compose --profile gitea exec -T gitea gitea admin user generate-access-token --username"""
+    r""" agentops \
+            --token-name quickstart --raw --scopes read:user > "$RUNNER_TEMP/gitea-token"
+      - run: pytest -q -rs tests/test_quickstart_spike.py | tee --append "$RUNNER_TEMP/pytest.out"
+        env:
+          AGENT_BAILIFF_TEST_GITEA_MCP_URL: http://127.0.0.1:18080/mcp
+          AGENT_BAILIFF_TEST_GITEA_TOKEN_FILE: ${{ runner.temp }}/gitea-token
+          AGENT_BAILIFF_TEST_GITEA_USER: agentops
+      - run: pytest -q -rs tests/test_quickstart_stack.py tests/test_quickstart.py"""
+    r""" tests/test_quickstart_trace.py tests/test_quickstart_canary.py | tee --append "$RUNNER_TEMP/pytest.out"
+        env:
+          AGENT_BAILIFF_TEST_QUICKSTART: "1"
+      - run: pytest -q -rs tests/test_quickstart_load.py | tee --append "$RUNNER_TEMP/pytest.out"
+        env:
+          AGENT_BAILIFF_TEST_QUICKSTART: "1"
+          AGENT_BAILIFF_TEST_QUICKSTART_LOAD: "1"
+      - run: cat benchmarks/quickstart-*.json
+      - run: "! grep -q skipped \"$RUNNER_TEMP/pytest.out\""
+      - if: always()
+        run: docker compose --profile "*" down --volumes --remove-orphans
+        env:
+          UPSTREAM: gitea
+
+  live-run-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --require-hashes -r requirements-ci.txt
+      - run: python -m pip install --no-deps --no-build-isolation -e .
+      - run: python -m pip check
+      - run: >-
+          pytest -q -rs tests/test_live_run_container.py
+          --deselect tests/test_live_run_container.py::test_kubectl_reads_the_mounted_kubeconfig
+          --deselect tests/test_live_run_container.py::test_docker_stop_runs_teardown
+          | tee "$RUNNER_TEMP/pytest.out"
+        env:
+          AGENT_BAILIFF_TEST_LIVE_RUN_IMAGE: "1"
+      - run: "! grep -q skipped \"$RUNNER_TEMP/pytest.out\""
+"""
+)
+
+
 def assert_the_workflow_is_pinned(path, pin):
     assert path.read_bytes() == pin.encode()
 
@@ -375,7 +551,15 @@ def test_release_publishes_only_from_the_pypi_environment_after_building_within_
     assert_the_workflow_is_pinned(RELEASE, RELEASE_YML)
 
 
-PINNED_WORKFLOWS = {"pins": (PIN_CHECK, PIN_CHECK_YML), "release": (RELEASE, RELEASE_YML)}
+def test_ci_runs_exactly_the_reviewed_workflow():
+    assert_the_workflow_is_pinned(WORKFLOW, CI_YML)
+
+
+PINNED_WORKFLOWS = {
+    "ci": (WORKFLOW, CI_YML),
+    "pins": (PIN_CHECK, PIN_CHECK_YML),
+    "release": (RELEASE, RELEASE_YML),
+}
 
 
 @pytest.mark.parametrize("workflow", PINNED_WORKFLOWS.values(), ids=PINNED_WORKFLOWS.keys())
