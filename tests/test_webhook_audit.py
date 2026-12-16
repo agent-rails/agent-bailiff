@@ -2814,6 +2814,25 @@ def test_two_echoed_token_fragments_are_redacted_apart():
     assert transport_echo(echo) == "a [redacted] b [redacted] c"
 
 
+def percent_encoded(text, case=str.upper):
+    return "".join(case(f"%{ord(character):02x}") for character in text)
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        percent_encoded(AUDIT_TOKEN),
+        percent_encoded(AUDIT_TOKEN, str.lower),
+        AUDIT_TOKEN.replace(".", "%2E"),
+        AUDIT_TOKEN[:20] + percent_encoded(AUDIT_TOKEN[20:60]) + AUDIT_TOKEN[60:],
+        percent_encoded(AUDIT_TOKEN[:10]),
+    ],
+    ids=["every-character", "lower-case-hex", "dots", "middle", "prefix-10"],
+)
+def test_a_percent_encoded_echoed_token_is_redacted(echo):
+    assert transport_echo(f"GET /x?token={echo}&y=%41") == "GET /x?token=[redacted]&y=%41"
+
+
 def test_an_echoed_token_fragment_shorter_than_8_characters_is_printed_as_sent():
     fragment = AUDIT_TOKEN[PAYLOAD_START + 30 : PAYLOAD_START + 37]
     assert transport_echo(f"BadStatusLine {fragment} end") == f"BadStatusLine {fragment} end"

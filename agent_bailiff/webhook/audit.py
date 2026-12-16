@@ -80,6 +80,7 @@ MAX_SLICE_BYTES = 1 << 20
 MAX_BOUND_GROUPS = 5_000
 MAX_CONTINUE_LENGTH = 4096
 REDACTED_FRAGMENT = 8
+PERCENT_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 NODE_NAME_MAX_LENGTH = 253
 LONG_NODE_NAME = f"webhook audit API returned a node name longer than {NODE_NAME_MAX_LENGTH} characters"
 GROUP_NAME_MAX_LENGTH = 1024
@@ -459,6 +460,22 @@ def _incomplete(inventory: str, problem: object, remedy: str | None = "rerun aud
     return AuditIncomplete(f"{message}; {remedy}" if remedy else message)
 
 
+def _percent_decoded(text: str) -> tuple[str, list[tuple[int, int]]]:
+    if "%" not in text:
+        return text, [(index, index + 1) for index in range(len(text))]
+    characters: list[str] = []
+    spans: list[tuple[int, int]] = []
+    index = 0
+    while index < len(text):
+        escape = PERCENT_ESCAPE.match(text, index)
+        code = int(escape[1], 16) if escape else 0x80
+        width = 3 if code < 0x80 else 1
+        characters.append(chr(code) if code < 0x80 else text[index])
+        spans.append((index, index + width))
+        index += width
+    return "".join(characters), spans
+
+
 def _review_failure(failure: BaseException) -> BaseException:
     if isinstance(failure, RuntimeError):
         return AuditIncomplete(f"webhook audit incomplete, an access review failed: {failure}")
@@ -732,15 +749,20 @@ class WebhookAudit:
         return [_escaped(self._redact(problem)) for problem in problems]
 
     def _redact(self, text: str) -> str:
-        covered = [False] * len(text)
+        decoded, spans = _percent_decoded(text)
+        hidden = [False] * len(decoded)
         for secret in (self._token, *self._token.split(".")):
-            start = text.find(secret) if secret else -1
+            start = decoded.find(secret) if secret else -1
             while start != -1:
-                covered[start : start + len(secret)] = [True] * len(secret)
-                start = text.find(secret, start + 1)
-        for start in range(len(text) - REDACTED_FRAGMENT + 1):
-            if text[start : start + REDACTED_FRAGMENT] in self._fragments:
-                covered[start : start + REDACTED_FRAGMENT] = [True] * REDACTED_FRAGMENT
+                hidden[start : start + len(secret)] = [True] * len(secret)
+                start = decoded.find(secret, start + 1)
+        for start in range(len(decoded) - REDACTED_FRAGMENT + 1):
+            if decoded[start : start + REDACTED_FRAGMENT] in self._fragments:
+                hidden[start : start + REDACTED_FRAGMENT] = [True] * REDACTED_FRAGMENT
+        covered = [False] * len(text)
+        for (begin, end), is_hidden in zip(spans, hidden, strict=True):
+            if is_hidden:
+                covered[begin:end] = [True] * (end - begin)
         shown: list[str] = []
         for index, character in enumerate(text):
             if not covered[index]:
