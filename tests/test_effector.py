@@ -839,25 +839,40 @@ def test_the_retries_a_token_refusal_suppressed_are_counted_once_its_release_exp
 def test_a_success_read_before_a_failure_does_not_clear_it_after(token_file, caplog, monkeypatch):
     instance, _, _ = effector(token_file)
     client = instance._client
-    observed, resume = threading.Event(), threading.Event()
+    observed, waiting, resume = threading.Event(), threading.Event(), threading.Event()
+    lock = client._problem_lock
+
+    class AnnouncedLock:
+        def __enter__(self):
+            acquired = lock.acquire(blocking=False)
+            if threading.current_thread().name == "failure":
+                waiting.set()
+            if not acquired:
+                lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
 
     def paused_after_reading(token, now):
         result = expired(token, now)
         if threading.current_thread().name == "success":
             observed.set()
-            resume.wait(5)
+            resume.wait()
         return result
 
+    monkeypatch.setattr(client, "_problem_lock", AnnouncedLock())
     monkeypatch.setattr("agent_bailiff.effector.kubernetes.expired", paused_after_reading)
     success = threading.Thread(target=client.token_state, name="success")
     failure = threading.Thread(target=client.token_state, name="failure")
     with caplog.at_level(logging.ERROR, logger="agent_bailiff.effector.kubernetes"):
-        success.start()
-        assert observed.wait(5)
-        os.chmod(token_file, 0o644)
-        failure.start()
-        failure.join(0.5)
-        resume.set()
+        try:
+            success.start()
+            assert observed.wait(5)
+            os.chmod(token_file, 0o644)
+            failure.start()
+            assert waiting.wait(5)
+        finally:
+            resume.set()
         success.join()
         failure.join()
         assert client.token_state() == "unusable"
