@@ -248,10 +248,14 @@ def test_the_rule_pins_the_same_writers_as_the_docket_readers():
     assert rule_module.GRANT_PIN == b.GRANT_PIN
 
 
-def test_the_gateway_reads_its_config_read_only(config):
-    for name in ("gateway", "gateway-check"):
-        mounts = {volume["source"]: volume for volume in config["services"][name]["volumes"]}
-        assert mounts["gateway-config"]["read_only"] is True
+def test_only_gateway_init_writes_the_gateway_config(config):
+    readers = set()
+    for name, service in config["services"].items():
+        mounts = {volume["source"]: volume for volume in service.get("volumes", [])}
+        if "gateway-config" in mounts and name != "gateway-init":
+            assert mounts["gateway-config"].get("read_only") is True, name
+            readers.add(name)
+    assert {"gateway", "gateway-check"} <= readers
 
 
 def test_no_agentgateway_service_sets_an_environment(config):
