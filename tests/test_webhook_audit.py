@@ -2965,6 +2965,27 @@ def test_an_echoed_token_fragment_shorter_than_8_characters_is_printed_as_sent()
     assert transport_echo(f"BadStatusLine {fragment} end") == f"BadStatusLine {fragment} end"
 
 
+def test_redacting_a_long_echo_of_a_repeated_token_part_takes_linear_time():
+    token = AUDIT_TOKEN.rsplit(".", 1)[0] + "." + "a" * 600
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        EchoingTransport(manifests, "a" * 1_000_000),
+        token,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        clock=lambda: NOW,
+    )
+    started = time.perf_counter()
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    elapsed = time.perf_counter() - started
+    assert str(raised.value).endswith(" failed: [redacted]; rerun audit")
+    assert elapsed < 2.0
+
+
 NODE_RBAC = "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit"
 BINDING_RBAC = "grant the audit account list on role bindings with agent-bailiff effector manifests, then rerun audit"
 INVENTORY_LISTS = [

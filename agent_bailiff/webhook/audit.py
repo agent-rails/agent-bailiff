@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
+import heapq
 import itertools
 import json
 import math
@@ -11,7 +12,7 @@ import re
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, NamedTuple, TypeVar
 
@@ -464,20 +465,39 @@ def _incomplete(inventory: str, problem: object, remedy: str | None = "rerun aud
     return AuditIncomplete(f"{message}; {remedy}" if remedy else message)
 
 
-def _percent_decoded(text: str) -> tuple[str, list[tuple[int, int]]]:
+def _percent_decoded(text: str) -> tuple[str, Sequence[int]]:
     if "%" not in text:
-        return text, [(index, index + 1) for index in range(len(text))]
+        return text, range(len(text) + 1)
     characters: list[str] = []
-    spans: list[tuple[int, int]] = []
+    starts: list[int] = []
     index = 0
     while index < len(text):
         escape = PERCENT_ESCAPE.match(text, index)
         code = int(escape[1], 16) if escape else 0x80
-        width = 3 if code < 0x80 else 1
         characters.append(chr(code) if code < 0x80 else text[index])
-        spans.append((index, index + width))
-        index += width
-    return "".join(characters), spans
+        starts.append(index)
+        index += 3 if code < 0x80 else 1
+    starts.append(index)
+    return "".join(characters), starts
+
+
+def _occurrences(text: str, needle: str) -> Iterator[tuple[int, int]]:
+    start = text.find(needle)
+    while start != -1:
+        yield start, start + len(needle)
+        start = text.find(needle, start + 1)
+
+
+def _merged(runs: Iterable[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+    begin, end = 0, -1
+    for start, stop in runs:
+        if start > end:
+            if end >= 0:
+                yield begin, end
+            begin = start
+        end = max(end, stop)
+    if end >= 0:
+        yield begin, end
 
 
 def _review_failure(failure: BaseException) -> BaseException:
@@ -568,6 +588,7 @@ class WebhookAudit:
         self._fragments = {
             token[start : start + REDACTED_FRAGMENT] for start in range(len(token) - REDACTED_FRAGMENT + 1)
         }
+        self._short_secrets = {part for part in (token, *token.split(".")) if 0 < len(part) < REDACTED_FRAGMENT}
         self._manifests = manifests
         self._namespace = effector_namespace
         self._account = effector_account
@@ -757,26 +778,20 @@ class WebhookAudit:
         return shown
 
     def _redact(self, text: str) -> str:
-        decoded, spans = _percent_decoded(text)
-        hidden = [False] * len(decoded)
-        for secret in (self._token, *self._token.split(".")):
-            start = decoded.find(secret) if secret else -1
-            while start != -1:
-                hidden[start : start + len(secret)] = [True] * len(secret)
-                start = decoded.find(secret, start + 1)
-        for start in range(len(decoded) - REDACTED_FRAGMENT + 1):
-            if decoded[start : start + REDACTED_FRAGMENT] in self._fragments:
-                hidden[start : start + REDACTED_FRAGMENT] = [True] * REDACTED_FRAGMENT
-        covered = [False] * len(text)
-        for (begin, end), is_hidden in zip(spans, hidden, strict=True):
-            if is_hidden:
-                covered[begin:end] = [True] * (end - begin)
+        decoded, starts = _percent_decoded(text)
+        fragments = (
+            (start, start + REDACTED_FRAGMENT)
+            for start in range(len(decoded) - REDACTED_FRAGMENT + 1)
+            if decoded[start : start + REDACTED_FRAGMENT] in self._fragments
+        )
+        runs = [_merged(fragments), *(_merged(_occurrences(decoded, secret)) for secret in self._short_secrets)]
         shown: list[str] = []
-        for index, character in enumerate(text):
-            if not covered[index]:
-                shown.append(character)
-            elif index == 0 or not covered[index - 1]:
-                shown.append("[redacted]")
+        last = 0
+        for begin, end in _merged(heapq.merge(*runs)):
+            shown.append(text[last : starts[begin]])
+            shown.append("[redacted]")
+            last = starts[end]
+        shown.append(text[last:])
         return "".join(shown)
 
     def _check(self) -> tuple[list[str], int]:
