@@ -741,6 +741,15 @@ def test_check_reports_row_over_64k(state, store, backend):
     assert store.get(*BINDING) == StoredCredential(sized(65537), frozenset())
 
 
+def test_check_reports_secret_over_byte_share(store):
+    store.put(*BINDING, sized(40960))
+    assert store.check(byte_share=16384) == CredentialCheck(
+        1, (CredentialProblem(*BINDING, "secret exceeds per-tenant in-flight share (16384 bytes)"),)
+    )
+    assert store.check(byte_share=40960) == CredentialCheck(1, ())
+    assert store.check() == CredentialCheck(1, ())
+
+
 def test_check_reports_a_credential_that_does_not_decrypt(state, store):
     store.put(*BINDING, SECRET)
     connection = sqlite3.connect(state / "credentials.db")

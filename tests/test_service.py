@@ -954,7 +954,7 @@ def test_put_credential_refuses_a_store_the_disk_cannot_grow_and_names_it(deploy
     directory = deployment.custodian
     path = directory / "credentials.db"
     CredentialStore.create(path, LocalBackend.generate(directory / "kek")).close()
-    grown = b"Bearer grown-" + b"g" * 20000
+    grown = b"Bearer grown-" + b"g" * 16000
     arguments = ["custodian", "put-credential", "--config", str(deployment.paths["custodian"])]
     process = subprocess.run(
         [sys.executable, "-c", PUT_UNDER_FILE_SIZE_LIMIT, str(path), *arguments, "--tenant", TENANT]
@@ -979,6 +979,63 @@ def test_put_credential_refuses_an_exception_a_credential_does_not_need(deployme
     assert "can be redacted" in capsys.readouterr().err
     with pytest.raises(CredentialUnavailable):
         stored(deployment)
+
+
+def sized(length):
+    return b"Bearer " + b"a" * (length - len(b"Bearer "))
+
+
+def set_inflight(deployment, **inflight):
+    document = mutate(deployment.documents["custodian"], lambda doc: doc.update(inflight))
+    write_owned(deployment.paths["custodian"], document)
+
+
+def test_put_credential_refuses_a_secret_one_byte_over_the_tenant_byte_share(deployment, capsys):
+    assert put_credential(deployment, sized(16385) + b"\n") == cli.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "per-tenant in-flight byte share of 16384 bytes" in captured.err
+    for key in ("inflight_max_bytes", "inflight_per_tenant", "inflight_max"):
+        assert key in captured.err
+    assert b"a" * 64 not in captured.err.encode()
+    with pytest.raises(CredentialUnavailable):
+        stored(deployment)
+
+
+def test_put_credential_accepts_a_secret_at_the_tenant_byte_share(deployment, capsys):
+    assert put_credential(deployment, sized(16384) + b"\n") == 0
+    assert stored(deployment) == StoredCredential(sized(16384), frozenset())
+
+
+def test_put_credential_accepts_64_kib_at_the_default_bounds(deployment, capsys):
+    set_inflight(deployment, inflight_max=4096, inflight_max_bytes=8 << 20, inflight_per_tenant=512)
+    assert put_credential(deployment, sized(65536)) == 0
+    assert stored(deployment) == StoredCredential(sized(65536), frozenset())
+
+
+def test_put_credential_refuses_every_secret_when_the_byte_share_is_zero(deployment, capsys):
+    set_inflight(deployment, inflight_max_bytes=63, inflight_per_tenant=1)
+    assert put_credential(deployment, SECRET + b"\n") == cli.EXIT_REFUSED
+    assert "per-tenant in-flight byte share of 0 bytes" in capsys.readouterr().err
+    with pytest.raises(CredentialUnavailable):
+        stored(deployment)
+
+
+def test_check_credentials_reports_a_credential_over_a_shrunk_byte_share(deployment, capsys):
+    store_bound(deployment, sized(16384))
+    assert check_credentials(deployment) == 0
+    capsys.readouterr()
+    set_inflight(deployment, inflight_per_tenant=8)
+    assert check_credentials(deployment) == cli.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert [json.loads(line) for line in captured.out.splitlines()] == [
+        {
+            "credential_id": "deploy-api",
+            "problem": "secret exceeds per-tenant in-flight share (8192 bytes)",
+            "target": "deploy.example",
+            "tenant": TENANT,
+        }
+    ]
 
 
 def check_credentials(deployment):

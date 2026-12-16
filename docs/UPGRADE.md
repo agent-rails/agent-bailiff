@@ -299,7 +299,9 @@ At the defaults (8 MiB, 512, 4096) the share is 1 MiB (1,048,576 bytes). A relea
 - An effector binding's release holds the signed release token, up to 16,384 bytes, against the share. A share under 16 KiB refuses the largest tokens.
 - If the share is 0 (`inflight_max_bytes` x `inflight_per_tenant` < `inflight_max`), every release is refused. The custodian logs a warning at start: `the per-tenant in-flight byte share (...) is 0`. It also warns when the share is not below `inflight_max_bytes` (`inflight_per_tenant` >= `inflight_max`), which leaves no byte isolation between tenants.
 
-Before upgrading, check the share your config gives against your largest credential header value, and raise `inflight_max_bytes` or `inflight_per_tenant` if it is smaller.
+- `put-credential` refuses a credential longer than the share, naming `inflight_max_bytes`, `inflight_per_tenant` and `inflight_max`, and stores nothing. `check-credentials` reports a stored credential longer than the share as `secret exceeds per-tenant in-flight share (N bytes)`.
+
+Before upgrading, run `agent-bailiff custodian check-credentials` with the new release against your custodian config, and raise `inflight_max_bytes` or `inflight_per_tenant` if it reports a credential over the share. After any later change to an `inflight_*` key, restart the custodian and run `check-credentials` again.
 
 ### Rollback
 

@@ -253,6 +253,13 @@ def put_credential(
     accept_unredactable: bool = False,
     accept_broader: bool = False,
 ) -> None:
+    share = _byte_share(settings)
+    if len(secret) > share:
+        raise ValueError(
+            f"secret is longer than the per-tenant in-flight byte share of {share} bytes "
+            "(inflight_max_bytes x inflight_per_tenant // inflight_max), so every release of it would be refused; "
+            "raise inflight_max_bytes or inflight_per_tenant in the custodian config"
+        )
     store = CredentialStore.open(settings.credentials, LocalBackend.load(settings.kek))
     try:
         store.put(
@@ -276,7 +283,7 @@ def check_credentials(settings: CustodianSettings) -> CredentialCheck:
     }
     store = CredentialStore.open(settings.credentials, LocalBackend.load(settings.kek))
     try:
-        return store.check(required)
+        return store.check(required, byte_share=_byte_share(settings))
     finally:
         store.close()
 
