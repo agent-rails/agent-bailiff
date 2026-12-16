@@ -79,6 +79,7 @@ MAX_INVENTORY_OBJECTS = 50_000
 MAX_SLICE_BYTES = 1 << 20
 MAX_BOUND_GROUPS = 5_000
 MAX_CONTINUE_LENGTH = 4096
+REDACTED_FRAGMENT = 8
 NODE_NAME_MAX_LENGTH = 253
 LONG_NODE_NAME = f"webhook audit API returned a node name longer than {NODE_NAME_MAX_LENGTH} characters"
 GROUP_NAME_MAX_LENGTH = 1024
@@ -543,6 +544,9 @@ class WebhookAudit:
         self._transport = transport
         self._clock = clock
         self._token = token
+        self._fragments = {
+            token[start : start + REDACTED_FRAGMENT] for start in range(len(token) - REDACTED_FRAGMENT + 1)
+        }
         self._manifests = manifests
         self._namespace = effector_namespace
         self._account = effector_account
@@ -728,10 +732,22 @@ class WebhookAudit:
         return [_escaped(self._redact(problem)) for problem in problems]
 
     def _redact(self, text: str) -> str:
+        covered = [False] * len(text)
         for secret in (self._token, *self._token.split(".")):
-            if secret:
-                text = text.replace(secret, "[redacted]")
-        return text
+            start = text.find(secret) if secret else -1
+            while start != -1:
+                covered[start : start + len(secret)] = [True] * len(secret)
+                start = text.find(secret, start + 1)
+        for start in range(len(text) - REDACTED_FRAGMENT + 1):
+            if text[start : start + REDACTED_FRAGMENT] in self._fragments:
+                covered[start : start + REDACTED_FRAGMENT] = [True] * REDACTED_FRAGMENT
+        shown: list[str] = []
+        for index, character in enumerate(text):
+            if not covered[index]:
+                shown.append(character)
+            elif index == 0 or not covered[index - 1]:
+                shown.append("[redacted]")
+        return "".join(shown)
 
     def _check(self) -> list[str]:
         self._limit = min(self._deadline_seconds, self._expires - TOKEN_SKEW_SECONDS - self._clock())

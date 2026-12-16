@@ -2760,6 +2760,65 @@ def test_a_cut_inside_an_echoed_token_shows_no_part_of_it(segment):
     assert "webhook-ns/" + "n" * (253 - inside) + "[redacted]" in printed
 
 
+class EchoingTransport(FakeApi):
+    def __init__(self, manifests, echo):
+        super().__init__(manifests)
+        self.echo = echo
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path == NODES_PATH:
+            raise KubernetesUnavailable(self.echo)
+        return super().request(method, path, headers, body)
+
+
+def transport_echo(echo):
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        EchoingTransport(manifests, echo),
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        clock=lambda: NOW,
+    )
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    prefix = f"webhook audit incomplete, cannot read the node list: webhook audit request for {NODES_PATH} failed: "
+    message = str(raised.value)
+    assert message.startswith(prefix) and message.endswith("; rerun audit")
+    return message.removeprefix(prefix).removesuffix("; rerun audit")
+
+
+PAYLOAD_START = AUDIT_TOKEN.index(".") + 1
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        AUDIT_TOKEN[:40],
+        AUDIT_TOKEN[:8],
+        AUDIT_TOKEN[PAYLOAD_START + 30 : PAYLOAD_START + 38],
+        AUDIT_TOKEN[PAYLOAD_START - 5 : PAYLOAD_START + 5],
+        AUDIT_TOKEN[-20:],
+    ],
+    ids=["prefix-40", "prefix-8", "inside-a-part", "across-a-dot", "suffix-20"],
+)
+def test_an_echoed_token_fragment_of_8_or_more_characters_is_redacted(fragment):
+    assert transport_echo(f"BadStatusLine {fragment} end") == "BadStatusLine [redacted] end"
+
+
+def test_two_echoed_token_fragments_are_redacted_apart():
+    echo = f"a {AUDIT_TOKEN[:12]} b {AUDIT_TOKEN[PAYLOAD_START + 40 : PAYLOAD_START + 60]} c"
+    assert transport_echo(echo) == "a [redacted] b [redacted] c"
+
+
+def test_an_echoed_token_fragment_shorter_than_8_characters_is_printed_as_sent():
+    fragment = AUDIT_TOKEN[PAYLOAD_START + 30 : PAYLOAD_START + 37]
+    assert transport_echo(f"BadStatusLine {fragment} end") == f"BadStatusLine {fragment} end"
+
+
 NODE_RBAC = "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit"
 BINDING_RBAC = "grant the audit account list on role bindings with agent-bailiff effector manifests, then rerun audit"
 INVENTORY_LISTS = [
