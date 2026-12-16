@@ -318,10 +318,30 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  verify:
+  attest:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  verify:
+    needs: attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -339,6 +359,15 @@ jobs:
         run: |
           name=agent_bailiff-${TAG#v}
           test "$(ls dist | sort)" = "$(printf '%s\n' "$name-py3-none-any.whl" "$name.tar.gz")"
+      - name: Check each file was attested by this workflow run's commit and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
       - run: |
           python -m venv "$RUNNER_TEMP/release"
           "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
@@ -362,6 +391,8 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true
 """
 
 
@@ -423,6 +454,12 @@ def test_pull_requests_check_new_pins_and_a_weekly_run_checks_every_pin_against_
 
 def test_release_publishes_only_from_the_pypi_environment_after_building_within_the_ci_lock():
     assert RELEASE.read_text() == RELEASE_YML
+
+
+def test_release_attests_the_build_and_verifies_it_before_it_publishes():
+    body = RELEASE.read_text().split("\njobs:\n", 1)[1]
+    jobs = re.findall(r"^  ([a-z-]+):\n(?:    needs: (\S+)\n)?", body, re.MULTILINE)
+    assert jobs == [("build", ""), ("attest", "build"), ("verify", "attest"), ("publish", "verify")]
 
 
 def test_ci_runs_the_release_build_and_checks_what_it_built():
