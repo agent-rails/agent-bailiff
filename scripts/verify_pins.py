@@ -73,6 +73,8 @@ SERVICES_KEY = re.compile(r"""\bservices["']?\s*:""")
 NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
 INTERPOLATED = "cannot check a build input that compose interpolates"
 CACHE_FROM = "build cache_from imports layers this check does not pin"
+MODELS = "compose models pull artifacts this check does not pin"
+PROVIDER = "a service provider runs a tool this check does not pin"
 SBOM = "build sbom may only be true or false, since a generator image is not pinned"
 UNDER_TESTS = "Dockerfile is under tests/, where pins are not checked"
 SYNTAX_ARG = re.compile("BUILDKIT_SYNTAX", re.IGNORECASE)
@@ -296,7 +298,10 @@ def compose_services(root: Path, path: str, deadline: float) -> Mapping[str, Map
     )
     if result.returncode != 0:
         raise RuntimeError(excerpt(result.stderr) or f"docker compose exited {result.returncode}")
-    services = json.loads(result.stdout).get("services")
+    project = json.loads(result.stdout)
+    if "models" in project:
+        raise RuntimeError(f"{MODELS}: {', '.join(project['models'])}")
+    services = project.get("services")
     if not isinstance(services, dict):
         raise RuntimeError("docker compose config has no services")
     return services
@@ -452,6 +457,10 @@ def compose_errors(
             errors.append(f"{path}: service {name}: {UNPINNED}: image: {service.get('image')}")
         if "build" in service:
             errors += build_errors(root, path, name, service["build"], seen)
+        if "models" in service:
+            errors.append(f"{path}: service {name}: {MODELS}: {service['models']}")
+        if "provider" in service:
+            errors.append(f"{path}: service {name}: {PROVIDER}: {service['provider']}")
     images = {service.get("image") for service in resolved.values()}
     errors += [
         f"{path}:{number + 1}: {UNPINNED}: {line.strip()}"

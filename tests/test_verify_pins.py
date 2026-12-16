@@ -1910,7 +1910,34 @@ def test_a_local_build_with_a_plain_sbom_switch_is_allowed(value, repository):
     assert verify_pins.site_errors(repository, later()) == []
 
 
-NOT_COMPOSE_SERVICES ="a file that is not a compose file must not have a services key"
+MODELS = "compose models pull artifacts this check does not pin"
+PROVIDER = "a service provider runs a tool this check does not pin"
+MODEL_INPUTS = {
+    "top_level_models": (
+        f"services:\n  a:\n    image: {PINNED}\nmodels:\n  llm:\n    model: ai/smollm2\n",
+        f"examples/c.yaml: cannot resolve the compose file: {MODELS}: llm",
+    ),
+    "service_models": (
+        f"services:\n  a:\n    image: {PINNED}\n    models:\n      - llm\n",
+        f"examples/c.yaml: service a: {MODELS}: ",
+    ),
+    "provider": (
+        "services:\n  p:\n    provider:\n      type: model\n      options:\n        model: ai/smollm2\n",
+        f"examples/c.yaml: service p: {PROVIDER}: ",
+    ),
+}
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+@pytest.mark.parametrize("name", MODEL_INPUTS)
+def test_a_compose_model_or_service_provider_is_refused(name, repository):
+    text, expected = MODEL_INPUTS[name]
+    commit(repository, {"examples/c.yaml": text})
+    errors = verify_pins.site_errors(repository, later())
+    assert any(error.startswith(expected) for error in errors), errors
+
+
+NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
 
 
 @pytest.mark.parametrize(
