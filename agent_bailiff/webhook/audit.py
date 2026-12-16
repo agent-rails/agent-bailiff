@@ -79,6 +79,7 @@ MAX_INVENTORY_OBJECTS = 50_000
 MAX_SLICE_BYTES = 1 << 20
 MAX_BOUND_GROUPS = 5_000
 MAX_CONTINUE_LENGTH = 4096
+MAX_ENDPOINTS = 100
 REDACTED_FRAGMENT = 8
 PERCENT_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 NODE_NAME_MAX_LENGTH = 253
@@ -924,11 +925,17 @@ class WebhookAudit:
             raise _incomplete("EndpointSlice", exc) from None
         except PageFailed as exc:
             raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
+        checked = [(endpoint_slice, self._malformed_slice(endpoint_slice)) for endpoint_slice in slices]
+        if sum(len(item.get("endpoints") or []) for item, malformed in checked if not malformed) > MAX_ENDPOINTS:
+            raise _incomplete(
+                "EndpointSlice",
+                f"webhook audit API returned EndpointSlices with more than {MAX_ENDPOINTS} endpoints",
+                f"inspect the EndpointSlices of Service {self._webhook_namespace}/{NAME}, then rerun audit",
+            )
         problems: list[str] = []
         pods: dict[str, PodFacts | str] = {}
         ready = 0
-        for endpoint_slice in slices:
-            malformed = self._malformed_slice(endpoint_slice)
+        for endpoint_slice, malformed in checked:
             if malformed:
                 problems.append(
                     f"endpoint: webhook audit API returned {malformed}; inspect the EndpointSlices of Service "

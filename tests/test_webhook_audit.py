@@ -2120,6 +2120,32 @@ def test_an_endpoint_whose_address_its_pod_does_not_hold_is_reported_even_after_
     assert len(api.pod_paths) == 2
 
 
+def with_extra_endpoints(api, count):
+    endpoints = [{"addresses": [f"10.1.{index // 256}.{index % 256}"]} for index in range(count)]
+    api.objects[api.slices_path]["items"].append({"metadata": {"name": "extra"}, "endpoints": endpoints})
+
+
+def test_more_endpoints_than_the_cap_stop_the_audit_before_any_pod_read_or_review():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    with_extra_endpoints(api, 99)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned EndpointSlices "
+        f"with more than 100 endpoints; inspect the EndpointSlices of Service webhook-ns/{NAME}, then rerun audit"
+    )
+    assert api.pod_paths == []
+    assert api.reviews == []
+
+
+def test_endpoints_at_the_cap_are_each_checked():
+    problems = audit_problems(lambda api: with_extra_endpoints(api, 98))
+    assert len(problems) == 98
+    assert all("in EndpointSlice webhook-ns/extra does not target a webhook pod" in problem for problem in problems)
+
+
 def test_a_malformed_endpoint_slice_still_lets_the_audit_read_the_pod_of_a_good_slice():
     manifests = manifests_in("webhook-ns")
     api = PodGets(manifests)
