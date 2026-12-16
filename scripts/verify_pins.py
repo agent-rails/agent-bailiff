@@ -373,7 +373,7 @@ def link_errors(root: Path, path: str, text: str, scanned: Collection[str]) -> l
 
 
 def interpolated_inputs(build: Mapping[str, object]) -> list[tuple[str, object]]:
-    inputs = [(key, build.get(key)) for key in ("context", "dockerfile", "dockerfile_inline")]
+    inputs = [(key, value) for key, value in build.items() if key not in ("additional_contexts", "args")]
     additional = build.get("additional_contexts")
     if isinstance(additional, Mapping):
         inputs += [(f"additional_contexts {key}", value) for key, value in additional.items()]

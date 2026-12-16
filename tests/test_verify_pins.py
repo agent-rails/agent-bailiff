@@ -1789,6 +1789,26 @@ BUILDS = {
         {"examples/Dockerfile": f"FROM {PINNED}\n"},
         f"examples/c.yaml: service app: {CACHE_FROM}: ",
     ),
+    "interpolated_target": (
+        '      context: .\n      target: "${T}"\n',
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml: service app: {INTERPOLATED}: target: ${{T}}",
+    ),
+    "interpolated_network": (
+        '      context: .\n      network: "${N}"\n',
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml: service app: {INTERPOLATED}: network: ${{N}}",
+    ),
+    "interpolated_ssh": (
+        "      context: .\n      ssh:\n        - default=${S}\n",
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml: service app: {INTERPOLATED}: ssh: ",
+    ),
+    "interpolated_secrets": (
+        '      context: .\n      secrets:\n        - "${X}"\n',
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml: service app: {INTERPOLATED}: secrets: ",
+    ),
     "syntax_arg": (
         "      context: .\n      args:\n        BUILDKIT_SYNTAX: docker/dockerfile:1\n",
         {"examples/Dockerfile": f"FROM {PINNED}\n"},
