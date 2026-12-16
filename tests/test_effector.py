@@ -174,6 +174,7 @@ def effector(
     rbac_healthy=True,
     started_at=NOW - 1,
     clock=lambda: NOW + 2,
+    effector_clock=lambda: NOW + 2,
 ):
     transport = transport or FakeTransport()
     docket = docket or RecordingDocket()
@@ -185,6 +186,7 @@ def effector(
         Suspended(suspended),
         docket,
         Verified(rbac_healthy),
+        effector_clock,
     )
     return instance, transport, docket
 
@@ -326,6 +328,33 @@ def test_verifying_a_release_claims_nothing():
     assert check.verify("scale_deployment", SCALE_ARGS, release, NOW + 3) == checked
     with pytest.raises(ReleaseRefused, match="release_replayed"):
         check.claim(checked, NOW + 3)
+
+
+def test_a_release_is_not_claimed_at_or_after_its_expiry():
+    check = ReleaseCheck(CONFIG, CATALOG, NOW - 1)
+    checked = check.verify("scale_deployment", SCALE_ARGS, release_for(), NOW + 2)
+    with pytest.raises(ReleaseRefused, match="release_expired"):
+        check.claim(checked, checked.release.exp)
+    check.claim(checked, checked.release.exp - 1)
+
+
+@pytest.mark.parametrize("past", [0, 1])
+def test_a_release_that_expires_during_the_token_check_is_refused_unclaimed(token_file, monkeypatch, past):
+    clock = [NOW + 2]
+    instance, transport, docket = effector(token_file, effector_clock=lambda: clock[0])
+    release = release_for()
+    checked = instance._check.verify("scale_deployment", SCALE_ARGS, release, NOW + 2)
+    token_state = instance._client.token_state
+
+    def slow_token_state():
+        state = token_state()
+        clock[0] = checked.release.exp + past
+        return state
+
+    monkeypatch.setattr(instance._client, "token_state", slow_token_state)
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_release_expired"
+    assert (transport.requests, docket.entries) == ([], [])
+    instance._check.unclaimed(checked, NOW + 2)
 
 
 def test_a_verified_release_from_before_the_start_is_refused_at_claim():

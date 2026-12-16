@@ -75,6 +75,7 @@ class Effector:
         suspension: SuspensionCheck,
         docket: DocketWriter,
         rbac: RbacCheck,
+        clock: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
         self._config = config
         self._catalog = catalog
@@ -83,6 +84,7 @@ class Effector:
         self._suspension = suspension
         self._docket = docket
         self._rbac = rbac
+        self._clock = clock
         self._token_refusals: dict[tuple[str, str], _TokenRefusal] = {}
         self._token_refusals_due: float = math.inf
         self._token_refusals_lock = threading.Lock()
@@ -109,6 +111,7 @@ class Effector:
                 self._log_token_refusal("token_unchecked", checked, now)
                 return _error("token_unchecked")
             self._expire_token_refusals(now)
+            now = self._clock()
             self._check.claim(checked, now)
         except ReleaseRefused as refusal:
             logger.warning("effector refused a call: %s", refusal.reason)

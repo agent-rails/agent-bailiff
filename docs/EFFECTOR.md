@@ -32,6 +32,7 @@ The same catalog produces the gateway routes and decide's resource for each call
    - the operation's tool equals the release's, the arguments match the catalog schema exactly, and the derived resource and argument digest equal the release's;
    - the release was issued after the second in which the effector started, and its op_id has not been used within the release lifetime;
    - the installed effector token can be read, passes the lifetime rule and has an `exp` after the effector's clock; otherwise the call is refused with `effector_token_unusable` or `effector_token_expired`, or with `effector_token_unchecked` if the check itself fails, and logged with its op_id, tenant and task (Running it);
+   - the release has not expired by the effector's clock, read again after the token check, so a call that waited on that check is not claimed after its release's `exp` (`effector_release_expired`, unclaimed);
    - the op_id is still unused and fewer than 65,536 unexpired releases are tracked (`effector_busy`). Passing this claims the op_id. This is effector-local; admission is stateless and accepts replay of the exact released change until the webhook's clock reaches the release's expiry;
    - the last clean RBAC check is at most 120 s old, and for restarts and writes the schema and webhook checks below hold.
 
