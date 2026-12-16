@@ -667,6 +667,34 @@ def test_a_broken_token_logs_its_traceback_once_per_change(token_file, caplog):
     assert events == ["effector_token_unusable"] * 6
 
 
+def test_a_success_read_before_a_failure_does_not_clear_it_after(token_file, caplog, monkeypatch):
+    instance, _, _ = effector(token_file)
+    client = instance._client
+    observed, resume = threading.Event(), threading.Event()
+
+    def paused_after_reading(token, now):
+        result = expired(token, now)
+        if threading.current_thread().name == "success":
+            observed.set()
+            resume.wait(5)
+        return result
+
+    monkeypatch.setattr("agent_bailiff.effector.kubernetes.expired", paused_after_reading)
+    success = threading.Thread(target=client.token_state, name="success")
+    failure = threading.Thread(target=client.token_state, name="failure")
+    with caplog.at_level(logging.ERROR, logger="agent_bailiff.effector.kubernetes"):
+        success.start()
+        assert observed.wait(5)
+        os.chmod(token_file, 0o644)
+        failure.start()
+        failure.join(0.5)
+        resume.set()
+        success.join()
+        failure.join()
+        assert client.token_state() == "unusable"
+    assert len([record for record in caplog.records if record.exc_info is not None]) == 1
+
+
 def test_an_unverified_call_is_not_told_that_the_token_expired(token_file):
     token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 600) + "\n")
     instance, _, _ = effector(token_file)

@@ -75,6 +75,10 @@ class TokenUnchecked(RequestUnsent):
 
 
 TokenState = Literal["usable", "expired", "unusable", "unchecked"]
+TOKEN_PROBLEMS: dict[TokenState, str] = {
+    "unusable": "the effector token cannot be used",
+    "unchecked": "the effector token could not be checked before the claim",
+}
 
 
 class DeadlinePassed(KubernetesUnavailable):
@@ -318,24 +322,22 @@ class KubernetesClient:
         self._problem_lock = threading.Lock()
 
     def token_state(self) -> TokenState:
-        try:
-            state: TokenState = "expired" if expired(self._read_token(), self._clock()) else "usable"
-        except TokenUnusable as exc:
-            return self._report("unusable", "the effector token cannot be used", exc)
-        except Exception as exc:
-            return self._report("unchecked", "the effector token could not be checked before the claim", exc)
         with self._problem_lock:
-            self._problem = None
-        return state
-
-    def _report(self, state: TokenState, message: str, exc: Exception) -> TokenState:
-        problem = (state, f"{type(exc).__name__}: {exc}")
-        with self._problem_lock:
-            changed = problem != self._problem
+            state, failure = self._check_token()
+            problem = None if failure is None else (state, f"{type(failure).__name__}: {failure}")
+            changed = problem is not None and problem != self._problem
             self._problem = problem
         if changed:
-            logger.error(message, exc_info=exc)
+            logger.error(TOKEN_PROBLEMS[state], exc_info=failure)
         return state
+
+    def _check_token(self) -> tuple[TokenState, Exception | None]:
+        try:
+            return ("expired" if expired(self._read_token(), self._clock()) else "usable"), None
+        except TokenUnusable as exc:
+            return "unusable", exc
+        except Exception as exc:
+            return "unchecked", exc
 
     def _read_token(self) -> str:
         try:
