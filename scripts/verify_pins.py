@@ -63,6 +63,7 @@ NOT_COMPOSE = (".trivyignore.yaml",)
 SERVICES_KEY = re.compile(r"""\bservices["']?\s*:""")
 NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
 INTERPOLATED = "cannot check a build input that compose interpolates"
+UNDER_TESTS = "Dockerfile is under tests/, where pins are not checked"
 SYNTAX_ARG = re.compile("BUILDKIT_SYNTAX", re.IGNORECASE)
 PINNED_SYNTAX_ARG = re.compile(rf"\s*(?:BUILDKIT_SYNTAX: |- BUILDKIT_SYNTAX=){PINNED.pattern}")
 COMPOSE_LINK = re.compile(r"""\b(?:include|extends)["']?\s*:""")
@@ -401,6 +402,8 @@ def build_errors(root: Path, path: str, name: str, build: object, seen: set[str]
     if not file.is_relative_to(real_root) or not file.is_file():
         return [*errors, f"{prefix}: Dockerfile is not a file in the repository: {dockerfile}"]
     relative = file.relative_to(real_root).as_posix()
+    if relative.startswith("tests/") and not path.startswith("tests/"):
+        return [*errors, f"{prefix}: {UNDER_TESTS}: {relative}"]
     if relative in seen:
         return errors
     seen.add(relative)

@@ -1681,6 +1681,7 @@ def test_an_unpinned_image_behind_a_quoted_services_key_and_under_tests_is_refus
 LOCAL_BUILD = "services:\n  app:\n    image: app:dev\n    pull_policy: never\n    build:\n"
 INTERPOLATED = "cannot check a build input that compose interpolates"
 NOT_A_CONTEXT = "service app: build context is not a directory in the repository: "
+UNDER_TESTS = "Dockerfile is under tests/, where pins are not checked"
 BUILDS = {
     "dockerfile_inline": (
         "      context: .\n      dockerfile_inline: |\n        FROM evil:latest\n",
@@ -1690,7 +1691,7 @@ BUILDS = {
     "dockerfile_under_tests": (
         "      context: ..\n      dockerfile: tests/Dockerfile\n",
         {"tests/Dockerfile": "FROM evil:latest\n"},
-        f"examples/c.yaml: tests/Dockerfile: {UNPINNED}: FROM evil:latest",
+        f"examples/c.yaml: service app: {UNDER_TESTS}: tests/Dockerfile",
     ),
     "dockerfile_outside": (
         "      context: .\n      dockerfile: /etc/hosts\n",
@@ -1770,11 +1771,41 @@ def test_a_local_build_that_pulls_an_unpinned_or_remote_input_is_refused(name, r
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
-def test_a_local_build_whose_dockerfile_under_tests_is_pinned_is_allowed(repository):
+@pytest.mark.parametrize(
+    ("build", "dockerfile"),
+    [
+        ("      context: ..\n      dockerfile: tests/Dockerfile\n", "tests/Dockerfile"),
+        ("      context: ../tests\n", "tests/Dockerfile"),
+    ],
+)
+def test_a_local_build_from_a_pinned_dockerfile_under_tests_is_refused(build, dockerfile, repository):
     commit(
         repository,
         {
-            "examples/c.yaml": LOCAL_BUILD + "      context: ..\n      dockerfile: tests/Dockerfile\n",
+            "examples/c.yaml": LOCAL_BUILD + build,
+            "tests/Dockerfile": f"FROM evil/base:1.0@sha256:{ARBITRARY}\n",
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+        },
+    )
+    resolve, calls = upstream(
+        {
+            ("python", "3.13.18-slim"): NODE,
+            ("docker.io/library/busybox", "1.37.0"): NODE,
+            ("actions/checkout", "v7.0.1"): CHECKOUT,
+        }
+    )
+    assert verify_pins.verify(repository, None, {"image": resolve, "action": resolve}) == [
+        f"examples/c.yaml: service app: {UNDER_TESTS}: {dockerfile}"
+    ]
+    assert ("evil/base", "1.0") not in calls
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+def test_a_compose_file_under_tests_may_build_a_dockerfile_under_tests(repository):
+    commit(
+        repository,
+        {
+            "tests/c.yaml": LOCAL_BUILD + "      context: .\n",
             "tests/Dockerfile": f"FROM {PINNED}\n",
         },
     )
