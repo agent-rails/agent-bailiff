@@ -1,6 +1,11 @@
+import base64
+import dataclasses
 import json
 import os
+import re
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -10,10 +15,16 @@ from agent_bailiff.custodian import (
     ClaimsStore,
     ClaimsUnavailable,
     CredentialBinding,
+    CredentialStore,
+    LocalBackend,
     OwnedFileError,
     TaskRateLimiter,
+    files,
 )
 from agent_bailiff.custodian.bindings import EffectorBinding
+from agent_bailiff.custodian.claims import EchoTrip
+from agent_bailiff.custodian.files import create_owned
+from agent_bailiff.custodian.store import TripSeal
 
 NOW = 1_800_000_000
 DEPLOY = {
@@ -294,6 +305,11 @@ def test_claims_database_changed_after_open_is_refused(state, tamper):
             claims.claim("op-1", "tenant-a", "task-1", NOW)
         with pytest.raises(ClaimsUnavailable):
             claims.is_denied("tenant-a", "task-1")
+        with pytest.raises(ClaimsUnavailable):
+            claims.echo_trip(*KEY)
+        with pytest.raises(ClaimsUnavailable):
+            claims.trip_echoes((trip(),))
+        assert claims.echo_trip(*KEY) == trip()
     finally:
         claims.close()
 
@@ -313,3 +329,345 @@ def test_resolve_checks_only_bindings_for_the_same_tenant_and_tool(monkeypatch):
 @pytest.mark.parametrize(("tenant", "tool"), [("tenant-a", []), ({}, "deploy.service"), (None, None)])
 def test_resolve_with_a_non_string_tenant_or_tool_resolves_to_none(tenant, tool):
     assert BindingTable([CredentialBinding(**DEPLOY)]).resolve(tenant, tool, "env/staging/api") is None
+
+
+KEY = ("tenant-a", "deploy-api", "deploy.example")
+SIBLING = ("tenant-a", "sibling-api", "other.example")
+OTHER = ("tenant-b", "deploy-api", "deploy.example")
+PRE_259_SCHEMA = """
+CREATE TABLE claims (op_id TEXT PRIMARY KEY, claimed_at INTEGER NOT NULL);
+CREATE TABLE denies (
+    tenant TEXT NOT NULL,
+    task TEXT NOT NULL,
+    denied_at INTEGER NOT NULL,
+    PRIMARY KEY (tenant, task)
+);
+"""
+
+
+def trip(key=KEY, generation=b"g" * 12, alert_entry="alert-1", seal=None):
+    return EchoTrip(*key, generation, seal or TripSeal(1, b"k" * 60, b"m" * 32), NOW, alert_entry)
+
+
+def stored_trips(path):
+    connection = sqlite3.connect(path)
+    try:
+        return connection.execute(
+            "SELECT tenant, credential_id, target, generation, alert_entry FROM echo_trips"
+        ).fetchall()
+    finally:
+        connection.close()
+
+
+def pre_259_database(path):
+    create_owned(path, "claims database", b"")
+    connection = sqlite3.connect(path)
+    connection.executescript(PRE_259_SCHEMA)
+    connection.execute("INSERT INTO claims VALUES ('op-1', ?)", (NOW,))
+    connection.execute("INSERT INTO denies VALUES ('tenant-a', 'task-1', ?)", (NOW,))
+    connection.commit()
+    connection.close()
+
+
+def table_names(path):
+    connection = sqlite3.connect(path)
+    try:
+        return [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    finally:
+        connection.close()
+
+
+def sqlite_error(code, name):
+    error = sqlite3.OperationalError("raw sqlite text")
+    error.sqlite_errorcode = code
+    error.sqlite_errorname = name
+    return error
+
+
+class FailingTripWrites:
+    def __init__(self, connection, error, after=0):
+        self.connection = connection
+        self.error = error
+        self.after = after
+
+    @property
+    def in_transaction(self):
+        return self.connection.in_transaction
+
+    def execute(self, sql, parameters=()):
+        if sql.startswith("INSERT INTO echo_trips"):
+            if self.after == 0:
+                raise self.error
+            self.after -= 1
+        return self.connection.execute(sql, parameters)
+
+    def close(self):
+        self.connection.close()
+
+
+@pytest.fixture
+def claims(state):
+    store = ClaimsStore.create(state / "claims.db")
+    yield store
+    store.close()
+
+
+def failing(claims, code, name, after=0):
+    real = claims._connection
+    claims._connection = FailingTripWrites(real, sqlite_error(code, name), after)
+    return real
+
+
+WRITE_FAULTS = pytest.mark.parametrize(
+    ("code", "name"), [(sqlite3.SQLITE_FULL, "SQLITE_FULL"), (sqlite3.SQLITE_CANTOPEN, "SQLITE_CANTOPEN")]
+)
+
+
+def test_create_has_echo_trips(state, claims):
+    assert table_names(state / "claims.db") == ["claims", "denies", "echo_trips"]
+
+
+def test_open_adds_echo_trips_to_a_pre_259_database_and_keeps_claims_and_denies(state):
+    pre_259_database(state / "claims.db")
+    claims = ClaimsStore.open(state / "claims.db")
+    try:
+        assert claims.claim("op-1", "tenant-a", "task-2", NOW) == "already_issued"
+        assert claims.is_denied("tenant-a", "task-1")
+        assert claims.echo_trip(*KEY) is None
+        assert claims.trip_echoes((trip(),)) == (True,)
+    finally:
+        claims.close()
+    assert table_names(state / "claims.db") == ["claims", "denies", "echo_trips"]
+    ClaimsStore.open(state / "claims.db").close()
+
+
+def test_open_on_a_read_only_pre_259_database_names_the_claims_database(state):
+    path = state / "claims.db"
+    pre_259_database(path)
+    os.chmod(state, 0o555)
+    try:
+        with pytest.raises(OwnedFileError) as raised:
+            ClaimsStore.open(path)
+    finally:
+        os.chmod(state, 0o700)
+    prefix, _, problem = str(raised.value).partition(": ")
+    assert prefix == f"cannot open the claims database at {path}"
+    assert re.fullmatch(
+        r"it is not writable \(SQLITE_READONLY\w*\)|its storage could not be opened \(SQLITE_CANTOPEN\)", problem
+    )
+    assert "echo_trips" not in table_names(path)
+
+
+def test_open_of_a_pre_259_database_held_by_a_writer_is_refused_as_busy(state, monkeypatch):
+    path = state / "claims.db"
+    pre_259_database(path)
+    monkeypatch.setattr(files, "BUSY_TIMEOUT_SECONDS", 0)
+    writer = sqlite3.connect(path, isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(OwnedFileError) as raised:
+            ClaimsStore.open(path)
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+    assert str(raised.value) == f"cannot open the claims database at {path}: it is busy (SQLITE_BUSY)"
+
+
+def test_concurrent_opens_create_echo_trips_once(state):
+    path = state / "claims.db"
+    pre_259_database(path)
+    barrier = threading.Barrier(8)
+
+    def open_claims():
+        barrier.wait()
+        ClaimsStore.open(path).close()
+
+    with ThreadPoolExecutor(8) as pool:
+        for future in [pool.submit(open_claims) for _ in range(8)]:
+            future.result()
+    assert table_names(path).count("echo_trips") == 1
+
+
+def test_a_trip_batch_is_one_transaction(state, claims):
+    statements = []
+    claims._connection.set_trace_callback(statements.append)
+    batch = (trip(), trip(SIBLING), trip(OTHER))
+    assert claims.trip_echoes(batch) == (True, True, True)
+    assert [statement.split(" ")[0] for statement in statements] == ["BEGIN", "INSERT", "INSERT", "INSERT", "COMMIT"]
+    assert claims.echo_trips() == tuple(sorted(batch, key=lambda item: item.store_key))
+
+
+def test_a_trip_of_the_same_generation_keeps_the_first_alert_entry(state, claims):
+    assert claims.trip_echoes((trip(),)) == (True,)
+    assert claims.trip_echoes((trip(alert_entry="alert-2"),)) == (False,)
+    assert claims.echo_trip(*KEY).alert_entry == "alert-1"
+    assert claims.trip_echoes((trip(generation=b"h" * 12, alert_entry="alert-3"),)) == (True,)
+    assert stored_trips(state / "claims.db") == [(*KEY, b"h" * 12, "alert-3")]
+
+
+@WRITE_FAULTS
+def test_a_failed_batch_holds_every_trip_pending_and_writes_nothing(state, claims, code, name):
+    failing(claims, code, name, after=1)
+    batch = (trip(), trip(SIBLING))
+    with pytest.raises(ClaimsUnavailable):
+        claims.trip_echoes(batch)
+    assert stored_trips(state / "claims.db") == []
+    assert claims.echo_trip(*KEY) == batch[0]
+    assert claims.echo_trip(*SIBLING) == batch[1]
+    assert claims.echo_trips() == batch
+
+
+def test_a_real_journal_create_failure_holds_the_batch_pending_until_flushed(state, claims):
+    batch = (trip(), trip(SIBLING))
+    os.chmod(state, 0o555)
+    try:
+        with pytest.raises(ClaimsUnavailable):
+            claims.trip_echoes(batch)
+        with pytest.raises(ClaimsUnavailable):
+            claims.flush_pending()
+    finally:
+        os.chmod(state, 0o700)
+    assert stored_trips(state / "claims.db") == []
+    assert claims.echo_trip(*KEY) == batch[0]
+    claims.flush_pending()
+    assert claims._pending == {}
+    assert stored_trips(state / "claims.db") == [(*KEY, b"g" * 12, "alert-1"), (*SIBLING, b"g" * 12, "alert-1")]
+
+
+@WRITE_FAULTS
+def test_flush_pending_is_all_or_nothing(state, claims, code, name):
+    real = failing(claims, code, name)
+    with pytest.raises(ClaimsUnavailable):
+        claims.trip_echoes((trip(), trip(SIBLING)))
+    claims._connection.after = 1
+    with pytest.raises(ClaimsUnavailable):
+        claims.flush_pending()
+    assert stored_trips(state / "claims.db") == []
+    assert len(claims._pending) == 2
+    claims._connection = real
+    claims.flush_pending()
+    assert claims._pending == {}
+    assert len(stored_trips(state / "claims.db")) == 2
+    claims.flush_pending()
+
+
+def test_flush_pending_with_nothing_pending_does_not_touch_the_database(state, claims):
+    statements = []
+    claims._connection.set_trace_callback(statements.append)
+    claims.flush_pending()
+    assert statements == []
+
+
+def test_a_written_trip_drops_its_pending_entry(state, claims):
+    real = failing(claims, sqlite3.SQLITE_FULL, "SQLITE_FULL")
+    with pytest.raises(ClaimsUnavailable):
+        claims.trip_echoes((trip(),))
+    claims._connection = real
+    assert claims.trip_echoes((trip(generation=b"h" * 12),)) == (True,)
+    assert claims._pending == {}
+
+
+def test_pending_keeps_the_newer_generation_and_the_first_alert_of_one(state, claims):
+    failing(claims, sqlite3.SQLITE_FULL, "SQLITE_FULL")
+    for generation, alert_entry in ((b"g" * 12, "alert-1"), (b"h" * 12, "alert-2"), (b"h" * 12, "alert-3")):
+        with pytest.raises(ClaimsUnavailable):
+            claims.trip_echoes((trip(generation=generation, alert_entry=alert_entry),))
+    assert claims.echo_trip(*KEY) == trip(generation=b"h" * 12, alert_entry="alert-2")
+
+
+def test_retag_and_clear_change_only_a_matching_generation(state, claims):
+    claims.trip_echoes((trip(),))
+    assert not claims.retag_echo_trip(*KEY, b"x" * 12, b"h" * 12)
+    assert claims.retag_echo_trip(*KEY, b"g" * 12, b"h" * 12)
+    assert claims.echo_trip(*KEY).generation == b"h" * 12
+    assert not claims.clear_echo_trip(*KEY, b"g" * 12)
+    assert claims.clear_echo_trip(*KEY, b"h" * 12)
+    assert not claims.clear_echo_trip(*KEY, b"h" * 12)
+    assert claims.echo_trip(*KEY) is None
+
+
+def test_retag_and_clear_change_a_matching_pending_trip(state, claims):
+    real = failing(claims, sqlite3.SQLITE_FULL, "SQLITE_FULL")
+    with pytest.raises(ClaimsUnavailable):
+        claims.trip_echoes((trip(), trip(SIBLING)))
+    claims._connection = real
+    assert not claims.retag_echo_trip(*KEY, b"x" * 12, b"h" * 12)
+    assert claims.retag_echo_trip(*KEY, b"g" * 12, b"h" * 12)
+    assert claims.echo_trip(*KEY).generation == b"h" * 12
+    assert not claims.clear_echo_trip(*SIBLING, b"x" * 12)
+    assert claims.clear_echo_trip(*SIBLING, b"g" * 12)
+    assert claims.echo_trip(*SIBLING) is None
+    claims.flush_pending()
+    assert stored_trips(state / "claims.db") == [(*KEY, b"h" * 12, "alert-1")]
+
+
+@pytest.fixture
+def credentials(state):
+    store = CredentialStore.create(state / "credentials.db", LocalBackend.generate(state / "kek"))
+    yield store
+    store.close()
+
+
+SECRET_VALUE = "Basic " + base64.b64encode(b"deploy-user:correct-horse-battery").decode()
+
+
+def secret_forms():
+    token = SECRET_VALUE.split(" ", 1)[1]
+    forms = [SECRET_VALUE, token, "deploy-user:correct-horse-battery", "correct-horse-battery"]
+    encoded = [form.encode() for form in forms]
+    return encoded + [base64.b64encode(form) for form in encoded]
+
+
+def test_a_pending_trip_holds_no_plaintext(state, claims, credentials):
+    failing(claims, sqlite3.SQLITE_FULL, "SQLITE_FULL")
+    with pytest.raises(ClaimsUnavailable):
+        claims.trip_echoes((trip(seal=credentials.seal_trip(*KEY, SECRET_VALUE)),))
+    [held] = claims._pending.values()
+    held_bytes = b"".join(
+        value if isinstance(value, bytes) else repr(value).encode()
+        for value in (*dataclasses.astuple(held), held.seal.wrapped_key, held.seal.macs)
+    )
+    for form in secret_forms():
+        assert form not in held_bytes
+
+
+def test_the_claims_file_holds_no_form_of_a_tripped_secret(state, claims, credentials):
+    claims.trip_echoes((trip(seal=credentials.seal_trip(*KEY, SECRET_VALUE)),))
+    content = (state / "claims.db").read_bytes()
+    assert b"correct-horse" not in content
+    for form in secret_forms():
+        assert form not in content
+
+
+def test_a_delete_by_another_process_is_seen_without_reopening(state, claims):
+    claims.trip_echoes((trip(),))
+    connection = sqlite3.connect(state / "claims.db")
+    connection.execute("DELETE FROM echo_trips")
+    connection.commit()
+    connection.close()
+    assert claims.echo_trip(*KEY) is None
+    assert claims.echo_trips() == ()
+
+
+@pytest.mark.parametrize(
+    ("column", "value"), [("generation", "text"), ("seal_version", "x"), ("alert_entry", b"7"), ("tripped_at", "x")]
+)
+def test_a_malformed_trip_row_is_refused(state, claims, column, value):
+    claims.trip_echoes((trip(),))
+    connection = sqlite3.connect(state / "claims.db")
+    connection.execute(f"UPDATE echo_trips SET {column} = ?", (value,))
+    connection.commit()
+    connection.close()
+    with pytest.raises(ClaimsUnavailable, match="malformed echo trip"):
+        claims.echo_trip(*KEY)
+    with pytest.raises(ClaimsUnavailable, match="malformed echo trip"):
+        claims.echo_trips()
+
+
+@pytest.mark.parametrize(
+    "seal", [TripSeal(0, b"k", b"m"), TripSeal(1, b"", b"m"), TripSeal(1, b"k", b"m" * 1025)], ids=repr
+)
+def test_the_echo_trips_table_refuses_an_out_of_range_seal(state, claims, seal):
+    with pytest.raises(ClaimsUnavailable):
+        claims.trip_echoes((trip(seal=seal),))
+    assert stored_trips(state / "claims.db") == []
