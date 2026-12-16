@@ -62,7 +62,7 @@ jobs:
           test "$(ls dist | sort)" = "$(printf '%s\n' "$name-py3-none-any.whl" "$name.tar.gz")"
       - run: |
           python -m venv "$RUNNER_TEMP/release"
-          "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes -r requirements-ci.txt
+          "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
           "$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl
           "$RUNNER_TEMP/release/bin/python" -m pip check
           "$RUNNER_TEMP/release/bin/agent-bailiff" --help

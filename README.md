@@ -122,7 +122,7 @@ Each component has its own commands, run as that component's uid:
 
 ```sh
 python3.13 -m venv .venv
-.venv/bin/python -m pip install --require-hashes -r requirements-ci.txt
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
 .venv/bin/ruff check && .venv/bin/ruff format --check && .venv/bin/mypy && .venv/bin/pytest -q
 ```
