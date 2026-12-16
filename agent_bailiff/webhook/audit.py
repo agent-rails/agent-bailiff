@@ -80,6 +80,7 @@ MAX_SLICE_BYTES = 1 << 20
 MAX_BOUND_GROUPS = 5_000
 MAX_CONTINUE_LENGTH = 4096
 MAX_ENDPOINTS = 100
+MAX_FINDINGS = 100
 REDACTED_FRAGMENT = 8
 PERCENT_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 NODE_NAME_MAX_LENGTH = 253
@@ -746,10 +747,14 @@ class WebhookAudit:
 
     def check(self) -> list[str]:
         try:
-            problems = self._check()
+            problems, omitted = self._check()
         except AuditIncomplete as exc:
             raise type(exc)(_escaped(self._redact(str(exc)))) from None
-        return [_escaped(self._redact(problem)) for problem in problems]
+        omitted += max(len(problems) - MAX_FINDINGS, 0)
+        shown = [_escaped(self._redact(problem)) for problem in problems[:MAX_FINDINGS]]
+        if omitted:
+            shown.append(f"findings: {omitted} more findings not shown; fix the findings above, then rerun audit")
+        return shown
 
     def _redact(self, text: str) -> str:
         decoded, spans = _percent_decoded(text)
@@ -774,7 +779,7 @@ class WebhookAudit:
                 shown.append("[redacted]")
         return "".join(shown)
 
-    def _check(self) -> list[str]:
+    def _check(self) -> tuple[list[str], int]:
         self._limit = min(self._deadline_seconds, self._expires - TOKEN_SKEW_SECONDS - self._clock())
         if self._limit <= 0:
             raise self._overrun()
@@ -814,8 +819,9 @@ class WebhookAudit:
                 )
         self._cluster_nodes()
         self._bound_groups()
-        problems.extend(self._access_reviews())
-        return problems
+        access, omitted = self._access_reviews()
+        problems.extend(access)
+        return problems, omitted
 
     def _list(
         self,
@@ -1034,11 +1040,12 @@ class WebhookAudit:
             reviews.append((CONSTRAINED, "groups", None, None, group, ("impersonate:user-info",)))
         return reviews
 
-    def _access_reviews(self) -> list[str]:
+    def _access_reviews(self) -> tuple[list[str], int]:
         stop = threading.Event()
         failures: list[BaseException] = []
         executor = ThreadPoolExecutor(max_workers=self._review_workers, thread_name_prefix="webhook-audit-review")
         problems: list[str] = []
+        omitted = 0
         try:
             for batch in itertools.batched(self._access_requests(), REVIEW_BATCH, strict=False):
                 denied = list(
@@ -1048,7 +1055,10 @@ class WebhookAudit:
                         timeout=self._remaining(),
                     )
                 )
-                problems.extend(problem for (problem, _), refused in zip(batch, denied, strict=True) if not refused)
+                found = [problem for (problem, _), refused in zip(batch, denied, strict=True) if not refused]
+                kept = found[: max(MAX_FINDINGS - len(problems), 0)]
+                problems.extend(kept)
+                omitted += len(found) - len(kept)
         except TimeoutError:
             if failures:
                 raise _review_failure(failures[0]) from None
@@ -1060,7 +1070,7 @@ class WebhookAudit:
         finally:
             stop.set()
             executor.shutdown(wait=False, cancel_futures=True)
-        return problems
+        return problems, omitted
 
     def _denied(self, review: Mapping[str, Any], stop: threading.Event, failures: list[BaseException]) -> bool:
         if failures:

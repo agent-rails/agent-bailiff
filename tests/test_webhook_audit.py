@@ -563,7 +563,12 @@ def test_access_reviews_cover_minting_and_impersonating_controller_identities():
     assert (None, "signers", None, "kubernetes.io/kube-apiserver-client-kubelet", "approve") in reviewed
 
 
-def test_a_cluster_scoped_access_finding_names_cluster_scope():
+@pytest.fixture
+def every_finding(monkeypatch):
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 10**6)
+
+
+def test_a_cluster_scoped_access_finding_names_cluster_scope(every_finding):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
     api.allowed = True
@@ -891,7 +896,7 @@ def test_access_reviews_run_concurrently_up_to_the_worker_cap():
     assert api.peak == 4
 
 
-def test_access_review_problems_keep_review_order_under_concurrency():
+def test_access_review_problems_keep_review_order_under_concurrency(every_finding):
     manifests = manifests_in("webhook-ns")
     serial = FakeApi(manifests)
     serial.allowed = True
@@ -2379,7 +2384,7 @@ def test_every_character_of_an_api_server_string_is_printable_after_escaping():
     assert all(problem.isprintable() for problem in problems)
 
 
-def test_a_group_subject_name_with_control_characters_is_escaped_in_access_findings():
+def test_a_group_subject_name_with_control_characters_is_escaped_in_access_findings(every_finding):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
     api.allowed = True
@@ -2461,6 +2466,54 @@ class SizedLists(FakeApi):
 def audit_over(api, manifests, **kwargs):
     return WebhookAudit(
         api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW, **kwargs
+    )
+
+
+def test_findings_past_the_cap_are_counted_not_printed(monkeypatch):
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.allowed = True
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 10**6)
+    every = audit_over(api, manifests).check()
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 100)
+    capped = audit_over(api, manifests).check()
+    assert len(every) > 100
+    assert capped == [
+        *every[:100],
+        f"findings: {len(every) - 100} more findings not shown; fix the findings above, then rerun audit",
+    ]
+
+
+def test_findings_at_the_cap_are_all_printed(monkeypatch):
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.allowed = True
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 10**6)
+    every = audit_over(api, manifests).check()
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", len(every))
+    assert audit_over(api, manifests).check() == every
+
+
+def test_the_audit_keeps_no_more_access_findings_than_the_cap(monkeypatch):
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.allowed = True
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 100)
+    audit = audit_over(api, manifests)
+    audit._deadline = time.monotonic() + 60
+    kept, omitted = audit._access_reviews()
+    assert len(kept) == 100 and omitted > 0
+
+
+def test_audit_cli_prints_at_most_the_finding_cap_and_exits_1(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        return (200, b'{"status": {"allowed": true}}') if method == "POST" else None
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    lines = out.splitlines()
+    assert (code, err, len(lines)) == (1, "", audit_module.MAX_FINDINGS + 1)
+    assert lines[-1].startswith("findings: ") and lines[-1].endswith(
+        " more findings not shown; fix the findings above, then rerun audit"
     )
 
 
