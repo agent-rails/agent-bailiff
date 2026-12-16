@@ -368,6 +368,14 @@ def test_an_echoed_credential_is_redacted_and_alerted(make_custodian, issue, wor
     assert b"deploy-secret" not in (workdir / "docket.log").read_bytes()
 
 
+def test_the_echo_alert_takes_the_entry_id_its_caller_chose(make_custodian, issue, workdir):
+    custodian, token, result = released(make_custodian, issue)
+    claim = custodian.claim_response(token, 0, NOW + 2)
+    custodian._alert_echo(claim, "alert-chosen", NOW + 2)
+    _, alert = custodian_entries(workdir)
+    assert (alert.entry_id, alert.reason, alert.parent_entry) == ("alert-chosen", "credential_echo", result.entry_id)
+
+
 def test_claim_response_returns_the_entry_with_its_tenant(make_custodian, issue):
     custodian, token, result = released(make_custodian, issue)
     claim = custodian.claim_response(token, 0, NOW + 2)

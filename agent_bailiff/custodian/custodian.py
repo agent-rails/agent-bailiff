@@ -276,7 +276,7 @@ class Custodian:
         logger.error(
             "redacted %d echoes of the released credential from the call result for op %s", redaction.hits, op_id
         )
-        self._alert_echo(release, now)
+        self._alert_echo(release, uuid.uuid4().hex, now)
         return ResponseChecked(redaction.result)
 
     def _refuse_response(self, release: InflightRelease, reason: str, now: int) -> ResponseRefused:
@@ -330,10 +330,10 @@ class Custodian:
             return None
         return clearance
 
-    def _alert_echo(self, release: InflightRelease, now: int) -> None:
+    def _alert_echo(self, release: InflightRelease, alert_id: str, now: int) -> None:
         alert = replace(
             release.entry,
-            entry_id=uuid.uuid4().hex,
+            entry_id=alert_id,
             decision="alert",
             reason="credential_echo",
             parent_entry=release.release_entry_id,
