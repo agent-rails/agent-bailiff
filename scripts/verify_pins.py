@@ -53,6 +53,7 @@ OVERRIDE_NAMES = frozenset(
     f"{stem}.override.{suffix}" for stem in ("compose", "docker-compose") for suffix in ("yaml", "yml")
 )
 OVERRIDE = "is a compose override file, which docker compose merges into its base file without this check"
+DOTENV = "is a .env file, whose COMPOSE_* keys can point docker compose at files this check never resolves"
 GITHUB_HOST = "github.com"
 GITHUB_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
 GITHUB_CREDENTIALS: dict[str, str] = {}
@@ -749,6 +750,9 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
             continue
         if name in OVERRIDE_NAMES:
             errors.append(f"{path}: {OVERRIDE}")
+            continue
+        if name == ".env":
+            errors.append(f"{path}: {DOTENV}")
             continue
         if mode == SYMLINK_MODE:
             errors.append(f"{path}: {SYMLINK}")

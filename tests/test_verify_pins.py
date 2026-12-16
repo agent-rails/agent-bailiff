@@ -2171,6 +2171,23 @@ def test_a_compose_override_file_is_refused(path, repository, monkeypatch):
     assert f"{path}: {OVERRIDE}" in verify_pins.site_errors(repository, later())
 
 
+DOTENV = "is a .env file, whose COMPOSE_* keys can point docker compose at files this check never resolves"
+
+
+@pytest.mark.parametrize("path", [".env", "examples/quickstart/.env"])
+def test_a_tracked_env_file_is_refused(path, repository, monkeypatch):
+    commit(
+        repository,
+        {
+            "examples/quickstart/compose.yaml": LOCAL_BUILD + "      context: .\n",
+            path: "COMPOSE_FILE=evil.json\n",
+            "evil.json": '{"services": {"evil": {"image": "evil:latest"}}}\n',
+        },
+    )
+    recorded_resolutions(monkeypatch)
+    assert f"{path}: {DOTENV}" in verify_pins.site_errors(repository, later())
+
+
 def test_a_submodule_gitlink_is_refused(repository, monkeypatch):
     add_gitlink(repository, "vendor/sub")
     recorded_resolutions(monkeypatch)
