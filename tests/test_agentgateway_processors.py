@@ -317,6 +317,103 @@ def test_custodian_processor_needs_valid_credential_header_names(headers):
         CustodianProcessor(FakeCustodian(), ROUTES, headers)
 
 
+PARAM_ROUTES = ToolRoutes.from_document(
+    {
+        "routes": [
+            {
+                "service": "github",
+                "name": "issue_read",
+                "tool": "github.issue_read",
+                "resource": "repo/{owner}/{repo}",
+                "schema": [{"name": "owner", "kind": "identifier"}, {"name": "repo", "kind": "identifier"}],
+                "headers": {"owner": "owner", "repo": "Repo-Name"},
+            }
+        ]
+    }
+)
+PARAM_CALL = {"name": "issue_read", "arguments": {"owner": "octo", "repo": "hello", "issue_number": 7}}
+
+
+def param_call(extra_headers=(), method="tools/call"):
+    request = with_clearance(message(params=PARAM_CALL, services=("github",), extra_headers=extra_headers))
+    request.method = method
+    return request
+
+
+def test_custodian_sets_parameter_headers_from_the_released_call_arguments():
+    custodian = FakeCustodian()
+    result = CustodianProcessor(custodian, PARAM_ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        param_call()
+    )
+    assert result_kind(result) == "pass"
+    assert [(item.key, item.value) for item in result.header_mutation.set] == [
+        ("X-Api-Key", b"secret-value"),
+        ("mcp-param-owner", b"octo"),
+        ("mcp-param-repo-name", b"hello"),
+    ]
+    assert not [name for name in result.header_mutation.remove if name.startswith("mcp-param-")]
+    assert len(custodian.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "agent_headers",
+    [
+        (("Mcp-Param-Owner", b"evil"),),
+        (("MCP-PARAM-OWNER", b"evil"),),
+        (("mcp-param-owner", b"evil"), ("mcp-param-owner", b"evil2")),
+    ],
+)
+def test_agent_parameter_headers_are_overwritten_by_the_custodian_value(agent_headers):
+    result = CustodianProcessor(FakeCustodian(), PARAM_ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        param_call(agent_headers)
+    )
+    released = [(item.key, item.value) for item in result.header_mutation.set]
+    assert ("mcp-param-owner", b"octo") in released
+    assert "mcp-param-owner" not in result.header_mutation.remove
+
+
+@pytest.mark.parametrize("method", ["tools/call", "tools/list"])
+def test_agent_parameter_headers_the_route_does_not_set_are_removed(method):
+    agent_headers = (("Mcp-Param-Issue", b"1"), ("mcp-param-x", b"y"))
+    result = CustodianProcessor(FakeCustodian(), PARAM_ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        param_call(agent_headers, method)
+    )
+    assert {"mcp-param-issue", "mcp-param-x"} <= set(result.header_mutation.remove)
+
+
+def test_a_route_without_headers_sets_only_the_credential():
+    result = CustodianProcessor(FakeCustodian(), ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        with_clearance(message(extra_headers=(("mcp-param-service", b"evil"),)))
+    )
+    assert [item.key for item in result.header_mutation.set] == ["X-Api-Key"]
+    assert "mcp-param-service" in result.header_mutation.remove
+
+
+class UncheckedRoute:
+    tool = "github.issue_read"
+
+    def resource_for(self, arguments):
+        return "repo/octo/hello"
+
+    def param_header_values(self, arguments):
+        raise ValueError("the header argument 'owner' is not a str in the call")
+
+
+class UncheckedRoutes:
+    def route(self, service, name):
+        return UncheckedRoute()
+
+
+def test_a_header_argument_the_route_did_not_check_refuses_before_release():
+    custodian = FakeCustodian()
+    result = CustodianProcessor(custodian, UncheckedRoutes(), CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        param_call()
+    )
+    assert (result_kind(result), result.error.reason) == ("error", "internal_error")
+    assert not result.HasField("header_mutation")
+    assert custodian.calls == []
+
+
 CLAIMED = object()
 
 

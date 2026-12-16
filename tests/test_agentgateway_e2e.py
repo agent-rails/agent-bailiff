@@ -70,6 +70,15 @@ ROUTES = ToolRoutes(
             (Argument("stage", "identifier"), Argument("service", "identifier")),
             strict=False,
         ),
+        ToolRoute(
+            "deploy",
+            "deploy_staged",
+            "deploy.service",
+            "env/{stage}/api",
+            (Argument("stage", "identifier"),),
+            strict=False,
+            param_headers=(("stage", "Stage"),),
+        ),
     ]
 )
 STARTUP_SECONDS = 15
@@ -1220,6 +1229,35 @@ def test_only_allowlisted_agent_headers_reach_the_upstream(stack, method):
     released = {"authorization"} if method == "tools/call" else set()
     assert {key for key, _ in seen} <= UPSTREAM_VISIBLE | GATEWAY_SET | released, seen
     assert dict(seen)["content-type"] == "application/json"
+
+
+AGENT_PARAM_HEADERS = {
+    "none": [],
+    "forged": [("Mcp-Param-Stage", b"prod")],
+    "upper": [("MCP-PARAM-STAGE", b"prod")],
+    "two_lines": [("mcp-param-stage", b"prod"), ("mcp-param-stage", b"staging")],
+}
+
+
+@pytest.mark.parametrize("forged", sorted(AGENT_PARAM_HEADERS))
+def test_the_upstream_sees_only_the_custodian_parameter_header(stack, forged):
+    arguments = {"stage": "staging", "replicas": 2}
+    request = make_request(resource="env/staging/api", args=arguments)
+    chain = [(key, value.encode()) for key, value in agent_headers(request).items()]
+    extra = [*AGENT_PARAM_HEADERS[forged], ("Mcp-Param-Other", b"x")]
+    message = {"method": "tools/call", "params": {"name": "deploy_staged", "arguments": arguments}}
+    assert send_raw(stack["agent"], message, chain + extra) == 200
+    [seen] = stack["upstream"].raw_calls()
+    assert [value for key, value in seen if key == "mcp-param-stage"] == ["staging"], seen
+    assert {key for key, _ in seen} <= UPSTREAM_VISIBLE | GATEWAY_SET | {"authorization", "mcp-param-stage"}, seen
+
+
+def test_a_refused_call_sets_no_parameter_header_and_reaches_no_upstream(stack):
+    arguments = {"stage": "prod", "replicas": 2}
+    request = make_request(resource="env/prod/api", args=arguments)
+    status, body = stack["agent"].call("deploy_staged", arguments, agent_headers(request))
+    assert refused(body, "out_of_scope"), body
+    assert stack["upstream"].calls() == []
 
 
 def test_check_config_refuses_a_stateful_gateway_the_gateway_itself_accepts(stack, binary, workdir):
