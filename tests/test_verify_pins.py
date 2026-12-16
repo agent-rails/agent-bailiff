@@ -1132,28 +1132,43 @@ def test_an_answer_that_arrives_after_the_deadline_is_a_per_pin_problem():
 
 
 def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_deadline(monkeypatch, tmp_path):
+    git(tmp_path, "init", "--quiet")
     seen = []
+    started = []
 
     def run(command, **kwargs):
         seen.append(kwargs["timeout"])
         return subprocess.CompletedProcess(command, 0, '{"services": {}}' if "compose" in command else "", "")
 
+    class Timer(threading.Timer):
+        def __init__(self, interval, function):
+            seen.append(interval)
+            super().__init__(interval, function)
+
+    class Popen(subprocess.Popen):
+        def __init__(self, args, **kwargs):
+            started.append(args)
+            super().__init__(args, **kwargs)
+
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
+    monkeypatch.setattr(verify_pins.subprocess, "Popen", Popen)
     soon = time.monotonic() + 10
     verify_pins.tracked(tmp_path, "*.py", deadline=soon)
-    verify_pins.grep(tmp_path, None, "^", ".", deadline=soon)
+    assert list(verify_pins.grep(tmp_path, None, "^", ".", deadline=soon)) == []
     verify_pins.compose_services(tmp_path, "c.yaml", soon)
     assert len(seen) == 3
     assert all(9 < timeout <= 10 for timeout in seen)
     passed = time.monotonic() - 1
     for call in (
         lambda: verify_pins.tracked(tmp_path, "*.py", deadline=passed),
-        lambda: verify_pins.grep(tmp_path, None, "^", ".", deadline=passed),
+        lambda: list(verify_pins.grep(tmp_path, None, "^", ".", deadline=passed)),
         lambda: verify_pins.compose_services(tmp_path, "c.yaml", passed),
     ):
         with pytest.raises(TimeoutError, match="deadline passed before this command started"):
             call()
     assert len(seen) == 3
+    assert len(started) == 1
 
 
 def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypatch):
@@ -2072,13 +2087,15 @@ def test_a_failing_compose_config_reports_a_bounded_stderr(monkeypatch):
     assert str(raised.value).endswith("... (99500 more characters)")
 
 
-def test_a_failing_git_grep_reports_a_bounded_stderr(monkeypatch):
-    def run(command, **kwargs):
-        return subprocess.CompletedProcess(command, 2, stdout="", stderr="z" * 100_000)
-
-    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+def test_a_failing_git_grep_reports_a_bounded_stderr(tmp_path, monkeypatch):
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    script = directory / "git"
+    script.write_text("#!/bin/sh\nhead -c 100000 /dev/zero | tr '\\0' z >&2\nexit 2\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
     with pytest.raises(RuntimeError) as raised:
-        verify_pins.grep(ROOT, None, "x", ".", deadline=later())
+        list(verify_pins.grep(ROOT, None, "x", ".", deadline=later()))
     assert len(str(raised.value)) < 600
     assert str(raised.value).endswith("... (99500 more characters)")
 
@@ -2148,6 +2165,24 @@ def blob_sha(repo, path):
     return subprocess.run(
         ["git", "-C", str(repo), "rev-parse", f"HEAD:{path}"], capture_output=True, text=True, check=True, timeout=30
     ).stdout.strip()
+
+
+def test_a_pin_line_over_the_size_cap_fails_the_check(repository, monkeypatch):
+    commit(repository, {"docs/big.txt": "x" * verify_pins.MAX_BLOB_BYTES + f" @sha256:{ARBITRARY}\n"})
+    recorded_resolutions(monkeypatch)
+    assert verify_pins.verify(repository, None, {}) == [
+        "cannot finish the checks: SubprocessError: "
+        f"git grep printed a line over the {verify_pins.MAX_BLOB_BYTES} byte limit"
+    ]
+
+
+def test_a_checkout_file_over_the_size_cap_is_refused_without_being_read_whole(repository, monkeypatch):
+    commit(repository, {"tests/fixtures/big.yaml": "#" * verify_pins.MAX_BLOB_BYTES + "\n"})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert (
+        f"tests/fixtures/big.yaml: is over the {verify_pins.MAX_BLOB_BYTES} byte limit for a file with pins" in errors
+    )
 
 
 def test_a_dockerfile_committed_in_utf16_is_refused(repository, monkeypatch):

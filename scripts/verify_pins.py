@@ -8,6 +8,7 @@ import random
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -577,8 +578,13 @@ def readable(root: Path, path: str, errors: list[str]) -> str | None:
     if not real.is_file():
         errors.append(f"{path}: is not a regular file")
         return None
+    with real.open("rb") as file:
+        content = file.read(MAX_BLOB_BYTES + 1)
+    if len(content) > MAX_BLOB_BYTES:
+        errors.append(f"{path}: is over the {MAX_BLOB_BYTES} byte limit for a file with pins")
+        return None
     try:
-        return real.read_text(encoding="utf-8")
+        return content.decode("utf-8")
     except UnicodeDecodeError as error:
         errors.append(f"{path}: is not valid UTF-8 in the checkout: {error.reason} at byte {error.start}")
         return None
@@ -782,34 +788,49 @@ def site_errors(root: Path, deadline: float) -> list[str]:
     return errors
 
 
-def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> list[tuple[str, str]]:
+def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> Iterator[tuple[str, str]]:
     tree = [revision] if revision else []
-    result = subprocess.run(
-        ["git", "grep", "-a", "-z", "-E", pattern, *tree, "--", *paths],
-        cwd=root,
-        env={**os.environ, "LC_ALL": "C"},
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=call_timeout(deadline),
-        check=False,
-    )
-    if result.returncode not in (0, 1):
-        raise RuntimeError(f"git grep failed: {excerpt(result.stderr)}")
+    command = ["git", "grep", "-a", "-z", "-E", pattern, *tree, "--", *paths]
+    timeout = call_timeout(deadline)
     prefix = f"{revision}:" if revision else ""
-    found = []
-    for record in result.stdout.split("\n"):
-        if not record:
-            continue
-        path, separator, text = record.partition("\0")
-        if not separator:
-            raise RuntimeError(f"git grep printed a line without its file name: {excerpt(record)}")
-        found += [(path.removeprefix(prefix), line) for line in text.splitlines()]
-    return found
+    expired = threading.Event()
+    with (
+        tempfile.TemporaryFile() as stderr,
+        subprocess.Popen(
+            command, cwd=root, env={**os.environ, "LC_ALL": "C"}, stdout=subprocess.PIPE, stderr=stderr
+        ) as process,
+    ):
+        if process.stdout is None:
+            raise subprocess.SubprocessError("git grep started without a pipe")
+
+        def expire() -> None:
+            expired.set()
+            process.kill()
+
+        timer = threading.Timer(timeout, expire)
+        timer.start()
+        try:
+            while (record := process.stdout.readline(MAX_BLOB_BYTES + 1)) and not expired.is_set():
+                if len(record) > MAX_BLOB_BYTES:
+                    raise subprocess.SubprocessError(f"git grep printed a line over the {MAX_BLOB_BYTES} byte limit")
+                path, separator, text = record.decode("utf-8", errors="replace").removesuffix("\n").partition("\0")
+                if not separator:
+                    raise RuntimeError(f"git grep printed a line without its file name: {excerpt(text)}")
+                yield from ((path.removeprefix(prefix), line) for line in text.splitlines())
+            returncode = process.wait()
+        finally:
+            timer.cancel()
+            if process.poll() is None:
+                process.kill()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(command, timeout)
+        if returncode not in (0, 1):
+            stderr.seek(0)
+            raise RuntimeError(f"git grep failed: {excerpt(stderr.read().decode('utf-8', errors='replace'))}")
 
 
 def occurrences(
-    lines: list[tuple[str, str]], read: Callable[[Iterable[str]], tuple[set[Pin], list[str]]]
+    lines: Iterable[tuple[str, str]], read: Callable[[Iterable[str]], tuple[set[Pin], list[str]]]
 ) -> tuple[Counter[tuple[str, Pin]], list[str]]:
     found: Counter[tuple[str, Pin]] = Counter()
     errors = []
