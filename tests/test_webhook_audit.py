@@ -411,7 +411,7 @@ def test_a_failed_first_endpoint_slice_page_aborts_the_audit_before_any_review()
         audit.check()
     assert str(raised.value) == (
         f"webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 404 for "
-        f"{api.slices_path}; {SLICE_RBAC}"
+        f"{api.slices_path}; rerun audit"
     )
     assert api.reviews == []
 
@@ -839,7 +839,7 @@ NODES = "webhook audit incomplete, cannot read the node list: webhook audit API 
 @pytest.mark.parametrize(
     ("page", "message"),
     [
-        (None, f"{NODES} 404 for /api/v1/nodes?limit=500; grant the audit account list on nodes"),
+        (None, f"{NODES} 404 for /api/v1/nodes?limit=500; rerun audit"),
         ({"items": "x"}, f"{NODES} nodes without items; rerun audit"),
         ({"items": [{"metadata": {}}]}, f"{NODES} a node without a name; rerun audit"),
         ({"items": ["node-a"]}, f"{NODES} nodes that are not objects; rerun audit"),
@@ -2813,6 +2813,54 @@ def test_a_later_page_that_spends_the_shared_retry_budget_gives_its_remedy_once(
     assert message.count("rerun audit") == 1
 
 
+FIRST_PAGES = [*INVENTORY_LISTS, ("endpointslices", "EndpointSlice", SLICE_RBAC)]
+
+
+class FailedFirstPage(FakeApi):
+    def __init__(self, manifests, path, failure):
+        super().__init__(manifests)
+        self.first_page = self.slices_path if path == "endpointslices" else path
+        self.failure = failure
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path != self.first_page:
+            return super().request(method, path, headers, body)
+        if self.failure == 429:
+            raise Throttled(0.0)
+        return self.failure, b""
+
+
+def first_page_failure(path, failure):
+    manifests = manifests_in("webhook-ns")
+    api = FailedFirstPage(manifests, path, failure)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert api.reviews == []
+    return api.first_page, str(raised.value)
+
+
+@pytest.mark.parametrize(("path", "inventory", "grant"), FIRST_PAGES)
+@pytest.mark.parametrize("status", [410, 500, 404, 403])
+def test_a_failed_first_page_of_an_inventory_list_names_the_grant_only_for_a_403(path, inventory, grant, status):
+    remedy = grant if status == 403 else "rerun audit"
+    shown, message = first_page_failure(path, status)
+    assert message == (
+        f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned {status} for "
+        f"{shown}; {remedy}"
+    )
+
+
+@pytest.mark.parametrize(("path", "inventory", "grant"), FIRST_PAGES)
+def test_a_first_page_that_stays_throttled_gives_its_remedy_once(monkeypatch, path, inventory, grant):
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: low)
+    shown, message = first_page_failure(path, 429)
+    assert message == (
+        f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned 429 for "
+        f"{shown} after 5 retries; lower --review-workers, then rerun audit"
+    )
+
+
 class LongTransportFailure(FakeApi):
     def request(self, method, path, headers, body, timeout=None, deadline=None):
         if path == NODES_PATH:
@@ -2837,5 +2885,5 @@ def test_a_long_transport_failure_is_redacted_then_cut_to_the_field_bound():
     shown = "BadStatusLine [redacted] " + "x" * 228 + "...[cut 64782 more characters]"
     assert str(raised.value) == (
         f"webhook audit incomplete, cannot read the node list: webhook audit request for {NODES_PATH} failed: "
-        f"{shown}; {NODE_RBAC}"
+        f"{shown}; rerun audit"
     )

@@ -435,7 +435,7 @@ class ThrottleExhausted(RuntimeError):
     pass
 
 
-class NextPageFailed(RuntimeError):
+class PageFailed(RuntimeError):
     def __init__(self, failure: RuntimeError) -> None:
         super().__init__(str(failure))
         self.failure = failure
@@ -792,9 +792,7 @@ class WebhookAudit:
                     raise ValueError(f"webhook audit API returned {kind} larger than {max_bytes} bytes")
                 page = self._parsed(response, page_path)
             except RuntimeError as exc:
-                if page_path == path:
-                    raise
-                raise NextPageFailed(exc) from None
+                raise PageFailed(exc) from None
             items = page.get("items")
             metadata = page.get("metadata", {})
             if not isinstance(items, list) or not isinstance(metadata, dict):
@@ -826,10 +824,8 @@ class WebhookAudit:
             nodes = self._list(NODES_PATH, "nodes", _node_name, METADATA_LIST)
         except ValueError as exc:
             raise _incomplete("node", exc) from None
-        except NextPageFailed as exc:
+        except PageFailed as exc:
             raise _incomplete("node", exc, exc.remedy(NODE_RBAC)) from None
-        except RuntimeError as exc:
-            raise _incomplete("node", exc, NODE_RBAC) from None
         self._nodes.update(nodes)
 
     def _bound_groups(self) -> None:
@@ -838,10 +834,8 @@ class WebhookAudit:
                 self._list(path, f"{kind}s", functools.partial(self._keep_groups, kind))
             except ValueError as exc:
                 raise _incomplete(kind, exc) from None
-            except NextPageFailed as exc:
+            except PageFailed as exc:
                 raise _incomplete(kind, exc, exc.remedy(BINDING_RBAC)) from None
-            except RuntimeError as exc:
-                raise _incomplete(kind, exc, BINDING_RBAC) from None
 
     def _keep_groups(self, kind: str, binding: Mapping[str, Any]) -> None:
         new = set(_binding_groups(kind, binding)) - self._groups
@@ -878,10 +872,8 @@ class WebhookAudit:
             )
         except ValueError as exc:
             raise _incomplete("EndpointSlice", exc) from None
-        except NextPageFailed as exc:
+        except PageFailed as exc:
             raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
-        except RuntimeError as exc:
-            raise _incomplete("EndpointSlice", exc, SLICE_RBAC) from None
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:
