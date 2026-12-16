@@ -336,7 +336,21 @@ def _unscheduled_pod_spec(spec: Mapping[str, Any]) -> dict[str, Any] | None:
     return unscheduled
 
 
-def _is_webhook_pod(pod: Mapping[str, Any], template: Mapping[str, Any], addresses: Sequence[str]) -> bool:
+def _pod_ips(pod: Mapping[str, Any]) -> set[str] | None:
+    status = pod.get("status")
+    entries = status.get("podIPs") if isinstance(status, dict) else None
+    if entries is None:
+        return set()
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("ip"), str) for entry in entries
+    ):
+        return None
+    return {entry["ip"] for entry in entries}
+
+
+def _is_webhook_pod(
+    pod: Mapping[str, Any], template: Mapping[str, Any], addresses: Sequence[str], pod_ips: set[str]
+) -> bool:
     metadata = pod.get("metadata")
     spec = pod.get("spec")
     status = pod.get("status")
@@ -348,7 +362,6 @@ def _is_webhook_pod(pod: Mapping[str, Any], template: Mapping[str, Any], address
     expected = template["spec"]
     if unscheduled is None or _pod_spec_drift(expected, unscheduled):
         return False
-    pod_ips = {entry.get("ip") for entry in status.get("podIPs") or [] if isinstance(entry, dict)}
     return bool(addresses) and set(addresses) <= pod_ips
 
 
@@ -901,7 +914,15 @@ class WebhookAudit:
                 except RuntimeError as exc:
                     problems.append(str(exc))
                     continue
-                if not _is_webhook_pod(pod, template, addresses):
+                pod_ips = _pod_ips(pod)
+                if pod_ips is None:
+                    problems.append(
+                        f"endpoint: webhook audit API returned Pod {self._webhook_namespace}/{self._field(pod_name)} "
+                        "whose status.podIPs is not a list of objects with a string ip; inspect the Pod and the API "
+                        "response that returned it, then rerun audit"
+                    )
+                    continue
+                if not _is_webhook_pod(pod, template, addresses, pod_ips):
                     problems.append(
                         f"endpoint: pod {self._webhook_namespace}/{self._field(pod_name)} serves the webhook Service "
                         "but does not match the generated pod template; delete the pod, find who created it, "

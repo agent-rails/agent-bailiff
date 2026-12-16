@@ -366,6 +366,42 @@ def test_the_webhook_namespace_as_the_effector_namespace_is_reported():
     assert any("bailiff-system is also the effector namespace" in issue for issue in audit.check())
 
 
+MALFORMED_POD_IPS = (
+    f"endpoint: webhook audit API returned Pod webhook-ns/{NAME}-abc-0 whose status.podIPs is not a list of objects "
+    "with a string ip; inspect the Pod and the API response that returned it, then rerun audit"
+)
+
+
+@pytest.mark.parametrize(
+    "pod_ips",
+    [[{"ip": ["10.0.0.1"]}], [{"ip": {"v": 1}}], 5, "10.0.0.1", {"ip": "10.0.0.1"}, ["10.0.0.1"], [{}]],
+    ids=["list-ip", "object-ip", "number", "string", "object", "list-of-strings", "no-ip"],
+)
+def test_a_pod_whose_pod_ips_are_malformed_is_one_finding_that_names_the_pod(pod_ips):
+    assert audit_problems(lambda api: api.pod()["status"].update(podIPs=pod_ips)) == [MALFORMED_POD_IPS]
+
+
+@pytest.mark.parametrize("status", [{}, {"podIPs": None}, {"podIPs": []}])
+def test_a_pod_without_pod_ips_is_a_pod_that_does_not_serve_its_address(status):
+    def change(api):
+        api.pod()["status"] = status
+
+    problems = audit_problems(change)
+    assert len(problems) == 1 and "does not match the generated pod template" in problems[0]
+
+
+def test_audit_cli_exits_1_on_a_malformed_pod_ips_without_a_traceback(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        if path.endswith(f"/pods/{NAME}-abc-0"):
+            pod = FakeApi(manifests_in("webhook-ns")).pod()
+            pod["status"]["podIPs"] = [{"ip": ["10.0.0.1"]}]
+            return 200, json.dumps(pod).encode()
+        return None
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert (code, out.splitlines(), err) == (1, [MALFORMED_POD_IPS], "")
+
+
 def test_an_endpoint_slice_list_failure_is_reported():
     problems = audit_problems(lambda api: api.objects.pop(api.slices_path))
     assert any(problem.startswith("endpoint: webhook audit API returned 404") for problem in problems)
