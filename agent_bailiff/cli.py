@@ -108,6 +108,12 @@ from agent_bailiff.task.issue import (
     issue_task,
     write_task_file,
 )
+from agent_bailiff.upstream_probe import (
+    DEFAULT_PROBE_SECONDS,
+    MAX_PROBE_SECONDS,
+    UpstreamProbeFailed,
+    probe_upstream,
+)
 
 PROG = "agent-bailiff"
 EXIT_REFUSED = 1
@@ -491,6 +497,18 @@ def _add_routes(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     generate.add_argument("--service", required=True, help="the gateway service these tools belong to")
     generate.add_argument("--out", type=Path, required=True, help="route table to create; never overwritten")
     generate.set_defaults(handler=_routes_generate)
+    probe = actions.add_parser(
+        "probe",
+        help="check that an upstream answers an uncredentialed MCP 2026-07-28 tools/list matching the route headers",
+    )
+    probe.add_argument("--url", required=True, help="the upstream MCP URL the gateway forwards to")
+    probe.add_argument("--routes", type=Path, required=True, help="the route table the gateway's processors load")
+    probe.add_argument("--service", required=True, help="the gateway service whose routes this upstream serves")
+    probe.add_argument("--ca-file", help="CA bundle for an https upstream URL")
+    probe.add_argument(
+        "--timeout", type=float, default=DEFAULT_PROBE_SECONDS, help="seconds the whole probe may take with retries"
+    )
+    probe.set_defaults(handler=_routes_probe)
 
 
 def _add_task_source(parser: argparse.ArgumentParser) -> None:
@@ -1099,6 +1117,28 @@ def _routes_generate(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
     return EXIT_REFUSED if rejected else 0
+
+
+def _routes_probe(args: argparse.Namespace) -> int:
+    if not 0 < args.timeout <= MAX_PROBE_SECONDS:
+        return _refused("routes probe", f"--timeout must be more than 0 and at most {MAX_PROBE_SECONDS} seconds")
+    deadline = time.monotonic() + args.timeout
+    try:
+        routes = load_routes(read_routes(args.routes))
+        probe_upstream(args.url, args.ca_file, routes, args.service, deadline)
+    except UpstreamProbeFailed as failure:
+        print(f"{PROG} routes probe failed: {failure.reason}", file=sys.stderr)
+        for problem in failure.problems:
+            print(f"{PROG} routes probe: {problem}", file=sys.stderr)
+        return EXIT_REFUSED
+    except (OSError, ValueError) as exc:
+        return _refused("routes probe", exc)
+    print(
+        f"{PROG} routes probe: {args.url!r:.80} lists every {args.service!r:.80} route"
+        " with matching x-mcp-header annotations",
+        file=sys.stderr,
+    )
+    return 0
 
 
 def _task_issue(args: argparse.Namespace) -> int:
