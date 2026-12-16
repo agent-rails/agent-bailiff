@@ -774,6 +774,39 @@ def test_a_full_table_of_live_token_refusals_is_swept_only_once_an_entry_expires
     ]
 
 
+def suppressed_events(caplog):
+    return [json.loads(r.getMessage()) for r in caplog.records if "_refusals_suppressed" in r.getMessage()]
+
+
+@pytest.mark.parametrize("next_call", ["refused", "sent"])
+def test_the_retries_a_token_refusal_suppressed_are_counted_once_its_release_expires(token_file, caplog, next_call):
+    os.chmod(token_file, 0o644)
+    instance, transport, _ = effector(token_file)
+    release = release_for()
+    later = release_for(clearance_for(op_id="op-later", iat=NOW + 10, exp=NOW + 70), now=NOW + 11)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        for index in range(100):
+            now = NOW + 2 if index < 50 else NOW + 5
+            assert instance.call(scale_params(), release, now)["content"][0]["text"] == "effector_token_unusable"
+        assert suppressed_events(caplog) == []
+        if next_call == "sent":
+            os.chmod(token_file, 0o600)
+        assert instance.call(scale_params(), later, NOW + 12)["isError"] is (next_call == "refused")
+    assert suppressed_events(caplog) == [
+        {
+            "event": "effector_token_refusals_suppressed",
+            "op_id": "op-scale_deployment-3",
+            "reason": "token_unusable",
+            "count": 99,
+            "first_seen": NOW + 2,
+            "last_seen": NOW + 5,
+            "tenant": "tenant-a",
+            "task": "task-1",
+        }
+    ]
+    assert len(transport.requests) == (next_call == "sent")
+
+
 def test_a_success_read_before_a_failure_does_not_clear_it_after(token_file, caplog, monkeypatch):
     instance, _, _ = effector(token_file)
     client = instance._client

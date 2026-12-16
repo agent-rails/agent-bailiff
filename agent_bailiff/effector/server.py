@@ -41,6 +41,22 @@ class EffectorConfig:
     docket_writer: str
 
 
+@dataclass
+class _TokenRefusal:
+    exp: int
+    tenant: str
+    task: str
+    count: int = 0
+    first_seen: int = 0
+    last_seen: int = 0
+
+    def suppress(self, now: int) -> None:
+        if self.count == 0:
+            self.first_seen = now
+        self.count += 1
+        self.last_seen = now
+
+
 class RbacCheck(Protocol):
     def healthy(self, now: int) -> bool: ...
 
@@ -67,7 +83,7 @@ class Effector:
         self._suspension = suspension
         self._docket = docket
         self._rbac = rbac
-        self._token_refusals: dict[tuple[str, str], int] = {}
+        self._token_refusals: dict[tuple[str, str], _TokenRefusal] = {}
         self._token_refusals_due: float = math.inf
         self._token_refusals_lock = threading.Lock()
 
@@ -92,6 +108,7 @@ class Effector:
             if token_state != "usable":
                 self._log_token_refusal("token_unchecked", checked, now)
                 return _error("token_unchecked")
+            self._expire_token_refusals(now)
             self._check.claim(checked, now)
         except ReleaseRefused as refusal:
             logger.warning("effector refused a call: %s", refusal.reason)
@@ -163,24 +180,35 @@ class Effector:
         return {"content": [{"type": "text", "text": text}], "isError": False}
 
     def _log_token_refusal(self, reason: str, checked: CheckedCall, now: int) -> None:
-        key = (checked.release.op_id, reason)
+        release = checked.release
+        key = (release.op_id, reason)
         with self._token_refusals_lock:
-            if self._token_refusals.get(key, now) > now:
-                return
-            if len(self._token_refusals) >= MAX_TRACKED_RELEASES and self._token_refusals_due <= now:
-                for stale in [item for item, expiry in self._token_refusals.items() if expiry <= now]:
-                    del self._token_refusals[stale]
-                self._token_refusals_due = min(self._token_refusals.values(), default=math.inf)
-            if len(self._token_refusals) < MAX_TRACKED_RELEASES:
-                self._token_refusals[key] = checked.release.exp
-                self._token_refusals_due = min(self._token_refusals_due, checked.release.exp)
-        event = {
-            "event": f"effector_{reason}",
-            "op_id": checked.release.op_id,
-            "tenant": checked.release.tenant,
-            "task": checked.release.task,
-        }
+            expired = self._sweep_token_refusals(now)
+            tracked = self._token_refusals.get(key)
+            if tracked is not None:
+                tracked.suppress(now)
+            elif len(self._token_refusals) < MAX_TRACKED_RELEASES:
+                self._token_refusals[key] = _TokenRefusal(release.exp, release.tenant, release.task)
+                self._token_refusals_due = min(self._token_refusals_due, release.exp)
+        _log_suppressed(expired)
+        if tracked is not None:
+            return
+        event = {"event": f"effector_{reason}", "op_id": release.op_id, "tenant": release.tenant, "task": release.task}
         logger.warning("%s", json.dumps(event, sort_keys=True))
+
+    def _expire_token_refusals(self, now: int) -> None:
+        with self._token_refusals_lock:
+            expired = self._sweep_token_refusals(now)
+        _log_suppressed(expired)
+
+    def _sweep_token_refusals(self, now: int) -> list[tuple[tuple[str, str], _TokenRefusal]]:
+        if self._token_refusals_due > now:
+            return []
+        expired = [(key, refusal) for key, refusal in self._token_refusals.items() if refusal.exp <= now]
+        for key, _ in expired:
+            del self._token_refusals[key]
+        self._token_refusals_due = min((refusal.exp for refusal in self._token_refusals.values()), default=math.inf)
+        return expired
 
     def _refuse(self, checked: CheckedCall, reason: str, now: int) -> dict[str, Any]:
         handles = {"tenant": checked.release.tenant, "task": checked.release.task}
@@ -242,6 +270,23 @@ class Effector:
         if isinstance(record, Record) and record.entry == entry and record.writer == self._config.docket_writer:
             return "recorded"
         return "unacknowledged"
+
+
+def _log_suppressed(expired: list[tuple[tuple[str, str], _TokenRefusal]]) -> None:
+    for (op_id, reason), refusal in expired:
+        if refusal.count == 0:
+            continue
+        event = {
+            "event": "effector_token_refusals_suppressed",
+            "op_id": op_id,
+            "reason": reason,
+            "count": refusal.count,
+            "first_seen": refusal.first_seen,
+            "last_seen": refusal.last_seen,
+            "tenant": refusal.tenant,
+            "task": refusal.task,
+        }
+        logger.warning("%s", json.dumps(event, sort_keys=True))
 
 
 def _error(reason: str) -> dict[str, Any]:
