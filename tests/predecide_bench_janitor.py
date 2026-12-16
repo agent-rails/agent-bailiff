@@ -38,11 +38,15 @@ def linux_started_at(pid):
 
 def darwin_started_at(pid):
     info = ctypes.create_string_buffer(BSDINFO_BYTES)
-    if LIBPROC.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info, BSDINFO_BYTES) == BSDINFO_BYTES:
+    ctypes.set_errno(0)
+    returned = LIBPROC.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info, BSDINFO_BYTES)
+    if returned == BSDINFO_BYTES:
         seconds, microseconds = BSDINFO_START.unpack_from(info, BSDINFO_START_OFFSET)
         return f"{seconds}.{microseconds:06d}"
+    if returned > 0:
+        raise OSError(f"proc_pidinfo({pid}) returned {returned} bytes, expected {BSDINFO_BYTES}")
     error = ctypes.get_errno()
-    if error in (errno.ESRCH, errno.EPERM):
+    if error == errno.ESRCH:
         return None
     raise OSError(error, f"proc_pidinfo({pid}): {os.strerror(error)}")
 

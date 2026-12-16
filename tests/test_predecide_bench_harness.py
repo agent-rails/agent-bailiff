@@ -1,3 +1,5 @@
+import ctypes
+import errno
 import json
 import os
 import re
@@ -686,6 +688,31 @@ def test_a_worker_reaped_after_its_start_time_matched_is_not_signalled_by_pid(mo
         worker.wait()
 
     assert signalled == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or os.geteuid() == 0, reason="needs macOS and a non-root user")
+def test_a_worker_macos_will_not_describe_is_reported_not_skipped():
+    with pytest.raises(PermissionError):
+        predecide_bench_janitor.started_at(1)
+    with pytest.raises(ExceptionGroup) as failed:
+        predecide_bench_janitor.kill_workers({1: "1.000000"})
+
+    assert [type(error) for error in failed.value.exceptions] == [PermissionError]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="proc_pidinfo is macOS only")
+@pytest.mark.parametrize("returned", [0, 10])
+def test_a_proc_pidinfo_failure_is_not_read_as_a_stale_errno(monkeypatch, returned):
+    class FailingLibproc:
+        @staticmethod
+        def proc_pidinfo(*arguments):
+            return returned
+
+    monkeypatch.setattr(predecide_bench_janitor, "LIBPROC", FailingLibproc)
+    ctypes.set_errno(errno.ESRCH)
+
+    with pytest.raises(OSError):
+        predecide_bench_janitor.started_at(os.getpid())
 
 
 def started_in_one_second(gap):
