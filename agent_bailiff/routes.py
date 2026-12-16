@@ -10,6 +10,9 @@ from agent_warrant.scope import validate_entry
 from agent_bailiff.effector.catalog import CATALOG_TOOL_PREFIX, Argument, OperationCatalog, shipped_catalog
 
 PLACEHOLDER = re.compile(r"\{([a-z][A-Za-z0-9]{0,31})\}")
+PARAM_HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}")
+PARAM_HEADER_PREFIX = "mcp-param-"
+HEADERS_NEED_SCHEMA = "headers need a route document schema"
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,7 @@ class ToolRoute:
     resource: str
     schema: tuple[Argument, ...] | None = None
     strict: bool = True
+    param_headers: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("service", "name", "tool", "resource"):
@@ -43,6 +47,9 @@ class ToolRoute:
         problem = validate_entry(filled)
         if problem or any(character in filled for character in "*{}"):
             raise ValueError(f"resource must be a concrete scope id or template: {problem or 'no wildcards'}")
+        object.__setattr__(self, "param_headers", tuple(self.param_headers))
+        if self.param_headers:
+            _check_param_headers(self.param_headers, self.schema, self.strict)
 
     def resource_for(self, arguments: dict[str, Any]) -> str | None:
         if self.schema is None:
@@ -56,6 +63,39 @@ class ToolRoute:
             return None
         resource = PLACEHOLDER.sub(lambda match: str(arguments[match.group(1)]), self.resource)
         return None if validate_entry(resource) else resource
+
+    def param_header_values(self, arguments: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+        values = []
+        for argument, header in self.param_headers:
+            value = arguments.get(argument)
+            if not isinstance(value, str):
+                raise ValueError(f"the header argument {argument!r} is not a str in the call")
+            values.append((PARAM_HEADER_PREFIX + header.lower(), value))
+        return tuple(values)
+
+
+def _check_param_headers(
+    param_headers: tuple[tuple[str, str], ...], schema: tuple[Argument, ...] | None, strict: bool
+) -> None:
+    if schema is None or strict:
+        raise ValueError(HEADERS_NEED_SCHEMA)
+    names = {item.name for item in schema}
+    arguments: set[str] = set()
+    headers: set[str] = set()
+    for pair in param_headers:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise ValueError("headers must map argument names to header names")
+        argument, header = pair
+        if argument not in names:
+            raise ValueError(f"header argument {argument!r:.80} must be a schema argument")
+        if not isinstance(header, str) or not PARAM_HEADER_NAME.fullmatch(header):
+            raise ValueError(f"header name {header!r:.80} must match {PARAM_HEADER_NAME.pattern}")
+        if argument in arguments:
+            raise ValueError(f"header argument {argument!r:.80} is mapped more than once")
+        if header.lower() in headers:
+            raise ValueError(f"header name {header!r:.80} is mapped more than once, ignoring case")
+        arguments.add(argument)
+        headers.add(header.lower())
 
 
 def _check_schema(schema: tuple[Argument, ...], resource: str, strict: bool) -> None:
@@ -80,11 +120,14 @@ def _document_route(item: object) -> ToolRoute:
     if not isinstance(item, dict) or not DOCUMENT_ROUTE_FIELDS <= set(item) <= DOCUMENT_ROUTE_KEYS:
         raise ValueError(
             f"each route must have exactly the fields {', '.join(sorted(DOCUMENT_ROUTE_FIELDS))}"
-            f" and optionally {DOCUMENT_SCHEMA_FIELD}"
+            f" and optionally {DOCUMENT_SCHEMA_FIELD}, {DOCUMENT_HEADERS_FIELD}"
         )
+    if DOCUMENT_HEADERS_FIELD in item and DOCUMENT_SCHEMA_FIELD not in item:
+        raise ValueError(HEADERS_NEED_SCHEMA)
     fields = {key: item[key] for key in DOCUMENT_ROUTE_FIELDS}
     schema = _document_schema(item[DOCUMENT_SCHEMA_FIELD]) if DOCUMENT_SCHEMA_FIELD in item else None
-    return ToolRoute(**fields, schema=schema, strict=False)
+    headers = _document_headers(item[DOCUMENT_HEADERS_FIELD]) if DOCUMENT_HEADERS_FIELD in item else ()
+    return ToolRoute(**fields, schema=schema, strict=False, param_headers=headers)
 
 
 def _document_schema(document: object) -> tuple[Argument, ...]:
@@ -100,10 +143,19 @@ def _document_schema(document: object) -> tuple[Argument, ...]:
     return tuple(arguments)
 
 
+def _document_headers(document: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(document, dict):
+        raise ValueError("route headers must be an object mapping argument names to header names")
+    if not all(isinstance(value, str) for value in document.values()):
+        raise ValueError("a route header name must be a string")
+    return tuple(sorted(document.items()))
+
+
 DOCUMENT_ROUTE_FIELDS = frozenset({"service", "name", "tool", "resource"})
 DOCUMENT_SCHEMA_FIELD = "schema"
+DOCUMENT_HEADERS_FIELD = "headers"
 SCHEMA_ITEM_FIELDS = frozenset({"name", "kind"})
-DOCUMENT_ROUTE_KEYS = DOCUMENT_ROUTE_FIELDS | {DOCUMENT_SCHEMA_FIELD}
+DOCUMENT_ROUTE_KEYS = DOCUMENT_ROUTE_FIELDS | {DOCUMENT_SCHEMA_FIELD, DOCUMENT_HEADERS_FIELD}
 DOCUMENT_CATALOG_FIELDS = frozenset({"service", "name"})
 
 
