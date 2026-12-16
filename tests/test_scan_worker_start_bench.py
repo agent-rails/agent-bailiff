@@ -74,7 +74,7 @@ def test_time_scan_worker_starts():
         "AGENT_BAILIFF_SCAN_START_BENCH_ADDRESS_SPACE", ADDRESS_SPACE_BYTES, ADDRESS_SPACE_BYTES, 4 * 1024**3
     )
     label = label_setting()
-    command = production_command(SCAN_DEADLINE, address_space_bytes=address_space)
+    command = production_command(SCAN_DEADLINE, confine=False, address_space_bytes=address_space)
     busy = []
     try:
         for _ in range(busy_processes):

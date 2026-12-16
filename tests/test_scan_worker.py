@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from agent_bailiff import scan_worker
 from agent_bailiff.custodian import echo
 from agent_bailiff.scan_worker import (
     HEAD_BYTES,
+    JSON_ENCODINGS,
     LENGTH,
     LOCATE,
     LOCATED,
@@ -23,6 +25,7 @@ from agent_bailiff.scan_worker import (
     READY,
     SCAN,
     TEXT,
+    UNCAUGHT_EXIT,
     UNREADABLE,
     BadFrame,
     Unreadable,
@@ -42,8 +45,29 @@ STUCK_LAUNCH = (
     "import sys, time; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_worker; "
     "scan_worker.collect_strings = lambda result: time.sleep(600); sys.exit(scan_worker.main(sys.argv[1:]))"
 )
+RAISING_LAUNCH = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_worker; "
+    "scan_worker.collect_strings = lambda result: [][0]; sys.exit(scan_worker.main(sys.argv[1:]))"
+)
+THREADED_LAUNCH = (
+    "import sys, threading; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_worker; "
+    "threading.Thread(target=threading.Event().wait, daemon=True).start(); sys.exit(scan_worker.main(sys.argv[1:]))"
+)
+SPINNING_LAUNCH = (
+    "import collections, itertools, sys; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_worker; "
+    "scan_worker.collect_strings = lambda result: collections.deque(itertools.count(), 0); "
+    "sys.exit(scan_worker.main(sys.argv[1:]))"
+)
+OPENING_LAUNCH = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_worker; "
+    "scan_worker.collect_strings = lambda result: open(scan_worker.__file__, 'rb').read(); "
+    "sys.exit(scan_worker.main(sys.argv[1:]))"
+)
 ADDRESS_SPACE_BYTES = 256 * 1024 * 1024
 DEADLINE = 5.0
+CONFINED = "confined"
+UNCONFINED = "unconfined"
+linux = pytest.mark.skipif(sys.platform != "linux", reason="seccomp filters install only on Linux")
 
 
 def strings(document):
@@ -169,9 +193,9 @@ def test_a_cut_frame_ends_serving_with_a_failure():
     assert code == 1
 
 
-def launched(launch, deadline):
+def launched(launch, deadline, confinement=UNCONFINED, address_space_bytes=ADDRESS_SPACE_BYTES):
     return subprocess.Popen(
-        [sys.executable, "-I", "-c", launch, PACKAGE_ROOT, str(ADDRESS_SPACE_BYTES), str(deadline)],
+        [sys.executable, "-I", "-c", launch, PACKAGE_ROOT, str(address_space_bytes), str(deadline), confinement],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -296,3 +320,130 @@ def test_a_request_of_an_unknown_kind_ends_serving_with_a_failure():
     code, answers = served(request(b"{}", b"X"))
     assert code == 1
     assert [status for status, _body in answers] == [READY]
+
+
+def finished(launch, requests, confinement=CONFINED, deadline=DEADLINE, address_space_bytes=ADDRESS_SPACE_BYTES):
+    worker = launched(launch, deadline, confinement, address_space_bytes)
+    out, err = worker.communicate(requests, timeout=30)
+    return worker.returncode, err, replies(io.BytesIO(out))
+
+
+def statuses(answers):
+    return [status for status, _body in answers]
+
+
+def seccomp_filters(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    return int(re.search(r"^Seccomp_filters:\s*(\d+)$", status, re.MULTILINE).group(1))
+
+
+def test_the_json_encodings_are_every_encoding_json_detects():
+    assert len(JSON_ENCODINGS) == 8
+    assert {json.detect_encoding("{}".encode(encoding)) for encoding in JSON_ENCODINGS} == set(JSON_ENCODINGS)
+
+
+def test_an_uncaught_error_exits_with_the_fixed_status_and_writes_nothing_to_stderr():
+    code, err, answers = finished(RAISING_LAUNCH, request(b"{}"), UNCONFINED)
+    assert (code, err, statuses(answers)) == (UNCAUGHT_EXIT, b"", [READY])
+
+
+def test_an_unknown_confinement_exits_with_the_fixed_status_before_the_ready_frame():
+    assert finished(LAUNCH, b"", "maybe") == (UNCAUGHT_EXIT, b"", [])
+
+
+def test_a_worker_that_cannot_install_the_filter_exits_1_before_the_ready_frame():
+    assert finished(THREADED_LAUNCH, request(b"{}")) == (1, b"", [])
+
+
+@linux
+@pytest.mark.parametrize(("confinement", "added"), [(CONFINED, 1), (UNCONFINED, 0)])
+def test_a_confined_worker_has_one_filter_more_than_its_parent_by_its_ready_frame(confinement, added):
+    worker = launched(LAUNCH, DEADLINE, confinement)
+    try:
+        head = worker.stdout.read(HEAD_BYTES)
+        worker.stdout.read(LENGTH.unpack(head[1:])[0])
+        filters = seccomp_filters(worker.pid)
+    finally:
+        worker.stdin.close()
+        worker.wait(timeout=30)
+        worker.stdout.close()
+        worker.stderr.close()
+    assert (head[:1], filters, worker.returncode) == (READY, seccomp_filters("self") + added, 0)
+
+
+@linux
+def test_a_filtered_worker_answers_the_start_probe_and_exits_0_at_end_of_input():
+    code, err, (ready, answer) = finished(LAUNCH, request(b'{"probe": ["start"]}'))
+    assert (code, err, ready[0], answer) == (0, b"", READY, (TEXT, b"probe\0start"))
+
+
+@linux
+@pytest.mark.parametrize("encoding", JSON_ENCODINGS)
+def test_a_filtered_worker_scans_and_locates_a_result_in_every_json_encoding(encoding):
+    text = '{"café": "twelve chars \U0001f600 here", "b": ["\\ud800 lone"]}'
+    raw = text.encode(encoding)
+    code, err, (_ready, *answers) = finished(LAUNCH, request(raw) + request(raw, LOCATE))
+    assert (code, err) == (0, b"")
+    assert answers == [
+        (TEXT, "café\0b\0twelve chars \U0001f600 here\0\ud800 lone".encode("utf-8", "surrogatepass")),
+        (LOCATED, LOCATED_OFFSET.pack(text.index('"twelve'))),
+    ]
+
+
+@linux
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"a": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+        b'{"a": ' + b"9" * 5000 + b"}",
+        b'{"a": "\xff\xfe"}',
+        b'{"a": 1e999}',
+        b'{"a": NaN}',
+        b"[]",
+    ],
+    ids=["deep nesting", "bigint", "invalid utf-8", "inf", "nan", "not an object"],
+)
+def test_a_filtered_worker_answers_an_unreadable_result_and_exits_0(raw):
+    code, err, (_ready, *answers) = finished(LAUNCH, request(raw) + request(b"{}"))
+    assert (code, err, answers) == (0, b"", [(UNREADABLE, b""), (TEXT, b"")])
+
+
+@linux
+@pytest.mark.parametrize(
+    "requests",
+    [request(b"{}", b"X"), request(b"{}")[:-1], SCAN + LENGTH.pack(MAX_RESULT_BYTES + 1)],
+    ids=["unknown kind", "cut frame", "oversize frame"],
+)
+def test_a_filtered_worker_ends_with_a_failure_on_a_malformed_frame(requests):
+    code, err, answers = finished(LAUNCH, requests)
+    assert (code, err, statuses(answers)) == (1, b"", [READY])
+
+
+@linux
+def test_a_filtered_worker_out_of_address_space_exits_with_the_fixed_status():
+    huge = b'{"a":[' + b",".join([b"{}"] * 600_000) + b"]}"
+    code, err, answers = finished(LAUNCH, request(huge), address_space_bytes=40 * 1024 * 1024)
+    assert (code, err, statuses(answers)) == (UNCAUGHT_EXIT, b"", [READY])
+
+
+@linux
+def test_a_filtered_worker_stuck_past_its_deadline_is_killed_by_its_alarm():
+    code, err, answers = finished(SPINNING_LAUNCH, request(b"{}"), deadline=-0.9)
+    assert (code, err, statuses(answers)) == (-signal.SIGALRM, b"", [READY])
+
+
+@linux
+def test_a_filtered_worker_that_opens_a_file_is_killed_by_the_filter():
+    code, err, answers = finished(OPENING_LAUNCH, request(b"{}"))
+    assert (code, err, statuses(answers)) == (-signal.SIGSYS, b"", [READY])
+
+
+@linux
+def test_a_filtered_worker_scans_and_locates_a_result_near_the_size_cap():
+    members = 60_000
+    raw = json.dumps({f"key {index:08d}": "twelve chars" for index in range(members)}).encode()
+    assert 1_900_000 < len(raw) < MAX_RESULT_BYTES
+    code, err, (_ready, scanned, located) = finished(LAUNCH, request(raw) + request(raw, LOCATE))
+    assert (code, err, scanned[0], located[0]) == (0, b"", TEXT, LOCATED)
+    assert len(scanned[1].split(b"\0")) == 2 * members
+    assert len(located[1]) == LOCATED_OFFSET.size * 2 * members

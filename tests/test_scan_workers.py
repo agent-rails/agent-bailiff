@@ -24,7 +24,7 @@ from agent_bailiff.custodian.scan_workers import (
 )
 from agent_bailiff.scan_worker import MAX_RESULT_BYTES
 
-PACKAGE_ROOT = worker_command(5.0)[4]
+PACKAGE_ROOT = worker_command(5.0, confine=False)[4]
 STUB = str(Path(__file__).with_name("scan_worker_stub.py"))
 STUCK_DEADLINE = 0.5
 UNHURRIED_START = 30.0
@@ -138,9 +138,11 @@ def failures_of(workers, result):
     return thread, failures
 
 
-def test_the_worker_command_runs_this_package_in_isolated_mode():
-    executable, isolated, _flag, _bootstrap, package_root, address_space, deadline = worker_command(5.0)
+@pytest.mark.parametrize(("confine", "confinement"), [(True, "confined"), (False, "unconfined")])
+def test_the_worker_command_runs_this_package_in_isolated_mode(confine, confinement):
+    executable, isolated, _flag, _bootstrap, package_root, address_space, deadline, asked = worker_command(5.0, confine)
     assert (executable, isolated, address_space, deadline) == (sys.executable, "-I", str(ADDRESS_SPACE_BYTES), "5.0")
+    assert asked == confinement
     assert os.path.samefile(os.path.join(package_root, "agent_bailiff", "scan_worker.py"), scan_worker.__file__)
 
 
@@ -695,11 +697,13 @@ def test_killing_and_replacing_workers_leaks_no_descriptor(stubbed, runs):
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux enforces the address-space cap")
 def test_a_result_that_needs_more_than_the_address_space_cap_fails_and_the_worker_is_replaced(assert_no_child_is_left):
     workers = ScanWorkers(
-        1, command=worker_command(5.0, address_space_bytes=40 * 1024 * 1024), start_deadline=UNHURRIED_START
+        1,
+        command=worker_command(5.0, confine=False, address_space_bytes=40 * 1024 * 1024),
+        start_deadline=UNHURRIED_START,
     )
     workers.start()
     try:
-        with pytest.raises(ScanWorkerFailed, match="closed its output; the child exited with status 1"):
+        with pytest.raises(ScanWorkerFailed, match="closed its output; the child exited with status 70"):
             workers.strings(b'{"a":[' + b",".join([b"{}"] * 600_000) + b"]}")
         assert workers.strings(SMALL) == b"a\0b"
     finally:

@@ -55,9 +55,10 @@ class ScanWorkerFailed(Exception):
     pass
 
 
-def worker_command(deadline: float, address_space_bytes: int = ADDRESS_SPACE_BYTES) -> tuple[str, ...]:
+def worker_command(deadline: float, confine: bool, address_space_bytes: int = ADDRESS_SPACE_BYTES) -> tuple[str, ...]:
     package_root = os.path.dirname(os.path.dirname(scan_worker.__file__))
-    return (sys.executable, "-I", "-c", BOOTSTRAP, package_root, str(address_space_bytes), str(deadline))
+    confinement = "confined" if confine else "unconfined"
+    return (sys.executable, "-I", "-c", BOOTSTRAP, package_root, str(address_space_bytes), str(deadline), confinement)
 
 
 class ScanWorker:
@@ -230,7 +231,7 @@ class ScanWorkers:
         self._count = count
         self._deadline = deadline
         self._start_deadline = start_deadline
-        self._command = worker_command(deadline) if command is None else tuple(command)
+        self._command = worker_command(deadline, confine=False) if command is None else tuple(command)
         self._lock = threading.Lock()
         self._started_all = threading.Condition(self._lock)
         self._starting = 0
