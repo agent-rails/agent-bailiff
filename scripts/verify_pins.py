@@ -76,6 +76,7 @@ LINK_TARGET = re.compile(r"[\w.][\w./-]*")
 ESCAPED_KEY = re.compile(r'"[^"]*\\[^"]*"\s*:')
 UNREADABLE_LINK = "cannot check an include or extends written this way"
 OUTSIDE_LINK = "include or extends must name a tracked YAML file in the repository by relative path"
+LINK_UNDER_TESTS = "include or extends must not name a file under tests/, where pins are not checked"
 NOT_RESOLVED = "not resolved while a YAML file has a key, include or extends this check cannot follow"
 IMAGE_KEY = re.compile(r"""\bimage["']?\s*:|"[^"]*\\[^"]*"\s*:""")
 JOB_IMAGE_KEY = re.compile(r"""\b(?:container|services)["']?\s*:""")
@@ -305,12 +306,16 @@ def yaml_errors(path: str, text: str) -> list[str]:
     ]
 
 
-def link_target_allowed(root: Path, path: str, target: str, scanned: Collection[str]) -> bool:
+def link_target_problem(root: Path, path: str, target: str, scanned: Collection[str]) -> str | None:
     if not LINK_TARGET.fullmatch(target):
-        return False
+        return OUTSIDE_LINK
     real_root = root.resolve()
     resolved = ((root / path).parent / target).resolve()
-    return resolved.is_relative_to(real_root) and resolved.relative_to(real_root).as_posix() in scanned
+    if not resolved.is_relative_to(real_root) or resolved.relative_to(real_root).as_posix() not in scanned:
+        return OUTSIDE_LINK
+    if resolved.relative_to(real_root).as_posix().startswith("tests/") and not path.startswith("tests/"):
+        return LINK_UNDER_TESTS
+    return None
 
 
 def link_block(lines: list[tuple[int, str]], start: int, head: str) -> list[tuple[int, str]]:
@@ -352,8 +357,8 @@ def link_errors(root: Path, path: str, text: str, scanned: Collection[str]) -> l
                 errors.append(f"{path}:{entry}: {UNREADABLE_LINK}: {body.strip()}")
                 continue
             target = match.group("target")
-            if target is not None and not link_target_allowed(root, path, target, scanned):
-                errors.append(f"{path}:{entry}: {OUTSIDE_LINK}: {body.strip()}")
+            if target is not None and (problem := link_target_problem(root, path, target, scanned)):
+                errors.append(f"{path}:{entry}: {problem}: {body.strip()}")
     return errors
 
 

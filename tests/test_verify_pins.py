@@ -1663,18 +1663,17 @@ def test_every_tracked_yaml_file_outside_github_is_resolved_whatever_it_contains
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
-def test_an_unpinned_image_behind_a_quoted_services_key_and_under_tests_is_refused(repository):
+def test_an_unpinned_image_behind_a_quoted_services_key_and_an_extends_is_refused(repository):
     commit(
         repository,
         {
-            "examples/c.yaml": '"services":\n  child:\n    extends:\n'
-            "      file: ../tests/x.yaml\n      service: evil\n",
-            "tests/x.yaml": EVIL,
+            "examples/c.yaml": '"services":\n  child:\n    extends:\n      file: x.yaml\n      service: evil\n',
+            "examples/x.yaml": EVIL,
         },
     )
     assert verify_pins.site_errors(repository, later()) == [
         f"examples/c.yaml: service child: {UNPINNED}: image: evil:latest",
-        f"tests/x.yaml: service evil: {UNPINNED}: image: evil:latest",
+        f"examples/x.yaml: service evil: {UNPINNED}: image: evil:latest",
     ]
 
 
@@ -1889,20 +1888,45 @@ def test_an_include_or_extends_outside_the_repository_is_refused_before_compose_
 
 
 ALLOWED_LINKS = {
-    "include": "include:\n  - ../tests/x.yaml\n",
-    "same_indent_include": "include:\n- ../tests/x.yaml\n",
-    "extends_file": "services:\n  a:\n    extends:\n      file: ../tests/x.yaml\n      service: evil\n",
+    "include": "include:\n  - x.yaml\n",
+    "same_indent_include": "include:\n- ../deploy/x.yaml\n",
+    "extends_file": "services:\n  a:\n    extends:\n      file: x.yaml\n      service: evil\n",
     "extends_service": "services:\n  a:\n    extends: b\n  b:\n    build: .\n",
 }
 
 
 @pytest.mark.parametrize("name", ALLOWED_LINKS)
 def test_an_include_or_extends_of_a_tracked_yaml_file_is_resolved(name, repository, monkeypatch):
-    commit(repository, {"examples/c.yaml": ALLOWED_LINKS[name], "tests/x.yaml": EVIL})
+    commit(repository, {"examples/c.yaml": ALLOWED_LINKS[name], "examples/x.yaml": EVIL, "deploy/x.yaml": EVIL})
     calls = recorded_resolutions(monkeypatch)
     errors = verify_pins.site_errors(repository, later())
     assert "examples/c.yaml" in calls
     assert not any(UNREADABLE_LINK in error or OUTSIDE_LINK in error for error in errors), errors
+
+
+LINK_UNDER_TESTS = "include or extends must not name a file under tests/, where pins are not checked"
+TESTS_LINKS = {
+    "include": ("include:\n  - ../tests/x.yaml\n", 2),
+    "extends": ("services:\n  a:\n    extends:\n      file: ../tests/x.yaml\n      service: evil\n", 4),
+}
+
+
+@pytest.mark.parametrize("name", TESTS_LINKS)
+def test_an_include_or_extends_of_a_file_under_tests_is_refused_outside_tests(name, repository, monkeypatch):
+    text, line = TESTS_LINKS[name]
+    commit(
+        repository,
+        {
+            "examples/c.yaml": text,
+            "tests/x.yaml": f"services:\n  evil:\n    image: evil/base:1.0@sha256:{ARBITRARY}\n",
+            "tests/c.yaml": text.replace("../tests/", ""),
+        },
+    )
+    calls = recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert calls == []
+    assert f"examples/c.yaml:{line}: {LINK_UNDER_TESTS}: {text.splitlines()[line - 1].strip()}" in errors
+    assert not any(error.startswith("tests/c.yaml:") and LINK_UNDER_TESTS in error for error in errors), errors
 
 
 def test_a_tracked_yaml_link_to_a_file_outside_the_repository_is_not_read(repository, monkeypatch, tmp_path):
