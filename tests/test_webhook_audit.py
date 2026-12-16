@@ -1835,11 +1835,11 @@ def test_the_audit_cli_exits_within_its_deadline_when_the_api_server_trickles_re
     assert token not in result.stdout + result.stderr
 
 
-def run_audit_cli(tmp_path, monkeypatch, capsys, answer, mutate=lambda api: None):
+def run_audit_cli(tmp_path, monkeypatch, capsys, answer, mutate=lambda api: None, base=FakeApi):
     manifests = manifests_in("webhook-ns")
     token = service_account_token("effector-audit", issued_at=int(time.time()))
 
-    class AnsweringTransport(FakeApi):
+    class AnsweringTransport(base):
         def __init__(self, host, port, ca, size):
             super().__init__(manifests)
             mutate(self)
@@ -2580,6 +2580,51 @@ def test_an_access_review_failure_keeps_the_access_findings_of_earlier_batches(m
         "access: system:serviceaccount:bailiff-system:effector may impersonate:user-info groups/ops-admins in "
         "cluster scope; remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
     ]
+
+
+GROUP_GRANTS = [
+    "access: system:serviceaccount:bailiff-system:effector may impersonate groups/ops-admins in cluster scope; "
+    "remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
+    "access: system:serviceaccount:bailiff-system:effector may impersonate:user-info groups/ops-admins in "
+    "cluster scope; remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
+]
+
+
+def test_endpoint_findings_up_to_the_cap_do_not_bury_a_later_access_finding():
+    manifests = manifests_in("webhook-ns")
+    api = GroupGrant(manifests)
+    with_extra_endpoints(api, 98)
+    api.objects[api.slices_path]["items"].extend(["not-an-object", "not-an-object"])
+    problems = audit_over(api, manifests).check()
+    assert problems[:2] == GROUP_GRANTS
+    assert len(problems) == 101
+    assert problems[-1] == "findings: 2 more findings not shown; fix the findings above, then rerun audit"
+
+
+def test_audit_cli_reports_drift_excess_endpoints_and_grants_together_and_exits_1(tmp_path, monkeypatch, capsys):
+    def flood(api):
+        drift_the_service(api)
+        with_extra_endpoints(api, 99)
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, lambda *_: None, flood, GroupGrant)
+    lines = out.splitlines()
+    assert (code, err) == (1, "")
+    grants = [line for line in lines if line.startswith("access: ") and "groups/ops-admins" in line]
+    assert grants[:2] == GROUP_GRANTS
+    assert len(grants) == 8
+    assert SERVICE_DRIFT in lines
+    assert excess_endpoints(101) in lines
+    assert len(lines) == 101
+    assert lines[-1].startswith("findings: ")
+
+
+def test_the_finding_cap_is_shared_evenly_and_unused_shares_go_to_the_other_classes():
+    access = [f"a{index}" for index in range(5)]
+    objects = [f"o{index}" for index in range(60)]
+    serving = [f"s{index}" for index in range(60)]
+    assert audit_module._capped([access, objects, serving], 100) == ([*access, *objects[:48], *serving[:47]], 25)
+    assert audit_module._capped([access, [], serving], 100) == ([*access, *serving], 0)
+    assert audit_module._capped([[], [], []], 100) == ([], 0)
 
 
 def test_audit_cli_prints_at_most_the_finding_cap_and_exits_1(tmp_path, monkeypatch, capsys):

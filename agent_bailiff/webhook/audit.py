@@ -502,6 +502,17 @@ def _merged(runs: Iterable[tuple[int, int]]) -> Iterator[tuple[int, int]]:
         yield begin, end
 
 
+def _capped(groups: Sequence[Sequence[str]], limit: int) -> tuple[list[str], int]:
+    quotas = [0] * len(groups)
+    for _ in range(limit):
+        open_groups = [index for index, group in enumerate(groups) if quotas[index] < len(group)]
+        if not open_groups:
+            break
+        quotas[min(open_groups, key=quotas.__getitem__)] += 1
+    kept = [problem for group, quota in zip(groups, quotas, strict=True) for problem in group[:quota]]
+    return kept, sum(len(group) for group in groups) - len(kept)
+
+
 def _review_failure(failure: BaseException) -> BaseException:
     if isinstance(failure, RuntimeError):
         return AuditIncomplete(f"webhook audit incomplete, an access review failed: {failure}")
@@ -622,8 +633,9 @@ class WebhookAudit:
         self._nodes: set[str] = set()
         self._groups: set[str] = set()
         self._serving_pods: set[str] = set()
-        self._found: list[str] = []
         self._access: list[str] = []
+        self._objects: list[str] = []
+        self._serving: list[str] = []
         self._omitted = 0
         self._objects_read = 0
         self._retries_used = 0
@@ -779,9 +791,9 @@ class WebhookAudit:
         return self._shown()
 
     def _shown(self) -> list[str]:
-        problems = [*self._found, *self._access]
-        omitted = self._omitted + max(len(problems) - MAX_FINDINGS, 0)
-        shown = [_escaped(self._redact(problem)) for problem in problems[:MAX_FINDINGS]]
+        problems, omitted = _capped([self._access, self._objects, self._serving], MAX_FINDINGS)
+        omitted += self._omitted
+        shown = [_escaped(self._redact(problem)) for problem in problems]
         if omitted:
             shown.append(f"findings: {omitted} more findings not shown; fix the findings above, then rerun audit")
         return shown
@@ -804,14 +816,15 @@ class WebhookAudit:
         return "".join(shown)
 
     def _check(self) -> None:
-        self._found = []
         self._access = []
+        self._objects = []
+        self._serving = []
         self._omitted = 0
         self._limit = min(self._deadline_seconds, self._expires - TOKEN_SKEW_SECONDS - self._clock())
         if self._limit <= 0:
             raise self._overrun()
         self._deadline = time.monotonic() + self._limit
-        problems = self._found
+        problems = self._objects
         self._nodes = set()
         self._groups = set()
         self._serving_pods = set()
@@ -835,7 +848,7 @@ class WebhookAudit:
                 problems.append(str(exc))
                 continue
             if item["kind"] == "Deployment":
-                problems.extend(self._rollout(live))
+                self._serving.extend(self._rollout(live))
                 self._serving_endpoints(item["spec"]["template"])
             fields = {key: item[key] for key in ("spec", "data", "webhooks") if key in item}
             if not _contains(fields, live) or _security_drift(item["kind"], item, live):
@@ -958,7 +971,7 @@ class WebhookAudit:
             raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
         checked = [(endpoint_slice, self._malformed_slice(endpoint_slice)) for endpoint_slice in slices]
         total = sum(len(item.get("endpoints") or []) for item, malformed in checked if not malformed)
-        problems = self._found
+        problems = self._serving
         if total > MAX_ENDPOINTS:
             problems.append(
                 f"endpoint: EndpointSlices of Service {self._webhook_namespace}/{NAME} hold {total} endpoints, "
