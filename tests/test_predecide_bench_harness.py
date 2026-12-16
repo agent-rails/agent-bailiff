@@ -275,9 +275,15 @@ def removed(path):
 def ended(pid):
     deadline = time.monotonic() + EXIT_SECONDS
     while time.monotonic() < deadline:
-        state = subprocess.run(
-            [PS, "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5
-        ).stdout.strip()
+        try:
+            state = subprocess.run(
+                [PS, "-o", "stat=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=max(deadline - time.monotonic(), 0.1),
+            ).stdout.strip()
+        except subprocess.TimeoutExpired:
+            continue
         if not state or state.startswith("Z"):
             return True
         time.sleep(0.05)
@@ -551,6 +557,20 @@ def test_the_group_leader_exits_when_the_janitor_is_killed(tmp_path):
         finish(process, read, [] if leader_ended else [pgid])
 
 
+def test_a_ps_that_times_out_is_asked_again_until_the_process_has_ended(monkeypatch):
+    answers = iter([subprocess.TimeoutExpired(PS, 5), subprocess.CompletedProcess(PS, 0, stdout="")])
+
+    def answering_run(*arguments, **keywords):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(subprocess, "run", answering_run)
+
+    assert ended(os.getpid())
+
+
 def test_a_child_forked_from_the_bench_does_not_hold_off_the_janitor_s_cleanup(tmp_path):
     workdir = tmp_path / "work"
     workdir.mkdir()
@@ -821,9 +841,9 @@ def test_the_janitor_kills_forty_recorded_workers_without_starting_a_process(mon
         def refused(*arguments, **keywords):
             raise AssertionError("the janitor started a process")
 
-        monkeypatch.setattr(subprocess.Popen, "__init__", refused)
-        predecide_bench_janitor.kill_workers(recorded)
-        monkeypatch.undo()
+        with monkeypatch.context() as patched:
+            patched.setattr(subprocess.Popen, "__init__", refused)
+            predecide_bench_janitor.kill_workers(recorded)
 
         assert [worker.wait(EXIT_SECONDS) for worker in workers] == [-signal.SIGKILL] * len(workers)
     finally:
