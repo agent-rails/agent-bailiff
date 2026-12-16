@@ -362,9 +362,11 @@ Tokens of other schemes stay opaque: the redactor knows no structure in them, so
 
 ### Decision
 
-Every python image stage first runs `apt-get install --only-upgrade` for `libzstd1`, `libssl3t64`, `openssl`, `openssl-provider-legacy`, `libc6` and `libc-bin`, and fails the build unless `libzstd1` is at least `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), each OpenSSL package is at least `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709) and each glibc package is at least `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1). It then runs `apt-get dist-clean` as the base does.
+The floors live in one table, `deploy/debian/floors.txt`: one row per package with its floor, the advisories it fixes and a recheck date. Every python image stage first runs `deploy/debian/upgrade.sh` on that table, which runs `apt-get install --only-upgrade` for every package in it and fails the build unless each is at least its floor: `libzstd1` at `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), `libssl3t64`, `openssl` and `openssl-provider-legacy` at `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709), and `libc6` and `libc-bin` at `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1). It then runs `apt-get dist-clean` as the base does.
 
-A test requires the step directly after each python `FROM`, and the image scan reads the installed versions in each built image and fails below a floor.
+A test requires the step directly after each python `FROM` and refuses a floor written into an image file. The image scan copies `/var/lib/dpkg/status` out of each built image without running it, reads each package in the table from that file with the runner's `dpkg-query`, and fails below a floor, on a package that is missing or not fully installed, or when the file is a link. The image still writes that file itself, as it does for trivy; the control on what an image file may do is code-owner review of `**/Dockerfile*`, and of `/deploy/debian/` for the table.
+
+A test fails once a row's recheck date has passed or is more than 31 days away, the same window as `.trivyignore.yaml`. At the recheck, retire the row if the rule below holds, and otherwise move the date.
 
 No image carries a JAR today. The scan runs with `--skip-java-db-update`, which makes trivy fail if one appears; then add the Java DB download to the database job (about 1 GB per cache entry, measured in run 45931977588).
 
