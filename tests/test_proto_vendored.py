@@ -693,8 +693,13 @@ MUTATIONS = {
 }
 
 
-def assert_the_image_checks_gate(text):
-    assert text == WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB + "\n" + SCAN_JOB + "\n" + AGGREGATOR_JOB
+def assert_the_image_checks_gate(content):
+    pin = WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB + "\n" + SCAN_JOB + "\n" + AGGREGATOR_JOB
+    assert content == pin.encode()
+
+
+def assert_the_image_scan_file_gates(path):
+    assert_the_image_checks_gate(path.read_bytes())
 
 
 def test_the_pinned_scan_job_runs_every_image_check_as_a_plain_step():
@@ -703,7 +708,23 @@ def test_the_pinned_scan_job_runs_every_image_check_as_a_plain_step():
 
 
 def test_every_image_check_step_and_its_route_to_the_required_check_gates_the_build():
-    assert_the_image_checks_gate(IMAGE_SCAN.read_text())
+    assert_the_image_scan_file_gates(IMAGE_SCAN)
+
+
+LINE_ENDINGS = {
+    "crlf_everywhere": (rb"\n", b"\r\n", 0),
+    "crlf_on_one_line": (rb"\n", b"\r\n", 1),
+    "lone_cr": (rb"\n(?=[^\n])", b"\r", 1),
+}
+
+
+@pytest.mark.parametrize("ending", LINE_ENDINGS.values(), ids=LINE_ENDINGS.keys())
+def test_the_gate_check_refuses_the_workflow_with_other_line_endings(tmp_path, ending):
+    pattern, replacement, count = ending
+    copy = tmp_path / IMAGE_SCAN.name
+    copy.write_bytes(re.sub(pattern, replacement, IMAGE_SCAN.read_bytes(), count=count))
+    with pytest.raises(AssertionError):
+        assert_the_image_scan_file_gates(copy)
 
 
 REQUIRED_IMAGE_CHECK = "image-scan"
@@ -750,4 +771,4 @@ def test_the_gate_check_refuses_a_change_that_stops_an_image_check_gating_the_bu
         text, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
         assert count == 1, pattern
     with pytest.raises(AssertionError):
-        assert_the_image_checks_gate(text)
+        assert_the_image_checks_gate(text.encode())

@@ -363,12 +363,34 @@ jobs:
 """
 
 
+def assert_the_workflow_is_pinned(path, pin):
+    assert path.read_bytes() == pin.encode()
+
+
 def test_pull_requests_check_new_pins_and_a_weekly_run_checks_every_pin_against_its_tag():
-    assert PIN_CHECK.read_text() == PIN_CHECK_YML
+    assert_the_workflow_is_pinned(PIN_CHECK, PIN_CHECK_YML)
 
 
 def test_release_publishes_only_from_the_pypi_environment_after_building_within_the_ci_lock():
-    assert RELEASE.read_text() == RELEASE_YML
+    assert_the_workflow_is_pinned(RELEASE, RELEASE_YML)
+
+
+PINNED_WORKFLOWS = {"pins": (PIN_CHECK, PIN_CHECK_YML), "release": (RELEASE, RELEASE_YML)}
+
+
+@pytest.mark.parametrize("workflow", PINNED_WORKFLOWS.values(), ids=PINNED_WORKFLOWS.keys())
+@pytest.mark.parametrize(
+    "ending",
+    [(rb"\n", b"\r\n", 0), (rb"\n", b"\r\n", 1), (rb"\n(?=[^\n])", b"\r", 1)],
+    ids=["crlf", "one_crlf", "lone_cr"],
+)
+def test_a_workflow_pin_refuses_a_copy_with_other_line_endings(tmp_path, workflow, ending):
+    path, pin = workflow
+    pattern, replacement, count = ending
+    copy = tmp_path / path.name
+    copy.write_bytes(re.sub(pattern, replacement, path.read_bytes(), count=count))
+    with pytest.raises(AssertionError):
+        assert_the_workflow_is_pinned(copy, pin)
 
 
 def test_the_install_smoke_resolves_runtime_and_build_deps_within_the_ci_lock():
