@@ -24,7 +24,7 @@ PINNED_NAMES = ("agent-warrant", "toolcall-authz", "cryptography", "grpcio", "pr
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 PIN_CHECK = ROOT / ".github" / "workflows" / "pins.yml"
-SETUP_UV_STEPS = {"ci.yml": 2, "release.yml": 1}
+SETUP_UV_STEPS = {"ci.yml": 3, "release.yml": 1}
 WORKFLOWS = sorted(path for path in (ROOT / ".github" / "workflows").iterdir() if path.suffix in {".yml", ".yaml"})
 EXPORTS = (
     "requirements-ci.txt",
@@ -194,6 +194,36 @@ def test_the_dev_extra_requires_setuptools_exactly_as_the_build_does():
 
 
 INSTALLER = re.compile(r"\b(pip3?|uv|pipx|poetry|conda|easy_install)\b")
+RELEASE_BUILD = "uv build --no-python-downloads --build-constraints requirements-ci.txt --require-hashes --out-dir dist"
+RELEASE_BUILD_JOB = r"""  release-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.3"
+          enable-cache: false
+          require-checksums: true
+      - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --require-hashes --out-dir dist
+      - name: Check dist holds exactly this version's wheel and sdist
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          name=agent_bailiff-$version
+          test "$(ls dist | sort)" = "$(printf '%s\n' "$name-py3-none-any.whl" "$name.tar.gz")"
+      - run: |
+          python -m venv "$RUNNER_TEMP/release"
+          "$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
+          "$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl
+          "$RUNNER_TEMP/release/bin/python" -m pip check
+          "$RUNNER_TEMP/release/bin/agent-bailiff" --help
+          "$RUNNER_TEMP/release/bin/agent-bailiff-webhook" --help
+"""
 
 
 JOB = re.compile(r"^  [a-z][a-z0-9-]*:$")
@@ -208,11 +238,25 @@ def test_every_ci_job_installs_from_the_hash_lock_and_the_smoke_job_only_adds_uv
         elif INSTALLER.search(line):
             assert current is not None, line
             current.append(line.strip().removeprefix("- run:").strip())
-    assert set(jobs) == {"test", "lock-exports", "install-smoke", "quickstart-integration", "live-run-image"}
+    assert set(jobs) == {
+        "test",
+        "lock-exports",
+        "install-smoke",
+        "release-build",
+        "quickstart-integration",
+        "live-run-image",
+    }
     assert jobs.pop("lock-exports") == [f"- uses: {SETUP_UV} # v10.4.2"]
     assert jobs.pop("install-smoke") == [
         f"- uses: {SETUP_UV} # v10.4.2",
         '"python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt"',
+    ]
+    assert jobs.pop("release-build") == [
+        f"- uses: {SETUP_UV} # v10.4.2",
+        RELEASE_BUILD,
+        '"$RUNNER_TEMP/release/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt',
+        '"$RUNNER_TEMP/release/bin/python" -m pip install --no-deps --no-index dist/*.whl',
+        '"$RUNNER_TEMP/release/bin/python" -m pip check',
     ]
     locked = [
         '"python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt"',
@@ -379,6 +423,15 @@ def test_pull_requests_check_new_pins_and_a_weekly_run_checks_every_pin_against_
 
 def test_release_publishes_only_from_the_pypi_environment_after_building_within_the_ci_lock():
     assert RELEASE.read_text() == RELEASE_YML
+
+
+def test_ci_runs_the_release_build_and_checks_what_it_built():
+    workflow = WORKFLOW.read_text()
+    assert f"\n\n{RELEASE_BUILD_JOB}\n" in workflow
+    assert f"      - run: {RELEASE_BUILD}\n" in RELEASE.read_text()
+    release_check = re.search(r"\n          (test \"\$\(ls dist.*\n)", RELEASE.read_text())
+    assert release_check
+    assert release_check.group(1) in RELEASE_BUILD_JOB
 
 
 def hash_pinned_installs():
