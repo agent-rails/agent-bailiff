@@ -4,10 +4,9 @@ import copy
 import json
 import logging
 from collections.abc import Mapping
-from datetime import UTC, datetime
 from typing import Any
 
-from agent_bailiff.effector.catalog import LABEL, RESTART_OP, RESTARTED_AT, OperationCatalog
+from agent_bailiff.effector.catalog import LABEL, RESTART_OP, RESTARTED_AT, OperationCatalog, restarted_at
 from agent_bailiff.effector.kubernetes import OP_ID_EXTRA, RELEASE_EXTRA
 from agent_bailiff.effector.release import ReleaseCheckConfig, ReleaseRefused, verify_operation
 from agent_bailiff.strict_json import parse_strict_json
@@ -220,7 +219,7 @@ class Admission:
         ):
             raise MalformedReview("template annotations must be an object of strings")
         annotations = copy.deepcopy(annotations)
-        annotations[RESTARTED_AT] = datetime.fromtimestamp(issued_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        annotations[RESTARTED_AT] = restarted_at(issued_at)
         annotations[RESTART_OP] = op_id
         template["annotations"] = annotations
         if expected != actual:
