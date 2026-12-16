@@ -484,8 +484,9 @@ def test_an_echoed_credential_is_redacted_before_the_agent_sees_it(stack, workdi
     assert base64.b64encode(DEPLOY_SECRET).decode() not in json.dumps(body)
     entries = docket_entries(workdir)
     [release] = [entry for entry in entries if entry.hop == "custodian" and entry.decision == "release"]
-    [alert] = [entry for entry in entries if entry.decision == "alert"]
+    alert, trip_alert = [entry for entry in entries if entry.decision == "alert"]
     assert (alert.reason, alert.parent_entry, alert.op_id) == ("credential_echo", release.entry_id, release.op_id)
+    assert (trip_alert.reason, trip_alert.parent_entry) == ("echo_breaker_tripped", alert.entry_id)
 
 
 @pytest.mark.parametrize("stack_options", [{"tls": True}])

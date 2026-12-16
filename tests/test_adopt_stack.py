@@ -296,9 +296,12 @@ def test_an_echoed_credential_is_redacted_and_alerted_against_its_release(adopte
     entries = [row["entry"] for row in test_quickstart.verified_rows(adopter.stack, task_id)]
     releases = {entry["entry_id"]: entry for entry in entries if entry["decision"] == "release"}
     alerts = [entry for entry in entries if entry["decision"] == "alert"]
+    op_id = releases[alerts[0]["parent_entry"]]["op_id"]
     assert [(alert["reason"], alert["tool"], alert["op_id"]) for alert in alerts] == [
-        ("credential_echo", "stub.echo_auth", releases[alerts[0]["parent_entry"]]["op_id"])
+        ("credential_echo", "stub.echo_auth", op_id),
+        ("echo_breaker_tripped", "stub.echo_auth", op_id),
     ]
+    assert alerts[1]["parent_entry"] == alerts[0]["entry_id"]
     assert releases[alerts[0]["parent_entry"]]["tool"] == "stub.echo_auth"
 
 

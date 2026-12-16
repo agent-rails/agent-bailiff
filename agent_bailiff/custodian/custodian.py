@@ -14,14 +14,16 @@ from agent_warrant.resolver import IssuerResolver
 from agent_warrant.task_root import TaskRoot
 from agent_warrant.trust import IssuerTrustPolicy
 
+from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.bindings import Binding, BindingTable, CredentialBinding, EffectorBinding
-from agent_bailiff.custodian.claims import ClaimsStore, ClaimsUnavailable
+from agent_bailiff.custodian.claims import ClaimsStore, ClaimsUnavailable, EchoTrip, StoreKey
 from agent_bailiff.custodian.config import CustodianConfig
 from agent_bailiff.custodian.echo import (
     MAX_RESULT_BYTES,
     BadTable,
     Oversize,
     UnreadableResult,
+    forms_intersect,
     has_echo,
     needles,
     redaction_problem,
@@ -197,6 +199,8 @@ class Custodian:
         self._refusals_lock = threading.Lock()
         self._unmatched_gate = threading.BoundedSemaphore(UNMATCHED_RECORD_LIMIT)
         self._unmatched_skipped = ReportedCount(monotonic_ns, UNMATCHED_LOG_INTERVAL_NS)
+        self._echo_scanned: dict[tuple[str, str, str, bytes], None] = {}
+        self._echo_lock = threading.Lock()
         logger.info("custodian %s effective scope_v1_cutoff=%d", config.custodian_id, config.scope_v1_cutoff)
 
     def release(self, clearance_token: object, request: object, now: int) -> ReleaseResult:
@@ -276,7 +280,7 @@ class Custodian:
         logger.error(
             "redacted %d echoes of the released credential from the call result for op %s", redaction.hits, op_id
         )
-        self._alert_echo(release, uuid.uuid4().hex, now)
+        self._trip_echo_breaker(release, uuid.uuid4().hex, now)
         return ResponseChecked(redaction.result)
 
     def _refuse_response(self, release: InflightRelease, reason: str, now: int) -> ResponseRefused:
@@ -329,6 +333,148 @@ class Custodian:
         if (clearance.iss, clearance.aud) != (config.decider_id, config.custodian_id):
             return None
         return clearance
+
+    def _trip_echo_breaker(self, release: InflightRelease, alert_id: str, now: int) -> None:
+        tripped: tuple[StoreKey, ...] = ()
+        if release.credential is not None:
+            try:
+                tripped = self._write_echo_trips(release, release.credential, alert_id, now)
+            except Exception:
+                logger.exception("echo breaker for op %s failed with an internal error", release.entry.op_id)
+        self._alert_echo(release, alert_id, now)
+        for key in tripped:
+            self._alert_echo_trip(release, key, alert_id, now)
+
+    def _write_echo_trips(
+        self, release: InflightRelease, credential: CredentialKey, alert_id: str, now: int
+    ) -> tuple[StoreKey, ...]:
+        trips = self._own_echo_trip(release, credential, alert_id, now)
+        trips += self._sibling_echo_trips(release, credential, alert_id, now)
+        if not trips:
+            return ()
+        try:
+            flags = self._claims.trip_echoes(trips)
+        except ClaimsUnavailable:
+            logger.error(
+                "echo trip for op %s held pending; credential releases are refused until the claims database is "
+                "written",
+                release.entry.op_id,
+            )
+            return tuple(trip.store_key for trip in trips)
+        return tuple(trip.store_key for trip, flag in zip(trips, flags, strict=True) if flag)
+
+    def _own_echo_trip(
+        self, release: InflightRelease, credential: CredentialKey, alert_id: str, now: int
+    ) -> tuple[EchoTrip, ...]:
+        tenant, credential_id, target = credential.store_key
+        try:
+            current = self._store.current(tenant, credential_id, target)
+        except CredentialUnavailable:
+            logger.warning(
+                "stored credential %r for target %r of tenant %r could not be read after an echo; tripping the "
+                "released secret",
+                credential_id,
+                target,
+                tenant,
+            )
+            current = (credential.generation, release.header_value)
+        if current is None:
+            logger.warning(
+                "echoed credential %r for target %r of tenant %r is no longer stored; it was not tripped",
+                credential_id,
+                target,
+                tenant,
+            )
+            return ()
+        generation, value = current
+        if generation != credential.generation and not forms_intersect(value, release.header_value):
+            logger.warning(
+                "echo of a rotated credential %r for target %r of tenant %r; the stored secret differs, so it was "
+                "not tripped",
+                credential_id,
+                target,
+                tenant,
+            )
+            return ()
+        seal = self._store.seal_trip(tenant, credential_id, target, value)
+        return (EchoTrip(tenant, credential_id, target, generation, seal, now, alert_id),)
+
+    def _sibling_echo_trips(
+        self, release: InflightRelease, credential: CredentialKey, alert_id: str, now: int
+    ) -> tuple[EchoTrip, ...]:
+        guard = (*credential.store_key, credential.generation)
+        if not self._mark_echo_scanned(guard):
+            return ()
+        try:
+            found = self._store.same_secret_trips(credential.tenant, release.header_value, credential.store_key)
+        except (CredentialUnavailable, BackendError):
+            self._forget_echo_scanned(guard)
+            logger.error(
+                "same-secret rows of tenant %r were not checked after the echo of credential %r for target %r; a "
+                "later echo checks them",
+                credential.tenant,
+                credential.credential_id,
+                credential.target,
+                exc_info=True,
+            )
+            return ()
+        if not found:
+            return ()
+        try:
+            generations = self._store.generations(key for key, _, _ in found)
+        except CredentialUnavailable:
+            logger.warning(
+                "same-secret rows of tenant %r were not read again before they were tripped", credential.tenant
+            )
+            generations = {key: generation for key, generation, _ in found}
+        trips = []
+        for key, generation, seal in found:
+            if generations.get(key) != generation:
+                logger.warning(
+                    "credential %r for target %r of tenant %r changed after it was found holding the echoed secret; "
+                    "it was not tripped",
+                    key[1],
+                    key[2],
+                    key[0],
+                )
+                continue
+            trips.append(EchoTrip(*key, generation, seal, now, alert_id))
+        return tuple(trips)
+
+    def _mark_echo_scanned(self, guard: tuple[str, str, str, bytes]) -> bool:
+        with self._echo_lock:
+            if guard in self._echo_scanned:
+                return False
+            if len(self._echo_scanned) >= self._config.inflight_max:
+                del self._echo_scanned[next(iter(self._echo_scanned))]
+            self._echo_scanned[guard] = None
+            return True
+
+    def _forget_echo_scanned(self, guard: tuple[str, str, str, bytes]) -> None:
+        with self._echo_lock:
+            self._echo_scanned.pop(guard, None)
+
+    def _alert_echo_trip(self, release: InflightRelease, key: StoreKey, alert_id: str, now: int) -> None:
+        tenant, credential_id, target = key
+        logger.error(
+            "echo breaker tripped for credential %r for target %r of tenant %r after an echo in op %s",
+            credential_id,
+            target,
+            tenant,
+            release.entry.op_id,
+        )
+        alert = replace(
+            release.entry,
+            entry_id=uuid.uuid4().hex,
+            decision="alert",
+            reason="echo_breaker_tripped",
+            parent_entry=alert_id,
+            at=now,
+        )
+        try:
+            self._docket.append(alert)
+        except Exception:
+            logger.exception("echo breaker trip alert entry for op %s was not acknowledged", release.entry.op_id)
 
     def _alert_echo(self, release: InflightRelease, alert_id: str, now: int) -> None:
         alert = replace(
