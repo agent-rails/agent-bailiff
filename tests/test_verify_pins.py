@@ -2147,6 +2147,30 @@ def add_gitlink(repo, path):
     git(repo, "commit", "--quiet", "--no-gpg-sign", "--message", "gitlink")
 
 
+OVERRIDE = "is a compose override file, which docker compose merges into its base file without this check"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "compose.override.yaml",
+        "examples/compose.override.yml",
+        "docker-compose.override.yaml",
+        "docker-compose.override.yml",
+    ],
+)
+def test_a_compose_override_file_is_refused(path, repository, monkeypatch):
+    commit(
+        repository,
+        {
+            "compose.yaml": LOCAL_BUILD + "      context: .\n",
+            path: "services:\n  app:\n    pull_policy: always\n",
+        },
+    )
+    recorded_resolutions(monkeypatch)
+    assert f"{path}: {OVERRIDE}" in verify_pins.site_errors(repository, later())
+
+
 def test_a_submodule_gitlink_is_refused(repository, monkeypatch):
     add_gitlink(repository, "vendor/sub")
     recorded_resolutions(monkeypatch)

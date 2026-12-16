@@ -49,6 +49,10 @@ WIDE_SAMPLE_BYTES = 32
 WIDE_TEXT = "is UTF-16 or UTF-32 text, which git grep cannot search for pins"
 GITATTRIBUTES = "is a .gitattributes file, which can make the checkout differ from the commit the pins are read from"
 SYMLINK = "is a symbolic link, and the pins in the file it points to may not be checked"
+OVERRIDE_NAMES = frozenset(
+    f"{stem}.override.{suffix}" for stem in ("compose", "docker-compose") for suffix in ("yaml", "yml")
+)
+OVERRIDE = "is a compose override file, which docker compose merges into its base file without this check"
 GITHUB_HOST = "github.com"
 GITHUB_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
 GITHUB_CREDENTIALS: dict[str, str] = {}
@@ -739,8 +743,12 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
             continue
         if raw not in scope:
             continue
-        if path.rpartition("/")[2] == ".gitattributes":
+        name = path.rpartition("/")[2]
+        if name == ".gitattributes":
             errors.append(f"{path}: {GITATTRIBUTES}")
+            continue
+        if name in OVERRIDE_NAMES:
+            errors.append(f"{path}: {OVERRIDE}")
             continue
         if mode == SYMLINK_MODE:
             errors.append(f"{path}: {SYMLINK}")
