@@ -12,8 +12,9 @@ from test_webhook_admission import review
 from test_webhook_cluster import _pins
 
 from agent_bailiff.webhook import cli as webhook_cli
-from agent_bailiff.webhook.admission import Admission
+from agent_bailiff.webhook.admission import MAX_SKEW_SECONDS, Admission
 from agent_bailiff.webhook.certs import issue_serving_certificate
+from agent_bailiff.webhook.cli import _admission
 from agent_bailiff.webhook.cli import main as webhook_main
 from agent_bailiff.webhook.manifests import NAME, generate_manifests
 from agent_bailiff.webhook.server import WebhookServer
@@ -64,6 +65,17 @@ def test_a_single_bundle_for_enforce_mode_is_refused(tmp_path, capsys):
         )
     assert error.value.code == 2
     assert "do not apply Enforce as one bundle" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("skew", range(MAX_SKEW_SECONDS + 1))
+def test_pins_with_a_skew_within_the_bound_build_an_admission(skew):
+    assert _admission({**_pins(), "skew_seconds": skew, "enforce": True}, CATALOG).enforce is True
+
+
+@pytest.mark.parametrize("skew", [MAX_SKEW_SECONDS + 1, -1, True, 2.0])
+def test_pins_with_a_skew_outside_the_bound_are_refused(skew):
+    with pytest.raises(ValueError, match=f"skew_seconds must be 0..{MAX_SKEW_SECONDS}"):
+        _admission({**_pins(), "skew_seconds": skew, "enforce": True}, CATALOG)
 
 
 def test_tls_review_and_manifest_keep_private_keys_out(tmp_path, monkeypatch):

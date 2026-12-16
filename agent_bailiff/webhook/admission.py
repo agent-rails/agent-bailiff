@@ -13,6 +13,7 @@ from agent_bailiff.strict_json import parse_strict_json
 
 logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 3 << 20
+MAX_SKEW_SECONDS = 2
 
 
 class MalformedReview(ValueError):
@@ -83,8 +84,8 @@ def _gvr(value: object) -> tuple[str, str, str]:
 
 class Admission:
     def __init__(self, config: ReleaseCheckConfig, catalog: OperationCatalog, *, enforce: bool) -> None:
-        if config.skew_seconds > 2:
-            raise ValueError("webhook clock skew bound must be at most 2 seconds")
+        if config.skew_seconds > MAX_SKEW_SECONDS:
+            raise ValueError(f"webhook clock skew bound must be at most {MAX_SKEW_SECONDS} seconds")
         self._config = config
         self._catalog = catalog
         self._enforce = enforce

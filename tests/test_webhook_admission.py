@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 import pytest
 from test_effector import CATALOG, CONFIG, NOW, clearance_for, release_for
 
-from agent_bailiff.webhook.admission import Admission, MalformedReview
+from agent_bailiff.webhook.admission import MAX_SKEW_SECONDS, Admission, MalformedReview
 
 
 def review(token=None, *, replicas=3):
@@ -179,6 +179,16 @@ def test_enforce_denial_is_machine_actionable_without_logging_release(caplog):
     assert event["namespace"] == "staging" and event["name"] == "api"
     assert "suspend" in event["action"] and "revoke" in event["action"]
     assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("skew", range(MAX_SKEW_SECONDS + 1))
+def test_a_skew_within_the_bound_is_accepted(skew):
+    assert Admission(replace(CONFIG, skew_seconds=skew), CATALOG, enforce=True).enforce is True
+
+
+def test_a_skew_above_the_bound_is_refused():
+    with pytest.raises(ValueError, match=f"at most {MAX_SKEW_SECONDS} seconds"):
+        Admission(replace(CONFIG, skew_seconds=MAX_SKEW_SECONDS + 1), CATALOG, enforce=True)
 
 
 def test_duplicate_json_keys_are_rejected():
