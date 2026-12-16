@@ -23,6 +23,7 @@ COPY examples/quickstart/bootstrap.py examples/quickstart/agent.py examples/quic
 COPY examples/quickstart/gateway.json /app/quickstart/
 COPY examples/quickstart/upstreams /app/quickstart/upstreams
 COPY examples/quickstart/stub-upstream/server.py /app/quickstart/stub-upstream/
+RUN python -m compileall -q -j0 --invalidation-mode unchecked-hash /usr/local/lib/python3.13 /app
 RUN install -d -m 0755 /pins /var/lib/bailiff /run/bailiff \
     && install -d -o 10001 -g 10001 -m 0700 /var/lib/bailiff/docket \
     && install -d -o 10002 -g 20001 -m 0700 /var/lib/bailiff/decide /var/lib/bailiff/control /var/lib/bailiff/rule \
