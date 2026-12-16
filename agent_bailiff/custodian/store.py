@@ -30,6 +30,7 @@ NONCE_BYTES = 12
 STORE_LABEL = "credential store"
 STORE_BUSY = "credential store is busy; retry"
 READ_WAIT_SECONDS = 1
+MAX_SECRET_BYTES = 65536
 UNREDACTABLE = "unredactable"
 BROADER = "broader"
 EXCEPTIONS = frozenset({UNREDACTABLE, BROADER})
@@ -160,6 +161,8 @@ class CredentialStore:
     ) -> None:
         if not isinstance(secret, bytes) or not secret:
             raise ValueError("secret must be non-empty bytes")
+        if len(secret) > MAX_SECRET_BYTES:
+            raise ValueError(f"secret is longer than {MAX_SECRET_BYTES} bytes")
         value = header_value(secret)
         if value is None:
             raise ValueError("secret must be printable ASCII with no leading or trailing space or tab")
@@ -298,6 +301,8 @@ class CredentialStore:
         value = header_value(stored.secret)
         if value is None:
             return "credential is not printable ASCII with no leading or trailing space or tab"
+        if len(stored.secret) > MAX_SECRET_BYTES:
+            return f"secret is longer than {MAX_SECRET_BYTES} bytes"
         problem = redaction_problem(value)
         if problem is not None and UNREDACTABLE not in stored.exceptions:
             return f"credential cannot be redacted from results and has no accepted exception: {problem}"

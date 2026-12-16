@@ -34,7 +34,7 @@ from agent_bailiff.control.control import LEVELS, ControlRefused, ControlUnrecor
 from agent_bailiff.core_dumps import turn_off_dumping
 from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.files import OwnedFileError
-from agent_bailiff.custodian.store import CredentialUnavailable, UnredactableCredential
+from agent_bailiff.custodian.store import MAX_SECRET_BYTES, CredentialUnavailable, UnredactableCredential
 from agent_bailiff.docket.archiver import ArchiveMismatch, ArchiverLocked, DocketArchiver
 from agent_bailiff.docket.client import DocketError
 from agent_bailiff.docket.grants import INVALID_GRANT, GrantReport, grant_header, grant_json_row, grant_table_row
@@ -119,7 +119,6 @@ EXIT_NO_CREDENTIAL = 2
 EXIT_LEDGER_MISMATCH = 5
 TASK_ROLE_FLAGS = {DECIDE_HOP: "--decide-pin", CUSTODIAN_HOP: "--custodian-pin", CONTROL_HOP: "--control-pin"}
 GRANT_ROLE_FLAGS = {DECIDE_HOP: "--decide-pin"}
-MAX_SECRET_BYTES = 65536
 CREDENTIAL_CHECK_GRACE_SECONDS = 1.0
 FINGERPRINT_DIGITS = frozenset("0123456789abcdef")
 TORN_TAIL_HINT = "an append may still be in progress, so run again; if it stays, see Torn tail repair in docs/DOCKET.md"
