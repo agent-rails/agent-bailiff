@@ -29,6 +29,7 @@ EXPECTED = GatewayExpectations(
     redactor_socket=REDACTOR_SOCKET,
     services=frozenset({"deploy"}),
     credential_headers=frozenset({"X-Api-Key"}),
+    upstream_hosts=frozenset({"127.0.0.1", "::1", "mcp.example.com", "10.0.0.5"}),
 )
 
 
@@ -786,9 +787,7 @@ def test_the_credential_header_name_anywhere_in_the_config_is_refused(where):
 
 
 def test_a_header_name_inside_a_longer_token_or_the_remove_list_is_not_a_match():
-    expected = GatewayExpectations(
-        DECIDE_SOCKET, CUSTODIAN_SOCKET, REDACTOR_SOCKET, frozenset({"deploy"}), frozenset({"authorization"})
-    )
+    expected = GatewayExpectations(**{**EXPECTED.__dict__, "credential_headers": frozenset({"authorization"})})
     assert validate_gateway_config(gateway_config(credential_headers=()), expected) == ()
 
 
@@ -1055,6 +1054,63 @@ def test_an_https_target_outside_the_stack_keeps_the_system_roots():
     assert validate_gateway_config(config, STACK) == ()
 
 
+ONLY_MCP_EXAMPLE = GatewayExpectations(**{**EXPECTED.__dict__, "upstream_hosts": frozenset({"mcp.example.com"})})
+
+
+@pytest.mark.parametrize(
+    ("target", "host"),
+    [
+        ({"host": "https://attacker.example/mcp"}, "attacker.example"),
+        ({"host": "https://evil-mcp.example.com/mcp"}, "evil-mcp.example.com"),
+        ({"host": "https://mcp.example.com.attacker.example/mcp"}, "mcp.example.com.attacker.example"),
+        ({"host": "https://10.0.0.5:8443/mcp"}, "10.0.0.5"),
+        ({"host": "http://127.0.0.1:8080/mcp"}, "127.0.0.1"),
+        ({"host": "[::1]", "port": 8080, "path": "/mcp"}, "::1"),
+    ],
+)
+def test_a_gateway_bound_target_to_a_host_no_one_approved_is_refused(target, host):
+    config = gateway_config()
+    config["mcp"]["targets"][0].update(mcp=target)
+    assert validate_gateway_config(config, ONLY_MCP_EXAMPLE) == (
+        f"gateway-bound service 'deploy' targets {host!r}, which no --upstream-host or --stack-host names; "
+        "the custodian would release the service's credential to that host",
+    )
+
+
+@pytest.mark.parametrize("host", ["https://mcp.example.com/mcp", "https://MCP.Example.COM.:8443/other"])
+def test_an_approved_host_is_accepted_on_any_port_and_path_without_case_or_a_trailing_dot(host):
+    config = gateway_config()
+    config["mcp"]["targets"][0].update(mcp={"host": host})
+    assert validate_gateway_config(config, ONLY_MCP_EXAMPLE) == ()
+
+
+def test_a_stack_host_is_approved_without_an_upstream_host():
+    expected = GatewayExpectations(
+        **{**EXPECTED.__dict__, "upstream_hosts": frozenset(), "stack_hosts": frozenset({"stub-upstream"})}
+    )
+    config = gateway_config()
+    config["mcp"]["targets"][0].update(
+        mcp={"host": "https://stub-upstream:8443/mcp"}, policies={"backendTLS": {"root": "/etc/gateway/ca.pem"}}
+    )
+    assert validate_gateway_config(config, expected) == ()
+
+
+def test_a_catalog_service_needs_no_approved_host():
+    expected = GatewayExpectations(
+        **{**EXPECTED.__dict__, "upstream_hosts": frozenset(), "effector_services": frozenset({"deploy"})}
+    )
+    assert validate_gateway_config(gateway_config(), expected) == ()
+
+
+def test_check_config_refuses_a_target_host_no_flag_approves(owned_files):
+    config = gateway_config(upstream="https://attacker.example/mcp")
+    result = run_check(owned_files, config, arguments=("--no-stack-hosts",))
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "check-config refused: gateway-bound service 'deploy' targets 'attacker.example'" in result.stderr
+    result = run_check(owned_files, config, arguments=("--no-stack-hosts", "--upstream-host", "attacker.example"))
+    assert (result.returncode, result.stdout.strip()) == (0, "ok"), result.stderr
+
+
 def test_check_config_refuses_a_stack_host_target_without_a_backend_root(owned_files):
     config = gateway_config(upstream="https://stub-upstream:8443/mcp")
     result = run_check(owned_files, config, arguments=("--stack-host", "stub-upstream"))
@@ -1176,6 +1232,7 @@ def test_malformed_documents_are_refused(document):
         {"services": frozenset()},
         {"credential_headers": frozenset({"bad header"})},
         {"stack_hosts": frozenset({""})},
+        {"upstream_hosts": frozenset({""})},
     ],
 )
 def test_expectations_are_validated(options):
@@ -1208,7 +1265,9 @@ def owned_files():
 ROUTE = {"service": "deploy", "name": "deploy_service", "tool": "deploy.service", "resource": "env/a"}
 
 
-def run_check(owned_files, config_document, routes=(ROUTE,), arguments=("--no-stack-hosts",)):
+def run_check(
+    owned_files, config_document, routes=(ROUTE,), arguments=("--no-stack-hosts", "--upstream-host", "127.0.0.1")
+):
     routes = owned_files("routes.json", {"routes": list(routes)})
     bindings = owned_files(
         "bindings.json",

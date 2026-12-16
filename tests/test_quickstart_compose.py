@@ -319,6 +319,25 @@ def test_the_gateway_check_requires_a_backend_root_for_every_upstream_in_the_sta
     assert flag_values(config["services"]["gateway-check"]["command"], "--stack-host") == b.UPSTREAM_HOSTS
 
 
+def gateway_check_upstream_hosts(environment):
+    result = subprocess.run(
+        ["docker", "compose", "--file", str(COMPOSE_FILE), "--profile", "*", "config", "--format", "json"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+        env=environment,
+    )
+    return flag_values(json.loads(result.stdout)["services"]["gateway-check"]["command"], "--upstream-host")
+
+
+def test_the_gateway_check_approves_the_stub_upstream_unless_the_operator_names_another_host():
+    environment = {key: value for key, value in os.environ.items() if key != "BAILIFF_UPSTREAM_HOST"}
+    assert gateway_check_upstream_hosts(environment) == {"stub-upstream"}
+    named = {**environment, "BAILIFF_UPSTREAM_HOST": "notes.example.com"}
+    assert gateway_check_upstream_hosts(named) == {"notes.example.com"}
+
+
 def test_every_tls_upstream_the_install_ca_signs_is_a_stack_host():
     assert b.UPSTREAM_HOSTS == set(certs_module.SERVICES) - {"gateway"}
 

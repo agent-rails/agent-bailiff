@@ -79,6 +79,7 @@ class GatewayExpectations:
     credential_headers: frozenset[str]
     effector_services: frozenset[str] = frozenset()
     stack_hosts: frozenset[str] = frozenset()
+    upstream_hosts: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         sockets = (self.decide_socket, self.custodian_socket, self.redactor_socket)
@@ -93,6 +94,8 @@ class GatewayExpectations:
             raise ValueError("credential_headers must be HTTP field names")
         if not all(isinstance(item, str) and item for item in self.stack_hosts):
             raise ValueError("stack_hosts must be a set of non-empty str")
+        if not all(isinstance(item, str) and item for item in self.upstream_hosts):
+            raise ValueError("upstream_hosts must be a set of non-empty str")
 
 
 def validate_gateway_config(document: object, expected: GatewayExpectations) -> tuple[str, ...]:
@@ -299,10 +302,15 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
                 f"gateway-bound service {service!r} must target https, or http only on {PLAIN_HTTP_HOSTS}; "
                 "a host without a scheme is http, and the released credential must not cross the network in cleartext"
             )
-        elif _is_stack_host(host, expected.stack_hosts) and not _has_backend_root(target):
+        elif _names_host(host, expected.stack_hosts) and not _has_backend_root(target):
             problems.append(
                 f"gateway-bound service {service!r} targets a host in the stack over https and must set "
                 "policies.backendTLS.root; with the system roots any public CA can vouch for that name"
+            )
+        elif not _names_host(host, expected.stack_hosts | expected.upstream_hosts):
+            problems.append(
+                f"gateway-bound service {service!r} targets {host!r}, which no --upstream-host or --stack-host "
+                "names; the custodian would release the service's credential to that host"
             )
 
 
@@ -338,8 +346,8 @@ def _is_valid_target_path(path: object) -> bool:
     return isinstance(path, str) and TARGET_PATH.fullmatch(path) is not None
 
 
-def _is_stack_host(host: str, stack_hosts: frozenset[str]) -> bool:
-    return host.rstrip(".") in {name.lower().rstrip(".") for name in stack_hosts}
+def _names_host(host: str, names: frozenset[str]) -> bool:
+    return host.rstrip(".") in {name.lower().rstrip(".") for name in names}
 
 
 def _has_backend_root(target: Mapping[str, Any]) -> bool:
