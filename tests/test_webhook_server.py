@@ -13,7 +13,7 @@ from test_webhook_admission import review
 from test_webhook_cluster import _pins
 
 from agent_bailiff.webhook import cli as webhook_cli
-from agent_bailiff.webhook.admission import MAX_SKEW_SECONDS, Admission
+from agent_bailiff.webhook.admission import MAX_SKEW_SECONDS, RESTART_INTERVAL_BOUNDS, Admission
 from agent_bailiff.webhook.certs import issue_serving_certificate
 from agent_bailiff.webhook.cli import _admission
 from agent_bailiff.webhook.cli import main as webhook_main
@@ -79,6 +79,24 @@ def test_pins_with_a_skew_outside_the_bound_are_refused(skew):
         _admission({**_pins(), "skew_seconds": skew, "enforce": True}, CATALOG)
 
 
+@pytest.mark.parametrize("interval", [RESTART_INTERVAL_BOUNDS[0], 300, RESTART_INTERVAL_BOUNDS[1]])
+def test_pins_with_a_restart_interval_within_the_bounds_build_an_admission(interval):
+    assert _admission({**_pins(), "restart_min_interval_seconds": interval, "enforce": True}, CATALOG).enforce
+
+
+@pytest.mark.parametrize("interval", [11, 86401, 0, -300, True, "300", 300.0, None])
+def test_pins_with_a_restart_interval_outside_the_bounds_are_refused(interval):
+    with pytest.raises(ValueError, match="restart_min_interval_seconds must be 12..86400"):
+        _admission({**_pins(), "restart_min_interval_seconds": interval, "enforce": True}, CATALOG)
+
+
+def test_pins_without_a_restart_interval_or_with_an_extra_key_are_refused():
+    missing = {key: value for key, value in _pins().items() if key != "restart_min_interval_seconds"}
+    for pins in (missing, {**_pins(), "restart_interval": 300}):
+        with pytest.raises(ValueError, match="webhook config fields or catalog digest do not match"):
+            _admission({**pins, "enforce": True}, CATALOG)
+
+
 def _rendered(ca_pem, pins):
     document = generate_manifests(
         namespace="bailiff-webhook",
@@ -98,7 +116,7 @@ def test_a_pins_change_rolls_the_webhook_pods(tmp_path):
     issue_serving_certificate(tmp_path / "certs", NAME, "bailiff-webhook")
     ca_pem = (tmp_path / "certs" / "ca.crt").read_bytes()
     pins_json, template = _rendered(ca_pem, _pins())
-    changed_json, changed_template = _rendered(ca_pem, {**_pins(), "max_clearance_lifetime": 30})
+    changed_json, changed_template = _rendered(ca_pem, {**_pins(), "restart_min_interval_seconds": 300})
     for data, rendered in ((pins_json, template), (changed_json, changed_template)):
         digest = rendered["metadata"]["annotations"]["bailiff.dev/pins-digest"]
         assert digest == hashlib.sha256(data.encode()).hexdigest()
@@ -113,6 +131,11 @@ def test_a_pins_change_rolls_the_webhook_pods(tmp_path):
             {key: value for key, value in _pins().items() if key != "skew_seconds"},
             "webhook config fields or catalog digest do not match",
         ),
+        (
+            {key: value for key, value in _pins().items() if key != "restart_min_interval_seconds"},
+            "webhook config fields or catalog digest do not match",
+        ),
+        ({**_pins(), "restart_min_interval_seconds": 11}, "restart_min_interval_seconds must be 12..86400"),
         ({**_pins(), "skew_seconds": 3}, "skew_seconds must be 0..2"),
         ([], "pins must be an object"),
     ],
@@ -212,7 +235,7 @@ def test_tls_review_and_manifest_keep_private_keys_out(tmp_path, monkeypatch):
         "ValidatingAdmissionPolicyBinding",
     ]
 
-    admission = Admission(replace(CONFIG, skew_seconds=2), CATALOG, enforce=True)
+    admission = Admission(replace(CONFIG, skew_seconds=2), CATALOG, enforce=True, restart_min_interval=300)
     monkeypatch.setattr("agent_bailiff.webhook.server.time.time", lambda: NOW + 2)
     server = WebhookServer(admission, "127.0.0.1", 0, directory / "tls.crt", directory / "tls.key")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -258,7 +281,7 @@ def _drip(port, context, stop):
 def test_slow_clients_cannot_hold_review_slots_past_the_connection_deadline(tmp_path):
     directory = tmp_path / "certs"
     issue_serving_certificate(directory, NAME, "bailiff-system")
-    admission = Admission(replace(CONFIG, skew_seconds=2), CATALOG, enforce=True)
+    admission = Admission(replace(CONFIG, skew_seconds=2), CATALOG, enforce=True, restart_min_interval=300)
     server = WebhookServer(
         admission,
         "127.0.0.1",
@@ -346,7 +369,7 @@ def _client_hello():
 def test_a_client_that_drips_its_handshake_is_cut_at_the_deadline(tmp_path):
     directory = tmp_path / "certs"
     issue_serving_certificate(directory, NAME, "bailiff-system")
-    admission = Admission(replace(CONFIG, skew_seconds=2), CATALOG, enforce=True)
+    admission = Admission(replace(CONFIG, skew_seconds=2), CATALOG, enforce=True, restart_min_interval=300)
     server = WebhookServer(
         admission, "127.0.0.1", 0, directory / "tls.crt", directory / "tls.key", connection_deadline=1
     )

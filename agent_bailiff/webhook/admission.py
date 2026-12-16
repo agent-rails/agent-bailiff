@@ -3,9 +3,12 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from agent_bailiff.custodian.release import RELEASE_LIFETIME
 from agent_bailiff.effector.catalog import LABEL, RESTART_OP, RESTARTED_AT, OperationCatalog, restarted_at
 from agent_bailiff.effector.kubernetes import OP_ID_EXTRA, RELEASE_EXTRA
 from agent_bailiff.effector.release import ReleaseCheckConfig, ReleaseRefused, verify_operation
@@ -14,6 +17,33 @@ from agent_bailiff.strict_json import parse_strict_json
 logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 3 << 20
 MAX_SKEW_SECONDS = 2
+RESTART_FUTURE_TOLERANCE = RELEASE_LIFETIME + MAX_SKEW_SECONDS
+RESTART_INTERVAL_BOUNDS = (RESTART_FUTURE_TOLERANCE, 86400)
+RFC3339 = re.compile(
+    r"[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+    r"T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+TOO_RECENT = "restart_too_recent"
+ANNOTATION_INVALID = "restart_annotation_invalid"
+DENIAL_ACTION = (
+    "verify the approved operation and release; if unexpected, suspend the task, "
+    "revoke the effector token, and investigate Kubernetes audit events"
+)
+RESTART_EVENTS = {
+    TOO_RECENT: (
+        "bailiff_restart_too_recent",
+        "bailiff_restart_would_be_too_recent",
+        "expected after a recent restart; no incident; do not revoke the effector token or suspend the task; "
+        "check the rollout before restarting again",
+    ),
+    ANNOTATION_INVALID: (
+        "bailiff_restart_annotation_invalid",
+        "bailiff_restart_annotation_would_be_invalid",
+        "restartedAt was not written by Bailiff and is unreadable or in the future; "
+        "find the writer in managedFields and Kubernetes audit events, then correct it",
+    ),
+}
 
 
 class MalformedReview(ValueError):
@@ -21,6 +51,8 @@ class MalformedReview(ValueError):
 
 
 def _reason_code(reason: str) -> str:
+    if reason in RESTART_EVENTS:
+        return reason
     if "bailiff.dev/release" in reason or "bailiff.dev/op-id" in reason:
         return "release_identity_mismatch"
     if reason.startswith("release_") or reason.startswith("clearance_"):
@@ -58,6 +90,15 @@ def _extra(user: Mapping[str, Any], name: str) -> str:
     return _string(values[0])
 
 
+def _restarted_at(value: object) -> datetime:
+    if not isinstance(value, str) or RFC3339.fullmatch(value) is None:
+        raise MalformedReview(ANNOTATION_INVALID)
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise MalformedReview(ANNOTATION_INVALID) from None
+
+
 def _gvk(value: object) -> tuple[str, str, str]:
     item = _map(value)
     group = item.get("group", "")
@@ -83,12 +124,18 @@ def _gvr(value: object) -> tuple[str, str, str]:
 
 
 class Admission:
-    def __init__(self, config: ReleaseCheckConfig, catalog: OperationCatalog, *, enforce: bool) -> None:
+    def __init__(
+        self, config: ReleaseCheckConfig, catalog: OperationCatalog, *, enforce: bool, restart_min_interval: int
+    ) -> None:
         if config.skew_seconds > MAX_SKEW_SECONDS:
             raise ValueError(f"webhook clock skew bound must be at most {MAX_SKEW_SECONDS} seconds")
+        low, high = RESTART_INTERVAL_BOUNDS
+        if type(restart_min_interval) is not int or not low <= restart_min_interval <= high:
+            raise ValueError(f"restart_min_interval_seconds must be {low}..{high}")
         self._config = config
         self._catalog = catalog
         self._enforce = enforce
+        self._restart_min_interval = timedelta(seconds=restart_min_interval)
 
     @property
     def enforce(self) -> bool:
@@ -128,9 +175,13 @@ class Admission:
         namespace = request.get("namespace")
         name = request.get("name")
         subresource = request.get("subResource", "")
+        code = _reason_code(reason)
+        enforce_event, audit_event, action = RESTART_EVENTS.get(
+            code, ("bailiff_admission_denied", "bailiff_admission_would_deny", DENIAL_ACTION)
+        )
         return {
-            "event": "bailiff_admission_denied" if self._enforce else "bailiff_admission_would_deny",
-            "reason_code": _reason_code(reason),
+            "event": enforce_event if self._enforce else audit_event,
+            "reason_code": code,
             "mode": "enforce" if self._enforce else "audit",
             "request_uid": uid,
             "username": username if isinstance(username, str) and len(username) <= 160 else None,
@@ -139,10 +190,7 @@ class Admission:
             "subresource": subresource if isinstance(subresource, str) and len(subresource) <= 64 else None,
             "namespace": namespace if isinstance(namespace, str) and len(namespace) <= 63 else None,
             "name": name if isinstance(name, str) and len(name) <= 253 else None,
-            "action": (
-                "verify the approved operation and release; if unexpected, suspend the task, "
-                "revoke the effector token, and investigate Kubernetes audit events"
-            ),
+            "action": action,
         }
 
     def _verify(self, request: dict[str, Any], now: int) -> None:
@@ -204,6 +252,20 @@ class Admission:
             raise MalformedReview("release identity mismatch")
         if operation_name == "restart_deployment":
             self._verify_restart_change(old, obj, checked.release.iat, checked.release.op_id)
+            self._verify_recent_restart(old, checked.release.iat, checked.release.op_id)
+
+    def _verify_recent_restart(self, old: dict[str, Any], issued_at: int, op_id: str) -> None:
+        annotations = _map(_map(_map(old.get("spec")).get("template")).get("metadata")).get("annotations", {})
+        if RESTARTED_AT not in annotations:
+            return
+        value = annotations[RESTARTED_AT]
+        if annotations.get(RESTART_OP) == op_id and value == restarted_at(issued_at):
+            return
+        age = datetime.fromtimestamp(issued_at, UTC) - _restarted_at(value)
+        if -age > timedelta(seconds=RESTART_FUTURE_TOLERANCE):
+            raise MalformedReview(ANNOTATION_INVALID)
+        if age < self._restart_min_interval:
+            raise MalformedReview(TOO_RECENT)
 
     @staticmethod
     def _verify_restart_change(old: dict[str, Any], obj: dict[str, Any], issued_at: int, op_id: str) -> None:

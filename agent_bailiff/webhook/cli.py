@@ -18,7 +18,7 @@ from agent_bailiff.effector.release import ReleaseCheckConfig
 from agent_bailiff.keys import parse_pinned_keys
 from agent_bailiff.service.init import DEFAULT_CATALOG
 from agent_bailiff.strict_json import parse_strict_json
-from agent_bailiff.webhook.admission import MAX_SKEW_SECONDS, Admission
+from agent_bailiff.webhook.admission import MAX_SKEW_SECONDS, RESTART_INTERVAL_BOUNDS, Admission
 from agent_bailiff.webhook.audit import DEADLINE_SECONDS, REVIEW_WORKERS, AuditIncomplete, WebhookAudit
 from agent_bailiff.webhook.certs import issue_serving_certificate
 from agent_bailiff.webhook.manifests import NAME, generate_manifests
@@ -42,6 +42,7 @@ def _admission(config: dict[str, Any], catalog: OperationCatalog, *, enforce: bo
         "catalog_digest",
         "skew_seconds",
         "max_clearance_lifetime",
+        "restart_min_interval_seconds",
         "enforce",
     }
     if set(config) != required or config["catalog_digest"] != catalog.digest:
@@ -55,6 +56,10 @@ def _admission(config: dict[str, Any], catalog: OperationCatalog, *, enforce: bo
         raise ValueError(f"skew_seconds must be 0..{MAX_SKEW_SECONDS}")
     if type(config["max_clearance_lifetime"]) is not int or config["max_clearance_lifetime"] < 1:
         raise ValueError("max_clearance_lifetime must be a positive integer")
+    low, high = RESTART_INTERVAL_BOUNDS
+    interval = config["restart_min_interval_seconds"]
+    if type(interval) is not int or not low <= interval <= high:
+        raise ValueError(f"restart_min_interval_seconds must be {low}..{high}")
     checks = ReleaseCheckConfig(
         effector_id=config["effector_id"],
         custodian_id=config["custodian_id"],
@@ -64,7 +69,9 @@ def _admission(config: dict[str, Any], catalog: OperationCatalog, *, enforce: bo
         skew_seconds=config["skew_seconds"],
         max_clearance_lifetime=config["max_clearance_lifetime"],
     )
-    return Admission(checks, catalog, enforce=config["enforce"] if enforce is None else enforce)
+    return Admission(
+        checks, catalog, enforce=config["enforce"] if enforce is None else enforce, restart_min_interval=interval
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

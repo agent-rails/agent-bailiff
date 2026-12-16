@@ -59,6 +59,7 @@ def _pins():
         "catalog_digest": CATALOG.digest,
         "skew_seconds": 2,
         "max_clearance_lifetime": 60,
+        "restart_min_interval_seconds": 12,
     }
 
 
