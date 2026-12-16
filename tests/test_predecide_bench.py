@@ -367,7 +367,7 @@ def serve_custodian(connection):
         sink_uid=UID,
         state_dir=docket_state,
     )
-    scan_workers = ScanWorkers(setup["response_workers"])
+    scan_workers = ScanWorkers(setup["response_workers"], confined=False)
     scan_workers.start()
     custodian = Custodian(
         config=CustodianConfig(

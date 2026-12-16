@@ -49,7 +49,7 @@ def timed_start(command):
     began = time.monotonic()
     worker = ScanWorker(command)
     try:
-        worker.await_ready(began + UNBOUNDED)
+        worker.await_ready(began + UNBOUNDED, None)
         return (time.monotonic() - began) * 1000
     finally:
         worker.discard()

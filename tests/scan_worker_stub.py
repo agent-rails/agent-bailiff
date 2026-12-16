@@ -1,5 +1,6 @@
 import json
 import os
+import resource
 import signal
 import sys
 import time
@@ -121,6 +122,13 @@ def exits_mid_reply():
     sys.exit(7)
 
 
+def sigsys_at_scan():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    ready()
+    frame()
+    os.kill(os.getpid(), signal.SIGSYS)
+
+
 def scanned():
     ready()
     _kind, result = frame()
@@ -206,6 +214,7 @@ BEHAVIOURS = {
         oversize_text,
         unreadable_with_a_body,
         exits_mid_reply,
+        sigsys_at_scan,
         exits_at_locate,
         oversize_located,
         unreadable_at_locate,

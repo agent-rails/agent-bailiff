@@ -5,6 +5,7 @@ import math
 import os
 import queue
 import select
+import signal
 import subprocess
 import sys
 import threading
@@ -13,6 +14,7 @@ from collections.abc import Callable, Sequence
 
 from agent_bailiff import scan_worker
 from agent_bailiff.reported_count import ReportedCount
+from agent_bailiff.scan_filter import FilterUnavailable, status_count
 from agent_bailiff.scan_worker import (
     HEAD_BYTES,
     LENGTH,
@@ -97,7 +99,7 @@ class ScanWorker:
                     pipe.close()
             raise
 
-    def await_ready(self, deadline: float) -> None:
+    def await_ready(self, deadline: float, filters: int | None) -> None:
         status, body = self._reply(deadline, "ready frame")
         if status != READY:
             raise self._failure("did not start with a ready frame")
@@ -107,12 +109,24 @@ class ScanWorker:
             raise self._failure("sent an unreadable ready frame") from error
         if limits != scan_worker.parse_limits():
             raise self._failure("resolved different code or parse limits than the custodian")
+        if filters is not None:
+            self._check_filters(filters)
         try:
             strings = self._scan(START_PROBE, deadline, "probe reply")
         except ResultUnreadable:
             strings = None
         if strings != START_PROBE_STRINGS:
             raise self._failure("answered the start probe wrongly")
+
+    def _check_filters(self, filters: int) -> None:
+        try:
+            found = status_count(str(self._process.pid), "Seccomp_filters")
+        except FilterUnavailable as error:
+            raise self._failure(
+                f"has no readable seccomp filter count ({error}) and scan_workers_unconfined is not set"
+            ) from error
+        if found != filters:
+            raise self._failure(f"is not filtered: {found} seccomp filters, not {filters}")
 
     def reusable(self) -> bool:
         return self._process.poll() is None and not self._readable.poll(0)
@@ -145,6 +159,8 @@ class ScanWorker:
         code = self._process.poll()
         if code is None:
             return "was still running"
+        if code == -signal.SIGSYS:
+            return "hit the scan filter (unlisted syscall)"
         if code < 0:
             return f"was killed by signal {-code}"
         return f"exited with status {code}"
@@ -222,16 +238,19 @@ class ScanWorkers:
         deadline: float = SCAN_DEADLINE,
         command: Sequence[str] | None = None,
         start_deadline: float = START_DEADLINE,
+        *,
+        confined: bool,
     ) -> None:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError("count must be an integer of at least 1")
         for name, seconds in (("deadline", deadline), ("start_deadline", start_deadline)):
             if isinstance(seconds, bool) or not isinstance(seconds, int | float) or not 0 < seconds < math.inf:
                 raise ValueError(f"{name} must be a finite number of seconds above 0")
+        self._filters = _worker_filters() if confined else None
         self._count = count
         self._deadline = deadline
         self._start_deadline = start_deadline
-        self._command = worker_command(deadline, confine=False) if command is None else tuple(command)
+        self._command = worker_command(deadline, confine=confined) if command is None else tuple(command)
         self._lock = threading.Lock()
         self._started_all = threading.Condition(self._lock)
         self._starting = 0
@@ -409,7 +428,7 @@ class ScanWorkers:
         try:
             if closed:
                 raise ScanWorkerFailed("scan workers are closed")
-            worker.await_ready(deadline)
+            worker.await_ready(deadline, self._filters)
         except BaseException:
             self._retire(worker)
             raise
@@ -430,6 +449,18 @@ class ScanWorkers:
 
 def _nothing_wanted(strings: bytes) -> bool:
     return False
+
+
+def _worker_filters() -> int:
+    if sys.platform != "linux":
+        raise ValueError("scan workers need Linux for the scan filter and scan_workers_unconfined is not set")
+    try:
+        return status_count("self", "Seccomp_filters") + 1
+    except FilterUnavailable as error:
+        raise ScanWorkerFailed(
+            f"scan workers cannot read the custodian's seccomp filter count ({error}) "
+            "and scan_workers_unconfined is not set"
+        ) from error
 
 
 def _replace_backoff(failures: int) -> float:

@@ -577,7 +577,7 @@ def test_a_scan_worker_whose_start_time_cannot_be_read_is_killed_and_reaped(monk
 
 def test_the_bench_records_each_scan_worker_with_the_start_time_it_had_when_spawned(monkeypatch):
     monkeypatch.setattr(scan_workers_module, "ScanWorker", RecordedScanWorker)
-    workers = ScanWorkers(2)
+    workers = ScanWorkers(2, confined=False)
     workers.start()
     try:
         records = scan_worker_records(workers)

@@ -90,7 +90,7 @@ def install_filter() -> None:
     if sys.platform != "linux":
         raise FilterUnavailable("the scan filter needs Linux")
     program = filter_program(os.uname().machine)
-    threads = _thread_count()
+    threads = status_count("self", "Threads")
     if threads != 1:
         raise FilterUnavailable(f"the scan filter needs one thread, found {threads}")
     code = ctypes.create_string_buffer(program, len(program))
@@ -105,12 +105,13 @@ def install_filter() -> None:
         raise FilterUnavailable(f"PR_SET_SECCOMP failed with {errno.errorcode[ctypes.get_errno()]}")
 
 
-def _thread_count() -> int:
+def status_count(pid: str, field: str) -> int:
+    path = f"/proc/{pid}/status"
     try:
-        with open("/proc/self/status", encoding="ascii") as status:
+        with open(path, encoding="ascii") as status:
             for line in status:
-                if line.startswith("Threads:"):
+                if line.startswith(f"{field}:"):
                     return int(line.split(":", 1)[1])
     except OSError as error:
-        raise FilterUnavailable(f"could not read /proc/self/status: {error.strerror}") from error
-    raise FilterUnavailable("/proc/self/status has no Threads field")
+        raise FilterUnavailable(f"could not read {path}: {error.strerror}") from error
+    raise FilterUnavailable(f"{path} has no {field} field")

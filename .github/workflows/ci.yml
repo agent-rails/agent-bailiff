@@ -165,7 +165,7 @@ jobs:
           --volume "$PWD/tests:/app/tests:ro" --volume "$RUNNER_TEMP/pytest:/opt/pytest:ro" bailiff-quickstart
           -c "import platform, sys; print(platform.machine()); sys.path.append('/opt/pytest'); import pytest;
           sys.exit(pytest.main(sys.argv[1:]))"
-          -q -rs -p no:cacheprovider tests/test_scan_filter.py tests/test_scan_worker.py
+          -q -rs -p no:cacheprovider tests/test_scan_filter.py tests/test_scan_worker.py tests/test_scan_workers.py
           | tee "$RUNNER_TEMP/pytest.out"
       - run: "! grep -q skipped \"$RUNNER_TEMP/pytest.out\""
 

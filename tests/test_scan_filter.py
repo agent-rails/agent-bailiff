@@ -16,6 +16,7 @@ from agent_bailiff.scan_filter import (
     X32_SYSCALL_BIT,
     FilterUnavailable,
     filter_program,
+    status_count,
 )
 
 PACKAGE_ROOT = str(Path(agent_bailiff.__file__).resolve().parent.parent)
@@ -177,3 +178,23 @@ def test_install_off_linux_raises(monkeypatch):
     monkeypatch.setattr(scan_filter.sys, "platform", "darwin")
     with pytest.raises(FilterUnavailable, match="^the scan filter needs Linux$"):
         scan_filter.install_filter()
+
+
+@linux
+def test_a_status_count_reads_the_named_field():
+    assert status_count("self", "Pid") == os.getpid()
+    with subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as child:
+        assert status_count(str(child.pid), "Pid") == child.pid
+        child.stdin.close()
+
+
+@linux
+def test_a_missing_status_field_raises():
+    with pytest.raises(FilterUnavailable, match="^/proc/self/status has no Seccomp_missing field$"):
+        status_count("self", "Seccomp_missing")
+
+
+@linux
+def test_an_unreadable_status_raises():
+    with pytest.raises(FilterUnavailable, match="^could not read /proc/0/status: No such file or directory$"):
+        status_count("0", "Seccomp_filters")

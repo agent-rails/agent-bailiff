@@ -170,7 +170,7 @@ def start_custodian(settings: CustodianSettings) -> RunningCustodian:
                 "response_workers is 1: one large call result holds every other result until its scan ends; "
                 "raise response_workers in the custodian config"
             )
-        scan_workers = ScanWorkers(settings.response_workers)
+        scan_workers = ScanWorkers(settings.response_workers, confined=False)
         scan_workers.start()
         opened.append(scan_workers)
         custodian = Custodian(

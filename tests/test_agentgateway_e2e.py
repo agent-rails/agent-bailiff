@@ -356,7 +356,7 @@ def stack_options():
 @pytest.fixture
 def stack(binary, workdir, private, make_decider, make_custodian, stack_options):
     upstream = Upstream()
-    scan_workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS, start_deadline=UNHURRIED_START)
+    scan_workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS, start_deadline=UNHURRIED_START, confined=False)
     scan_workers.start()
     custodian = make_custodian(
         monotonic_ns=stack_options.get("monotonic_ns"),
