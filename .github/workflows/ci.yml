@@ -167,6 +167,14 @@ jobs:
           sys.exit(pytest.main(sys.argv[1:]))"
           -q -rs -p no:cacheprovider tests/test_scan_filter.py tests/test_scan_worker.py tests/test_scan_workers.py
           | tee "$RUNNER_TEMP/pytest.out"
+      - run: >-
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp
+          --tmpfs /app/benchmarks --env AGENT_BAILIFF_TEST_SCAN_START_BENCH=1
+          --env AGENT_BAILIFF_SCAN_START_BENCH_LABEL=quickstart
+          --volume "$PWD/tests:/app/tests:ro" --volume "$RUNNER_TEMP/pytest:/opt/pytest:ro" bailiff-quickstart
+          -c "import sys; sys.path.append('/opt/pytest'); import pytest; sys.exit(pytest.main(sys.argv[1:]))"
+          -q -s -rs -p no:cacheprovider tests/test_scan_worker_start_bench.py
+          | tee --append "$RUNNER_TEMP/pytest.out"
       - run: "! grep -q skipped \"$RUNNER_TEMP/pytest.out\""
 
   live-run-image:
