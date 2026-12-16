@@ -177,6 +177,31 @@ def test_a_release_holds_the_released_value_under_the_clearance_hash(make_custod
     assert held.entry.clearance_digest == token_hash(token)
 
 
+def test_a_release_holds_the_released_credential_key_at_its_stored_generation(make_custodian, issue, state):
+    request, token = issue()
+    custodian = make_custodian(monotonic_ns=Clock())
+    custodian.release(token, request, NOW + 1)
+    store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
+    try:
+        stored = store.get(TENANT, "deploy-api", "deploy.example")
+    finally:
+        store.close()
+    credential = custodian._inflight.take(token_hash(token)).credential
+    assert credential.store_key == (TENANT, "deploy-api", "deploy.example")
+    assert credential.generation == stored.generation
+
+
+def test_an_effector_release_holds_no_credential_key(make_custodian, issue):
+    request, token = issue()
+    custodian = make_custodian(
+        bindings=test_custodian_release.EFFECTOR_BINDINGS,
+        release_signer=test_custodian_release.signer(),
+        monotonic_ns=Clock(),
+    )
+    assert custodian.release(token, request, NOW + 1).tier == "effector"
+    assert custodian._inflight.take(token_hash(token)).credential is None
+
+
 def store_unchecked(state, secret):
     backend = LocalBackend.load(state / "kek")
     binding = (TENANT, "deploy-api", "deploy.example")

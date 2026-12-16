@@ -27,7 +27,7 @@ from agent_bailiff.custodian.echo import (
     redaction_problem,
     splice,
 )
-from agent_bailiff.custodian.inflight import InflightFull, InflightRelease, InflightReleases
+from agent_bailiff.custodian.inflight import CredentialKey, InflightFull, InflightRelease, InflightReleases
 from agent_bailiff.custodian.inflight import Reservation as InflightReservation
 from agent_bailiff.custodian.ratelimit import TaskRateLimiter
 from agent_bailiff.custodian.release import RELEASE_HEADER, ReleaseSigner, ReleaseTooLarge
@@ -380,7 +380,7 @@ class Custodian:
             self._trip_canary(clearance.tenant, clearance.task, entry, now)
             raise _Refusal("canary")
         self._precheck(clearance, now)
-        header_value, exceptions = self._decrypt(binding)
+        header_value, exceptions, generation = self._decrypt(binding)
         if self._suspension.suspended is not False:
             raise _Refusal("suspended")
         _warn_unredactable(header_value)
@@ -401,7 +401,8 @@ class Custodian:
         except BaseException:
             self._inflight.discard(reservation)
             raise
-        self._inflight.commit(reservation, release_entry.entry_id, entry)
+        credential = CredentialKey(binding.tenant, binding.credential_id, binding.target, generation)
+        self._inflight.commit(reservation, release_entry.entry_id, entry, credential)
         return Released(binding.header_name, header_value, TIER, clearance.op_id, release_entry.entry_id)
 
     def _verify(self, clearance_token: object, request: object, now: int) -> _Verified:
@@ -481,7 +482,7 @@ class Custodian:
         except BaseException:
             self._inflight.discard(reservation)
             raise
-        self._inflight.commit(reservation, release_entry.entry_id, entry)
+        self._inflight.commit(reservation, release_entry.entry_id, entry, None)
         return Released(RELEASE_HEADER, token, EFFECTOR_TIER, clearance.op_id, release_entry.entry_id)
 
     def _binding(self, verified: _Verified) -> Binding:
@@ -596,7 +597,7 @@ class Custodian:
                 raise _Refusal(result)
             self._limiter.record(clearance.tenant, clearance.task, now)
 
-    def _decrypt(self, binding: CredentialBinding) -> tuple[str, tuple[str, ...]]:
+    def _decrypt(self, binding: CredentialBinding) -> tuple[str, tuple[str, ...], bytes]:
         try:
             stored = self._store.get(binding.tenant, binding.credential_id, binding.target)
         except CredentialStoreBusy:
@@ -615,7 +616,7 @@ class Custodian:
                 problem,
             )
             raise _Refusal("credential_unredactable")
-        return value, tuple(sorted(stored.exceptions))
+        return value, tuple(sorted(stored.exceptions)), stored.generation
 
     def _record_refusal(self, clearance: Clearance, entry: Entry, reason: str, started: int) -> None:
         key = (clearance.tenant, clearance.task, clearance.op_id, reason)
