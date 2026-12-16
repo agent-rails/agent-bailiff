@@ -1718,6 +1718,7 @@ INTERPOLATED = "cannot check a build input that compose interpolates"
 NOT_A_CONTEXT = "service app: build context is not a directory in the repository: "
 UNDER_TESTS = "Dockerfile is under tests/, where pins are not checked"
 CACHE_FROM = "build cache_from imports layers this check does not pin"
+SBOM = "build sbom may only be true or false, since a generator image is not pinned"
 BUILDS = {
     "dockerfile_inline": (
         "      context: .\n      dockerfile_inline: |\n        FROM evil:latest\n",
@@ -1809,6 +1810,11 @@ BUILDS = {
         {"examples/Dockerfile": f"FROM {PINNED}\n"},
         f"examples/c.yaml: service app: {INTERPOLATED}: secrets: ",
     ),
+    "sbom_generator": (
+        "      context: .\n      sbom: generator=evil/scan:latest\n",
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml: service app: {SBOM}: generator=evil/scan:latest",
+    ),
     "syntax_arg": (
         "      context: .\n      args:\n        BUILDKIT_SYNTAX: docker/dockerfile:1\n",
         {"examples/Dockerfile": f"FROM {PINNED}\n"},
@@ -1891,7 +1897,20 @@ def test_a_local_build_whose_buildkit_syntax_arg_is_pinned_is_allowed(line, repo
     assert verify_pins.site_errors(repository, later()) == []
 
 
-NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_a_local_build_with_a_plain_sbom_switch_is_allowed(value, repository):
+    commit(
+        repository,
+        {
+            "examples/c.yaml": LOCAL_BUILD + f"      context: .\n      sbom: {value}\n",
+            "examples/Dockerfile": f"FROM {PINNED}\n",
+        },
+    )
+    assert verify_pins.site_errors(repository, later()) == []
+
+
+NOT_COMPOSE_SERVICES ="a file that is not a compose file must not have a services key"
 
 
 @pytest.mark.parametrize(

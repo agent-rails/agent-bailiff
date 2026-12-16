@@ -73,6 +73,7 @@ SERVICES_KEY = re.compile(r"""\bservices["']?\s*:""")
 NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
 INTERPOLATED = "cannot check a build input that compose interpolates"
 CACHE_FROM = "build cache_from imports layers this check does not pin"
+SBOM = "build sbom may only be true or false, since a generator image is not pinned"
 UNDER_TESTS = "Dockerfile is under tests/, where pins are not checked"
 SYNTAX_ARG = re.compile("BUILDKIT_SYNTAX", re.IGNORECASE)
 PINNED_SYNTAX_ARG = re.compile(rf"\s*(?:BUILDKIT_SYNTAX: |- BUILDKIT_SYNTAX=){PINNED.pattern}")
@@ -410,6 +411,8 @@ def build_errors(root: Path, path: str, name: str, build: object, seen: set[str]
     ]
     if build.get("cache_from"):
         errors.append(f"{prefix}: {CACHE_FROM}: {build['cache_from']}")
+    if build.get("sbom", "false") not in ("true", "false"):
+        errors.append(f"{prefix}: {SBOM}: {build['sbom']}")
     inline = build.get("dockerfile_inline")
     if inline is not None:
         return errors + dockerfile_errors(f"{prefix}: dockerfile_inline", str(inline))
