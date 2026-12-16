@@ -426,7 +426,9 @@ class ReviewNotStarted(Exception):
 
 
 class AuditIncomplete(Exception):
-    pass
+    def __init__(self, message: str, findings: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.findings = list(findings)
 
 
 class AuditDeadlineExceeded(AuditIncomplete):
@@ -620,6 +622,9 @@ class WebhookAudit:
         self._nodes: set[str] = set()
         self._groups: set[str] = set()
         self._serving_pods: set[str] = set()
+        self._found: list[str] = []
+        self._access: list[str] = []
+        self._omitted = 0
         self._objects_read = 0
         self._retries_used = 0
         self._retry_lock = threading.Lock()
@@ -768,10 +773,14 @@ class WebhookAudit:
 
     def check(self) -> list[str]:
         try:
-            problems, omitted = self._check()
+            self._check()
         except AuditIncomplete as exc:
-            raise type(exc)(_escaped(self._redact(str(exc)))) from None
-        omitted += max(len(problems) - MAX_FINDINGS, 0)
+            raise type(exc)(_escaped(self._redact(str(exc))), self._shown()) from None
+        return self._shown()
+
+    def _shown(self) -> list[str]:
+        problems = [*self._found, *self._access]
+        omitted = self._omitted + max(len(problems) - MAX_FINDINGS, 0)
         shown = [_escaped(self._redact(problem)) for problem in problems[:MAX_FINDINGS]]
         if omitted:
             shown.append(f"findings: {omitted} more findings not shown; fix the findings above, then rerun audit")
@@ -794,12 +803,15 @@ class WebhookAudit:
         shown.append(text[last:])
         return "".join(shown)
 
-    def _check(self) -> tuple[list[str], int]:
+    def _check(self) -> None:
+        self._found = []
+        self._access = []
+        self._omitted = 0
         self._limit = min(self._deadline_seconds, self._expires - TOKEN_SKEW_SECONDS - self._clock())
         if self._limit <= 0:
             raise self._overrun()
         self._deadline = time.monotonic() + self._limit
-        problems: list[str] = []
+        problems = self._found
         self._nodes = set()
         self._groups = set()
         self._serving_pods = set()
@@ -824,7 +836,7 @@ class WebhookAudit:
                 continue
             if item["kind"] == "Deployment":
                 problems.extend(self._rollout(live))
-                problems.extend(self._serving_endpoints(item["spec"]["template"]))
+                self._serving_endpoints(item["spec"]["template"])
             fields = {key: item[key] for key in ("spec", "data", "webhooks") if key in item}
             if not _contains(fields, live) or _security_drift(item["kind"], item, live):
                 problems.append(
@@ -834,9 +846,7 @@ class WebhookAudit:
                 )
         self._cluster_nodes()
         self._bound_groups()
-        access, omitted = self._access_reviews()
-        problems.extend(access)
-        return problems, omitted
+        self._access_reviews()
 
     def _list(
         self,
@@ -932,7 +942,7 @@ class WebhookAudit:
             ]
         return []
 
-    def _serving_endpoints(self, template: Mapping[str, Any]) -> list[str]:
+    def _serving_endpoints(self, template: Mapping[str, Any]) -> None:
         try:
             slices = self._list(
                 f"/apis/discovery.k8s.io/v1/namespaces/{self._webhook_namespace}/endpointslices"
@@ -948,7 +958,7 @@ class WebhookAudit:
             raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
         checked = [(endpoint_slice, self._malformed_slice(endpoint_slice)) for endpoint_slice in slices]
         total = sum(len(item.get("endpoints") or []) for item, malformed in checked if not malformed)
-        problems: list[str] = []
+        problems = self._found
         if total > MAX_ENDPOINTS:
             problems.append(
                 f"endpoint: EndpointSlices of Service {self._webhook_namespace}/{NAME} hold {total} endpoints, "
@@ -1015,7 +1025,6 @@ class WebhookAudit:
                 f"endpoint: no ready webhook pod serves {self._webhook_namespace}/{NAME}; in Enforce every bailiff "
                 "write is denied and in Audit none is checked; fix the rollout, then rerun audit"
             )
-        return problems
 
     def _pod_facts(self, pod_name: str, template: Mapping[str, Any]) -> PodFacts | str:
         try:
@@ -1060,12 +1069,10 @@ class WebhookAudit:
             reviews.append((CONSTRAINED, "groups", None, None, group, ("impersonate:user-info",)))
         return reviews
 
-    def _access_reviews(self) -> tuple[list[str], int]:
+    def _access_reviews(self) -> None:
         stop = threading.Event()
         failures: list[BaseException] = []
         executor = ThreadPoolExecutor(max_workers=self._review_workers, thread_name_prefix="webhook-audit-review")
-        problems: list[str] = []
-        omitted = 0
         try:
             for batch in itertools.batched(self._access_requests(), REVIEW_BATCH, strict=False):
                 denied = list(
@@ -1076,9 +1083,9 @@ class WebhookAudit:
                     )
                 )
                 found = [problem for (problem, _), refused in zip(batch, denied, strict=True) if not refused]
-                kept = found[: max(MAX_FINDINGS - len(problems), 0)]
-                problems.extend(kept)
-                omitted += len(found) - len(kept)
+                kept = found[: max(MAX_FINDINGS - len(self._access), 0)]
+                self._access.extend(kept)
+                self._omitted += len(found) - len(kept)
         except TimeoutError:
             if failures:
                 raise _review_failure(failures[0]) from None
@@ -1090,7 +1097,6 @@ class WebhookAudit:
         finally:
             stop.set()
             executor.shutdown(wait=False, cancel_futures=True)
-        return problems, omitted
 
     def _denied(self, review: Mapping[str, Any], stop: threading.Event, failures: list[BaseException]) -> bool:
         if failures:

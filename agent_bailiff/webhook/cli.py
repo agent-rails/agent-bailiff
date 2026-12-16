@@ -163,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 problems = audit_check.check()
             except AuditIncomplete as exc:
+                for problem in exc.findings:
+                    print(problem)
                 print(exc, file=sys.stderr)
                 return 2
         for problem in problems:

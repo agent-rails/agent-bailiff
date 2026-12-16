@@ -1835,13 +1835,14 @@ def test_the_audit_cli_exits_within_its_deadline_when_the_api_server_trickles_re
     assert token not in result.stdout + result.stderr
 
 
-def run_audit_cli(tmp_path, monkeypatch, capsys, answer):
+def run_audit_cli(tmp_path, monkeypatch, capsys, answer, mutate=lambda api: None):
     manifests = manifests_in("webhook-ns")
     token = service_account_token("effector-audit", issued_at=int(time.time()))
 
     class AnsweringTransport(FakeApi):
         def __init__(self, host, port, ca, size):
             super().__init__(manifests)
+            mutate(self)
 
         def request(self, method, path, headers, body, timeout=None, deadline=None):
             answered = answer(method, path, token)
@@ -2523,8 +2524,62 @@ def test_the_audit_keeps_no_more_access_findings_than_the_cap(monkeypatch):
     monkeypatch.setattr(audit_module, "MAX_FINDINGS", 100)
     audit = audit_over(api, manifests)
     audit._deadline = time.monotonic() + 60
-    kept, omitted = audit._access_reviews()
-    assert len(kept) == 100 and omitted > 0
+    audit._access_reviews()
+    assert len(audit._access) == 100 and audit._omitted > 0
+
+
+def drift_the_service(api):
+    service = next(path for path in api.objects if path.endswith(f"/services/{NAME}"))
+    api.objects[service]["spec"]["publishNotReadyAddresses"] = True
+
+
+SERVICE_DRIFT = (
+    f"drift: Service webhook-ns/{NAME} differs from generated manifest; restore the generated object or move "
+    "webhook to Audit mode, investigate, then rerun audit"
+)
+
+
+def test_audit_cli_prints_the_findings_an_incomplete_audit_collected_and_exits_2(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        return (500, b"") if path == NODES_PATH else None
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer, drift_the_service)
+    assert code == 2
+    assert out.splitlines() == [SERVICE_DRIFT]
+    assert err.splitlines() == [
+        f"webhook audit incomplete, cannot read the node list: webhook audit API returned 500 for {NODES_PATH}; "
+        "rerun audit"
+    ]
+
+
+class LaterReviewsFail(GroupGrant):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if method == "POST" and json.loads(body)["spec"]["user"] == "bailiff:ta:read":
+            return 500, b""
+        return super().request(method, path, headers, body)
+
+
+def test_an_access_review_failure_keeps_the_access_findings_of_earlier_batches(monkeypatch):
+    monkeypatch.setattr(audit_module, "REVIEW_BATCH", 1)
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        LaterReviewsFail(manifests),
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        ["bailiff:ta:read"],
+        ["staging"],
+        clock=lambda: NOW,
+    )
+    with pytest.raises(audit_module.AuditIncomplete, match="an access review failed") as raised:
+        audit.check()
+    assert [finding for finding in raised.value.findings if "ops-admins" in finding] == [
+        "access: system:serviceaccount:bailiff-system:effector may impersonate groups/ops-admins in cluster scope; "
+        "remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
+        "access: system:serviceaccount:bailiff-system:effector may impersonate:user-info groups/ops-admins in "
+        "cluster scope; remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
+    ]
 
 
 def test_audit_cli_prints_at_most_the_finding_cap_and_exits_1(tmp_path, monkeypatch, capsys):
