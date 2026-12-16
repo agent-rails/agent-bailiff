@@ -881,7 +881,7 @@ class WebhookAudit:
         except NextPageFailed as exc:
             raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
         except RuntimeError as exc:
-            return [f"endpoint: {exc}; {SLICE_RBAC}"]
+            raise _incomplete("EndpointSlice", exc, SLICE_RBAC) from None
         problems: list[str] = []
         ready = 0
         for endpoint_slice in slices:

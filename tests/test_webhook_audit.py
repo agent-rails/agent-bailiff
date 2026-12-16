@@ -402,9 +402,30 @@ def test_audit_cli_exits_1_on_a_malformed_pod_ips_without_a_traceback(tmp_path, 
     assert (code, out.splitlines(), err) == (1, [MALFORMED_POD_IPS], "")
 
 
-def test_an_endpoint_slice_list_failure_is_reported():
-    problems = audit_problems(lambda api: api.objects.pop(api.slices_path))
-    assert any(problem.startswith("endpoint: webhook audit API returned 404") for problem in problems)
+def test_a_failed_first_endpoint_slice_page_aborts_the_audit_before_any_review():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects.pop(api.slices_path)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        f"webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 404 for "
+        f"{api.slices_path}; {SLICE_RBAC}"
+    )
+    assert api.reviews == []
+
+
+def test_audit_cli_exits_2_when_the_first_endpoint_slice_page_fails(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        return (403, b"") if "/endpointslices?" in path else None
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert (code, out) == (2, "")
+    assert err.splitlines() == [
+        "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 403 for "
+        f"{FakeApi(manifests_in('webhook-ns')).slices_path}; {SLICE_RBAC}"
+    ]
 
 
 def test_no_ready_endpoint_is_reported():
