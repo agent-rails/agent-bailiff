@@ -1636,6 +1636,27 @@ def test_the_command_line_exits_non_zero_on_a_mismatch(repository, monkeypatch, 
     )
 
 
+def test_only_gh_gets_the_github_token(repository, tmp_path, monkeypatch):
+    commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
+    log = tmp_path / "tokens.log"
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    answers = {
+        "git": f'exec "{shutil.which("git")}" "$@"',
+        "docker": f"printf '%s' '{{\"digest\": \"sha256:{NODE}\"}}'",
+        "gh": f'printf \'HTTP/2.0 200 OK\\n\\n{{"object": {{"type": "commit", "sha": "{CHECKOUT}"}}}}\'',
+    }
+    for name, answer in answers.items():
+        script = directory / name
+        script.write_text(f'#!/bin/sh\necho "{name} ${{GH_TOKEN-unset}}" >> "{log}"\n{answer}\n')
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GH_TOKEN", "token-value")
+    monkeypatch.setattr(verify_pins, "GITHUB_CREDENTIALS", {}, raising=False)
+    assert verify_pins.main(["--root", str(repository)]) == 0
+    assert set(log.read_text().splitlines()) == {"git unset", "docker unset", "gh token-value"}
+
+
 def recorded_resolutions(monkeypatch):
     calls = []
 

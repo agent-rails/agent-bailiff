@@ -48,6 +48,8 @@ WIDE_TEXT = "is UTF-16 or UTF-32 text, which git grep cannot search for pins"
 GITATTRIBUTES = "is a .gitattributes file, which can make the checkout differ from the commit the pins are read from"
 SYMLINK = "is a symbolic link, and the pins in the file it points to may not be checked"
 GITHUB_HOST = "github.com"
+GITHUB_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
+GITHUB_CREDENTIALS: dict[str, str] = {}
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 TAG_DEPTH = 5
 DIGEST_SHAPES = {"image": re.compile(r"[0-9a-f]{64}"), "action": re.compile(r"[0-9a-f]{40}")}
@@ -823,7 +825,13 @@ def no_wait(stdout: str, stderr: str, attempt: int) -> float:
     return 0.0
 
 
-def run(*command: str, deadline: float, host: str, wait: Callable[[str, str, int], float] = no_wait) -> str:
+def run(
+    *command: str,
+    deadline: float,
+    host: str,
+    wait: Callable[[str, str, int], float] = no_wait,
+    env: Mapping[str, str] | None = None,
+) -> str:
     settled = 0.0
     for attempt in range(1, ATTEMPTS + 1):
         COOLDOWNS.wait(host, deadline, command, settled)
@@ -833,7 +841,9 @@ def run(*command: str, deadline: float, host: str, wait: Callable[[str, str, int
                 f"{' '.join(command)} not started: the {LOOKUP_DEADLINE_SECONDS} s lookup deadline passed"
             )
         try:
-            result = subprocess.run(list(command), capture_output=True, text=True, timeout=timeout, check=False)
+            result = subprocess.run(
+                list(command), env=env, capture_output=True, text=True, timeout=timeout, check=False
+            )
         except subprocess.TimeoutExpired:
             if attempt == ATTEMPTS or timeout < TIMEOUT_SECONDS:
                 raise
@@ -894,7 +904,16 @@ def github_wait(stdout: str, stderr: str, attempt: int) -> float:
 
 
 def github_api(path: str, deadline: float) -> Any:
-    stdout = run("gh", "api", "--include", path, deadline=deadline, host=GITHUB_HOST, wait=github_wait)
+    stdout = run(
+        "gh",
+        "api",
+        "--include",
+        path,
+        deadline=deadline,
+        host=GITHUB_HOST,
+        wait=github_wait,
+        env={**os.environ, **GITHUB_CREDENTIALS},
+    )
     status, separator, body = stdout.partition("\n\n")
     if not status.startswith("HTTP/") or not separator:
         raise ValueError(f"gh api {path} answered without an HTTP status line")
@@ -1039,6 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--base", help="check only the pins added or changed since this revision")
     args = parser.parse_args(argv)
+    GITHUB_CREDENTIALS.update({name: os.environ.pop(name) for name in GITHUB_TOKENS if name in os.environ})
     problems = verify(args.root, args.base, RESOLVERS)
     for problem in problems:
         print(problem, file=sys.stderr)
