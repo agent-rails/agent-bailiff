@@ -74,7 +74,7 @@ from agent_bailiff.proxy.agent_key import AgentKeyError, generate_agent_key
 from agent_bailiff.proxy.authority import SharedAuthority, check_two_user
 from agent_bailiff.proxy.server import StdioProxy, Stop, load_routes, read_routes
 from agent_bailiff.proxy.task_state import NoTask, TaskState, TaskUnavailable
-from agent_bailiff.route_generation import MAX_TOOLS_BYTES, generate_routes, write_new
+from agent_bailiff.route_generation import HEADER_ANNOTATION, MAX_TOOLS_BYTES, generate_routes, write_new
 from agent_bailiff.routes import ToolRoutes
 from agent_bailiff.service import run
 from agent_bailiff.service.init import (
@@ -1085,7 +1085,15 @@ def _routes_generate(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         return _refused("routes generate", exc)
     for item in rejected:
-        print(f"{PROG} routes generate: rejected {item.name!r}: {item.reason}", file=sys.stderr)
+        print(f"{PROG} routes generate: rejected {item.name!r:.80}: {item.reason}", file=sys.stderr)
+    for route in document["routes"]:
+        if "headers" in route:
+            placeholders = " and ".join(f"{{{argument['name']}}}" for argument in route["schema"])
+            print(
+                f"{PROG} routes generate: route {route['name']!r:.80} maps {HEADER_ANNOTATION} arguments to headers;"
+                f" its resource must use exactly {placeholders}",
+                file=sys.stderr,
+            )
     print(
         f"{PROG} routes generate: wrote {len(document['routes'])} route(s) to {args.out}; fill each resource",
         file=sys.stderr,
