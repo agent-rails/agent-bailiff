@@ -1038,6 +1038,12 @@ class WebhookAudit:
                 f"endpoint: no ready webhook pod serves {self._webhook_namespace}/{NAME}; in Enforce every bailiff "
                 "write is denied and in Audit none is checked; fix the rollout, then rerun audit"
             )
+        elif ready == 0:
+            problems.append(
+                f"endpoint: no ready webhook pod among the first {MAX_ENDPOINTS} endpoints checked for "
+                f"{self._webhook_namespace}/{NAME}; if none serves it, in Enforce every bailiff write is denied and "
+                "in Audit none is checked; delete the endpoints that do not belong, fix the rollout, then rerun audit"
+            )
 
     def _pod_facts(self, pod_name: str, template: Mapping[str, Any]) -> PodFacts | str:
         try:

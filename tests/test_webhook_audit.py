@@ -2153,7 +2153,7 @@ def test_endpoints_past_the_cap_are_reported_and_the_first_100_are_still_checked
     assert api.reviews != []
 
 
-def test_endpoints_past_the_cap_are_skipped_in_list_order_without_claiming_no_ready_pod(monkeypatch):
+def test_endpoints_past_the_cap_are_skipped_in_list_order_and_no_ready_pod_is_scoped_to_those_checked(monkeypatch):
     monkeypatch.setattr(audit_module, "MAX_FINDINGS", 10**6)
     manifests = manifests_in("webhook-ns")
     api = PodGets(manifests)
@@ -2163,8 +2163,15 @@ def test_endpoints_past_the_cap_are_skipped_in_list_order_without_claiming_no_re
     audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
     problems = audit.check()
     assert problems[0] == excess_endpoints(102)
-    assert len(problems) == 101
-    assert all("in EndpointSlice webhook-ns/extra does not target a webhook pod" in problem for problem in problems[1:])
+    assert len(problems) == 102
+    assert all(
+        "in EndpointSlice webhook-ns/extra does not target a webhook pod" in problem for problem in problems[1:-1]
+    )
+    assert problems[-1] == (
+        f"endpoint: no ready webhook pod among the first 100 endpoints checked for webhook-ns/{NAME}; if none serves "
+        "it, in Enforce every bailiff write is denied and in Audit none is checked; delete the endpoints that do not "
+        "belong, fix the rollout, then rerun audit"
+    )
     assert api.pod_paths == []
 
 
