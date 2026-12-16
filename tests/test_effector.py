@@ -24,6 +24,7 @@ from test_docket import RunningSink
 from test_quickstart_bootstrap import issue_certificate, pem, private_pem
 
 from agent_bailiff.client.client import REFUSAL_REASONS
+from agent_bailiff.custodian.files import OwnedFileError
 from agent_bailiff.custodian.release import ReleaseSigner
 from agent_bailiff.decide.clearance import Clearance, encode_clearance
 from agent_bailiff.decide.identity import snapshot_args
@@ -665,6 +666,18 @@ def test_a_broken_token_logs_its_traceback_once_per_change(token_file, caplog):
     assert len(tracebacks()) == 3
     events = [json.loads(r.getMessage())["event"] for r in caplog.records if r.name.endswith("server")]
     assert events == ["effector_token_unusable"] * 2
+
+
+def test_an_unusable_token_logs_the_error_that_made_it_unusable(token_file, caplog):
+    os.chmod(token_file, 0o644)
+    instance, _, _ = effector(token_file)
+    with caplog.at_level(logging.ERROR, logger="agent_bailiff.effector.kubernetes"):
+        assert instance._client.token_state() == "unusable"
+    [record] = caplog.records
+    assert record.exc_info is not None
+    cause = record.exc_info[1].__cause__
+    assert isinstance(cause, OwnedFileError) and cause.__traceback__ is not None
+    assert str(cause) in str(record.exc_info[1])
 
 
 def token_refusal_events(caplog):

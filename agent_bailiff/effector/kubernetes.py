@@ -343,7 +343,7 @@ class KubernetesClient:
         try:
             return read_token(self._token_file)
         except (KubernetesUnavailable, OwnedFileError) as exc:
-            raise TokenUnusable(str(exc)) from None
+            raise TokenUnusable(str(exc)) from exc
 
     def call(
         self,
