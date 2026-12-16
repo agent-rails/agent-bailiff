@@ -187,6 +187,23 @@ print(group.janitor.pid, group.pgid, flush=True)
 time.sleep(60)
 """
 )
+FORKED_SCRIPT = (
+    PREAMBLE
+    + """
+def holder():
+    quiet()
+    time.sleep(30)
+
+
+group = ProcessGroup(workdir)
+member = subprocess.Popen(["sleep", "60"], stdout=pipe, process_group=group.pgid, **QUIET)
+os.close(pipe)
+forked = fork.Process(target=holder)
+forked.start()
+print(forked.pid, group.pgid, flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+)
 MIB = 1024 * 1024
 Usage = namedtuple("Usage", "total used free")
 
@@ -485,6 +502,27 @@ def test_the_group_leader_exits_when_the_janitor_is_killed(tmp_path):
         assert leader_ended
     finally:
         finish(process, read, [] if leader_ended else [pgid])
+
+
+def test_a_child_forked_from_the_bench_does_not_hold_off_the_janitor_s_cleanup(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(FORKED_SCRIPT, workdir, "kept")
+    forked = None
+    try:
+        forked, pgid = map(int, process.stdout.readline().split())
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == -signal.SIGKILL, process.stderr.read()
+        assert exited(read)
+        assert removed(workdir)
+    finally:
+        if forked is not None:
+            try:
+                os.kill(forked, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        finish(process, read, [] if forked is None else [pgid])
 
 
 def test_a_scan_worker_the_bench_recorded_is_killed_with_it(tmp_path):

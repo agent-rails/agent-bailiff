@@ -198,6 +198,22 @@ class StampingDecide:
         return marks
 
 
+JANITOR_PIPES = set()
+
+
+def release_janitor_pipes():
+    if not JANITOR_PIPES:
+        return
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    for descriptor in JANITOR_PIPES:
+        os.dup2(devnull, descriptor, inheritable=False)
+    os.close(devnull)
+    JANITOR_PIPES.clear()
+
+
+os.register_at_fork(after_in_child=release_janitor_pipes)
+
+
 class ProcessGroup:
     def __init__(self, workdir):
         self.workdir = workdir
@@ -216,6 +232,7 @@ class ProcessGroup:
             self.janitor.kill()
             self.janitor.wait()
             raise
+        JANITOR_PIPES.add(self.janitor.stdin.fileno())
         self.previous = signal.signal(signal.SIGTERM, self.terminated) or signal.SIG_DFL
 
     def read_group(self):
@@ -266,6 +283,7 @@ class ProcessGroup:
             return
         self.closed = True
         signal.signal(signal.SIGTERM, self.previous)
+        JANITOR_PIPES.discard(self.janitor.stdin.fileno())
         self.janitor.stdin.write(b"done\n")
         self.janitor.stdin.close()
         self.janitor.wait(GROUP_EXIT_SECONDS)
