@@ -276,6 +276,9 @@ def test_the_webhook_may_not_use_a_reserved_namespace():
             manifests_in(namespace)
 
 
+PARTIAL = "findings: audit incomplete; this list is partial"
+
+
 def audit_problems(mutate):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
@@ -421,7 +424,7 @@ def test_audit_cli_exits_2_when_the_first_endpoint_slice_page_fails(tmp_path, mo
         return (403, b"") if "/endpointslices?" in path else None
 
     code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
-    assert (code, out) == (2, "")
+    assert (code, out) == (2, PARTIAL + "\n")
     assert err.splitlines() == [
         "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 403 for "
         f"{FakeApi(manifests_in('webhook-ns')).slices_path}; {SLICE_RBAC}"
@@ -1716,7 +1719,7 @@ def test_audit_cli_prints_one_line_to_stderr_and_exits_2_when_the_audit_is_incom
     monkeypatch.setattr(webhook_cli, "_pins", lambda path: {})
     assert webhook_cli.main(audit_argv(tmp_path)) == 2
     captured = capsys.readouterr()
-    assert (captured.out, captured.err) == ("", message + "\n")
+    assert (captured.out, captured.err) == (PARTIAL + "\n", message + "\n")
     assert closed == [True]
 
 
@@ -1736,7 +1739,7 @@ def test_audit_cli_exits_2_on_a_failed_review_and_never_prints_the_token(tmp_pat
     monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
     assert webhook_cli.main(audit_argv(tmp_path)) == 2
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out == PARTIAL + "\n"
     assert captured.err.splitlines() == [
         "webhook audit incomplete, an access review failed: webhook audit API returned 500 for "
         "/apis/authorization.k8s.io/v1/subjectaccessreviews"
@@ -1829,7 +1832,7 @@ def test_the_audit_cli_exits_within_its_deadline_when_the_api_server_trickles_re
     assert result.returncode == 2, result.stderr
     assert elapsed < CLI_DEADLINE + startup + CLI_GRACE, (elapsed, startup)
     assert (result.stdout, result.stderr.splitlines()) == (
-        "",
+        PARTIAL + "\n",
         ["webhook audit passed its 2 s deadline; check API server latency, then rerun audit with a longer --deadline"],
     )
     assert token not in result.stdout + result.stderr
@@ -1875,7 +1878,7 @@ def test_audit_cli_exits_2_when_a_response_is_not_json(tmp_path, monkeypatch, ca
 
     code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
     assert code == 2
-    assert out == ""
+    assert out == PARTIAL + "\n"
     [line] = err.splitlines()
     assert line.startswith("webhook audit incomplete, the API server returned a response that is not JSON for ")
     assert token not in out + err
@@ -2462,7 +2465,7 @@ def test_an_endpoint_slice_list_past_the_byte_budget_exits_2_before_any_review(t
 
     code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
     assert code == 2
-    assert out == ""
+    assert out == PARTIAL + "\n"
     assert err.splitlines() == [
         f"{SLICES} EndpointSlices larger than {audit_module.MAX_SLICE_BYTES} bytes; rerun audit",
     ]
@@ -2552,7 +2555,7 @@ def test_audit_cli_prints_the_findings_an_incomplete_audit_collected_and_exits_2
 
     code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer, drift_the_service)
     assert code == 2
-    assert out.splitlines() == [SERVICE_DRIFT]
+    assert out.splitlines() == [SERVICE_DRIFT, PARTIAL]
     assert err.splitlines() == [
         f"webhook audit incomplete, cannot read the node list: webhook audit API returned 500 for {NODES_PATH}; "
         "rerun audit"
@@ -2779,7 +2782,7 @@ def test_audit_cli_exits_2_without_quoting_a_serving_pod_node_name_past_the_limi
 
     code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
     assert code == 2
-    assert out == ""
+    assert out == PARTIAL + "\n"
     assert err.splitlines() == [LONG_POD_NODE]
     assert long_node not in err
 
@@ -2850,7 +2853,7 @@ def test_audit_cli_exits_2_without_quoting_a_name_past_its_limit(tmp_path, monke
 
     code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
     assert code == 2
-    assert out == ""
+    assert out == PARTIAL + "\n"
     assert err.splitlines() == [message]
     assert "n" * 254 not in err
     assert "g" * 1025 not in err
@@ -2972,7 +2975,7 @@ def test_audit_cli_exits_2_when_an_endpoint_slice_continue_page_has_expired(tmp_
     monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
     assert webhook_cli.main(audit_argv(tmp_path)) == 2
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out == PARTIAL + "\n"
     assert captured.err.splitlines() == [
         "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 410 for "
         f"{sent[0].slices_path} (next page); rerun audit"
