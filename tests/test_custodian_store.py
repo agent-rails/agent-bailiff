@@ -1,5 +1,7 @@
 import base64
 import dataclasses
+import hashlib
+import hmac
 import logging
 import os
 import sqlite3
@@ -26,14 +28,18 @@ from agent_bailiff.custodian import store as credential_store
 from agent_bailiff.custodian.files import create_owned
 from agent_bailiff.custodian.store import (
     ADD_EXCEPTION,
+    SEAL_VERSION,
     CredentialCheck,
     CredentialProblem,
     CredentialStoreBusy,
     StoredCredential,
+    TripSeal,
+    TripSealInvalid,
     UnredactableCredential,
     _add_exception_column,
     decode_exceptions,
     encode_exceptions,
+    trip_context,
 )
 
 SECRET = b"Bearer deploy-secret-value"
@@ -914,8 +920,9 @@ def test_generation_is_not_in_the_repr(store):
 
 
 class UnwrapSpy:
-    def __init__(self, backend):
+    def __init__(self, backend, unwrapping=lambda: None):
         self.backend = backend
+        self.unwrapping = unwrapping
         self.unwrapped = 0
 
     def wrap(self, dek, context):
@@ -923,6 +930,7 @@ class UnwrapSpy:
 
     def unwrap(self, wrapped, context):
         self.unwrapped += 1
+        self.unwrapping()
         return self.backend.unwrap(wrapped, context)
 
 
@@ -976,3 +984,171 @@ def test_current_of_a_credential_that_does_not_decrypt_is_unavailable(state, sto
     connection.close()
     with pytest.raises(CredentialUnavailable, match="does not decrypt"):
         store.current(*BINDING)
+
+
+VALUE = SECRET.decode()
+TOKEN = VALUE.split(" ", 1)[1]
+
+
+def opened_key(backend, seal, binding=BINDING):
+    return backend.unwrap(seal.wrapped_key, trip_context(*binding, seal.version, hashlib.sha256(seal.macs).digest()))
+
+
+def blocks(macs):
+    return [macs[start : start + 32] for start in range(0, len(macs), 32)]
+
+
+def basic_value(pair):
+    return "Basic " + base64.b64encode(pair).decode()
+
+
+def test_a_trip_key_opens_only_under_its_trip_context(store, backend):
+    seal = store.seal_trip(*BINDING, VALUE)
+    assert seal.version == SEAL_VERSION == 1
+    assert len(opened_key(backend, seal)) == 32
+    for other in (("tenant-b", *BINDING[1:]), ("tenant-a", "signer", "deploy.example")):
+        with pytest.raises(BackendError):
+            opened_key(backend, seal, other)
+    with pytest.raises(BackendError):
+        backend.unwrap(seal.wrapped_key, trip_context(*BINDING, 2, hashlib.sha256(seal.macs).digest()))
+
+
+def test_a_credential_context_cannot_open_a_trip_key(store, backend):
+    seal = store.seal_trip(*BINDING, VALUE)
+    for exceptions in (frozenset(), frozenset({"unredactable"}), frozenset({"broader", "unredactable"})):
+        with pytest.raises(BackendError):
+            backend.unwrap(seal.wrapped_key, credential_context(*BINDING, exceptions))
+    context = trip_context(*BINDING, 1, b"\0" * 32)
+    assert context == (
+        b'{"credential_id":"deploy-api","macs_sha256":"' + b"00" * 32 + b'","purpose":"echo-trip",'
+        b'"seal_version":1,"target":"deploy.example","tenant":"tenant-a"}'
+    )
+
+
+def test_the_seal_repr_hides_the_key_and_the_macs(store):
+    assert repr(store.seal_trip(*BINDING, VALUE)) == "TripSeal(version=1)"
+
+
+def test_a_trip_matches_the_same_secret_and_not_a_different_one(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    assert store.matches_trip(*BINDING, VALUE, seal)
+    assert not store.matches_trip(*BINDING, "Bearer rotated-secret-value", seal)
+
+
+def test_a_basic_credential_with_the_same_password_and_another_user_keeps_the_trip(store):
+    seal = store.seal_trip(*BINDING, basic_value(b"deploy-user:" + TOKEN.encode()))
+    assert store.matches_trip(*BINDING, basic_value(b"other-user:" + TOKEN.encode()), seal)
+
+
+def test_the_same_token_under_another_scheme_keeps_the_trip(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    assert store.matches_trip(*BINDING, "Token " + TOKEN, seal)
+    assert store.matches_trip(*BINDING, basic_value(b"deploy-user:" + TOKEN.encode()), seal)
+
+
+def test_the_mac_input_is_tagged_and_length_prefixed(store, backend):
+    seal = store.seal_trip(*BINDING, VALUE)
+    key = opened_key(backend, seal)
+    tag = b"agent-bailiff/echo-trip-mac/v1\x00"
+    expected = sorted(
+        hmac.new(key, tag + len(form).to_bytes(4, "big") + form, "sha256").digest()
+        for form in (VALUE.encode(), TOKEN.encode())
+    )
+    assert seal.macs == b"".join(expected)
+
+
+def test_empty_forms_are_not_maced_and_the_macs_are_distinct_and_sorted(store):
+    seal = store.seal_trip(*BINDING, basic_value(b"deploy-user-long-name:"))
+    assert len(blocks(seal.macs)) == 3
+    assert blocks(seal.macs) == sorted(set(blocks(seal.macs)))
+    assert len(store.seal_trip(*BINDING, TOKEN).macs) == 32
+
+
+def test_corrupted_macs_cannot_be_verified(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    for index in range(len(blocks(seal.macs))):
+        flipped = bytearray(seal.macs)
+        flipped[index * 32] ^= 1
+        with pytest.raises(BackendError):
+            store.matches_trip(*BINDING, "Bearer rotated-secret-value", dataclasses.replace(seal, macs=bytes(flipped)))
+
+
+def test_a_seal_under_another_identifier_cannot_be_verified(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    with pytest.raises(BackendError):
+        store.matches_trip("tenant-a", "signer", "deploy.example", VALUE, seal)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"version": 2}, {"version": 0}, {"macs": b""}, {"macs": b"m" * 31}, {"macs": b"m" * 33}, {"macs": b"m" * 160}],
+)
+def test_an_unknown_seal_version_or_a_malformed_v1_seal_cannot_be_verified(store, change):
+    seal = store.seal_trip(*BINDING, VALUE)
+    with pytest.raises(TripSealInvalid):
+        store.matches_trip(*BINDING, VALUE, dataclasses.replace(seal, **change))
+
+
+def test_a_seal_holds_no_form_of_the_secret(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    for form in (VALUE.encode(), TOKEN.encode(), hashlib.sha256(TOKEN.encode()).digest()):
+        assert form not in seal.wrapped_key + seal.macs
+
+
+def test_same_secret_trips_finds_the_tenant_rows_holding_the_secret(state, store, backend):
+    sibling = ("tenant-a", "sibling-api", "other.example")
+    store.put(*BINDING, SECRET)
+    store.put(*sibling, basic_value(b"deploy-user:" + TOKEN.encode()).encode())
+    store.put("tenant-a", "unrelated-api", "deploy.example", b"Bearer unrelated-secret")
+    store.put("tenant-b", "deploy-api", "deploy.example", SECRET)
+    insert_unchecked(state / "credentials.db", backend, ("tenant-a", "broken-api", "deploy.example"), SECRET)
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("UPDATE credentials SET exception = 'broader' WHERE credential_id = 'broken-api'")
+    connection.commit()
+    connection.close()
+    [(key, generation, seal)] = store.same_secret_trips("tenant-a", VALUE, skip=BINDING)
+    assert key == sibling
+    assert generation == store.get(*sibling).generation
+    assert store.matches_trip(*sibling, "Bearer " + TOKEN, seal)
+    with pytest.raises(BackendError):
+        store.matches_trip(*BINDING, VALUE, seal)
+
+
+def test_same_secret_trips_skips_a_malformed_row(state, store):
+    store.put(*BINDING, SECRET)
+    store.put("tenant-a", "other-api", "deploy.example", SECRET)
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("UPDATE credentials SET nonce = 'not-bytes' WHERE credential_id = 'other-api'")
+    connection.commit()
+    connection.close()
+    assert store.same_secret_trips("tenant-a", VALUE, skip=BINDING) == ()
+
+
+def test_same_secret_trips_decrypts_outside_the_store_lock(state, store, backend):
+    store.put(*BINDING, SECRET)
+    store.put("tenant-a", "other-api", "deploy.example", SECRET)
+    free = []
+
+    def probe():
+        acquired = reader._lock.acquire(timeout=1)
+        if acquired:
+            reader._lock.release()
+        free.append(acquired)
+
+    reader = CredentialStore.open(state / "credentials.db", UnwrapSpy(backend, probe))
+    try:
+        assert len(reader.same_secret_trips("tenant-a", VALUE, skip=BINDING)) == 1
+    finally:
+        reader.close()
+    assert free and all(free)
+
+
+def test_same_secret_trips_of_a_locked_store_is_busy(locked_out):
+    reader = locked_out(0)
+    with pytest.raises(CredentialStoreBusy):
+        reader.same_secret_trips("tenant-a", VALUE, skip=BINDING)
+
+
+def test_a_trip_seal_is_frozen():
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        TripSeal(1, b"k", b"m" * 32).version = 2
