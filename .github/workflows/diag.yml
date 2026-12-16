@@ -80,8 +80,8 @@ jobs:
         run: |
           kill "$(cat "$RUNNER_TEMP/diag/sampler.pid")"
           cat "$RUNNER_TEMP/diag/sampler.err"
-          docker compose logs --no-color --timestamps custodian > "$RUNNER_TEMP/diag/custodian.log"
-          docker compose logs --no-color --timestamps gateway > "$RUNNER_TEMP/diag/gateway.log"
+          cp benchmarks/diag-custodian.log "$RUNNER_TEMP/diag/custodian.log"
+          cp benchmarks/diag-gateway.log "$RUNNER_TEMP/diag/gateway.log"
           cp benchmarks/diag-levels.json "$RUNNER_TEMP/diag/"
       - if: always()
         run: python scripts/diag/summarize.py "$RUNNER_TEMP/diag" | tee "$RUNNER_TEMP/diag/summary.json"
