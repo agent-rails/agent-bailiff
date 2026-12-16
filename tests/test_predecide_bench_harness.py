@@ -251,6 +251,14 @@ os.waitpid(child, 0)
 group.janitor.wait()
 """
 )
+HUNG_JANITOR = """
+import os, sys, time
+from pathlib import Path
+
+Path(sys.argv[1]).with_name("hung.pid").write_text(str(os.getpid()))
+print(os.getpid(), flush=True)
+time.sleep(60)
+"""
 MIB = 1024 * 1024
 Usage = namedtuple("Usage", "total used free")
 
@@ -754,11 +762,29 @@ def janitor_exit_given(tmp_path, records):
         try:
             return janitor.wait(EXIT_SECONDS), workdir.exists(), (tmp_path / "janitor.err").read_bytes()
         except subprocess.TimeoutExpired:
+            janitor.kill()
             return None, workdir.exists(), b""
     finally:
         janitor.stdin.close()
-        janitor.wait()
+        janitor.wait(EXIT_SECONDS)
         janitor.stdout.close()
+
+
+def test_a_janitor_that_never_exits_is_killed_instead_of_hanging_the_test(tmp_path, monkeypatch):
+    hung = tmp_path / "hung.py"
+    hung.write_text(HUNG_JANITOR)
+    monkeypatch.setattr(test_predecide_bench, "JANITOR", hung)
+    monkeypatch.setattr(sys.modules[__name__], "EXIT_SECONDS", 1)
+    results = []
+    caller = threading.Thread(target=lambda: results.append(janitor_exit_given(tmp_path, b"")), daemon=True)
+    caller.start()
+    caller.join(5)
+    try:
+        assert not caller.is_alive()
+        assert results[0][0] is None
+    finally:
+        if caller.is_alive():
+            os.kill(int((tmp_path / "hung.pid").read_text()), signal.SIGKILL)
 
 
 @pytest.mark.parametrize(
