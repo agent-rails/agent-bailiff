@@ -1717,6 +1717,7 @@ LOCAL_BUILD = "services:\n  app:\n    image: app:dev\n    pull_policy: never\n  
 INTERPOLATED = "cannot check a build input that compose interpolates"
 NOT_A_CONTEXT = "service app: build context is not a directory in the repository: "
 UNDER_TESTS = "Dockerfile is under tests/, where pins are not checked"
+CACHE_FROM = "build cache_from imports layers this check does not pin"
 BUILDS = {
     "dockerfile_inline": (
         "      context: .\n      dockerfile_inline: |\n        FROM evil:latest\n",
@@ -1777,6 +1778,16 @@ BUILDS = {
         "      context: .\n      args:\n        - ${K}=docker/dockerfile:1\n",
         {"examples/Dockerfile": f"FROM {PINNED}\n", "examples/.env": "K=BUILDKIT_SYNTAX\n"},
         f"examples/c.yaml: service app: {INTERPOLATED}: args: ${{K}}=docker/dockerfile:1",
+    ),
+    "cache_from": (
+        "      context: .\n      cache_from:\n        - evil/cache:latest\n",
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml: service app: {CACHE_FROM}: ['evil/cache:latest']",
+    ),
+    "cache_from_registry": (
+        "      context: .\n      cache_from:\n        - type=registry,ref=evil/cache\n",
+        {"examples/Dockerfile": f"FROM {PINNED}\n"},
+        f"examples/c.yaml: service app: {CACHE_FROM}: ",
     ),
     "syntax_arg": (
         "      context: .\n      args:\n        BUILDKIT_SYNTAX: docker/dockerfile:1\n",
