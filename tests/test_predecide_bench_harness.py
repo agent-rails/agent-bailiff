@@ -41,6 +41,7 @@ from agent_bailiff.custodian.scan_workers import ScanWorkers
 
 TESTS = Path(__file__).resolve().parent
 EXIT_SECONDS = 10
+PS = "/bin/ps"
 PREAMBLE = """
 import multiprocessing, os, shutil, signal, subprocess, sys, time
 from pathlib import Path
@@ -174,7 +175,7 @@ UNRELATED_SCRIPT = (
     + """
 group = ProcessGroup(workdir)
 unrelated = subprocess.Popen(["sleep", "60"], stdout=pipe, start_new_session=True, **QUIET)
-group.record_workers([(unrelated.pid, "Thu Jan  1 00:00:00 1970")])
+group.record_workers([(unrelated.pid, "0")])
 print(unrelated.pid, group.pgid, flush=True)
 os.kill(os.getpid(), signal.SIGKILL)
 """
@@ -229,7 +230,7 @@ def ended(pid):
     deadline = time.monotonic() + EXIT_SECONDS
     while time.monotonic() < deadline:
         state = subprocess.run(
-            [predecide_bench_janitor.PS, "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5
+            [PS, "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5
         ).stdout.strip()
         if not state or state.startswith("Z"):
             return True
@@ -559,27 +560,79 @@ def test_a_recorded_pid_that_started_at_another_time_is_not_killed(tmp_path):
         finish(process, read, [])
 
 
-def test_a_ps_that_times_out_for_one_worker_still_lets_the_next_worker_be_killed(tmp_path, monkeypatch):
+def test_a_worker_whose_start_time_cannot_be_read_still_lets_the_next_worker_be_killed(monkeypatch):
     first = subprocess.Popen(["sleep", "60"])
     second = subprocess.Popen(["sleep", "60"])
     try:
         workers = {process.pid: predecide_bench_janitor.started_at(process.pid) for process in (first, second)}
-        fake_ps = tmp_path / "ps"
-        fake_ps.write_text(f'#!/bin/sh\nif [ "$4" = {first.pid} ]; then exec sleep 5; fi\nexec /bin/ps "$@"\n')
-        fake_ps.chmod(0o700)
-        monkeypatch.setattr(predecide_bench_janitor, "PS", str(fake_ps))
-        monkeypatch.setattr(predecide_bench_janitor, "PS_SECONDS", 0.5)
+        real_started_at = predecide_bench_janitor.started_at
+
+        def failing_for_first(pid):
+            if pid == first.pid:
+                raise OSError("start time unreadable")
+            return real_started_at(pid)
+
+        monkeypatch.setattr(predecide_bench_janitor, "started_at", failing_for_first)
 
         with pytest.raises(ExceptionGroup) as failed:
             predecide_bench_janitor.kill_workers(workers)
 
-        assert [type(error) for error in failed.value.exceptions] == [subprocess.TimeoutExpired]
+        assert [type(error) for error in failed.value.exceptions] == [OSError]
         assert second.wait(EXIT_SECONDS) == -signal.SIGKILL
         assert first.poll() is None
     finally:
         for process in (first, second):
             process.kill()
             process.wait()
+
+
+def started_in_one_second(gap):
+    time.sleep(1 - time.time() % 1 + 0.1)
+    first = subprocess.Popen(["sleep", "60"])
+    time.sleep(gap)
+    second = subprocess.Popen(["sleep", "60"])
+    return first, second
+
+
+def test_two_processes_started_within_one_second_have_different_start_times():
+    first, second = started_in_one_second(0.1)
+    try:
+        firsts = {predecide_bench_janitor.started_at(first.pid) for _ in range(3)}
+        seconds = {predecide_bench_janitor.started_at(second.pid) for _ in range(3)}
+
+        assert len(firsts) == len(seconds) == 1
+        assert None not in firsts | seconds
+        assert firsts != seconds
+    finally:
+        for process in (first, second):
+            process.kill()
+            process.wait()
+
+
+def test_a_reaped_process_has_no_start_time():
+    process = subprocess.Popen(["true"])
+    process.wait()
+
+    assert predecide_bench_janitor.started_at(process.pid) is None
+
+
+def test_the_janitor_kills_forty_recorded_workers_without_starting_a_process(monkeypatch):
+    workers = [subprocess.Popen(["sleep", "60"]) for _ in range(40)]
+    try:
+        recorded = {worker.pid: predecide_bench_janitor.started_at(worker.pid) for worker in workers}
+
+        def refused(*arguments, **keywords):
+            raise AssertionError("the janitor started a process")
+
+        monkeypatch.setattr(subprocess.Popen, "__init__", refused)
+        predecide_bench_janitor.kill_workers(recorded)
+        monkeypatch.undo()
+
+        assert [worker.wait(EXIT_SECONDS) for worker in workers] == [-signal.SIGKILL] * len(workers)
+    finally:
+        for worker in workers:
+            worker.kill()
+            worker.wait()
 
 
 def spawned_scan_workers(monkeypatch):
@@ -594,13 +647,11 @@ def spawned_scan_workers(monkeypatch):
     return spawned
 
 
-def timed_out(pid):
-    raise subprocess.TimeoutExpired([predecide_bench_janitor.PS], predecide_bench_janitor.PS_SECONDS)
+def unreadable(pid):
+    raise OSError("start time unreadable")
 
 
-@pytest.mark.parametrize(
-    ("lookup", "failure"), [(timed_out, subprocess.TimeoutExpired), (lambda pid: "", AssertionError)]
-)
+@pytest.mark.parametrize(("lookup", "failure"), [(unreadable, OSError), (lambda pid: None, AssertionError)])
 def test_a_scan_worker_whose_start_time_cannot_be_read_is_killed_and_reaped(monkeypatch, lookup, failure):
     spawned = spawned_scan_workers(monkeypatch)
     monkeypatch.setattr(test_predecide_bench, "started_at", lookup)

@@ -1,7 +1,10 @@
 import contextlib
+import ctypes
+import errno
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -11,8 +14,11 @@ from pathlib import Path
 LEADER = "import os\nos.read(0, 1)\n"
 REMOVE_ATTEMPTS = 10
 REMOVE_PAUSE_SECONDS = 0.2
-PS = "/bin/ps"
-PS_SECONDS = 5
+LINUX_START_TICKS_FIELD = 19
+PROC_PIDTBSDINFO = 3
+BSDINFO_BYTES = 136
+BSDINFO_START_OFFSET = 120
+BSDINFO_START = struct.Struct("=QQ")
 
 
 def kill_group(pgid):
@@ -22,16 +28,34 @@ def kill_group(pgid):
         pass
 
 
-def started_at(pid):
-    result = subprocess.run(
-        [PS, "-o", "lstart=", "-p", str(pid)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=PS_SECONDS,
-        env={"LC_ALL": "C", "TZ": "UTC"},
-    )
-    return result.stdout.strip()
+def linux_started_at(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return stat.rpartition(b")")[2].split()[LINUX_START_TICKS_FIELD].decode()
+
+
+def darwin_started_at(pid):
+    info = ctypes.create_string_buffer(BSDINFO_BYTES)
+    if LIBPROC.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info, BSDINFO_BYTES) == BSDINFO_BYTES:
+        seconds, microseconds = BSDINFO_START.unpack_from(info, BSDINFO_START_OFFSET)
+        return f"{seconds}.{microseconds:06d}"
+    error = ctypes.get_errno()
+    if error in (errno.ESRCH, errno.EPERM):
+        return None
+    raise OSError(error, f"proc_pidinfo({pid}): {os.strerror(error)}")
+
+
+if sys.platform == "darwin":
+    LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    LIBPROC.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    LIBPROC.proc_pidinfo.restype = ctypes.c_int
+    started_at = darwin_started_at
+elif sys.platform == "linux":
+    started_at = linux_started_at
+else:
+    raise ImportError(f"no process start time source for {sys.platform}")
 
 
 def kill_worker(pid, started):
