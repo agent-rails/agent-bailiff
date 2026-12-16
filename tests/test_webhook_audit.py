@@ -2130,19 +2130,41 @@ def with_extra_endpoints(api, count):
     api.objects[api.slices_path]["items"].append({"metadata": {"name": "extra"}, "endpoints": endpoints})
 
 
-def test_more_endpoints_than_the_cap_stop_the_audit_before_any_pod_read_or_review():
+def excess_endpoints(total):
+    return (
+        f"endpoint: EndpointSlices of Service webhook-ns/{NAME} hold {total} endpoints, {total - 100} more than the "
+        "100 the audit checks; it checked the first 100 in list order and no pod past them; delete the endpoints "
+        "that do not belong, find who created them, then rerun audit"
+    )
+
+
+def test_endpoints_past_the_cap_are_reported_and_the_first_100_are_still_checked():
     manifests = manifests_in("webhook-ns")
     api = PodGets(manifests)
     with_extra_endpoints(api, 99)
     audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
-    with pytest.raises(audit_module.AuditIncomplete) as raised:
-        audit.check()
-    assert str(raised.value) == (
-        "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned EndpointSlices "
-        f"with more than 100 endpoints; inspect the EndpointSlices of Service webhook-ns/{NAME}, then rerun audit"
-    )
+    problems = audit.check()
+    assert problems[0] == excess_endpoints(101)
+    assert len(problems) == 99
+    assert all("in EndpointSlice webhook-ns/extra does not target a webhook pod" in problem for problem in problems[1:])
+    assert "10.1.0.98" not in "\n".join(problems)
+    assert api.pod_paths == [f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-{index}" for index in range(2)]
+    assert api.reviews != []
+
+
+def test_endpoints_past_the_cap_are_skipped_in_list_order_without_claiming_no_ready_pod(monkeypatch):
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 10**6)
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    with_extra_endpoints(api, 100)
+    items = api.objects[api.slices_path]["items"]
+    items.reverse()
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    problems = audit.check()
+    assert problems[0] == excess_endpoints(102)
+    assert len(problems) == 101
+    assert all("in EndpointSlice webhook-ns/extra does not target a webhook pod" in problem for problem in problems[1:])
     assert api.pod_paths == []
-    assert api.reviews == []
 
 
 def test_endpoints_at_the_cap_are_each_checked():

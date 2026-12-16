@@ -947,13 +947,16 @@ class WebhookAudit:
         except PageFailed as exc:
             raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
         checked = [(endpoint_slice, self._malformed_slice(endpoint_slice)) for endpoint_slice in slices]
-        if sum(len(item.get("endpoints") or []) for item, malformed in checked if not malformed) > MAX_ENDPOINTS:
-            raise _incomplete(
-                "EndpointSlice",
-                f"webhook audit API returned EndpointSlices with more than {MAX_ENDPOINTS} endpoints",
-                f"inspect the EndpointSlices of Service {self._webhook_namespace}/{NAME}, then rerun audit",
-            )
+        total = sum(len(item.get("endpoints") or []) for item, malformed in checked if not malformed)
         problems: list[str] = []
+        if total > MAX_ENDPOINTS:
+            problems.append(
+                f"endpoint: EndpointSlices of Service {self._webhook_namespace}/{NAME} hold {total} endpoints, "
+                f"{total - MAX_ENDPOINTS} more than the {MAX_ENDPOINTS} the audit checks; it checked the first "
+                f"{MAX_ENDPOINTS} in list order and no pod past them; delete the endpoints that do not belong, "
+                "find who created them, then rerun audit"
+            )
+        budget = MAX_ENDPOINTS
         pods: dict[str, PodFacts | str] = {}
         ready = 0
         for endpoint_slice, malformed in checked:
@@ -964,7 +967,9 @@ class WebhookAudit:
                 )
                 continue
             slice_name = self._field(endpoint_slice.get("metadata", {}).get("name", "<unnamed>"))
-            for endpoint in endpoint_slice.get("endpoints") or []:
+            endpoints = (endpoint_slice.get("endpoints") or [])[:budget]
+            budget -= len(endpoints)
+            for endpoint in endpoints:
                 addresses = endpoint.get("addresses") or []
                 reference = endpoint.get("targetRef") or {}
                 pod_name = reference.get("name")
@@ -1005,7 +1010,7 @@ class WebhookAudit:
                     self._nodes.add(node)
                 if (endpoint.get("conditions") or {}).get("ready") is not False:
                     ready += 1
-        if ready == 0:
+        if ready == 0 and total <= MAX_ENDPOINTS:
             problems.append(
                 f"endpoint: no ready webhook pod serves {self._webhook_namespace}/{NAME}; in Enforce every bailiff "
                 "write is denied and in Audit none is checked; fix the rollout, then rerun audit"
