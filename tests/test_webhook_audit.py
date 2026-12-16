@@ -2072,6 +2072,54 @@ class PodGets(FakeApi):
         return super().request(method, path, headers, body)
 
 
+def dual_stack(api):
+    for index in range(len(api.endpoints())):
+        api.pod(index)["status"]["podIPs"].append({"ip": f"fd00::{index + 1}"})
+    ipv6 = copy.deepcopy(api.objects[api.slices_path]["items"][0])
+    ipv6["metadata"]["name"] += "-v6"
+    for index, endpoint in enumerate(ipv6["endpoints"]):
+        endpoint["addresses"] = [f"fd00::{index + 1}"]
+    api.objects[api.slices_path]["items"].append(ipv6)
+
+
+def test_each_pod_is_read_once_when_several_endpoints_target_it():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    dual_stack(api)
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert problems == []
+    assert api.pod_paths == [f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-{index}" for index in range(2)]
+
+
+def test_a_pod_that_cannot_be_read_is_read_and_reported_once():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    dual_stack(api)
+    api.objects.pop(f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-0")
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert problems == [f"webhook audit API returned 404 for /api/v1/namespaces/webhook-ns/pods/{NAME}-abc-0"]
+    assert api.pod_paths == [f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-{index}" for index in range(2)]
+
+
+def test_an_endpoint_whose_address_its_pod_does_not_hold_is_reported_even_after_the_pod_was_read():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    dual_stack(api)
+    api.objects[api.slices_path]["items"][1]["endpoints"][0]["addresses"] = ["fd00::99"]
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert problems == [
+        f"endpoint: pod webhook-ns/{NAME}-abc-0 serves the webhook Service but does not match the generated pod "
+        "template; delete the pod, find who created it, then rerun audit"
+    ]
+    assert len(api.pod_paths) == 2
+
+
 def test_a_malformed_endpoint_slice_still_lets_the_audit_read_the_pod_of_a_good_slice():
     manifests = manifests_in("webhook-ns")
     api = PodGets(manifests)

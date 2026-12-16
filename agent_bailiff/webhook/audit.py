@@ -13,7 +13,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from agent_bailiff.effector.drift import MAX_PAGES, AuditTransport
 from agent_bailiff.effector.kubernetes import (
@@ -351,9 +351,13 @@ def _pod_ips(pod: Mapping[str, Any]) -> set[str] | None:
     return {entry["ip"] for entry in entries}
 
 
-def _is_webhook_pod(
-    pod: Mapping[str, Any], template: Mapping[str, Any], addresses: Sequence[str], pod_ips: set[str]
-) -> bool:
+class PodFacts(NamedTuple):
+    matches_template: bool
+    ips: set[str]
+    node: object
+
+
+def _is_webhook_pod(pod: Mapping[str, Any], template: Mapping[str, Any]) -> bool:
     metadata = pod.get("metadata")
     spec = pod.get("spec")
     status = pod.get("status")
@@ -363,9 +367,7 @@ def _is_webhook_pod(
         return False
     unscheduled = _unscheduled_pod_spec(spec)
     expected = template["spec"]
-    if unscheduled is None or _pod_spec_drift(expected, unscheduled):
-        return False
-    return bool(addresses) and set(addresses) <= pod_ips
+    return unscheduled is not None and not _pod_spec_drift(expected, unscheduled)
 
 
 def _guard_specs(items: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], Any]:
@@ -923,6 +925,7 @@ class WebhookAudit:
         except PageFailed as exc:
             raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
         problems: list[str] = []
+        pods: dict[str, PodFacts | str] = {}
         ready = 0
         for endpoint_slice in slices:
             malformed = self._malformed_slice(endpoint_slice)
@@ -949,20 +952,14 @@ class WebhookAudit:
                         "does not target a webhook pod; delete the EndpointSlice, find who created it, then rerun audit"
                     )
                     continue
-                try:
-                    pod = self._request("GET", f"/api/v1/namespaces/{self._webhook_namespace}/pods/{pod_name}")
-                except RuntimeError as exc:
-                    problems.append(str(exc))
+                if pod_name not in pods:
+                    pods[pod_name] = self._pod_facts(pod_name, template)
+                    if isinstance(pods[pod_name], str):
+                        problems.append(str(pods[pod_name]))
+                facts = pods[pod_name]
+                if isinstance(facts, str):
                     continue
-                pod_ips = _pod_ips(pod)
-                if pod_ips is None:
-                    problems.append(
-                        f"endpoint: webhook audit API returned Pod {self._webhook_namespace}/{self._field(pod_name)} "
-                        "whose status.podIPs is not a list of objects with a string ip; inspect the Pod and the API "
-                        "response that returned it, then rerun audit"
-                    )
-                    continue
-                if not _is_webhook_pod(pod, template, addresses, pod_ips):
+                if not facts.matches_template or not addresses or not set(addresses) <= facts.ips:
                     problems.append(
                         f"endpoint: pod {self._webhook_namespace}/{self._field(pod_name)} serves the webhook Service "
                         "but does not match the generated pod template; delete the pod, find who created it, "
@@ -970,7 +967,7 @@ class WebhookAudit:
                     )
                     continue
                 self._serving_pods.add(pod_name)
-                node = pod["spec"].get("nodeName")
+                node = facts.node
                 if isinstance(node, str) and node:
                     if len(node) > NODE_NAME_MAX_LENGTH:
                         raise AuditIncomplete(
@@ -986,6 +983,22 @@ class WebhookAudit:
                 "write is denied and in Audit none is checked; fix the rollout, then rerun audit"
             )
         return problems
+
+    def _pod_facts(self, pod_name: str, template: Mapping[str, Any]) -> PodFacts | str:
+        try:
+            pod = self._request("GET", f"/api/v1/namespaces/{self._webhook_namespace}/pods/{pod_name}")
+        except RuntimeError as exc:
+            return str(exc)
+        pod_ips = _pod_ips(pod)
+        if pod_ips is None:
+            return (
+                f"endpoint: webhook audit API returned Pod {self._webhook_namespace}/{self._field(pod_name)} "
+                "whose status.podIPs is not a list of objects with a string ip; inspect the Pod and the API "
+                "response that returned it, then rerun audit"
+            )
+        if not _is_webhook_pod(pod, template):
+            return PodFacts(False, pod_ips, None)
+        return PodFacts(True, pod_ips, pod["spec"].get("nodeName"))
 
     def _reviews(self) -> list[Review]:
         reviews = list(PROTECTED_REVIEWS)
