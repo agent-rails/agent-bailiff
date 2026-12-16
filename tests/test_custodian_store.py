@@ -52,6 +52,10 @@ CREATE TABLE credentials (
 """
 
 
+def contents(stored):
+    return stored.secret, stored.exceptions
+
+
 @pytest.fixture
 def state(tmp_path):
     directory = tmp_path / "custodian"
@@ -140,7 +144,7 @@ def test_unwrap_under_another_context_fails(backend):
 
 def test_stored_credential_round_trips_and_is_not_stored_in_plaintext(state, store):
     store.put("tenant-a", "deploy-api", "deploy.example", SECRET)
-    assert store.get("tenant-a", "deploy-api", "deploy.example") == StoredCredential(SECRET, frozenset())
+    assert contents(store.get("tenant-a", "deploy-api", "deploy.example")) == (SECRET, frozenset())
     assert SECRET not in (state / "credentials.db").read_bytes()
     assert stat.S_IMODE(os.lstat(state / "credentials.db").st_mode) == 0o600
 
@@ -285,7 +289,7 @@ def test_a_put_the_disk_cannot_hold_names_the_store_and_keeps_what_was_stored(st
     assert "Traceback" not in output and "grown-" not in output
     reopened = CredentialStore.open(path, LocalBackend.load(state / "kek"))
     try:
-        assert reopened.get(*BINDING) == StoredCredential(SECRET, frozenset())
+        assert contents(reopened.get(*BINDING)) == (SECRET, frozenset())
         with pytest.raises(CredentialUnavailable, match="no credential"):
             reopened.get("tenant-a", "other-api", "deploy.example")
     finally:
@@ -324,7 +328,7 @@ def test_a_migration_the_disk_cannot_hold_names_the_store_and_leaves_it_unmigrat
         connection.close()
     store = CredentialStore.open(path, backend)
     try:
-        assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
+        assert contents(store.get(*BINDING)) == (SECRET, frozenset())
     finally:
         store.close()
 
@@ -456,7 +460,7 @@ def test_a_stored_basic_credential_with_a_nul_and_no_exception_fails_the_check(s
 def test_an_accepted_exception_is_stored_with_the_credential_and_logged(state, store, caplog):
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.store"):
         store.put(*BINDING, SHORT, accept_unredactable=True)
-    assert store.get(*BINDING) == StoredCredential(SHORT, frozenset({"unredactable"}))
+    assert contents(store.get(*BINDING)) == (SHORT, frozenset({"unredactable"}))
     assert "'deploy-api'" in caplog.text and "unredactable exception" in caplog.text
     assert "short-key" not in caplog.text
     connection = sqlite3.connect(state / "credentials.db")
@@ -469,7 +473,7 @@ def test_an_accepted_exception_is_stored_with_the_credential_and_logged(state, s
 def test_an_accepted_broader_exception_is_stored_with_the_credential_and_logged(state, store, caplog):
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.store"):
         store.put(*BINDING, SECRET, accept_broader=True)
-    assert store.get(*BINDING) == StoredCredential(SECRET, frozenset({"broader"}))
+    assert contents(store.get(*BINDING)) == (SECRET, frozenset({"broader"}))
     assert "'deploy-api'" in caplog.text and "accepted broader exception" in caplog.text
     assert "deploy-secret-value" not in caplog.text
     connection = sqlite3.connect(state / "credentials.db")
@@ -481,7 +485,7 @@ def test_an_accepted_broader_exception_is_stored_with_the_credential_and_logged(
 
 def test_both_exceptions_are_stored_as_one_sorted_value(state, store):
     store.put(*BINDING, SHORT, accept_unredactable=True, accept_broader=True)
-    assert store.get(*BINDING) == StoredCredential(SHORT, frozenset({"broader", "unredactable"}))
+    assert contents(store.get(*BINDING)) == (SHORT, frozenset({"broader", "unredactable"}))
     assert store.check() == CredentialCheck(1, ())
     connection = sqlite3.connect(state / "credentials.db")
     try:
@@ -493,7 +497,7 @@ def test_both_exceptions_are_stored_as_one_sorted_value(state, store):
 def test_storing_again_without_broader_clears_it(store):
     store.put(*BINDING, SECRET, accept_broader=True)
     store.put(*BINDING, SECRET)
-    assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
+    assert contents(store.get(*BINDING)) == (SECRET, frozenset())
 
 
 def test_a_broader_exception_alone_does_not_pass_an_unredactable_credential(state, store, backend):
@@ -512,7 +516,7 @@ def test_an_exception_for_a_credential_that_can_be_redacted_is_refused(store):
 def test_storing_again_without_the_exception_clears_it(store):
     store.put(*BINDING, SHORT, accept_unredactable=True)
     store.put(*BINDING, SECRET)
-    assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
+    assert contents(store.get(*BINDING)) == (SECRET, frozenset())
 
 
 @pytest.mark.parametrize(
@@ -595,7 +599,7 @@ def test_a_row_written_under_the_earlier_context_decrypts(state, store, backend,
     )
     connection.commit()
     connection.close()
-    assert store.get(*BINDING) == StoredCredential(secret, decode_exceptions(exception))
+    assert contents(store.get(*BINDING)) == (secret, decode_exceptions(exception))
     assert store.check() == CredentialCheck(1, ())
 
 
@@ -619,7 +623,7 @@ def test_opening_an_older_store_adds_the_exception_column_and_keeps_its_credenti
     legacy_store(path, backend, SHORT)
     store = CredentialStore.open(path, backend)
     try:
-        assert store.get(*BINDING) == StoredCredential(SHORT, frozenset())
+        assert contents(store.get(*BINDING)) == (SHORT, frozenset())
     finally:
         store.close()
     connection = sqlite3.connect(path)
@@ -670,7 +674,7 @@ def test_concurrent_opens_of_an_older_store_add_the_column_once(state, backend):
     assert columns.count("exception") == 1
     store = CredentialStore.open(path, backend)
     try:
-        assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
+        assert contents(store.get(*BINDING)) == (SECRET, frozenset())
     finally:
         store.close()
 
@@ -891,3 +895,84 @@ def test_a_store_without_its_table_is_unreadable_not_busy(state, store):
         with pytest.raises(CredentialUnavailable, match="unreadable") as raised:
             read()
         assert not isinstance(raised.value, CredentialStoreBusy)
+
+
+def test_generation_changes_on_every_put_of_the_same_secret(store):
+    store.put(*BINDING, SECRET)
+    first = store.get(*BINDING).generation
+    store.put(*BINDING, SECRET)
+    second = store.get(*BINDING).generation
+    assert len(first) == len(second) == 12
+    assert first != second
+
+
+def test_generation_is_not_in_the_repr(store):
+    store.put(*BINDING, SECRET)
+    stored = store.get(*BINDING)
+    assert repr(stored.generation) not in repr(stored)
+    assert repr(StoredCredential(SECRET, frozenset(), b"g" * 12)) == "StoredCredential(exceptions=frozenset())"
+
+
+class UnwrapSpy:
+    def __init__(self, backend):
+        self.backend = backend
+        self.unwrapped = 0
+
+    def wrap(self, dek, context):
+        return self.backend.wrap(dek, context)
+
+    def unwrap(self, wrapped, context):
+        self.unwrapped += 1
+        return self.backend.unwrap(wrapped, context)
+
+
+def test_generations_read_many_keys_in_one_select_without_decrypting(state, store, backend):
+    other = ("tenant-b", "deploy-api", "deploy.example")
+    store.put(*BINDING, SECRET)
+    store.put(*other, SECRET)
+    store.put("tenant-b", "unasked-api", "deploy.example", SECRET)
+    expected = {BINDING: store.get(*BINDING).generation, other: store.get(*other).generation}
+    spy = UnwrapSpy(backend)
+    reader = CredentialStore.open(state / "credentials.db", spy)
+    statements = []
+    reader._connection.set_trace_callback(statements.append)
+    try:
+        missing = ("tenant-a", "missing-api", "deploy.example")
+        assert reader.generations([BINDING, other, missing]) == expected
+        assert reader.generations([]) == {}
+    finally:
+        reader.close()
+    assert spy.unwrapped == 0
+    assert len([statement for statement in statements if statement.startswith("SELECT")]) == 1
+
+
+def test_current_returns_the_generation_and_the_header_value(store):
+    store.put(*BINDING, SECRET)
+    assert store.current(*BINDING) == (store.get(*BINDING).generation, SECRET.decode())
+
+
+def test_current_of_a_deleted_credential_is_none(state, store):
+    store.put(*BINDING, SECRET)
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("DELETE FROM credentials")
+    connection.commit()
+    connection.close()
+    assert store.current(*BINDING) is None
+
+
+def test_current_of_a_locked_store_is_busy(locked_out):
+    reader = locked_out(0)
+    with pytest.raises(CredentialStoreBusy):
+        reader.current(*BINDING)
+    with pytest.raises(CredentialStoreBusy):
+        reader.generations([BINDING])
+
+
+def test_current_of_a_credential_that_does_not_decrypt_is_unavailable(state, store):
+    store.put(*BINDING, SECRET)
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("UPDATE credentials SET exception = 'unredactable'")
+    connection.commit()
+    connection.close()
+    with pytest.raises(CredentialUnavailable, match="does not decrypt"):
+        store.current(*BINDING)

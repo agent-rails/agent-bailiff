@@ -66,6 +66,7 @@ class UnredactableCredential(ValueError):
 class StoredCredential:
     secret: bytes = field(repr=False)
     exceptions: frozenset[str]
+    generation: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -206,6 +207,39 @@ class CredentialStore:
             )
 
     def get(self, tenant: str, credential_id: str, target: str) -> StoredCredential:
+        stored = self._read_one(tenant, credential_id, target)
+        if stored is None:
+            raise CredentialUnavailable("no credential is stored for this binding")
+        return stored
+
+    def current(self, tenant: str, credential_id: str, target: str) -> tuple[bytes, str] | None:
+        stored = self._read_one(tenant, credential_id, target)
+        if stored is None:
+            return None
+        value = header_value(stored.secret)
+        if value is None:
+            raise CredentialUnavailable("credential is not printable ASCII with no leading or trailing space or tab")
+        return stored.generation, value
+
+    def generations(self, keys: Iterable[tuple[str, str, str]]) -> dict[tuple[str, str, str], bytes]:
+        wanted = set(keys)
+        tenants = sorted({key[0] for key in wanted})
+        if not tenants:
+            return {}
+        try:
+            with self._read_lock():
+                self._pinned.check()
+                rows = self._connection.execute(
+                    "SELECT tenant, credential_id, target, nonce FROM credentials "
+                    f"WHERE tenant IN ({', '.join('?' * len(tenants))})",
+                    tenants,
+                ).fetchall()
+        except (sqlite3.Error, OwnedFileError) as exc:
+            raise _read_refusal(exc) from None
+        found = {(tenant, credential_id, target): nonce for tenant, credential_id, target, nonce in rows}
+        return {key: found[key] for key in wanted if key in found}
+
+    def _read_one(self, tenant: str, credential_id: str, target: str) -> StoredCredential | None:
         try:
             with self._read_lock():
                 self._pinned.check()
@@ -217,7 +251,7 @@ class CredentialStore:
         except (sqlite3.Error, OwnedFileError) as exc:
             raise _read_refusal(exc) from None
         if row is None:
-            raise CredentialUnavailable("no credential is stored for this binding")
+            return None
         return self._decrypt(tenant, credential_id, target, *row)
 
     def check(self, required: Iterable[tuple[str, str, str]] = ()) -> CredentialCheck:
@@ -320,7 +354,7 @@ class CredentialStore:
             plaintext: bytes = AESGCM(dek).decrypt(nonce, ciphertext, context)
         except (BackendError, InvalidTag, ValueError):
             raise CredentialUnavailable("credential does not decrypt under its binding") from None
-        return StoredCredential(plaintext, exceptions)
+        return StoredCredential(plaintext, exceptions, nonce)
 
     def close(self) -> None:
         with self._lock:

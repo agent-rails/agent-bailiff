@@ -30,7 +30,6 @@ from agent_bailiff.control.suspension import create_suspension_directory, suspen
 from agent_bailiff.custodian import ClaimsStore, CredentialStore, CredentialUnavailable, LocalBackend
 from agent_bailiff.custodian.echo import MARKER
 from agent_bailiff.custodian.files import OwnedFileError
-from agent_bailiff.custodian.store import StoredCredential
 from agent_bailiff.docket import DocketClient, Grant, decode_record, encode_record
 from agent_bailiff.docket.entry import Entry
 from agent_bailiff.docket.manifest import MAX_MANIFEST_BYTES, entry_bytes_bound
@@ -866,9 +865,10 @@ def stored(deployment):
     directory = deployment.custodian
     store = CredentialStore.open(directory / "credentials.db", LocalBackend.load(directory / "kek"))
     try:
-        return store.get(TENANT, "c", "t")
+        found = store.get(TENANT, "c", "t")
     finally:
         store.close()
+    return found.secret, found.exceptions
 
 
 def test_put_credential_refuses_a_short_credential_and_names_the_exception_flag(deployment, capsys):
@@ -886,7 +886,7 @@ def test_put_credential_records_an_accepted_exception(deployment, capsys, caplog
         assert put_credential(deployment, b"Bearer short-key\n", "--accept-unredactable") == 0
     assert capsys.readouterr().out == "stored\n"
     assert "accepted unredactable exception" in caplog.text
-    assert stored(deployment) == StoredCredential(b"Bearer short-key", frozenset({"unredactable"}))
+    assert stored(deployment) == (b"Bearer short-key", frozenset({"unredactable"}))
 
 
 def test_put_credential_records_an_accepted_broader_exception(deployment, capsys, caplog):
@@ -894,14 +894,14 @@ def test_put_credential_records_an_accepted_broader_exception(deployment, capsys
         assert put_credential(deployment, SECRET + b"\n", "--accept-broader") == 0
     assert capsys.readouterr().out == "stored\n"
     assert "accepted broader exception" in caplog.text and SECRET.decode() not in caplog.text
-    assert stored(deployment) == StoredCredential(SECRET, frozenset({"broader"}))
+    assert stored(deployment) == (SECRET, frozenset({"broader"}))
 
 
 def test_put_credential_stores_when_the_fingerprint_matches(deployment, capsys):
     fingerprint = hashlib.sha256(SECRET).hexdigest()
     assert put_credential(deployment, SECRET + b"\n", "--expect-fingerprint", fingerprint) == 0
     assert capsys.readouterr().out == "stored\n"
-    assert stored(deployment) == StoredCredential(SECRET, frozenset())
+    assert stored(deployment) == (SECRET, frozenset())
 
 
 @pytest.mark.parametrize(
