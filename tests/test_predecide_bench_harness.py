@@ -205,6 +205,21 @@ print(forked.pid, group.pgid, flush=True)
 os.kill(os.getpid(), signal.SIGKILL)
 """
 )
+REUSED_SCRIPT = (
+    PREAMBLE
+    + """
+group = ProcessGroup(workdir)
+stale = group.janitor.stdin.fileno()
+group.janitor.stdin.close()
+os.dup2(pipe, stale)
+child = os.fork()
+if child == 0:
+    os.write(stale, b"kept")
+    os._exit(0)
+os.waitpid(child, 0)
+group.janitor.wait()
+"""
+)
 MIB = 1024 * 1024
 Usage = namedtuple("Usage", "total used free")
 
@@ -524,6 +539,20 @@ def test_a_child_forked_from_the_bench_does_not_hold_off_the_janitor_s_cleanup(t
             except ProcessLookupError:
                 pass
         finish(process, read, [] if forked is None else [pgid])
+
+
+def test_a_fork_child_keeps_a_descriptor_that_reused_a_closed_janitor_pipe_number(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(REUSED_SCRIPT, workdir, "kept")
+    try:
+        process.wait(EXIT_SECONDS)
+        readable, _, _ = select.select([read], [], [], EXIT_SECONDS)
+
+        assert process.returncode == 0, process.stderr.read()
+        assert readable and os.read(read, 4) == b"kept"
+    finally:
+        finish(process, read, [])
 
 
 def test_a_scan_worker_the_bench_recorded_is_killed_with_it(tmp_path):

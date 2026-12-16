@@ -202,13 +202,14 @@ JANITOR_PIPES = set()
 
 
 def release_janitor_pipes():
-    if not JANITOR_PIPES:
+    pipes = [pipe for pipe in JANITOR_PIPES if not pipe.closed]
+    JANITOR_PIPES.clear()
+    if not pipes:
         return
     devnull = os.open(os.devnull, os.O_WRONLY)
-    for descriptor in JANITOR_PIPES:
-        os.dup2(devnull, descriptor, inheritable=False)
+    for pipe in pipes:
+        os.dup2(devnull, pipe.fileno(), inheritable=False)
     os.close(devnull)
-    JANITOR_PIPES.clear()
 
 
 os.register_at_fork(after_in_child=release_janitor_pipes)
@@ -232,7 +233,7 @@ class ProcessGroup:
             self.janitor.kill()
             self.janitor.wait()
             raise
-        JANITOR_PIPES.add(self.janitor.stdin.fileno())
+        JANITOR_PIPES.add(self.janitor.stdin)
         self.previous = signal.signal(signal.SIGTERM, self.terminated) or signal.SIG_DFL
 
     def read_group(self):
@@ -283,9 +284,11 @@ class ProcessGroup:
             return
         self.closed = True
         signal.signal(signal.SIGTERM, self.previous)
-        JANITOR_PIPES.discard(self.janitor.stdin.fileno())
-        self.janitor.stdin.write(b"done\n")
-        self.janitor.stdin.close()
+        try:
+            self.janitor.stdin.write(b"done\n")
+            self.janitor.stdin.close()
+        finally:
+            JANITOR_PIPES.discard(self.janitor.stdin)
         self.janitor.wait(GROUP_EXIT_SECONDS)
         self.janitor.stdout.close()
 
