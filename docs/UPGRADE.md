@@ -11,6 +11,7 @@
 - [GitHub sidecar certificate](#github-sidecar-certificate)
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
+- [In-flight byte share](#in-flight-byte-share)
 
 ## Result size caps
 
@@ -282,3 +283,24 @@ An earlier release accepts such results again, and scans them without matching s
 The custodian and its scan workers now exchange frames with a kind byte, and a worker answers a second locate request for an echoed result (D29). A worker and a custodian from different releases do not understand each other's frames.
 
 The custodian starts each worker from the installed package. If the package is replaced while the custodian runs, the next worker it starts speaks the new protocol, and every result sent to that worker is refused as `response_internal_error`. Restart the custodian after replacing the package. A container image replaced as a whole is not affected.
+
+## In-flight byte share
+
+Each tenant now gets a share of `inflight_max_bytes`, the bound on the credential header bytes the custodian holds for releases whose result has not returned:
+
+```text
+share = inflight_max_bytes x inflight_per_tenant // inflight_max
+```
+
+At the defaults (8 MiB, 512, 4096) the share is 1 MiB (1,048,576 bytes). A release that would take its tenant's held header bytes over the share is refused as `inflight_full` before the upstream acts, as a full entry count already was. Before, only the global `inflight_max_bytes` applied, so one tenant with large credentials could fill it and refuse every other tenant's releases. No config key is added or renamed.
+
+- A config sized as [ADOPT.md](ADOPT.md#sizing-the-in-flight-bounds) asks, with `inflight_max_bytes` at least `inflight_max` x the largest header value, sees no change: the share holds `inflight_per_tenant` of the largest values, so the entry count binds first.
+- A smaller `inflight_max_bytes` now refuses a tenant at its share. At the defaults, a tenant whose header values are 16 KiB holds 64 releases at once, not 512.
+- An effector binding's release holds the signed release token, up to 16,384 bytes, against the share. A share under 16 KiB refuses the largest tokens.
+- If the share is 0 (`inflight_max_bytes` x `inflight_per_tenant` < `inflight_max`), every release is refused. The custodian logs a warning at start: `the per-tenant in-flight byte share (...) is 0`. It also warns when the share is not below `inflight_max_bytes` (`inflight_per_tenant` >= `inflight_max`), which leaves no byte isolation between tenants.
+
+Before upgrading, check the share your config gives against your largest credential header value, and raise `inflight_max_bytes` or `inflight_per_tenant` if it is smaller.
+
+### Rollback
+
+An earlier release has no per-tenant byte share and applies only the global `inflight_max_bytes`. The config needs no change either way.

@@ -151,6 +151,28 @@ def test_a_full_tenant_quota_refuses_the_release(make_custodian, issue):
     assert custodian.release(second_token, second_request, NOW + 1) == Refused("inflight_full")
 
 
+ONE_SECRET_SHARE = {"inflight_max": 8, "inflight_per_tenant": 2, "inflight_max_bytes": 4 * len(DEPLOY_SECRET)}
+
+
+def test_a_full_tenant_byte_share_refuses_the_release(make_custodian, issue):
+    root = make_root()
+    first_request, first_token = issue(root, nonce="n-1")
+    second_request, second_token = issue(root, nonce="n-2")
+    custodian = make_custodian(monotonic_ns=Clock(), **ONE_SECRET_SHARE)
+    assert isinstance(custodian.release(first_token, first_request, NOW + 1), Released)
+    assert custodian.release(second_token, second_request, NOW + 1) == Refused("inflight_full")
+
+
+def test_an_unacknowledged_release_frees_its_byte_share(make_custodian, issue, open_docket):
+    root = make_root()
+    first_request, first_token = issue(root, nonce="n-1")
+    second_request, second_token = issue(root, nonce="n-2")
+    docket = FailOnceDocket(open_docket("custodian", "custodian-1", test_custodian.CUSTODIAN_KEY))
+    custodian = make_custodian(docket=docket, monotonic_ns=Clock(), **ONE_SECRET_SHARE)
+    assert custodian.release(first_token, first_request, NOW + 1) == Refused("docket_unavailable")
+    assert isinstance(custodian.release(second_token, second_request, NOW + 1), Released)
+
+
 def test_an_unacknowledged_release_frees_its_reservation(make_custodian, issue, open_docket):
     root = make_root()
     first_request, first_token = issue(root, nonce="n-1")

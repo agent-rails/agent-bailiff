@@ -740,6 +740,25 @@ def test_one_response_worker_is_warned_at_start(stack, deployment, caplog, worke
     assert ("response_workers is 1" in caplog.text) is warned
 
 
+@pytest.mark.parametrize(
+    ("inflight", "warned"),
+    [
+        ({"inflight_max_bytes": 63, "inflight_per_tenant": 1}, ["is 0: every credential release is refused"]),
+        ({"inflight_per_tenant": 64}, ["share (65536 bytes) is not below inflight_max_bytes (65536)"]),
+        ({}, []),
+    ],
+)
+def test_a_byte_share_of_zero_or_the_whole_cap_is_warned_at_start(stack, deployment, caplog, inflight, warned):
+    stack.custodian.close()
+    document = mutate(deployment.documents["custodian"], lambda doc: doc.update(inflight))
+    write_owned(deployment.paths["custodian"], document)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
+        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    shares = [record.getMessage() for record in caplog.records if "in-flight byte share" in record.getMessage()]
+    assert [any(text in share for share in shares) for text in warned] == [True] * len(warned)
+    assert len(shares) == len(warned)
+
+
 def test_closing_the_custodian_removes_its_response_socket(stack, deployment):
     assert deployment.sockets["redactor"].exists()
     stack.custodian.close()

@@ -33,6 +33,12 @@ class Reservation:
 
 
 @dataclass
+class _TenantUse:
+    entries: int = 0
+    bytes: int = 0
+
+
+@dataclass
 class _Slot:
     reservation: Reservation
     release: InflightRelease | None = None
@@ -60,11 +66,12 @@ class InflightReleases:
         self._max_entries = max_entries
         self._max_bytes = max_bytes
         self._per_tenant = per_tenant
+        self._tenant_bytes = tenant_byte_share(max_bytes, per_tenant, max_entries)
         self._ttl_ns = ttl_ns
         self._monotonic_ns = monotonic_ns
         self._slots: dict[str, _Slot] = {}
         self._expiry: dict[str, int] = {}
-        self._tenants: dict[str, int] = {}
+        self._tenants: dict[str, _TenantUse] = {}
         self._bytes = 0
         self._lock = threading.Lock()
 
@@ -76,11 +83,16 @@ class InflightReleases:
                 raise ValueError("release key is already in flight")
             if len(self._slots) >= self._max_entries or self._bytes + size > self._max_bytes:
                 raise InflightFull("in-flight release map is full")
-            if self._tenants.get(tenant, 0) >= self._per_tenant:
+            use = self._tenants.get(tenant) or _TenantUse()
+            if use.entries >= self._per_tenant:
                 raise InflightFull("in-flight release quota for the tenant is full")
+            if use.bytes + size > self._tenant_bytes:
+                raise InflightFull("in-flight release byte share for the tenant is full")
             reservation = Reservation(key, tenant, header_value, size)
             self._slots[key] = _Slot(reservation)
-            self._tenants[tenant] = self._tenants.get(tenant, 0) + 1
+            use.entries += 1
+            use.bytes += size
+            self._tenants[tenant] = use
             self._bytes += size
         _warn_expired(expired)
         return reservation
@@ -144,11 +156,15 @@ class InflightReleases:
         reservation = self._slots.pop(key).reservation
         self._expiry.pop(key, None)
         self._bytes -= reservation.size
-        remaining = self._tenants[reservation.tenant] - 1
-        if remaining:
-            self._tenants[reservation.tenant] = remaining
-        else:
+        use = self._tenants[reservation.tenant]
+        use.entries -= 1
+        use.bytes -= reservation.size
+        if not use.entries:
             del self._tenants[reservation.tenant]
+
+
+def tenant_byte_share(max_bytes: int, per_tenant: int, max_entries: int) -> int:
+    return max_bytes * per_tenant // max_entries
 
 
 def _warn_expired(expired: int) -> None:

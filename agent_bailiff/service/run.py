@@ -25,6 +25,7 @@ from agent_bailiff.custodian.bindings import BindingTable
 from agent_bailiff.custodian.claims import ClaimsStore
 from agent_bailiff.custodian.config import CustodianConfig
 from agent_bailiff.custodian.custodian import Custodian
+from agent_bailiff.custodian.inflight import tenant_byte_share
 from agent_bailiff.custodian.release import ReleaseSigner
 from agent_bailiff.custodian.scan_workers import ScanWorkers
 from agent_bailiff.custodian.store import CredentialCheck, CredentialStore
@@ -170,6 +171,7 @@ def start_custodian(settings: CustodianSettings) -> RunningCustodian:
                 "response_workers is 1: one large call result holds every other result until its scan ends; "
                 "raise response_workers in the custodian config"
             )
+        _warn_byte_share(settings)
         scan_workers = ScanWorkers(settings.response_workers)
         scan_workers.start()
         opened.append(scan_workers)
@@ -218,6 +220,27 @@ def start_custodian(settings: CustodianSettings) -> RunningCustodian:
         _close_all(tuple(opened))
         raise
     return RunningCustodian(custodian, server, tuple(opened))
+
+
+def _byte_share(settings: CustodianSettings) -> int:
+    return tenant_byte_share(settings.inflight_max_bytes, settings.inflight_per_tenant, settings.inflight_max)
+
+
+def _warn_byte_share(settings: CustodianSettings) -> None:
+    share = _byte_share(settings)
+    if share == 0:
+        logger.warning(
+            "the per-tenant in-flight byte share (inflight_max_bytes x inflight_per_tenant // inflight_max) is 0: "
+            "every credential release is refused inflight_full; raise inflight_max_bytes or inflight_per_tenant "
+            "in the custodian config"
+        )
+    elif share >= settings.inflight_max_bytes:
+        logger.warning(
+            "the per-tenant in-flight byte share (%d bytes) is not below inflight_max_bytes (%d): one tenant can "
+            "fill every in-flight byte; lower inflight_per_tenant below inflight_max in the custodian config",
+            share,
+            settings.inflight_max_bytes,
+        )
 
 
 def put_credential(
