@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import os
 import resource
@@ -74,9 +75,11 @@ from agent_bailiff.adapters.agentgateway.processors import (
     CustodianProcessor,
     DecideProcessor,
     RedactorProcessor,
+    _clearance,
 )
 from agent_bailiff.adapters.agentgateway.server import (
     ProcessorServer,
+    ResponseAdmission,
     request_handlers,
     response_server,
 )
@@ -103,6 +106,7 @@ SESSION = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
 RUNS = int(os.environ.get("AGENT_BAILIFF_PREDECIDE_RUNS", "10"))
 SOLO_SECONDS = float(os.environ.get("AGENT_BAILIFF_PREDECIDE_SOLO_SECONDS", "15"))
 CONTENDED_SECONDS = float(os.environ.get("AGENT_BAILIFF_PREDECIDE_CONTENDED_SECONDS", "45"))
+DECIDE_WORKERS = int(os.environ.get("AGENT_BAILIFF_DIAG_DECIDE_WORKERS", str(server_module.DEFAULT_WORKERS)))
 NOISY_CLIENTS = int(os.environ.get("AGENT_BAILIFF_PREDECIDE_NOISY_CLIENTS", str(NOISY["clients"])))
 MIN_CALL_SECONDS = 0.05
 MIN_VICTIM_RESULTS = 20
@@ -166,8 +170,11 @@ class SubmitStampingExecutor(ThreadPoolExecutor):
     def submit(self, fn, /, *args, **kwargs):
         submitted = time.time_ns()
 
+        depth = self._work_queue.qsize()
+
         def run():
             SubmitClock.local.submitted = submitted
+            SubmitClock.local.depth = depth
             try:
                 return fn(*args, **kwargs)
             finally:
@@ -186,10 +193,15 @@ class StampingDecide:
         if message.method == TOOLS_CALL:
             entered = time.time_ns()
             with self.lock:
-                self.marks[ticket_of(message)] = {
+                mark = {
                     "decide_submit": getattr(SubmitClock.local, "submitted", None),
+                    "decide_depth": getattr(SubmitClock.local, "depth", None),
                     "decide_in": entered,
                 }
+                self.marks[ticket_of(message)] = mark
+            result = self.inner.check_request(message)
+            mark["decide_out"] = time.time_ns()
+            return result
         return self.inner.check_request(message)
 
     def take(self):
@@ -288,6 +300,103 @@ class RecordedScanWorker(ScanWorker):
             raise
 
 
+class Stamps:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.by_clearance = {}
+        self.entered = 0
+        self.shed = 0
+        self.abandoned = 0
+        self.inside = 0
+        self.peak_inside = 0
+        self.codes = Counter()
+
+    def mark(self, clearance, **fields):
+        if clearance is None:
+            return
+        with self.lock:
+            self.by_clearance.setdefault(clearance, {}).update(fields)
+
+    def take(self):
+        with self.lock:
+            stamps, self.by_clearance = self.by_clearance, {}
+            counters = {
+                "entered": self.entered,
+                "shed": self.shed,
+                "abandoned": self.abandoned,
+                "peak_inside": self.peak_inside,
+                "codes": dict(self.codes),
+            }
+            self.entered = self.shed = self.abandoned = self.peak_inside = 0
+            self.codes = Counter()
+        marks = {}
+        for stamp in stamps.values():
+            ticket = stamp.pop("ticket", None)
+            if ticket is not None:
+                marks[ticket] = stamp
+        return marks, counters
+
+
+STAMPS = Stamps()
+
+
+class StampingCustodianRequests:
+    def __init__(self, inner):
+        self.inner = inner
+
+    def check_request(self, message):
+        if message.method != TOOLS_CALL:
+            return self.inner.check_request(message)
+        clearance = _clearance(message)
+        STAMPS.mark(clearance, ticket=ticket_of(message), cust_in=time.time_ns())
+        result = self.inner.check_request(message)
+        STAMPS.mark(clearance, cust_out=time.time_ns())
+        return result
+
+
+class StampingAdmission(ResponseAdmission):
+    def check_response(self, message, context):
+        clearance = _clearance(message)
+        STAMPS.mark(clearance, resp_in=time.time_ns())
+        with STAMPS.lock:
+            STAMPS.entered += 1
+            STAMPS.inside += 1
+            STAMPS.peak_inside = max(STAMPS.peak_inside, STAMPS.inside)
+        try:
+            result = super().check_response(message, context)
+            STAMPS.mark(clearance, resp_status="ok")
+            return result
+        except BaseException as error:
+            code = getattr(context, "code", lambda: None)()
+            STAMPS.mark(clearance, resp_status=f"{type(error).__name__}:{code}")
+            with STAMPS.lock:
+                STAMPS.codes[str(code)] += 1
+                if code == server_module.grpc.StatusCode.RESOURCE_EXHAUSTED:
+                    STAMPS.shed += 1
+                elif code == server_module.grpc.StatusCode.CANCELLED:
+                    STAMPS.abandoned += 1
+            raise
+        finally:
+            STAMPS.mark(clearance, resp_out=time.time_ns())
+            with STAMPS.lock:
+                STAMPS.inside -= 1
+
+
+class StampingRedactor(CountingRedactor):
+    def claim_response(self, message):
+        claim = self.inner.claim_response(message)
+        STAMPS.mark(_clearance(message), claim_out=time.time_ns())
+        return claim
+
+    def scan_response(self, claimed, message):
+        clearance = _clearance(message)
+        STAMPS.mark(clearance, scan_in=time.time_ns())
+        try:
+            return super().scan_response(claimed, message)
+        finally:
+            STAMPS.mark(clearance, scan_out=time.time_ns())
+
+
 def scan_worker_records(scan_workers):
     with scan_workers._lock:
         return sorted((worker._process.pid, worker.started) for worker in scan_workers._tracked)
@@ -336,12 +445,18 @@ def serve_decide(connection):
         costs=COSTS,
     )
     stamping = StampingDecide(DecideProcessor(decider, ROUTES, clock=lambda: NOW))
-    server = ProcessorServer(request_handlers(stamping), setup["socket"], setup["grpc"], gateway_uid=os.geteuid())
+    server = ProcessorServer(
+        request_handlers(stamping),
+        setup["socket"],
+        setup["grpc"],
+        gateway_uid=os.geteuid(),
+        workers=setup["decide_workers"],
+    )
     server.start()
     connection.send("ready")
     try:
         while connection.recv() is not None:
-            connection.send(stamping.take())
+            connection.send({"marks": stamping.take(), "rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss})
     finally:
         server.close()
         docket.close()
@@ -352,6 +467,8 @@ def serve_custodian(connection):
     signal.signal(signal.SIGTERM, terminate_child)
     setup = connection.recv()
     os.setpgid(0, setup["pgid"])
+    logging.basicConfig(filename=str(setup["workdir"] / "custodian.log"), level=logging.WARNING)
+    server_module.ResponseAdmission = StampingAdmission
     scan_workers_module.ScanWorker = RecordedScanWorker
     state_dir = setup["state"]
     docket_state = setup["workdir"] / "custodian-child-state"
@@ -391,10 +508,14 @@ def serve_custodian(connection):
         suspension=Suspension(),
         result_strings=scan_workers,
     )
-    redactor = CountingRedactor(RedactorProcessor(custodian, clock=lambda: NOW + 2))
+    redactor = StampingRedactor(RedactorProcessor(custodian, clock=lambda: NOW + 2))
     servers = [
         ProcessorServer(
-            request_handlers(CustodianProcessor(custodian, ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW + 1)),
+            request_handlers(
+                StampingCustodianRequests(
+                    CustodianProcessor(custodian, ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW + 1)
+                )
+            ),
             setup["custodian_socket"],
             setup["custodian_grpc"],
             gateway_uid=os.geteuid(),
@@ -415,8 +536,12 @@ def serve_custodian(connection):
             deadline = time.monotonic() + setup["drain_seconds"]
             while redactor.active and time.monotonic() < deadline:
                 time.sleep(0.05)
+            cust_marks, handler = STAMPS.take()
             connection.send(
                 {
+                    "marks": cust_marks,
+                    "handler": handler,
+                    "rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                     "scans_active": redactor.active,
                     "inflight": len(custodian._inflight._slots),
                     "scan_workers": scan_worker_records(scan_workers),
@@ -613,6 +738,23 @@ def run_native(native, directory, url, tag, seconds, groups, pgid):
     return out
 
 
+STAGE_SPANS = (
+    ("client_write_to_decide_in", "client_write", "decide_in"),
+    ("decide_queue", "decide_submit", "decide_in"),
+    ("decide", "decide_in", "decide_out"),
+    ("decide_out_to_custodian_in", "decide_out", "cust_in"),
+    ("custodian_request", "cust_in", "cust_out"),
+    ("custodian_out_to_response_in", "cust_out", "resp_in"),
+    ("claim", "resp_in", "claim_out"),
+    ("scan_slot_wait", "claim_out", "scan_in"),
+    ("scan", "scan_in", "scan_out"),
+    ("scan_out_to_handler_out", "scan_out", "resp_out"),
+    ("handler_out_to_client_end", "resp_out", "client_end"),
+    ("decide_out_to_client_end", "decide_out", "client_end"),
+    ("client_write_to_client_end", "client_write", "client_end"),
+)
+
+
 def span_ms(start, end):
     return None if start is None or end is None else (end - start) / 1e6
 
@@ -635,7 +777,45 @@ def summarize_group(group, out, marks):
         if value is not None
     ]
     outcomes = Counter(label for _ticket, label, _elapsed in calls)
+    stages = {}
+    for name, first, last in STAGE_SPANS:
+        values = []
+        for ticket in answered:
+            stamp = dict(marks.get(ticket, {}))
+            stamp["client_write"] = out["client"][ticket][1]
+            stamp["client_end"] = out["client"][ticket][2]
+            value = span_ms(stamp.get(first), stamp.get(last))
+            if value is not None:
+                values.append(value)
+        stages[name] = {"n": len(values), "p50": percentile(values, 50), "p99": percentile(values, 99)}
+    depths = [
+        marks[ticket]["decide_depth"]
+        for ticket in marks
+        if ticket.startswith(group["name"]) and marks[ticket].get("decide_depth") is not None
+    ]
+    attribution = Counter()
+    for ticket, label, _elapsed in calls:
+        if label == "result":
+            continue
+        stamp = marks.get(ticket, {})
+        if "decide_in" not in stamp:
+            where = "never_reached_decide"
+        elif "cust_in" not in stamp:
+            where = "decide_refused_or_not_reached_custodian"
+        elif "resp_in" not in stamp:
+            where = "reached_custodian_not_response_handler"
+        else:
+            where = (
+                "response_handler:"
+                + str(stamp.get("resp_status"))
+                + (":scanned" if "scan_in" in stamp else ":not_scanned")
+            )
+        attribution[f"{label} | {where}"] += 1
     return {
+        "stages_ms": stages,
+        "decide_queue_depth_at_submit_p50": percentile(depths, 50),
+        "decide_queue_depth_at_submit_p99": percentile(depths, 99),
+        "non_result_attribution": dict(sorted(attribution.items())),
         "calls": len(calls),
         "results": len(answered),
         "success_rate": round(len(answered) / len(calls), 4) if calls else None,
@@ -759,6 +939,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
                 "workdir": workdir,
                 "socket": sockets["decide"],
                 "grpc": grpc_directories["decide"],
+                "decide_workers": DECIDE_WORKERS,
                 "pgid": group.pgid,
             }
         )
@@ -793,20 +974,27 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
         ):
             decide.send("take")
             receive(decide, decide_process, CHILD_REPLY_SECONDS)
+            custodian.send("drain")
+            receive(custodian, custodian_process, CHILD_REPLY_SECONDS)
             load_before = os.getloadavg()
             out = run_native(native, workdir, url, f"{phase}{run}", seconds, groups, group.pgid)
             executions = upstream.take()
             custodian.send("drain")
             drained = receive(custodian, custodian_process, CHILD_REPLY_SECONDS)
             group.record_workers(drained.pop("scan_workers"))
+            custodian_marks = drained.pop("marks")
             decide.send("take")
-            marks = receive(decide, decide_process, CHILD_REPLY_SECONDS)
+            decided = receive(decide, decide_process, CHILD_REPLY_SECONDS)
+            marks = decided["marks"]
+            for ticket, stamp in custodian_marks.items():
+                marks.setdefault(ticket, {}).update(stamp)
             phases[phase] = {
                 "seconds": seconds,
                 "load_average_before": [round(value, 2) for value in load_before],
                 "load_average_after": [round(value, 2) for value in os.getloadavg()],
                 "duplicate_executions": sum(count - 1 for count in executions.values()),
                 "custodian_after_drain": drained,
+                "decide_rss_kib": decided["rss_kib"],
                 "tenants": {group["name"]: summarize_group(group, out, marks) for group in groups},
             }
         assert decide_process.is_alive()

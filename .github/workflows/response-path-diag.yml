@@ -1,0 +1,56 @@
+name: response-path-diag
+
+on:
+  push:
+    branches: [ofrank/response-path-diag]
+    paths: [.github/workflows/response-path-diag.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  predecide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arm:
+          - {name: n64-w8, noisy: 64, workers: 8}
+          - {name: n64-w32, noisy: 64, workers: 32}
+          - {name: n6-w8, noisy: 6, workers: 8}
+          - {name: n6-w32, noisy: 6, workers: 32}
+          - {name: n20-w8, noisy: 20, workers: 8}
+        rep: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --require-hashes -r requirements-ci.txt
+      - run: python -m pip install --no-deps --no-build-isolation -e .
+      - run: sh adapters/agentgateway/scripts/fetch_gateway.sh
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: benchmarks/nativeload/go.mod
+          cache: false
+      - run: |
+          nproc; uptime
+          pytest -q -rs tests/test_predecide_bench.py
+        env:
+          AGENT_BAILIFF_TEST_PREDECIDE_BENCH: "1"
+          AGENT_BAILIFF_PREDECIDE_RUNS: "3"
+          AGENT_BAILIFF_PREDECIDE_NOISY_CLIENTS: ${{ matrix.arm.noisy }}
+          AGENT_BAILIFF_DIAG_DECIDE_WORKERS: ${{ matrix.arm.workers }}
+      - if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp benchmarks/predecide-bench-*.local.json "$RUNNER_TEMP/out/" || true
+          git rev-parse HEAD > "$RUNNER_TEMP/out/sha.txt"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: predecide-${{ matrix.arm.name }}-rep${{ matrix.rep }}
+          path: ${{ runner.temp }}/out
