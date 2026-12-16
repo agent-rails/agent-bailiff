@@ -123,7 +123,7 @@ The custodian, `put-credential` and `check-credentials` add a nullable `exceptio
 ```console
 $ agent-bailiff custodian check-credentials --config /var/lib/bailiff/custodian/config.json
 {"credential_id": "notes-token", "problem": "credential cannot be redacted from results and has no accepted exception: ...", "target": "notes", "tenant": "quickstart"}
-agent-bailiff check-credentials: 1 would be refused at release; 3 stored
+agent-bailiff check-credentials: 1 would be refused at release (0 echo-tripped); 3 stored
 ```
 
 Store each listed credential again with the new `put-credential`; the ones it refuses need a longer credential or `--accept-unredactable`. Run the check again until it exits 0. Exit 0 covers the stored credentials and the binding table only; the other release checks still run at release.

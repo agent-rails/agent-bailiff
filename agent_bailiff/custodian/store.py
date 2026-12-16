@@ -100,6 +100,7 @@ class CredentialProblem:
 class CredentialCheck:
     checked: int
     problems: tuple[CredentialProblem, ...]
+    tripped: int = 0
 
 
 def encode_exceptions(exceptions: frozenset[str]) -> str | None:

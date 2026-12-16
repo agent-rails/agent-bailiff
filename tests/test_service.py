@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import grpc
@@ -28,6 +29,7 @@ from agent_bailiff import cli
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.control.suspension import create_suspension_directory, suspension_directory
 from agent_bailiff.custodian import ClaimsStore, CredentialStore, CredentialUnavailable, LocalBackend
+from agent_bailiff.custodian.claims import EchoTrip
 from agent_bailiff.custodian.echo import MARKER
 from agent_bailiff.custodian.files import OwnedFileError
 from agent_bailiff.docket import DocketClient, Grant, decode_record, encode_record
@@ -55,6 +57,9 @@ UID = os.geteuid()
 GID = os.getegid()
 ROOT = Path(__file__).resolve().parent.parent
 SECRET = b"Bearer deploy-secret"
+BOUND_KEY = (TENANT, "deploy-api", "deploy.example")
+TRIPPED_AT = 1_700_000_000
+TRIPPED_AT_UTC = "2023-11-14T22:13:20Z"
 CHECK_REQUEST = "/agentgateway.dev.ext_mcp.ExtMcp/CheckRequest"
 CHECK_RESPONSE = "/agentgateway.dev.ext_mcp.ExtMcp/CheckResponse"
 ROUTES = {
@@ -973,6 +978,41 @@ def store_bound(deployment, secret, **options):
         store.put(TENANT, "deploy-api", "deploy.example", secret, **options)
     finally:
         store.close()
+    ClaimsStore.create(directory / "claims.db").close()
+
+
+def open_bound_store(deployment):
+    directory = deployment.custodian
+    return CredentialStore.open(directory / "credentials.db", LocalBackend.load(directory / "kek"))
+
+
+def store_again(deployment, secret):
+    store = open_bound_store(deployment)
+    try:
+        store.put(TENANT, "deploy-api", "deploy.example", secret)
+    finally:
+        store.close()
+
+
+def trip_bound(deployment, key=BOUND_KEY, **changes):
+    store = open_bound_store(deployment)
+    try:
+        current = store.current(*BOUND_KEY)
+        seal = store.seal_trip(*key, current[1])
+    finally:
+        store.close()
+    trip = replace(EchoTrip(*key, current[0], seal, TRIPPED_AT, "alert-1"), **changes)
+    claims = ClaimsStore.open(deployment.custodian / "claims.db")
+    try:
+        claims.trip_echoes((trip,))
+    finally:
+        claims.close()
+
+
+def checked_problems(deployment, capsys):
+    status = check_credentials(deployment)
+    captured = capsys.readouterr()
+    return status, [json.loads(line) for line in captured.out.splitlines()], captured.err
 
 
 def test_check_credentials_passes_a_store_release_accepts(deployment, capsys):
@@ -999,13 +1039,14 @@ def test_check_credentials_lists_a_credential_release_would_refuse(deployment, c
             "tenant": TENANT,
         }
     ]
-    assert "1 would be refused at release; 1 stored" in captured.err
+    assert "1 would be refused at release (0 echo-tripped); 1 stored" in captured.err
     assert SECRET.decode() not in captured.out + captured.err
 
 
 def test_check_credentials_lists_a_binding_with_no_stored_credential(deployment, capsys):
     directory = deployment.custodian
     CredentialStore.create(directory / "credentials.db", LocalBackend.generate(directory / "kek")).close()
+    ClaimsStore.create(directory / "claims.db").close()
     assert check_credentials(deployment) == cli.EXIT_REFUSED
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {
@@ -1014,7 +1055,7 @@ def test_check_credentials_lists_a_binding_with_no_stored_credential(deployment,
         "target": "deploy.example",
         "tenant": TENANT,
     }
-    assert "1 would be refused at release; 0 stored" in captured.err
+    assert "1 would be refused at release (0 echo-tripped); 0 stored" in captured.err
 
 
 def test_check_credentials_prints_a_malformed_row(deployment, capsys):
@@ -1034,6 +1075,83 @@ def test_check_credentials_prints_a_malformed_row(deployment, capsys):
 def test_check_credentials_refuses_a_missing_store(deployment, capsys):
     assert check_credentials(deployment) == cli.EXIT_REFUSED
     assert "check-credentials refused" in capsys.readouterr().err
+
+
+def test_check_credentials_refuses_a_missing_claims_database(deployment, capsys):
+    store_bound(deployment, SECRET)
+    (deployment.custodian / "claims.db").unlink()
+    assert check_credentials(deployment) == cli.EXIT_REFUSED
+    assert "check-credentials refused" in capsys.readouterr().err
+
+
+def test_check_credentials_lists_a_live_echo_trip(deployment, capsys):
+    store_bound(deployment, SECRET)
+    trip_bound(deployment)
+    status, problems, err = checked_problems(deployment, capsys)
+    assert status == cli.EXIT_REFUSED
+    assert problems == [
+        {
+            "credential_id": "deploy-api",
+            "problem": f"echo breaker tripped at {TRIPPED_AT_UTC} (entry alert-1); rotate at the provider, then store "
+            "the new secret",
+            "target": "deploy.example",
+            "tenant": TENANT,
+        }
+    ]
+    assert "1 would be refused at release (1 echo-tripped); 1 stored" in err
+    assert SECRET.decode() not in json.dumps(problems) + err
+
+
+def test_check_credentials_reports_same_secret_restore(deployment, capsys):
+    store_bound(deployment, SECRET)
+    trip_bound(deployment)
+    store_again(deployment, SECRET)
+    status, problems, _ = checked_problems(deployment, capsys)
+    assert status == cli.EXIT_REFUSED
+    assert [found["problem"].split(" (")[0] for found in problems] == [f"echo breaker tripped at {TRIPPED_AT_UTC}"]
+
+
+def test_check_credentials_ignores_a_trip_whose_secret_was_replaced(deployment, capsys):
+    store_bound(deployment, SECRET)
+    trip_bound(deployment)
+    store_again(deployment, b"Bearer replaced-secret")
+    status, problems, err = checked_problems(deployment, capsys)
+    assert (status, problems) == (0, [])
+    assert "none would be refused at release; 1 stored" in err
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        lambda seal: replace(seal, wrapped_key=bytes(len(seal.wrapped_key))),
+        lambda seal: replace(seal, version=2),
+    ],
+    ids=["wrapped_key", "version"],
+)
+def test_check_credentials_reports_an_echo_trip_it_cannot_verify(deployment, capsys, broken):
+    store_bound(deployment, SECRET)
+    store = open_bound_store(deployment)
+    try:
+        seal = broken(store.seal_trip(*BOUND_KEY, SECRET.decode()))
+    finally:
+        store.close()
+    trip_bound(deployment, generation=b"x" * 12, seal=seal)
+    status, problems, _ = checked_problems(deployment, capsys)
+    assert status == cli.EXIT_REFUSED
+    assert [found["problem"] for found in problems] == [
+        "echo trip cannot be verified; delete the row by hand after rotating"
+    ]
+
+
+def test_check_credentials_reports_an_echo_trip_of_a_deleted_credential(deployment, capsys):
+    store_bound(deployment, SECRET)
+    trip_bound(deployment, key=(TENANT, "removed", "removed.example"))
+    status, problems, err = checked_problems(deployment, capsys)
+    assert status == cli.EXIT_REFUSED
+    assert [(found["credential_id"], found["problem"]) for found in problems] == [
+        ("removed", "echo trip for a deleted credential")
+    ]
+    assert "1 would be refused at release (1 echo-tripped); 1 stored" in err
 
 
 def test_check_config_runs_the_adapter_check_unchanged(tmp_path, capsys):
