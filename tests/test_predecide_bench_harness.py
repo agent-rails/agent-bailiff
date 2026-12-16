@@ -1,5 +1,6 @@
 import ctypes
 import errno
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from collections import namedtuple
 from pathlib import Path
 
@@ -713,6 +715,72 @@ def test_a_proc_pidinfo_failure_is_not_read_as_a_stale_errno(monkeypatch, return
 
     with pytest.raises(OSError):
         predecide_bench_janitor.started_at(os.getpid())
+
+
+def janitor_exit_given(tmp_path, records):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    with (tmp_path / "janitor.err").open("wb") as errors:
+        janitor = subprocess.Popen(
+            [sys.executable, "-I", str(test_predecide_bench.JANITOR), str(workdir)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+        )
+    try:
+        janitor.stdout.readline()
+        janitor.stdin.write(records)
+        janitor.stdin.flush()
+        try:
+            return janitor.wait(EXIT_SECONDS), workdir.exists(), (tmp_path / "janitor.err").read_bytes()
+        except subprocess.TimeoutExpired:
+            return None, workdir.exists(), b""
+    finally:
+        janitor.stdin.close()
+        janitor.wait()
+        janitor.stdout.close()
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        b"worker 0 1\n",
+        b"worker -1 1\n",
+        b"worker 12 1\x1b[2J\n",
+        b"worker 12 \n",
+        b"worker 12\n",
+        b"worker 12 1 2\n",
+        b"hello\n",
+        b"worker 12 " + b"9" * 100 + b"\n",
+    ],
+)
+def test_the_janitor_refuses_a_malformed_worker_record_and_cleans_up(tmp_path, record):
+    returncode, workdir_left, errors = janitor_exit_given(tmp_path, record)
+
+    assert returncode not in (None, 0)
+    assert not workdir_left
+    assert b"worker record" in errors
+
+
+def test_the_janitor_refuses_more_distinct_workers_than_its_cap(tmp_path):
+    cap = predecide_bench_janitor.MAX_WORKER_RECORDS
+    records = b"".join(b"worker %d 0.000001\n" % pid for pid in range(1, cap + 2))
+
+    returncode, workdir_left, errors = janitor_exit_given(tmp_path, records)
+
+    assert returncode not in (None, 0)
+    assert not workdir_left
+    assert b"more than" in errors
+
+
+@pytest.mark.parametrize("workers", [[(0, "1")], [(-1, "1")], [(12, "1\x1b[2J")], [(12, "")], [(12, "1 2")]])
+def test_the_bench_refuses_to_record_a_malformed_worker(workers):
+    janitor = types.SimpleNamespace(stdin=io.BytesIO())
+
+    with pytest.raises(AssertionError, match="worker record"):
+        test_predecide_bench.ProcessGroup.record_workers(types.SimpleNamespace(janitor=janitor), workers)
+
+    assert janitor.stdin.getvalue() == b""
 
 
 def started_in_one_second(gap):

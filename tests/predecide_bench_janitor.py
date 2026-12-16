@@ -2,6 +2,7 @@ import contextlib
 import ctypes
 import errno
 import os
+import re
 import shutil
 import signal
 import struct
@@ -19,6 +20,16 @@ PROC_PIDTBSDINFO = 3
 BSDINFO_BYTES = 136
 BSDINFO_START_OFFSET = 120
 BSDINFO_START = struct.Struct("=QQ")
+MAX_WORKER_RECORDS = 4096
+MAX_RECORD_BYTES = 64
+WORKER_RECORD = re.compile(rb"worker ([1-9][0-9]{0,6}) ([0-9]{1,20}(?:\.[0-9]{6})?)\n")
+
+
+def parse_worker(line):
+    record = WORKER_RECORD.fullmatch(line)
+    if record is None:
+        raise ValueError(f"malformed worker record {line!r}")
+    return int(record[1]), record[2].decode()
 
 
 def kill_group(pgid):
@@ -52,7 +63,7 @@ def darwin_started_at(pid):
 
 
 def darwin_kill_worker(pid, started):
-    if started and started_at(pid) == started:
+    if started_at(pid) == started:
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -65,7 +76,7 @@ def linux_kill_worker(pid, started):
     except ProcessLookupError:
         return
     try:
-        if started and started_at(pid) == started:
+        if started_at(pid) == started:
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
     except ProcessLookupError:
         pass
@@ -143,14 +154,14 @@ def main(workdir):
         cleanup.callback(remove_unless_finished)
         cleanup.callback(kill_workers, workers)
         cleanup.callback(leader.stop)
-        for line in sys.stdin.buffer:
-            word, _, value = line.decode().strip().partition(" ")
-            if word == "done":
+        for line in iter(lambda: sys.stdin.buffer.readline(MAX_RECORD_BYTES), b""):
+            if line == b"done\n":
                 finished = True
                 break
-            if word == "worker":
-                pid, _, started = value.partition(" ")
-                workers[int(pid)] = started
+            pid, started = parse_worker(line)
+            if pid not in workers and len(workers) == MAX_WORKER_RECORDS:
+                raise ValueError(f"more than {MAX_WORKER_RECORDS} worker records")
+            workers[pid] = started
 
 
 def kill_workers(workers):
