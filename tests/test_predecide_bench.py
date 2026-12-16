@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import os
+import re
 import resource
 import select
 import shutil
@@ -340,6 +341,32 @@ class Stamps:
 STAMPS = Stamps()
 
 
+class CountingHandler(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.counts = Counter()
+        self.examples = {}
+
+    def emit(self, record):
+        try:
+            text = record.getMessage()
+        except Exception:
+            text = str(record.msg)
+        key = f"{record.levelname} {record.name}: {record.msg}"
+        if "refused a release" in str(record.msg) and record.args:
+            key += f" [{record.args[0]}]"
+        self.counts[key] += 1
+        self.examples.setdefault(key, text[:200])
+
+    def take(self):
+        counts, examples = dict(self.counts), dict(self.examples)
+        self.counts = Counter()
+        return {"counts": counts, "examples": examples}
+
+
+LOG_COUNTS = CountingHandler()
+
+
 class StampingCustodianRequests:
     def __init__(self, inner):
         self.inner = inner
@@ -467,8 +494,13 @@ def serve_custodian(connection):
     signal.signal(signal.SIGTERM, terminate_child)
     setup = connection.recv()
     os.setpgid(0, setup["pgid"])
-    logging.basicConfig(filename=str(setup["workdir"] / "custodian.log"), level=logging.WARNING)
+    logging.getLogger().addHandler(LOG_COUNTS)
+    logging.getLogger().setLevel(logging.WARNING)
     server_module.ResponseAdmission = StampingAdmission
+    response_limit = os.environ.get("AGENT_BAILIFF_DIAG_RESPONSE_LIMIT")
+    if response_limit:
+        server_module.RESPONSE_MAX_CONCURRENT_RPCS = int(response_limit)
+        server_module.RESPONSE_GRPC_THREADS = 2 * int(response_limit)
     scan_workers_module.ScanWorker = RecordedScanWorker
     state_dir = setup["state"]
     docket_state = setup["workdir"] / "custodian-child-state"
@@ -541,6 +573,7 @@ def serve_custodian(connection):
                 {
                     "marks": cust_marks,
                     "handler": handler,
+                    "log": LOG_COUNTS.take(),
                     "rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                     "scans_active": redactor.active,
                     "inflight": len(custodian._inflight._slots),
@@ -793,6 +826,13 @@ def summarize_group(group, out, marks):
         for ticket in marks
         if ticket.startswith(group["name"]) and marks[ticket].get("decide_depth") is not None
     ]
+    by_label = {}
+    for _ticket, label, elapsed in calls:
+        by_label.setdefault(label, []).append(elapsed)
+    label_elapsed = {
+        label: {"n": len(values), "p50": percentile(values, 50), "p99": percentile(values, 99)}
+        for label, values in by_label.items()
+    }
     attribution = Counter()
     for ticket, label, _elapsed in calls:
         if label == "result":
@@ -813,6 +853,7 @@ def summarize_group(group, out, marks):
         attribution[f"{label} | {where}"] += 1
     return {
         "stages_ms": stages,
+        "label_elapsed_ms": label_elapsed,
         "decide_queue_depth_at_submit_p50": percentile(depths, 50),
         "decide_queue_depth_at_submit_p99": percentile(depths, 99),
         "non_result_attribution": dict(sorted(attribution.items())),
@@ -983,6 +1024,9 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
             drained = receive(custodian, custodian_process, CHILD_REPLY_SECONDS)
             group.record_workers(drained.pop("scan_workers"))
             custodian_marks = drained.pop("marks")
+            gateway_log = gateway.log_path.read_text(errors="replace").splitlines()
+            gateway_counts = Counter(re.sub(r"[0-9]+", "N", line)[:240] for line in gateway_log)
+            gateway_tail = gateway_log[-5:]
             decide.send("take")
             decided = receive(decide, decide_process, CHILD_REPLY_SECONDS)
             marks = decided["marks"]
@@ -995,6 +1039,9 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
                 "duplicate_executions": sum(count - 1 for count in executions.values()),
                 "custodian_after_drain": drained,
                 "decide_rss_kib": decided["rss_kib"],
+                "gateway_log_lines": len(gateway_log),
+                "gateway_log_top": gateway_counts.most_common(12),
+                "gateway_log_tail": gateway_tail,
                 "tenants": {group["name"]: summarize_group(group, out, marks) for group in groups},
             }
         assert decide_process.is_alive()

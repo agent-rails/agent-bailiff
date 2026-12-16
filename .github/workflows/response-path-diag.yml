@@ -16,11 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         arm:
-          - {name: n64-w8, noisy: 64, workers: 8}
-          - {name: n64-w32, noisy: 64, workers: 32}
-          - {name: n6-w8, noisy: 6, workers: 8}
-          - {name: n6-w32, noisy: 6, workers: 32}
-          - {name: n20-w8, noisy: 20, workers: 8}
+          - {name: n64-w8, noisy: 64, workers: 8, limit: ""}
+          - {name: n64-w32, noisy: 64, workers: 32, limit: ""}
+          - {name: n64-w8-lim128, noisy: 64, workers: 8, limit: 128}
+          - {name: n64-w32-lim128, noisy: 64, workers: 32, limit: 128}
+          - {name: n20-w8, noisy: 20, workers: 8, limit: ""}
+          - {name: n20-w8-lim128, noisy: 20, workers: 8, limit: 128}
         rep: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,6 +45,7 @@ jobs:
           AGENT_BAILIFF_PREDECIDE_RUNS: "3"
           AGENT_BAILIFF_PREDECIDE_NOISY_CLIENTS: ${{ matrix.arm.noisy }}
           AGENT_BAILIFF_DIAG_DECIDE_WORKERS: ${{ matrix.arm.workers }}
+          AGENT_BAILIFF_DIAG_RESPONSE_LIMIT: ${{ matrix.arm.limit }}
       - if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/out"

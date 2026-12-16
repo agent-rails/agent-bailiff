@@ -285,10 +285,15 @@ func label(resp *http.Response, data []byte) string {
 	raw, ok := parsed["result"]
 	if !ok {
 		var failure struct {
-			Code int `json:"code"`
+			Code    int    `json:"code"`
+			Message string `json:"message"`
 		}
 		if json.Unmarshal(parsed["error"], &failure) == nil {
-			return fmt.Sprintf("unknown:jsonrpc_error_%d", failure.Code)
+			text := failure.Message
+			if len(text) > 120 {
+				text = text[:120]
+			}
+			return fmt.Sprintf("unknown:jsonrpc_error_%d:%s", failure.Code, text)
 		}
 		return "unknown:no_result"
 	}
