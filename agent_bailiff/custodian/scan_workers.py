@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 
-from agent_bailiff import scan_worker
+from agent_bailiff import diag, scan_worker
 from agent_bailiff.reported_count import ReportedCount
 from agent_bailiff.scan_worker import (
     HEAD_BYTES,
@@ -240,6 +240,7 @@ class ScanWorkers:
     def start(self) -> None:
         try:
             for _ in range(self._count):
+                diag.count("start:initial")
                 self._give_back(self._started(time.monotonic() + self._start_deadline))
         except BaseException:
             self.close()
@@ -252,6 +253,7 @@ class ScanWorkers:
         try:
             return self._scanned(result, wanted)
         except ScanWorkerFailed as error:
+            diag.count(f"scan_failed:{_diag_kind(str(error))}")
             self._report(str(error))
             raise
 
@@ -279,6 +281,7 @@ class ScanWorkers:
             if slot is not None and not slot.reusable():
                 stale, slot = slot, None
                 self._retire(stale)
+                diag.count("stale")
                 self._report(f"idle scan worker was replaced before use; the child {stale.exit()}")
             if slot is None:
                 left = deadline - time.monotonic()
@@ -287,11 +290,15 @@ class ScanWorkers:
                         f"scan worker not started: {max(0.0, left) * 1000:.0f} ms of the deadline left, "
                         f"under the {MIN_START_BUDGET * 1000:.0f} ms a start needs"
                     )
+                diag.count("start:on_demand")
                 slot = self._started(deadline)
             worker = slot
             try:
+                exchanged = time.monotonic()
                 strings = worker.strings(result, deadline)
-                return strings, worker.locate(result, deadline) if wanted(strings) else None
+                located = worker.locate(result, deadline) if wanted(strings) else None
+                diag.sample("scan_exchange", time.monotonic() - exchanged)
+                return strings, located
             except ResultUnreadable:
                 raise
             except BaseException:
@@ -312,11 +319,16 @@ class ScanWorkers:
     def _borrowed(self, deadline: float) -> ScanWorker | None:
         if self._closed:
             raise ScanWorkerFailed("scan workers are closed")
+        waited = time.monotonic()
         try:
             slot = self._idle.get(timeout=max(0.0, deadline - time.monotonic()))
         except queue.Empty:
+            diag.sample("borrow_wait", time.monotonic() - waited)
             raise ScanWorkerFailed("no scan worker became idle before the deadline") from None
         try:
+            diag.sample("borrow_wait", time.monotonic() - waited)
+            if slot is None:
+                diag.count("borrow_empty")
             if time.monotonic() < deadline:
                 return slot
         except BaseException:
@@ -330,6 +342,7 @@ class ScanWorkers:
             if self._closed:
                 raise ScanWorkerFailed("scan workers are closed")
             self._starting += 1
+        began = time.monotonic()
         worker = None
         try:
             worker = ScanWorker(self._command)
@@ -345,8 +358,13 @@ class ScanWorkers:
                 raise ScanWorkerFailed("scan workers are closed")
             worker.await_ready(deadline)
         except BaseException:
+            diag.count("start_failed")
             self._retire(worker)
             raise
+        diag.sample("start_wall", time.monotonic() - began)
+        cpu = diag.child_cpu_seconds(worker._process.pid)
+        if cpu is not None:
+            diag.sample("start_cpu", cpu)
         return worker
 
     def _retire(self, worker: ScanWorker) -> None:
@@ -364,3 +382,11 @@ class ScanWorkers:
 
 def _nothing_wanted(strings: bytes) -> bool:
     return False
+
+
+def _diag_kind(problem: str) -> str:
+    if "under the" in problem:
+        return "start_budget"
+    if "no scan worker became idle" in problem:
+        return "no_idle"
+    return f"other:{problem[:80]}"

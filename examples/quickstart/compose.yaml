@@ -494,6 +494,9 @@ services:
     user: "10003:10003"
     group_add: ["20000", "20001", "20002"]
     command: ["-m", "agent_bailiff.cli", "custodian", "run", "--config", "/var/lib/bailiff/custodian/config.json"]
+    environment:
+      BAILIFF_UPSTREAM: /etc/bailiff/upstreams/${UPSTREAM:-stub}.json
+      AGENT_BAILIFF_DIAG: "1"
     mem_limit: 768m
     memswap_limit: 768m
     volumes:

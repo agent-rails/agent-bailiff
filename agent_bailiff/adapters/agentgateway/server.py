@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 import grpc
 
+from agent_bailiff import diag
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS, MAX_RESPONSE_WORKERS
 from agent_bailiff.custodian.inflight import InflightRelease
@@ -79,18 +80,28 @@ class ResponseAdmission:
         self._abandoned = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
 
     def check_response(self, message: ext_mcp_pb2.McpResponse, context: Any) -> ext_mcp_pb2.McpResponseResult:
+        diag.count("admission:entered")
         claim = self._processor.claim_response(message)
         if isinstance(claim, ext_mcp_pb2.McpResponseResult):
+            diag.count("admission:claim_result")
             return claim
         if not self._admitted.acquire(blocking=False):
+            diag.count("admission:shed")
             self._record_shed()
             context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit reached")
         try:
+            waited = time.monotonic()
             if not self._wait_to_scan(context):
+                diag.count("admission:abandoned")
                 self._record_abandon()
                 context.abort(grpc.StatusCode.CANCELLED, "response check abandoned while queued")
+            diag.sample("scan_slot_wait", time.monotonic() - waited)
             try:
-                return self._processor.scan_response(claim, message)
+                scanned = time.monotonic()
+                result = self._processor.scan_response(claim, message)
+                diag.sample("scan_response", time.monotonic() - scanned)
+                diag.count("scan_result:" + ",".join(field.name for field, _ in result.ListFields()))
+                return result
             finally:
                 self._scanning.release()
         finally:

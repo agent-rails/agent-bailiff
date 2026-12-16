@@ -70,6 +70,8 @@ def docker_version():
 def test_quickstart_load(stack):
     assert max(CLIENTS) <= b.LOAD_TASKS and CALLS_PER_CLIENT <= b.ISSUER_MAX_BUDGET
     levels = [measure(stack, clients) for clients in CLIENTS]
+    BENCHMARKS.mkdir(exist_ok=True)
+    (BENCHMARKS / "diag-levels.json").write_text(json.dumps(levels, indent=2) + "\n")
     for level in levels:
         assert level["calls"] == level["clients"] * CALLS_PER_CLIENT
         assert level["baseline_outcomes"] == {"result": level["calls"]}, level

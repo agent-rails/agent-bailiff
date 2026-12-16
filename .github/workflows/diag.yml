@@ -1,0 +1,99 @@
+name: diag
+
+on:
+  push:
+    branches: [ofrank/scan-filter-diag, ofrank/scan-filter-diag-main]
+
+permissions:
+  contents: read
+
+jobs:
+  quickstart-load-diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMPOSE_FILE: examples/quickstart/compose.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: |
+          mkdir -p "$RUNNER_TEMP/diag"
+          {
+            echo "sha=$GITHUB_SHA"
+            echo "nproc=$(nproc)"
+            free -m
+            lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core|Socket"
+            docker info --format 'cgroup {{.CgroupDriver}} v{{.CgroupVersion}} docker {{.ServerVersion}}'
+          } | tee "$RUNNER_TEMP/diag/runner.txt"
+      - run: python -m pip install --require-hashes -r requirements-ci.txt
+      - run: python -m pip install --no-deps --no-build-isolation -e .
+      - run: python -m pip check
+      - run: sh adapters/agentgateway/scripts/fetch_gateway.sh
+      - run: sudo useradd --no-create-home --user-group bailiff-agent
+      - run: |
+          sudo install -d -o "$(id -un)" -m 0755 /opt/bailiff-agent
+          python -m venv /opt/bailiff-agent
+          /opt/bailiff-agent/bin/python -m pip install --require-hashes -r requirements-ci.txt
+          /opt/bailiff-agent/bin/python -m pip install --no-deps --no-build-isolation .
+          /opt/bailiff-agent/bin/python -m pip check
+      - run: pytest -q -rs tests/test_quickstart_default.py tests/test_adopt_stack.py tests/test_quickstart_tls.py tests/test_quickstart_github.py
+        env:
+          AGENT_BAILIFF_TEST_QUICKSTART: "1"
+          AGENT_BAILIFF_TEST_AGENT_USER: bailiff-agent
+          AGENT_BAILIFF_TEST_AGENT_PYTHON: /opt/bailiff-agent/bin/python
+      - run: docker compose --profile gitea --profile spike up --detach --wait
+        env:
+          UPSTREAM: gitea
+      - run: |
+          docker compose --profile gitea exec -T gitea gitea admin user create --username agentops \
+            --password "$(openssl rand -hex 16)" --email agentops@example.invalid --must-change-password=false
+          umask 077
+          docker compose --profile gitea exec -T gitea gitea admin user generate-access-token --username agentops \
+            --token-name quickstart --raw --scopes read:user > "$RUNNER_TEMP/gitea-token"
+      - run: pytest -q -rs tests/test_quickstart_spike.py
+        env:
+          AGENT_BAILIFF_TEST_GITEA_MCP_URL: http://127.0.0.1:18080/mcp
+          AGENT_BAILIFF_TEST_GITEA_TOKEN_FILE: ${{ runner.temp }}/gitea-token
+          AGENT_BAILIFF_TEST_GITEA_USER: agentops
+      - run: pytest -q -rs tests/test_quickstart_stack.py tests/test_quickstart.py tests/test_quickstart_trace.py tests/test_quickstart_canary.py
+        env:
+          AGENT_BAILIFF_TEST_QUICKSTART: "1"
+      - run: |
+          nohup python scripts/diag/sample_cpu.py "$RUNNER_TEMP/diag/cpu.jsonl" > "$RUNNER_TEMP/diag/sampler.err" 2>&1 &
+          echo $! > "$RUNNER_TEMP/diag/sampler.pid"
+      - run: pytest -q -rs tests/test_quickstart_load.py
+        env:
+          AGENT_BAILIFF_TEST_QUICKSTART: "1"
+          AGENT_BAILIFF_TEST_QUICKSTART_LOAD: "1"
+      - if: always()
+        run: |
+          kill "$(cat "$RUNNER_TEMP/diag/sampler.pid")"
+          cat "$RUNNER_TEMP/diag/sampler.err"
+          docker compose logs --no-color --timestamps custodian > "$RUNNER_TEMP/diag/custodian.log"
+          docker compose logs --no-color --timestamps gateway > "$RUNNER_TEMP/diag/gateway.log"
+          cp benchmarks/diag-levels.json "$RUNNER_TEMP/diag/"
+      - if: always()
+        run: python scripts/diag/summarize.py "$RUNNER_TEMP/diag" | tee "$RUNNER_TEMP/diag/summary.json"
+      - if: always()
+        run: |
+          docker run --rm -i --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            --user 10003:10003 --network none localhost/agent-bailiff-quickstart:dev - < scripts/diag/start_bench.py \
+            | tee "$RUNNER_TEMP/diag/start_bench.json"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-${{ matrix.run }}
+          path: ${{ runner.temp }}/diag
+      - if: always()
+        run: docker compose --profile "*" down --volumes --remove-orphans
