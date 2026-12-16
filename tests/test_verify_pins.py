@@ -1476,6 +1476,29 @@ def test_a_pin_that_only_appears_in_the_checkout_is_refused(attributes, reposito
     assert ("python", "3.13.18") not in calls
 
 
+SYMLINK = "is a symbolic link, and the pins in the file it points to may not be checked"
+
+
+@pytest.mark.parametrize(
+    ("link", "target"), [("deploy/run.sh", "../tests/x.sh"), ("deploy/fixtures", "../tests"), ("run.sh", "Dockerfile")]
+)
+def test_a_symlink_in_the_image_paths_is_refused(link, target, repository):
+    commit(
+        repository,
+        {
+            "tests/x.sh": f"docker run python:3.13.18-slim@sha256:{ARBITRARY}\n",
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+        },
+    )
+    (repository / link).parent.mkdir(parents=True, exist_ok=True)
+    (repository / link).symlink_to(target)
+    git(repository, "add", "--all")
+    git(repository, "commit", "--quiet", "--no-gpg-sign", "--message", "link")
+    resolve, calls = upstream({("python", "3.13.18-slim"): NODE, ("actions/checkout", "v7.0.1"): CHECKOUT})
+    assert verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve}) == [f"{link}: {SYMLINK}"]
+    assert calls == []
+
+
 def test_every_pin_is_resolved_without_a_base(repository):
     commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
     resolve, calls = upstream(

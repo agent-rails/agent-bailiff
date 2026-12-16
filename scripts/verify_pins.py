@@ -36,6 +36,7 @@ TRANSIENT = re.compile(
 SECONDARY_WAIT_SECONDS = 60
 STDERR_LIMIT = 500
 GITLINK_MODE = "160000"
+SYMLINK_MODE = "120000"
 MAX_BLOB_BYTES = 1_048_576
 IMAGE_PATHS = (".", ":(exclude)tests")
 WIDE_CODECS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
@@ -45,6 +46,7 @@ WIDE_DIGEST_OVERLAP = max(len(digest) for digest in WIDE_DIGESTS) - 1
 ASCII_TEXT = re.compile(r"[\t\n\r\x20-\x7e]+")
 WIDE_TEXT = "is UTF-16 or UTF-32 text, which git grep cannot search for pins"
 GITATTRIBUTES = "is a .gitattributes file, which can make the checkout differ from the commit the pins are read from"
+SYMLINK = "is a symbolic link, and the pins in the file it points to may not be checked"
 GITHUB_HOST = "github.com"
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 TAG_DEPTH = 5
@@ -717,6 +719,9 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
             continue
         if path.rpartition("/")[2] == ".gitattributes":
             errors.append(f"{path}: {GITATTRIBUTES}")
+            continue
+        if mode == SYMLINK_MODE:
+            errors.append(f"{path}: {SYMLINK}")
             continue
         if checked_as_text(path) and int(size) > MAX_BLOB_BYTES:
             errors.append(f"{path}: is {size} bytes, over the {MAX_BLOB_BYTES} byte limit for a file with pins")
