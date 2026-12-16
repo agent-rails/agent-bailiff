@@ -663,6 +663,31 @@ def test_a_worker_whose_start_time_cannot_be_read_still_lets_the_next_worker_be_
             process.wait()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="pidfd is Linux only")
+def test_a_worker_reaped_after_its_start_time_matched_is_not_signalled_by_pid(monkeypatch):
+    worker = subprocess.Popen(["sleep", "60"])
+    started = predecide_bench_janitor.started_at(worker.pid)
+    real_started_at, real_kill = predecide_bench_janitor.started_at, os.kill
+    signalled = []
+
+    def reaped_after_the_check(pid):
+        value = real_started_at(pid)
+        real_kill(pid, signal.SIGKILL)
+        worker.wait()
+        return value
+
+    monkeypatch.setattr(predecide_bench_janitor, "started_at", reaped_after_the_check)
+    monkeypatch.setattr(predecide_bench_janitor.os, "kill", lambda pid, signum: signalled.append(pid))
+    try:
+        predecide_bench_janitor.kill_worker(worker.pid, started)
+    finally:
+        monkeypatch.undo()
+        worker.kill()
+        worker.wait()
+
+    assert signalled == []
+
+
 def started_in_one_second(gap):
     time.sleep(1 - time.time() % 1 + 0.1)
     first = subprocess.Popen(["sleep", "60"])

@@ -47,23 +47,39 @@ def darwin_started_at(pid):
     raise OSError(error, f"proc_pidinfo({pid}): {os.strerror(error)}")
 
 
-if sys.platform == "darwin":
-    LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    LIBPROC.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
-    LIBPROC.proc_pidinfo.restype = ctypes.c_int
-    started_at = darwin_started_at
-elif sys.platform == "linux":
-    started_at = linux_started_at
-else:
-    raise ImportError(f"no process start time source for {sys.platform}")
-
-
-def kill_worker(pid, started):
+def darwin_kill_worker(pid, started):
     if started and started_at(pid) == started:
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def linux_kill_worker(pid, started):
+    try:
+        pidfd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        if started and started_at(pid) == started:
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    finally:
+        os.close(pidfd)
+
+
+if sys.platform == "darwin":
+    LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    LIBPROC.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    LIBPROC.proc_pidinfo.restype = ctypes.c_int
+    started_at = darwin_started_at
+    kill_worker = darwin_kill_worker
+elif sys.platform == "linux":
+    started_at = linux_started_at
+    kill_worker = linux_kill_worker
+else:
+    raise ImportError(f"no process start time source for {sys.platform}")
 
 
 def remove(workdir):
