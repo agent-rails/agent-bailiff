@@ -227,13 +227,13 @@ class ProcessGroup:
             stdout=subprocess.PIPE,
             process_group=0,
         )
+        JANITOR_PIPES.add(self.janitor.stdin)
         try:
             self.pgid = self.read_group()
         except BaseException:
             self.janitor.kill()
             self.janitor.wait()
             raise
-        JANITOR_PIPES.add(self.janitor.stdin)
         self.previous = signal.signal(signal.SIGTERM, self.terminated) or signal.SIG_DFL
 
     def read_group(self):
@@ -284,11 +284,9 @@ class ProcessGroup:
             return
         self.closed = True
         signal.signal(signal.SIGTERM, self.previous)
-        try:
-            self.janitor.stdin.write(b"done\n")
-            self.janitor.stdin.close()
-        finally:
-            JANITOR_PIPES.discard(self.janitor.stdin)
+        self.janitor.stdin.write(b"done\n")
+        self.janitor.stdin.close()
+        JANITOR_PIPES.discard(self.janitor.stdin)
         self.janitor.wait(GROUP_EXIT_SECONDS)
         self.janitor.stdout.close()
 

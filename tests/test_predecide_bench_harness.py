@@ -205,6 +205,33 @@ print(forked.pid, group.pgid, flush=True)
 os.kill(os.getpid(), signal.SIGKILL)
 """
 )
+EARLY_FORK_SCRIPT = (
+    PREAMBLE
+    + """
+def holder():
+    quiet()
+    os.close(pipe)
+    time.sleep(30)
+
+
+holders = []
+read_group = ProcessGroup.read_group
+
+
+def forking_read_group(self):
+    holders.append(fork.Process(target=holder))
+    holders[-1].start()
+    return read_group(self)
+
+
+ProcessGroup.read_group = forking_read_group
+group = ProcessGroup(workdir)
+member = subprocess.Popen(["sleep", "60"], stdout=pipe, process_group=group.pgid, **QUIET)
+os.close(pipe)
+print(holders[0].pid, group.pgid, flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+)
 REUSED_SCRIPT = (
     PREAMBLE
     + """
@@ -524,6 +551,27 @@ def test_a_child_forked_from_the_bench_does_not_hold_off_the_janitor_s_cleanup(t
     workdir = tmp_path / "work"
     workdir.mkdir()
     process, read = start_bench(FORKED_SCRIPT, workdir, "kept")
+    forked = None
+    try:
+        forked, pgid = map(int, process.stdout.readline().split())
+        process.wait(EXIT_SECONDS)
+
+        assert process.returncode == -signal.SIGKILL, process.stderr.read()
+        assert exited(read)
+        assert removed(workdir)
+    finally:
+        if forked is not None:
+            try:
+                os.kill(forked, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        finish(process, read, [] if forked is None else [pgid])
+
+
+def test_a_child_forked_while_the_group_starts_does_not_hold_off_the_janitor_s_cleanup(tmp_path):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    process, read = start_bench(EARLY_FORK_SCRIPT, workdir, "kept")
     forked = None
     try:
         forked, pgid = map(int, process.stdout.readline().split())
