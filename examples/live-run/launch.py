@@ -282,7 +282,7 @@ def container_command(spec: RunSpec, image: str) -> list[str]:
     command = [
         "docker", "--context", spec.docker_context, "run", "--rm", "-i", "--init",
         "--name", f"bl-{spec.run_id}", "--label", f"agent-bailiff/run={spec.run_id}",
-        "--stop-timeout", str(STOP_SECONDS), "--platform", "linux/amd64",
+        "--stop-timeout", str(STOP_SECONDS),
         "--log-driver", "json-file", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
         "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
         "--tmpfs", f"{ROOT}:size=512m",
@@ -720,9 +720,7 @@ def launch() -> None:
             held_tag = webhook_tag
             webhook = resolve_digest(args.docker_context, webhook_id, WEBHOOK_REPO)
         image_tag = f"{IMAGE_REPO}:{run_id}"
-        image = build_image(
-            args.docker_context, "examples/live-run/Dockerfile", IMAGE_TAG, "linux/amd64", run_tag=image_tag
-        )
+        image = build_image(args.docker_context, "examples/live-run/Dockerfile", IMAGE_TAG, run_tag=image_tag)
         run_tags.append(image_tag)
         spec = RunSpec(
             script=args.script,

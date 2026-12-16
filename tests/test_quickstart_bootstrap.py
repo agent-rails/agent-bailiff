@@ -311,6 +311,11 @@ def test_the_quickstart_gateway_template_sets_the_body_limit():
     assert template["frontendPolicies"]["http"] == {"maxBufferSize": 2 * 1024 * 1024}
 
 
+def test_the_quickstart_gateway_template_removes_the_error_text_and_the_session_from_the_access_log():
+    template = json.loads(b.GATEWAY_TEMPLATE.read_text())
+    assert template["frontendPolicies"]["accessLog"] == {"remove": ["mcp.error.message", "agentgateway.session"]}
+
+
 def test_a_gateway_template_with_a_target_is_refused(tmp_path, monkeypatch):
     template = json.loads(b.GATEWAY_TEMPLATE.read_text())
     template["mcp"]["targets"] = [{"name": "other", "mcp": {"host": "http://other:8080/mcp"}}]

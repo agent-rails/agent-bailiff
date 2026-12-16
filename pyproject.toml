@@ -11,7 +11,7 @@ dependencies = [
     "agent-warrant==0.4.1",
     "cryptography==51.0.1",
     "grpcio==1.86.0",
-    "protobuf==7.36.2",
+    "protobuf==7.37.0",
     "toolcall-authz==0.3.0",
 ]
 
@@ -23,8 +23,8 @@ agent-bailiff-webhook = "agent_bailiff.webhook.cli:main"
 Repository = "https://github.com/agent-rails/agent-bailiff"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "grpcio-tools==1.85.3"]
-otel = ["opentelemetry-exporter-otlp-proto-http==1.45.3", "opentelemetry-sdk==1.45.3"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "grpcio-tools==1.86.0", "setuptools>=77"]
+otel = ["opentelemetry-exporter-otlp-proto-http==1.46.1", "opentelemetry-sdk==1.46.1"]
 
 [build-system]
 requires = ["setuptools>=77"]

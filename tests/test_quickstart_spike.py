@@ -21,7 +21,7 @@ GITEA_MCP_URL = os.environ.get("AGENT_BAILIFF_TEST_GITEA_MCP_URL")
 GITEA_TOKEN_FILE = os.environ.get("AGENT_BAILIFF_TEST_GITEA_TOKEN_FILE")
 GITEA_USER = os.environ.get("AGENT_BAILIFF_TEST_GITEA_USER")
 pytestmark = [
-    pytest.mark.skipif(BINARY is None, reason="agentgateway v1.7.0 binary not cached; run fetch_gateway.sh"),
+    pytest.mark.skipif(BINARY is None, reason="agentgateway v1.8.1 binary not cached; run fetch_gateway.sh"),
     pytest.mark.skipif(
         not (GITEA_MCP_URL and GITEA_TOKEN_FILE and GITEA_USER),
         reason="set AGENT_BAILIFF_TEST_GITEA_MCP_URL, _GITEA_TOKEN_FILE and _GITEA_USER (examples/quickstart)",

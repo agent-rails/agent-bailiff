@@ -109,7 +109,7 @@ class Shim:
 
 def client_for(state: dict[str, Any]) -> BailiffClient:
     key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(Path(state["agent_key"]).read_text().strip()))
-    holder = Holder(state["task_root"], (), key, state["decider_id"])
+    holder = Holder(state["task_root"], tuple(state.get("links", ())), key, state["decider_id"])
     routes = ToolRoutes.from_document({"routes": state["routes"], "catalogs": state.get("catalogs", [])})
     return BailiffClient(state["gateway_url"], holder, routes)
 

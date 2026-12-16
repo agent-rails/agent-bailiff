@@ -32,6 +32,11 @@ jobs:
               exit 1
             fi
             trusted=$2
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$trusted...refs/heads/main" --jq .status)
+            if [ "$status" != ahead ] && [ "$status" != identical ]; then
+              echo "pull request first parent $trusted is not on main: compare status $status" >&2
+              exit 1
+            fi
             set -- --base "$trusted"
           else
             trusted=$(git -C pr rev-parse --verify HEAD)
@@ -41,3 +46,4 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
+        shell: bash

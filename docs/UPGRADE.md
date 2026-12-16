@@ -10,10 +10,11 @@
 - [Docket grants](#docket-grants)
 - [GitHub sidecar certificate](#github-sidecar-certificate)
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
+- [Scan worker protocol](#scan-worker-protocol)
 
 ## Result size caps
 
-The redactor now refuses a `tools/call` result over 2 MiB (2,097,152 bytes) as `response_oversize`. The earlier release scanned results up to 4 MiB and refused a larger one as `response_unreadable`. The redacted result may still be up to 4 MiB, because redaction re-encodes with ASCII escapes and can grow the result.
+The redactor now refuses a `tools/call` result over 2 MiB (2,097,152 bytes) as `response_oversize`. The earlier release scanned results up to 4 MiB and refused a larger one as `response_unreadable`. The redacted result may still be up to 4 MiB, because redaction can grow the result.
 
 | Result | Earlier release | This release |
 | --- | --- | --- |
@@ -22,7 +23,7 @@ The redactor now refuses a `tools/call` result over 2 MiB (2,097,152 bytes) as `
 | Over 4 MiB | refused, `response_unreadable` | refused, `response_oversize` |
 | Redacted result over 4 MiB | refused, `response_oversize` | refused, `response_oversize` |
 
-- Through agentgateway v1.7.0 with the body limit check-config accepts (2 MiB, also the value when the key is absent), nothing changes for the agent: the gateway already refused a body over 2 MiB with HTTP 500 before the redactor ran. The new refusal is reached only by a gateway running with a larger `maxBufferSize`, which check-config refuses.
+- Through agentgateway v1.7.0 and v1.8.1 with the body limit check-config accepts (2 MiB, also the value when the key is absent), nothing changes for the agent: the gateway already refused a body over 2 MiB with HTTP 500 before the redactor ran. The new refusal is reached only by a gateway running with a larger `maxBufferSize`, which check-config refuses.
 - The refusal is made after the redactor takes the in-flight entry and before the result is scanned or queued. The custodian records a `refuse` entry with reason `response_oversize` under the release, and logs `call result for op <op_id> is over the input size cap`.
 - A query or alert that counts `response_unreadable` to find oversize results no longer counts them; count `response_oversize`. The reason reaches the agent as JSON-RPC `-32001` with the reason as the message, and the client reports `OutcomeUnknown` for both.
 - The redactor's gRPC server refuses an `McpResponse` over grpcio's 4 MiB receive limit before the redactor runs, in both releases, so the last-but-one row of the table is reached only by a caller of the custodian's Python API.
@@ -38,17 +39,17 @@ check-config now accepts a body limit in the gateway config, beside the access-l
 
 ```json
 "frontendPolicies": {
-  "accessLog": {"remove": ["mcp.error.message"]},
+  "accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]},
   "http": {"maxBufferSize": 2097152}
 }
 ```
 
-`maxBufferSize` is the largest request or response body agentgateway buffers, in bytes. On agentgateway v1.7.0 an upstream `tools/call` response body of exactly that size reaches the redactor; a body one byte larger is refused by the gateway before the redactor runs, and the agent receives HTTP 500 with the JSON-RPC error `-32603 failed to send message`. The upstream has already acted by then.
+`maxBufferSize` is the largest request or response body agentgateway buffers, in bytes. On agentgateway v1.8.1 (the response side is unchanged from v1.7.0) an upstream `tools/call` response body of exactly that size reaches the redactor; a body one byte larger is refused by the gateway before the redactor runs, and the agent receives HTTP 500 with the JSON-RPC error `-32603 failed to send message`. The upstream has already acted by then.
 
-- The only accepted value is 2097152 (2 MiB). It is the value agentgateway v1.7.0 uses when the key is absent, so adding the key changes no behaviour.
+- The only accepted value is 2097152 (2 MiB). It is the value agentgateway v1.8.1 uses when the key is absent, so adding the key changes no behaviour.
 - A config without `http` still passes.
 - Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}`.
-- The agentgateway v1.7.0 schema describes the key as the "maximum request or response body size buffered by the frontend". Only the response side was measured here; what the gateway does with a larger request body was not.
+- The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused with HTTP 413 and the text `request body too large`, before any processor runs.
 
 ### Order
 
@@ -106,14 +107,14 @@ An earlier release refuses a top-level `gateways` key, so its check-config fails
 check-config now requires the gateway config to carry, at the top level:
 
 ```json
-"frontendPolicies": {"accessLog": {"remove": ["mcp.error.message"]}}
+"frontendPolicies": {"accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]}}
 ```
 
-agentgateway logs the text of an upstream JSON-RPC error as `mcp.error.message`, and that text can echo a released credential. A config without it, with any other `frontendPolicies` or access-log setting, with `config.logging` keys other than `level` and `format`, or with `fields` under `config.tracing` or `config.metrics`, fails check-config. Where startup runs check-config first, as the quickstart's `gateway-check` and `examples/live-run` do, the gateway then does not start; agentgateway itself starts without the block, so a deployment that skips check-config keeps logging the error text. Add the block to your `gateway.json` before upgrading; the quickstart template and `examples/live-run` already have it. To roll back, an earlier release refuses the unknown `frontendPolicies` key, so remove the block.
+agentgateway logs the text of an upstream JSON-RPC error as `mcp.error.message`, and that text can echo a released credential. A config without it, with any other `frontendPolicies` or access-log setting, with `config.logging` keys other than `level` and `format`, or with a `config.tracing` or `config.metrics` block, fails check-config. Where startup runs check-config first, as the quickstart's `gateway-check` and `examples/live-run` do, the gateway then does not start; agentgateway itself starts without the block, so a deployment that skips check-config keeps logging the error text. Add the block to your `gateway.json` before upgrading; the quickstart template and `examples/live-run` already have it. From agentgateway v1.8.1 the access line can also carry `agentgateway.session`, a value the agent sets; the quickstart template and `examples/live-run` remove it too (`"remove": ["mcp.error.message", "agentgateway.session"]`), and check-config refuses a config that does not. To roll back, an earlier release refuses the unknown `frontendPolicies` key, so remove the block.
 
 ## Credential checks
 
-The credential checks release checks each credential when it is stored and when it is released (D22 in [DECISIONS.md](DECISIONS.md)). `put-credential` refuses a value that is not printable ASCII without leading or trailing space or tab, with no override. It also refuses a valid header value that echo redaction cannot cover: a Basic token that is not base64 of a UTF-8 `user:password`, or a value with a form under 12 characters that echo redaction would match (D20). `--accept-unredactable` stores only such a valid header value, with an `unredactable` exception, and logs a warning.
+The credential checks release checks each credential when it is stored and when it is released (D22 in [DECISIONS.md](DECISIONS.md)). `put-credential` refuses a value that is not printable ASCII without leading or trailing space or tab, with no override. It also refuses a valid header value that echo redaction cannot cover: a Basic token that is not base64 of a UTF-8 `user:password`, a Basic user or password that contains a NUL character, or a value with a form under 12 characters that echo redaction would match (D20). `--accept-unredactable` stores only such a valid header value, with an `unredactable` exception, and logs a warning.
 
 ### Stored credentials
 
@@ -126,6 +127,8 @@ agent-bailiff check-credentials: 1 would be refused at release; 3 stored
 ```
 
 Store each listed credential again with the new `put-credential`; the ones it refuses need a longer credential or `--accept-unredactable`. Run the check again until it exits 0. Exit 0 covers the stored credentials and the binding table only; the other release checks still run at release.
+
+A Basic credential stored by 0.1.0 whose user or password contains a NUL character now fails `check-credentials` and is refused at release. Replace it with one without a NUL, or store it again with `--accept-unredactable`; its forms that contain the NUL are then not redacted.
 
 ### Provider privilege check
 
@@ -273,3 +276,9 @@ Every JSON document bailiff parses from bytes must now be valid in the encoding 
 ### Rollback
 
 An earlier release accepts such results again, and scans them without matching such an echo.
+
+## Scan worker protocol
+
+The custodian and its scan workers now exchange frames with a kind byte, and a worker answers a second locate request for an echoed result (D29). A worker and a custodian from different releases do not understand each other's frames.
+
+The custodian starts each worker from the installed package. If the package is replaced while the custodian runs, the next worker it starts speaks the new protocol, and every result sent to that worker is refused as `response_internal_error`. Restart the custodian after replacing the package. A container image replaced as a whole is not affected.

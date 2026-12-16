@@ -1,11 +1,12 @@
 #!/bin/sh
 set -eu
 
-VERSION=v1.7.0
+VERSION=v1.8.1
 PINS=$(cd "$(dirname "$0")/.." && pwd)/agentgateway-$VERSION.sha256
 case "$(uname -s)-$(uname -m)" in
 Darwin-arm64) PLATFORM=darwin-arm64 ;;
 Linux-x86_64) PLATFORM=linux-amd64 ;;
+Linux-aarch64) PLATFORM=linux-arm64 ;;
 *)
 	echo "no pinned agentgateway $VERSION binary for $(uname -s)-$(uname -m)" >&2
 	exit 1

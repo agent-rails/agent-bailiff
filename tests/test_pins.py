@@ -18,7 +18,7 @@ PINS = {
     "toolcall-authz==0.3.0",
     "cryptography==51.0.1",
     "grpcio==1.86.0",
-    "protobuf==7.36.2",
+    "protobuf==7.37.0",
 }
 PINNED_NAMES = ("agent-warrant", "toolcall-authz", "cryptography", "grpcio", "protobuf")
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -168,6 +168,21 @@ def test_lock_satisfies_pyproject_and_build_requirements():
     assert {f"{name}=={versions[name]}" for name in PINNED_NAMES} == PINS
 
 
+def setuptools_specifiers(requirements):
+    parsed = [Requirement(text) for text in requirements]
+    found = [requirement for requirement in parsed if canonicalize_name(requirement.name) == "setuptools"]
+    for requirement in found:
+        assert (requirement.marker, requirement.extras, requirement.url) == (None, set(), None), str(requirement)
+    return [str(requirement.specifier) for requirement in found]
+
+
+def test_the_dev_extra_requires_setuptools_exactly_as_the_build_does():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    build = setuptools_specifiers(data["build-system"]["requires"])
+    assert len(build) == 1
+    assert setuptools_specifiers(data["project"]["optional-dependencies"]["dev"]) == build
+
+
 INSTALLER = re.compile(r"\b(pip3?|uv|pipx|poetry|conda|easy_install)\b")
 
 
@@ -242,7 +257,7 @@ jobs:
           version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           test "$TAG" = "v$version"
           grep -Eq "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md
-      - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --out-dir dist
+      - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --require-hashes --out-dir dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
@@ -330,6 +345,11 @@ jobs:
               exit 1
             fi
             trusted=$2
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$trusted...refs/heads/main" --jq .status)
+            if [ "$status" != ahead ] && [ "$status" != identical ]; then
+              echo "pull request first parent $trusted is not on main: compare status $status" >&2
+              exit 1
+            fi
             set -- --base "$trusted"
           else
             trusted=$(git -C pr rev-parse --verify HEAD)
@@ -339,6 +359,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
+        shell: bash
 """
 
 
@@ -365,9 +386,10 @@ def test_package_imports():
 CLAUDE_CLI = "@anthropic-ai/claude-code"
 CLAUDE_CLI_VERSION = "2.1.332"
 CLAUDE_CLI_INTEGRITY = "sha512-tvSh6bLvEbd97APD31AnojOrRC3AmcRj5R8sF8QIQitu3x2ucOb1kKmTkGDw41kjva+CGJfpkt+wYouk6yv56Q=="
-CLAUDE_CLI_LINUX_X64_INTEGRITY = (
-    "sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw=="
-)
+CLAUDE_CLI_LINUX_INTEGRITY = {
+    "x64": "sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw==",
+    "arm64": "sha512-BlHNEtK38KBPWU31F4lUSS9sHclCyfWbThT1CErvxxH8+XcljYLZlQwdyXBkTD62rw1TgfE1u1a+quMWS0NSJg==",
+}
 
 
 def test_the_live_run_claude_cli_is_pinned_by_lockfile():
@@ -376,8 +398,9 @@ def test_the_live_run_claude_cli_is_pinned_by_lockfile():
     packages = json.loads((live_run / "package-lock.json").read_text())["packages"]
     cli = packages[f"node_modules/{CLAUDE_CLI}"]
     assert (cli["version"], cli["integrity"]) == (CLAUDE_CLI_VERSION, CLAUDE_CLI_INTEGRITY)
-    linux_x64 = packages[f"node_modules/{CLAUDE_CLI}-linux-x64"]
-    assert (linux_x64["version"], linux_x64["integrity"]) == (CLAUDE_CLI_VERSION, CLAUDE_CLI_LINUX_X64_INTEGRITY)
+    for suffix, integrity in CLAUDE_CLI_LINUX_INTEGRITY.items():
+        native = packages[f"node_modules/{CLAUDE_CLI}-linux-{suffix}"]
+        assert (native["version"], native["integrity"]) == (CLAUDE_CLI_VERSION, integrity)
     for path, package in packages.items():
         if not path:
             continue
@@ -389,15 +412,20 @@ def test_the_live_run_claude_cli_is_pinned_by_lockfile():
 def test_the_live_run_image_pins_every_input_by_digest():
     dockerfile = (ROOT / "examples" / "live-run" / "Dockerfile").read_text()
     stages = re.findall(r"^FROM .*$", dockerfile, re.MULTILINE)
-    images = re.findall(r"^FROM --platform=linux/amd64 (\S+)", dockerfile, re.MULTILINE)
+    images = re.findall(r"^FROM (\S+)", dockerfile, re.MULTILINE)
     assert len(stages) == len(images) == 2
     for image in images:
         assert re.fullmatch(r"[\w.-]+:[\w.-]+@sha256:[0-9a-f]{64}", image), image
+    assert "--platform" not in dockerfile
     added = dict(re.findall(r"ADD --checksum=sha256:([0-9a-f]{64}) --chmod=0755 \\\n\s+(\S+)", dockerfile))
-    assert len(added) == 2
-    pins = (ROOT / "adapters" / "agentgateway" / "agentgateway-v1.7.0.sha256").read_text()
-    gateway = re.search(r"^([0-9a-f]{64})  agentgateway-linux-amd64$", pins, re.MULTILINE).group(1)
-    assert added[gateway].endswith("/v1.7.0/agentgateway-linux-amd64")
+    assert len(added) == 4
+    pins = (ROOT / "adapters" / "agentgateway" / "agentgateway-v1.8.1.sha256").read_text()
+    for architecture in ("amd64", "arm64"):
+        name = f"agentgateway-linux-{architecture}"
+        gateway = re.search(rf"^([0-9a-f]{{64}})  {name}$", pins, re.MULTILINE).group(1)
+        assert added[gateway].endswith(f"/v1.8.1/{name}")
+        kubectl = [url for url in added.values() if url.endswith(f"/bin/linux/{architecture}/kubectl")]
+        assert len(kubectl) == 1
     assert "npm ci" in dockerfile and "npm install" not in dockerfile
     assert "--require-hashes -r /tmp/requirements-ci.txt" in dockerfile
 
@@ -445,18 +473,55 @@ def pin_check_repository(tmp_path, *parents):
     return tip, merge
 
 
-def run_pin_check(tmp_path, event):
+FAKE_GH = """import os, subprocess, sys
+args = sys.argv[1:]
+with open(os.environ["GH_FAKE_LOG"], "a") as log:
+    print(*args, file=log)
+prefix = "repos/agent-rails/agent-bailiff/compare/"
+assert args[0] == "api" and args[1].startswith(prefix) and args[2:] == ["--jq", ".status"], args
+base, head = args[1].removeprefix(prefix).split("...")
+assert head == "refs/heads/main", head
+
+
+def git(*command):
+    return subprocess.run(["git", "-C", os.environ["GH_FAKE_REPO"], *command], capture_output=True, text=True)
+
+
+if git("cat-file", "-e", f"{base}^{{commit}}").returncode:
+    sys.exit("gh: Not Found (HTTP 404)")
+if git("rev-parse", base).stdout == git("rev-parse", head).stdout:
+    print("identical")
+elif not git("merge-base", "--is-ancestor", base, head).returncode:
+    print("ahead")
+elif not git("merge-base", "--is-ancestor", head, base).returncode:
+    print("behind")
+else:
+    print("diverged")
+"""
+
+
+def run_pin_check(tmp_path, event, main_repo, base_sha=""):
     text = PIN_CHECK.read_text()
     assert text.count("actions/checkout@") == 1
+    assert text.endswith("          GH_TOKEN: ${{ github.token }}\n        shell: bash\n")
     script = textwrap.dedent(text.split("      - run: |\n", 1)[1].split("        env:\n", 1)[0])
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir(exist_ok=True)
+    gh = fake_bin / "gh"
+    gh.write_text(f"#!{sys.executable}\n{FAKE_GH}")
+    gh.chmod(0o755)
     return subprocess.run(
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
         cwd=tmp_path,
         env={
-            "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+            "PATH": os.pathsep.join((str(fake_bin), str(Path(sys.executable).parent), os.environ["PATH"])),
             "HOME": str(tmp_path),
             "GIT_CONFIG_NOSYSTEM": "1",
             "EVENT": event,
+            "BASE_SHA": base_sha,
+            "GITHUB_REPOSITORY": "agent-rails/agent-bailiff",
+            "GH_FAKE_REPO": str(main_repo),
+            "GH_FAKE_LOG": str(tmp_path / "gh.log"),
         },
         capture_output=True,
         text=True,
@@ -465,10 +530,15 @@ def run_pin_check(tmp_path, event):
     )
 
 
+def gh_calls(tmp_path):
+    log = tmp_path / "gh.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
 @pytest.mark.parametrize("event", ["pull_request", "schedule"])
 def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_against_that_parent(event, tmp_path):
     tip, merge = pin_check_repository(tmp_path, "main", "feature")
-    result = run_pin_check(tmp_path, event)
+    result = run_pin_check(tmp_path, event, tmp_path / "pr", tip)
     assert result.returncode == 0, result.stderr
     trusted, expected = (
         (tip, f"base-tip --root pr --base {tip}") if event == "pull_request" else (merge, "pull-request --root pr")
@@ -476,13 +546,96 @@ def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_again
     checked_out, ran = result.stdout.splitlines()
     assert checked_out.startswith(f"HEAD is now at {trusted[:7]}")
     assert ran == expected
+    calls = [f"api repos/agent-rails/agent-bailiff/compare/{tip}...refs/heads/main --jq .status"]
+    assert gh_calls(tmp_path) == (calls if event == "pull_request" else [])
 
 
 @pytest.mark.parametrize("parents", [("main",), ("main", "feature", "other")], ids=["one_parent", "three_parents"])
 def test_a_pull_request_head_without_exactly_two_parents_fails_before_any_verifier_runs(parents, tmp_path):
-    _, merge = pin_check_repository(tmp_path, *parents)
-    result = run_pin_check(tmp_path, "pull_request")
+    tip, merge = pin_check_repository(tmp_path, *parents)
+    result = run_pin_check(tmp_path, "pull_request", tmp_path / "pr", tip)
     assert result.returncode == 1
     assert result.stdout == ""
     assert f"pull request HEAD {merge} is not a merge commit with two parents" in result.stderr
     assert not (tmp_path / "trusted").exists()
+    assert gh_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("first_parent", "second_parent", "status"),
+    [("other", "feature", "diverged"), ("feature", "other", "diverged"), ("ahead", "feature", "behind")],
+    ids=["unrelated_branch", "pull_request_branch", "descendant_of_main"],
+)
+def test_a_pull_request_whose_first_parent_is_not_on_main_fails_before_any_verifier_runs(
+    first_parent, second_parent, status, tmp_path
+):
+    tip, _ = pin_check_repository(tmp_path, "main", "feature")
+    repo = tmp_path / "pr"
+    pin_check_git(repo, "checkout", "--quiet", "-b", "ahead", "main")
+    commit_verifier(repo, "ahead")
+    parent = pin_check_git(repo, "rev-parse", first_parent)
+    tree = pin_check_git(repo, "rev-parse", "feature^{tree}")
+    merge = pin_check_git(repo, "commit-tree", tree, "-p", parent, "-p", second_parent, "-m", "merge")
+    pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
+    result = run_pin_check(tmp_path, "pull_request", repo, tip)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert f"pull request first parent {parent} is not on main: compare status {status}" in result.stderr
+    assert not (tmp_path / "trusted").exists()
+
+
+def test_a_pull_request_whose_first_parent_github_does_not_know_fails_before_any_verifier_runs(tmp_path):
+    tip, _ = pin_check_repository(tmp_path, "main", "feature")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    pin_check_git(empty, "init", "--quiet")
+    result = run_pin_check(tmp_path, "pull_request", empty, tip)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "gh: Not Found (HTTP 404)" in result.stderr
+    assert not (tmp_path / "trusted").exists()
+
+
+@pytest.mark.parametrize("main_moved_again", [False, True], ids=["main_at_first_parent", "main_past_first_parent"])
+def test_a_pull_request_whose_head_lacks_mains_tip_runs_the_verifier_of_the_first_parent(main_moved_again, tmp_path):
+    tip, merge = pin_check_repository(tmp_path, "main", "feature")
+    repo = tmp_path / "pr"
+    merge_base = pin_check_git(repo, "merge-base", "main", "feature")
+    if main_moved_again:
+        pin_check_git(repo, "checkout", "--quiet", "main")
+        commit_verifier(repo, "later")
+        pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
+    result = run_pin_check(tmp_path, "pull_request", repo, merge_base)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
+
+
+def test_a_depth_2_checkout_asks_github_whether_the_first_parent_is_on_main(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    tip, merge = pin_check_repository(source, "main", "feature")
+    pin_check_git(source / "pr", "update-ref", "refs/pull/1/merge", merge)
+    merge_base = pin_check_git(source / "pr", "merge-base", "main", "feature")
+    shallow = tmp_path / "pr"
+    shallow.mkdir()
+    pin_check_git(shallow, "init", "--quiet")
+    pin_check_git(shallow, "fetch", "--quiet", "--depth", "2", f"file://{source / 'pr'}", "refs/pull/1/merge")
+    pin_check_git(shallow, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+    assert pin_check_git(shallow, "rev-parse", "--is-shallow-repository") == "true"
+    with pytest.raises(subprocess.CalledProcessError):
+        pin_check_git(shallow, "cat-file", "-e", f"{merge_base}^{{commit}}")
+    result = run_pin_check(tmp_path, "pull_request", source / "pr", merge_base)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
+    assert gh_calls(tmp_path) == [f"api repos/agent-rails/agent-bailiff/compare/{tip}...refs/heads/main --jq .status"]
+
+
+CODEOWNERS = ROOT / ".github" / "CODEOWNERS"
+
+
+def test_nested_attribute_files_and_submodule_config_need_the_owner():
+    entries = [line.split() for line in CODEOWNERS.read_text().splitlines() if line]
+    patterns = {pattern for pattern, *_ in entries}
+    assert {"**/.gitattributes", "/.gitmodules"} <= patterns
+    assert "/.gitattributes" not in patterns
+    assert all(owners == ["@voltagebots"] for _, *owners in entries)

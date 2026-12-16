@@ -49,8 +49,12 @@ from agent_bailiff.effector.catalog import Argument
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "v1.7.0"
-PLATFORMS = {("darwin", "arm64"): "darwin-arm64", ("linux", "x86_64"): "linux-amd64"}
+VERSION = "v1.8.1"
+PLATFORMS = {
+    ("darwin", "arm64"): "darwin-arm64",
+    ("linux", "x86_64"): "linux-amd64",
+    ("linux", "aarch64"): "linux-arm64",
+}
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
 AGENT_TOKEN = "Bearer agent-token"
 ROUTES = ToolRoutes(
@@ -95,7 +99,7 @@ def pinned_sha256(path):
 BINARY = gateway_binary()
 pytestmark = pytest.mark.skipif(
     BINARY is None,
-    reason="agentgateway v1.7.0 binary not cached; run adapters/agentgateway/scripts/fetch_gateway.sh",
+    reason="agentgateway v1.8.1 binary not cached; run adapters/agentgateway/scripts/fetch_gateway.sh",
 )
 
 ledger_path = test_custodian.ledger_path
@@ -214,13 +218,15 @@ def free_ports(count):
 
 
 class Gateway:
-    def __init__(self, binary, config, directory):
+    def __init__(self, binary, config, directory, process_group=None):
         self.port = config["gateways"]["default"]["port"] if "gateways" in config else config["mcp"]["port"]
         self.config_path = directory / "gateway.json"
         self.config_path.write_text(json.dumps(config))
         self.log_path = directory / "gateway.log"
         with open(self.log_path, "wb") as log:
-            self.process = subprocess.Popen([str(binary), "-f", str(self.config_path)], stdout=log, stderr=log)
+            self.process = subprocess.Popen(
+                [str(binary), "-f", str(self.config_path)], stdout=log, stderr=log, process_group=process_group
+            )
         try:
             self.wait_listening()
         except BaseException:
@@ -395,6 +401,8 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
         "statsAddr": f"127.0.0.1:{stats}",
         "readinessAddr": f"127.0.0.1:{readiness}",
     }
+    if "logging" in stack_options:
+        config["config"]["logging"] = stack_options["logging"]
     expected = GatewayExpectations(
         sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
     )
@@ -558,6 +566,71 @@ def record_redactor_calls(monkeypatch):
 
     monkeypatch.setattr(RedactorProcessor, "claim_response", recording)
     return seen
+
+
+SESSION_VALUES = {
+    "token_charset": "Session_from-the-agent-1",
+    "space": "session from-the-agent",
+    "quote": 'session"from-the-agent',
+    "equals": "session=from-the-agent",
+    "tab": "session\tfrom-the-agent",
+}
+LOG_FORMATS = pytest.mark.parametrize("stack_options", [{}, {"logging": {"format": "json"}}], ids=["text", "json"])
+
+
+def traced_call_line(gateway, trace):
+    deadline = time.monotonic() + 5
+    while True:
+        lines = [line for line in gateway.log().splitlines() if trace in line and "tools/call" in line]
+        if lines or time.monotonic() > deadline:
+            assert len(lines) == 1, gateway.log()
+            return lines[0]
+        time.sleep(0.05)
+
+
+def session_call(agent, value, nonce, trace):
+    request = make_request(nonce=nonce)
+    headers = {
+        **agent_headers(request),
+        "traceparent": f"00-{trace}-00f067aa0ba902b7-01",
+        "x-claude-code-session-id": value,
+    }
+    status, body = agent.call("deploy_service", request.args, headers)
+    assert status == 200 and body["result"] == text_result("deployed"), body
+
+
+@LOG_FORMATS
+@pytest.mark.parametrize("value", sorted(SESSION_VALUES))
+def test_the_reference_access_line_carries_no_session_identity_or_credential(stack, value):
+    session_call(stack["agent"], SESSION_VALUES[value], "n-1", TRACE)
+    line = traced_call_line(stack["gateway"], TRACE)
+    assert "agentgateway.session" not in line and "from-the-agent" not in line, line
+    assert "agentgateway.user" not in line and "agentgateway.group" not in line, line
+    assert DEPLOY_SECRET.decode() not in line and AGENT_TOKEN not in line, line
+
+
+@pytest.mark.parametrize("stack_options", [{"custodian": {"rate_limit": len(SESSION_VALUES)}}], ids=["calls"])
+@pytest.mark.parametrize("log_format", ["text", "json"])
+def test_without_its_removal_the_access_line_keeps_only_a_token_charset_session(stack, binary, workdir, log_format):
+    config = copy.deepcopy(stack["config"])
+    config["frontendPolicies"]["accessLog"]["remove"] = ["mcp.error.message"]
+    config["config"]["logging"] = {"format": log_format}
+    problems = validate_gateway_config(config, stack["expected"])
+    assert len(problems) == 1 and problems[0].startswith("frontendPolicies.accessLog.remove must include"), problems
+    gateway = start_gateway(binary, workdir / "session", config)
+    try:
+        agent = Agent(gateway.port)
+        lines = {}
+        for index, name in enumerate(sorted(SESSION_VALUES)):
+            trace = f"{TRACE[:-2]}{index:02x}"
+            session_call(agent, SESSION_VALUES[name], f"s-{index}", trace)
+            lines[name] = traced_call_line(gateway, trace)
+    finally:
+        gateway.stop()
+    logged = {name for name, line in lines.items() if "agentgateway.session" in line}
+    assert logged == {"token_charset"}, lines
+    assert SESSION_VALUES["token_charset"] in lines["token_charset"], lines
+    assert all("from-the-agent" not in lines[name] for name in SESSION_VALUES if name != "token_charset"), lines
 
 
 def test_an_echo_in_a_json_rpc_error_reaches_a_direct_client_but_not_the_access_log(stack, workdir, monkeypatch):
@@ -726,6 +799,65 @@ def test_max_buffer_size_bounds_an_mcp_result_body(stack, stack_options, monkeyp
     assert len(stack["upstream"].calls()) == 2
 
 
+def padded_call(request, size):
+    arguments = dict(request.args)
+    message = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "deploy_service", "arguments": arguments},
+    }
+    arguments["pad"] = ""
+    arguments["pad"] = "x" * (size - len(json.dumps(message).encode()))
+    assert len(json.dumps(message).encode()) == size
+    return message
+
+
+def test_a_request_body_over_the_buffer_limit_is_refused_before_decide(stack, monkeypatch):
+    checked = []
+    check_request = DecideProcessor.check_request
+
+    def recording(processor, message):
+        checked.append(message.method)
+        return check_request(processor, message)
+
+    monkeypatch.setattr(DecideProcessor, "check_request", recording)
+    request = make_request()
+    status, text = stack["agent"].exchange(padded_call(request, DEFAULT_BODY_LIMIT), agent_headers(request))
+    assert status == 200 and refused(_json_rpc(text), "malformed_request"), text
+    assert checked == ["tools/call"]
+    status, text = stack["agent"].exchange(padded_call(request, DEFAULT_BODY_LIMIT + 1), agent_headers(request))
+    assert (status, text) == (413, "request body too large")
+    assert checked == ["tools/call"]
+    assert stack["upstream"].calls() == []
+
+
+def test_a_stateless_call_without_a_session_sends_a_handshake_upstream_before_decide(stack, monkeypatch):
+    order = []
+    check_request = DecideProcessor.check_request
+
+    def recording(processor, message):
+        with stack["upstream"].lock:
+            order.append(f"decide:{message.method}")
+        return check_request(processor, message)
+
+    monkeypatch.setattr(DecideProcessor, "check_request", recording)
+    agent = Agent.__new__(Agent)
+    agent.url, agent.context, agent.session, agent.next_id = stack["agent"].url, None, None, 1
+    with stack["upstream"].lock:
+        stack["upstream"].requests.clear()
+    request = make_request()
+    call = {"jsonrpc": "2.0", "id": 5, "method": "tools/call"}
+    call["params"] = {"name": "deploy_service", "arguments": request.args}
+    headers = {**agent_headers(request), "mcp-protocol-version": "2025-11-25"}
+    status, text = agent.exchange(call, headers)
+    assert status == 200 and _json_rpc(text)["result"] == text_result("deployed"), text
+    with stack["upstream"].lock:
+        seen = [method for method, _ in stack["upstream"].requests]
+    assert order == ["decide:tools/call"]
+    assert seen == ["initialize", "notifications/initialized", "tools/call"]
+
+
 @pytest.mark.parametrize("stack_options", [{"max_buffer_size": 3 * MIB}], ids=["3MiB"])
 def test_an_oversize_result_is_refused_as_response_oversize_and_frees_its_entry(stack, workdir, monkeypatch):
     seen, scanned = [], []
@@ -770,7 +902,7 @@ def test_the_body_limit_does_not_bound_the_result_a_processor_returns(stack, mon
     assert status == 200 and body["result"] == json.loads(mutated), status
 
 
-def gateway_log_after_error_echo(stack, binary, directory, config):
+def start_gateway(binary, directory, config):
     admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
     config["config"].update(
         {
@@ -780,7 +912,11 @@ def gateway_log_after_error_echo(stack, binary, directory, config):
         }
     )
     directory.mkdir()
-    gateway = Gateway(binary, config, directory)
+    return Gateway(binary, config, directory)
+
+
+def gateway_log_after_error_echo(stack, binary, directory, config):
+    gateway = start_gateway(binary, directory, config)
     try:
         stack["upstream"].call_reply = error_echoing
         request = make_request()
@@ -1001,7 +1137,12 @@ BLOCKED = {
         -32602,
         "unknown resource",
     ),
-    "tasks/get": ({"taskId": "deploy/t1"}, -32602, "unknown resource"),
+    "tasks/get": ({"taskId": "deploy/t1"}, -32001, "method_refused"),
+    "tasks/update": ({"taskId": "deploy/t1", "inputResponses": {}}, -32001, "method_refused"),
+    "tasks/cancel": ({"taskId": "deploy/t1"}, -32001, "method_refused"),
+    "skills/list": ({}, -32001, "method_refused"),
+    "skills/get": ({"uri": "skill://s"}, -32001, "method_refused"),
+    "resources/directory/read": ({"uri": "file:///d"}, -32001, "method_refused"),
 }
 
 
@@ -1010,6 +1151,15 @@ def test_methods_outside_the_allowlist_never_reach_the_upstream(stack, method):
     params, code, message = BLOCKED[method]
     status, body = stack["agent"].post({"method": method, "params": params}, {"authorization": AGENT_TOKEN})
     assert body.get("error") == {"code": code, "message": message}, body
+    assert stack["upstream"].calls(method) == []
+
+
+@pytest.mark.parametrize(
+    "method", ["tasks/get", "tasks/update", "tasks/cancel", "skills/get", "resources/directory/read"]
+)
+def test_the_gateway_rejects_new_v1_8_methods_with_malformed_params_before_any_upstream_call(stack, method):
+    status, body = stack["agent"].post({"method": method, "params": {}}, {"authorization": AGENT_TOKEN})
+    assert (status, body.get("error")) == (500, {"code": -32603, "message": "failed to send message"}), body
     assert stack["upstream"].calls(method) == []
 
 

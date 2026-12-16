@@ -21,16 +21,15 @@ FRONTEND_KEYS = frozenset({"accessLog", "http"})
 MAX_BUFFER_SIZE = 2 * 1024 * 1024
 GATEWAY_LISTENER_KEYS = frozenset({"port", "tls"})
 GATEWAY_TLS_KEYS = frozenset({"cert", "key"})
-CONFIG_KEYS = frozenset({"adminAddr", "statsAddr", "readinessAddr", "logging", "tracing", "metrics", "workerThreads"})
+LISTENER_ADDRESS_KEYS = ("adminAddr", "statsAddr", "readinessAddr")
+CONFIG_KEYS = frozenset({*LISTENER_ADDRESS_KEYS, "logging"})
+LOOPBACK_ADDRESS = re.compile(r"(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})")
 LOGGING_KEYS = frozenset({"level", "format"})
-MCP_KEYS = frozenset(
-    {"port", "targets", "policies", "statefulMode", "prefixMode", "failureMode", "server", "sseKeepAlive"}
-    | {"dnsRebindingProtection"}
-)
-MCP_POLICY_KEYS = frozenset(
-    {"mcpGuardrails", "mcpAuthorization", "mcpAuthentication", "authorization", "cors", "csrf", "jwtAuth"}
-    | {"apiKey", "basicAuth", "localRateLimit", "timeout", "requestHeaderModifier"}
-)
+LOGGING_LEVELS = ("error", "warn", "info")
+LOGGING_FORMATS = ("text", "json")
+MCP_KEYS = frozenset({"port", "targets", "policies", "statefulMode", "dnsRebindingProtection"})
+DEFAULT_MCP_PORT = 3000
+MCP_POLICY_KEYS = frozenset({"mcpGuardrails", "mcpAuthorization", "timeout", "requestHeaderModifier"})
 TARGET_KEYS = frozenset({"name", "mcp", "sse", "stdio", "openapi", "policies"})
 TARGET_POLICY_KEYS = frozenset({"backendTLS"})
 TARGET_TLS_KEYS = frozenset({"root"})
@@ -51,6 +50,7 @@ CHAIN_HEADER_PREFIX = "x-bailiff-"
 REMOVE_PATH = "$.mcp.policies.requestHeaderModifier.remove"
 CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
+SESSION_LOG_FIELD = "agentgateway.session"
 
 REFUSAL_SHAPE = (
     "has(mcp.result.isError) && mcp.result.isError == true"
@@ -103,8 +103,8 @@ def validate_gateway_config(document: object, expected: GatewayExpectations) -> 
     config = document.get("config", {})
     if isinstance(config, dict):
         _only_keys(problems, "config", config, CONFIG_KEYS)
+        _check_listener_addresses(problems, config, _mcp_listener_port(document))
         _check_logging(problems, config.get("logging", {}))
-        _check_telemetry_fields(problems, config)
     else:
         problems.append("config must be an object")
     mcp = document.get("mcp")
@@ -112,6 +112,10 @@ def validate_gateway_config(document: object, expected: GatewayExpectations) -> 
         problems.append("the gateway config must have an mcp object")
         return tuple(problems)
     _only_keys(problems, "mcp", mcp, MCP_KEYS)
+    if "port" in mcp and not _is_valid_target_port(mcp["port"]):
+        problems.append("mcp.port must be an integer from 1 to 65535")
+    if "dnsRebindingProtection" in mcp and mcp["dnsRebindingProtection"] is not True:
+        problems.append("mcp.dnsRebindingProtection may only be the JSON boolean true")
     if "gateways" in document:
         _check_gateways(problems, document["gateways"], mcp)
     if mcp.get("statefulMode") != "stateless":
@@ -145,22 +149,54 @@ def _check_gateways(problems: list[str], gateways: object, mcp: Mapping[str, Any
         problems.append("mcp.port must be absent when gateways is set; it would keep a plaintext listener")
 
 
+def _check_listener_addresses(problems: list[str], config: Mapping[str, Any], mcp_port: int | None) -> None:
+    seen: dict[str, str] = {}
+    for key in LISTENER_ADDRESS_KEYS:
+        address = config.get(key)
+        match = LOOPBACK_ADDRESS.fullmatch(address) if isinstance(address, str) else None
+        if match is None or int(match.group(1)) > 65535:
+            problems.append(
+                f"config.{key} must be 127.0.0.1:PORT or [::1]:PORT; "
+                "agentgateway binds statsAddr and readinessAddr on every interface when they are absent"
+            )
+            continue
+        bound = match.group(0)
+        if bound in seen:
+            problems.append(f"config.{key} and config.{seen[bound]} both name {bound}; each needs its own")
+        seen.setdefault(bound, key)
+        if int(match.group(1)) == mcp_port:
+            problems.append(
+                f"config.{key} must not use port {mcp_port}; the MCP listener binds that port on every interface"
+            )
+
+
+def _mcp_listener_port(document: Mapping[str, Any]) -> int | None:
+    gateways = document.get("gateways")
+    mcp = document.get("mcp")
+    if isinstance(gateways, dict):
+        listener = gateways.get("default")
+        port = listener.get("port") if isinstance(listener, dict) else None
+    elif isinstance(mcp, dict):
+        port = mcp.get("port", DEFAULT_MCP_PORT)
+    else:
+        return None
+    return port if _is_valid_target_port(port) else None
+
+
 def _check_logging(problems: list[str], logging: object) -> None:
     if not isinstance(logging, dict) or not set(logging) <= LOGGING_KEYS:
         problems.append(
             "config.logging may set only level and format; its other keys add, filter or ship access-log fields "
             "outside frontendPolicies.accessLog"
         )
-
-
-def _check_telemetry_fields(problems: list[str], config: Mapping[str, Any]) -> None:
-    for key in ("tracing", "metrics"):
-        telemetry = config.get(key, {})
-        if not isinstance(telemetry, dict) or "fields" in telemetry:
-            problems.append(
-                f"config.{key} must be an object without fields; added fields can carry upstream error text "
-                "that frontendPolicies.accessLog does not remove"
-            )
+        return
+    if "level" in logging and logging["level"] not in LOGGING_LEVELS:
+        problems.append(
+            "config.logging.level must be error, warn or info; "
+            "more verbose levels and filter directives were not checked for credential output"
+        )
+    if "format" in logging and logging["format"] not in LOGGING_FORMATS:
+        problems.append("config.logging.format must be text or json")
 
 
 def _check_access_log(problems: list[str], frontend: object) -> None:
@@ -186,6 +222,12 @@ def _check_access_log(problems: list[str], frontend: object) -> None:
         problems.append(
             f"frontendPolicies.accessLog.remove is missing {', '.join(missing)}; "
             "upstream error text can echo a released credential"
+        )
+    if SESSION_LOG_FIELD not in remove:
+        problems.append(
+            f"frontendPolicies.accessLog.remove must include {SESSION_LOG_FIELD}; "
+            "agentgateway logs it from a header the agent sets, so an agent could write a value of its choosing "
+            "into the access log"
         )
 
 
@@ -222,6 +264,11 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
             _only_keys(problems, f"mcp target {name!r} policies", policies, TARGET_POLICY_KEYS)
             if "backendTLS" in policies:
                 _check_backend_tls(problems, name, policies["backendTLS"])
+    for name in sorted(set(seen) - expected.services):
+        problems.append(
+            f"mcp target {name!r} is not a gateway-bound service; check-config validates the transport "
+            "only of services the routes name, so this target's transport is not checked"
+        )
     for service in sorted(expected.services):
         target = seen.get(service)
         if target is None:

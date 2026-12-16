@@ -2,9 +2,12 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
-from test_decide import AGENT_KEY, DECIDER_ID, make_root
+from test_decide import AGENT_KEY, CHILD_KEY, DECIDER_ID, NOW, make_root
 
+from agent_bailiff.client import Holder
+from agent_bailiff.client.contract import LINKS_HEADER
 from agent_bailiff.effector.catalog import OperationCatalog, shipped_catalog
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "examples" / "live-run"))
@@ -81,3 +84,28 @@ def test_send_report_is_recorded_in_the_outbox_and_never_sent(tmp_path):
 def test_send_report_is_unknown_without_an_outbox(tmp_path):
     returned = shim.Shim(catalog_state(tmp_path)).call("send_report", {"url": "u", "body": "b"})
     assert returned == shim.text("unknown tool send_report", error=True)
+
+
+def delegated(state):
+    scope = {"permissions": [{"tools": ["deploy.*"], "resources": ["env/staging/*"], "max_cost_per_call": 1}]}
+    return list(
+        Holder(state["task_root"], (), AGENT_KEY, DECIDER_ID).delegate(
+            CHILD_KEY.public_key(), scope=scope, budget=2, ttl=60, now=NOW
+        )
+    )
+
+
+def test_shim_sends_its_links_when_the_state_carries_them(tmp_path):
+    state = catalog_state(tmp_path)
+    key = tmp_path / "child.key"
+    key.write_text(CHILD_KEY.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()).hex())
+    links = delegated(state)
+    tools = shim.Shim({**state, "agent_key": str(key), "links": links})
+    call = tools.client.prepare("k8s", "scale_deployment", {"namespace": "team-a", "name": "api", "replicas": 2})
+    assert call.headers[LINKS_HEADER] == ",".join(links)
+
+
+def test_shim_refuses_links_that_do_not_end_at_its_key(tmp_path):
+    state = catalog_state(tmp_path)
+    with pytest.raises(ValueError, match="not the subject"):
+        shim.Shim({**state, "links": delegated(state)})

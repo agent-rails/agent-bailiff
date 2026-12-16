@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from agent_warrant.identity import encode_public_key
+from agent_warrant.ledger import ReadOnlyLedger, TaskLedger
 from agent_warrant.task_root import issue_task_root
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_docket import AT, RunningSink, make_entry
@@ -1536,3 +1538,215 @@ def test_a_hop_no_report_reads_is_verified_and_exits_0(docket, pin_files, capsys
     code, out, err = list_tasks(docket, pin_files, "--json", capsys=capsys)
     assert (code, out) == (0, [])
     assert "1 records verified, 0 tasks" in err
+
+
+LEDGER_UID = os.geteuid()
+LEDGER_GID = os.getegid()
+
+
+@pytest.fixture
+def ledger_path(workdir):
+    directory = workdir / "ledger"
+    directory.mkdir(mode=0o750)
+    os.chown(directory, -1, LEDGER_GID)
+    os.chmod(directory, 0o750)
+    return directory / "ledger.db"
+
+
+@pytest.fixture
+def ledger(ledger_path):
+    writer = TaskLedger.create(ledger_path, shared_group=LEDGER_GID)
+    yield writer
+    writer.close()
+
+
+def ledger_flags(path):
+    return "--ledger", str(path), "--ledger-uid", str(LEDGER_UID), "--ledger-group", str(LEDGER_GID)
+
+
+def forged_revocation(docket):
+    docket.append("decide", make_entry(1, handles={"tenant": "zeta", "task": "task-z", "root": "root-z"}))
+    docket.append(
+        "control", make_entry(2, hop="control", decision="revoke", handles={"tenant": "zeta", "task": "task-z"})
+    )
+
+
+def test_a_control_revocation_the_ledger_never_applied_is_flagged(docket, pin_files, ledger, ledger_path, capsys):
+    forged_revocation(docket)
+    code, out, err = list_tasks(docket, pin_files, "--json", capsys=capsys)
+    assert code == 0, err
+    assert [row["revoked_by"] for row in json_rows(out)] == ["e-2"]
+    code, out, err = list_tasks(docket, pin_files, "--json", *ledger_flags(ledger_path), capsys=capsys)
+    assert code == cli.EXIT_LEDGER_MISMATCH, err
+    [row] = json_rows(out)
+    assert (row["revoked_by"], row["ledger_revoked"], row["ledger_mismatch"]) == ("e-2", False, True)
+    assert "1 tasks disagree with the ledger: 1 revoked in the docket only, 0 revoked in the ledger only" in err
+
+
+def test_the_table_shows_the_ledger_state_and_flags_a_disagreement(docket, pin_files, ledger, ledger_path, capsys):
+    forged_revocation(docket)
+    code, out, err = list_tasks(docket, pin_files, *ledger_flags(ledger_path), capsys=capsys)
+    assert code == cli.EXIT_LEDGER_MISMATCH, err
+    assert out[0].split("\t")[-3:] == ["STATE", "LEDGER", "CHECK"]
+    assert out[1].split("\t")[-3:] == ["revoked", "-", "mismatch"]
+
+
+def test_without_the_ledger_flag_rows_carry_no_ledger_fields(docket, pin_files, capsys):
+    forged_revocation(docket)
+    _, out, _ = list_tasks(docket, pin_files, "--json", capsys=capsys)
+    [row] = json_rows(out)
+    assert "ledger_revoked" not in row and "ledger_mismatch" not in row
+
+
+def revocation_handles(level, root):
+    return {
+        "task": {"tenant": "acme", "task": "task-c"},
+        "root": {"root": root.binding()},
+        "tenant": {"tenant": "acme"},
+    }[level]
+
+
+def revoke_in_ledger(ledger, level, root):
+    if level == "task":
+        ledger.revoke_task("acme", "task-c", AT)
+    elif level == "root":
+        ledger.revoke(root.binding(), AT)
+    else:
+        ledger.revoke_tenant("acme", AT)
+
+
+@pytest.mark.parametrize("level", ["task", "root", "tenant"])
+def test_a_revocation_the_ledger_applied_agrees(docket, pin_files, grant_pin_file, ledger, ledger_path, capsys, level):
+    root = task_root("task-c")
+    docket.grant(grant_of(root))
+    docket.append("decide", make_entry(2, handles={"tenant": "zeta", "task": "task-d", "root": "root-d"}))
+    docket.append("control", make_entry(3, hop="control", decision="revoke", handles=revocation_handles(level, root)))
+    revoke_in_ledger(ledger, level, root)
+    ledger.revoke_task("other", "task-c", AT)
+    ledger.revoke_tenant("other", AT)
+    arguments = ("--json", "--grant-pin", str(grant_pin_file), *ledger_flags(ledger_path))
+    code, out, err = list_tasks(docket, pin_files, *arguments, capsys=capsys)
+    assert code == 0, err
+    assert [
+        (row["task"], row["revoked_by"], row["ledger_revoked"], row["ledger_mismatch"]) for row in json_rows(out)
+    ] == [
+        ("task-d", None, False, False),
+        ("task-c", "e-3", True, False),
+    ]
+    assert "disagree with the ledger" not in err
+
+
+@pytest.mark.parametrize("level", ["task", "root", "tenant"])
+def test_a_revocation_only_the_ledger_holds_is_flagged(
+    docket, pin_files, grant_pin_file, ledger, ledger_path, capsys, level
+):
+    root = task_root("task-c")
+    docket.grant(grant_of(root))
+    revoke_in_ledger(ledger, level, root)
+    arguments = ("--json", "--grant-pin", str(grant_pin_file), *ledger_flags(ledger_path))
+    code, out, err = list_tasks(docket, pin_files, *arguments, capsys=capsys)
+    assert code == cli.EXIT_LEDGER_MISMATCH, err
+    [row] = json_rows(out)
+    assert (row["revoked_by"], row["ledger_revoked"], row["ledger_mismatch"]) == (None, True, True)
+    assert "1 tasks disagree with the ledger: 0 revoked in the docket only, 1 revoked in the ledger only" in err
+
+
+def test_a_ledger_disagreement_outranks_uncounted_records(docket, pin_files, ledger, ledger_path, capsys):
+    forged_revocation(docket)
+    docket.append("custodian", make_entry(3, hop="decide", handles={"tenant": "zeta", "task": "task-z"}))
+    code, _, err = list_tasks(docket, pin_files, *ledger_flags(ledger_path), capsys=capsys)
+    assert code == cli.EXIT_LEDGER_MISMATCH, err
+    assert "1 records claim a hop their writer is not pinned for" in err
+
+
+def test_a_ledger_disagreement_outranks_an_invalid_grant(
+    docket, pin_files, grant_pin_file, ledger, ledger_path, capsys
+):
+    forged_revocation(docket)
+    docket.grant(grant_of(task_root("task-c", key=FORGER_KEY)))
+    arguments = ("--grant-pin", str(grant_pin_file), *ledger_flags(ledger_path))
+    code, _, err = list_tasks(docket, pin_files, *arguments, capsys=capsys)
+    assert code == cli.EXIT_LEDGER_MISMATCH, err
+    assert "2 tasks, 0 verified, 1 unverified, 1 invalid grants" in err
+    assert "1 tasks disagree with the ledger: 1 revoked in the docket only, 0 revoked in the ledger only" in err
+
+
+def test_the_ledger_is_read_after_the_docket_scan(docket, pin_files, ledger, ledger_path, capsys, monkeypatch):
+    docket.append("decide", make_entry(1, handles={"tenant": "acme", "task": "task-a", "root": "root-a"}))
+    scan = cli.verify_records
+
+    def control_revokes_then_scan(*arguments, **options):
+        ledger.revoke_task("acme", "task-a", AT)
+        revocation = {"tenant": "acme", "task": "task-a"}
+        docket.append("control", make_entry(2, hop="control", decision="revoke", handles=revocation))
+        return scan(*arguments, **options)
+
+    monkeypatch.setattr(cli, "verify_records", control_revokes_then_scan)
+    code, out, err = list_tasks(docket, pin_files, "--json", *ledger_flags(ledger_path), capsys=capsys)
+    assert code == 0, err
+    [row] = json_rows(out)
+    assert (row["revoked_by"], row["ledger_revoked"], row["ledger_mismatch"]) == ("e-2", True, False)
+
+
+def close_writer(ledger, path):
+    ledger.close()
+
+
+def loosen_mode(ledger, path):
+    os.chmod(path, 0o644)
+
+
+def remove_file(ledger, path):
+    ledger.close()
+    path.unlink()
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        (close_writer, "ledger -wal file is missing: the writer is not holding the database open"),
+        (loosen_mode, "ledger file mode must be 0o640, found 0o644"),
+        (remove_file, "cannot inspect ledger file"),
+    ],
+)
+def test_an_unreadable_ledger_is_refused_and_prints_no_rows(
+    docket, pin_files, ledger, ledger_path, capsys, damage, reason
+):
+    forged_revocation(docket)
+    damage(ledger, ledger_path)
+    code, out, err = list_tasks(docket, pin_files, *ledger_flags(ledger_path), capsys=capsys)
+    assert (code, out) == (cli.EXIT_REFUSED, [])
+    assert f"docket tasks refused: cannot read the ledger {ledger_path}: {reason}" in err
+
+
+def test_a_ledger_owned_by_another_uid_is_refused(docket, pin_files, ledger, ledger_path, capsys):
+    forged_revocation(docket)
+    flags = ("--ledger", str(ledger_path), "--ledger-uid", str(LEDGER_UID + 1), "--ledger-group", str(LEDGER_GID))
+    code, out, err = list_tasks(docket, pin_files, *flags, capsys=capsys)
+    assert (code, out) == (cli.EXIT_REFUSED, [])
+    assert f"cannot read the ledger {ledger_path}: " in err
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        lambda path: ("--ledger", str(path)),
+        lambda path: ("--ledger", str(path), "--ledger-uid", str(LEDGER_UID)),
+        lambda path: ("--ledger-uid", str(LEDGER_UID), "--ledger-group", str(LEDGER_GID)),
+    ],
+)
+def test_the_ledger_flags_are_given_together(docket, pin_files, ledger, ledger_path, capsys, flags):
+    forged_revocation(docket)
+    code, out, err = list_tasks(docket, pin_files, *flags(ledger_path), capsys=capsys)
+    assert (code, out) == (cli.EXIT_REFUSED, [])
+    assert "docket tasks refused: --ledger, --ledger-uid and --ledger-group must be given together" in err
+
+
+def test_the_private_ledger_read_the_report_uses_keeps_its_shape():
+    query = inspect.getattr_static(ReadOnlyLedger, "_query", None)
+    assert inspect.isfunction(query), "agent_warrant ReadOnlyLedger._query is gone; docket tasks --ledger needs it"
+    parameters = [(parameter.name, parameter.kind) for parameter in inspect.signature(query).parameters.values()]
+    assert parameters == [
+        ("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        ("read", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    ]
