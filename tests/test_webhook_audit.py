@@ -2861,6 +2861,36 @@ def test_a_first_page_that_stays_throttled_gives_its_remedy_once(monkeypatch, pa
     )
 
 
+class ExpiresAfterFirstPage(FakeApi):
+    def __init__(self, manifests, path, clock):
+        super().__init__(manifests)
+        self.first_page = self.slices_path if path == "endpointslices" else path
+        self.objects[self.first_page] = {**self.objects[self.first_page], "metadata": {"continue": "next"}}
+        self.clock = clock
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path == self.first_page:
+            self.clock.append(NOW + 600)
+        return super().request(method, path, headers, body)
+
+
+@pytest.mark.parametrize(("path", "inventory", "grant"), FIRST_PAGES)
+def test_a_token_that_expires_between_list_pages_gives_its_remedy_once(path, inventory, grant):
+    manifests = manifests_in("webhook-ns")
+    now = [NOW]
+    api = ExpiresAfterFirstPage(manifests, path, now)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: now[-1]
+    )
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        f"webhook audit incomplete, cannot read the {inventory} list: the webhook audit token expired before GET "
+        f"{api.first_page} (next page); install a fresh token, then rerun audit"
+    )
+    assert api.reviews == []
+
+
 class LongTransportFailure(FakeApi):
     def request(self, method, path, headers, body, timeout=None, deadline=None):
         if path == NODES_PATH:

@@ -435,13 +435,17 @@ class ThrottleExhausted(RuntimeError):
     pass
 
 
+class TokenExpired(RuntimeError):
+    pass
+
+
 class PageFailed(RuntimeError):
     def __init__(self, failure: RuntimeError) -> None:
         super().__init__(str(failure))
         self.failure = failure
 
     def remedy(self, grant: str) -> str | None:
-        if isinstance(self.failure, ThrottleExhausted):
+        if isinstance(self.failure, ThrottleExhausted | TokenExpired):
             return None
         if isinstance(self.failure, RequestRefused) and self.failure.status == 403:
             return grant
@@ -645,7 +649,7 @@ class WebhookAudit:
             if stop.is_set():
                 raise RuntimeError(f"webhook audit stopped before {shown}; the audit has already failed")
             if expired(self._token, self._clock()):
-                raise RuntimeError(
+                raise TokenExpired(
                     f"the webhook audit token expired before {method} {shown}; install a fresh token, then rerun audit"
                 )
             timeout = min(TIMEOUT_SECONDS, self._remaining())
