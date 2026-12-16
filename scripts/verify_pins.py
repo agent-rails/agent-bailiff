@@ -44,6 +44,7 @@ WIDE_DIGESTS = tuple("@sha256:".encode(codec) for codec in WIDE_CODECS)
 WIDE_DIGEST_OVERLAP = max(len(digest) for digest in WIDE_DIGESTS) - 1
 ASCII_TEXT = re.compile(r"[\t\n\r\x20-\x7e]+")
 WIDE_TEXT = "is UTF-16 or UTF-32 text, which git grep cannot search for pins"
+GITATTRIBUTES = "is a .gitattributes file, which can make the checkout differ from the commit the pins are read from"
 GITHUB_HOST = "github.com"
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 TAG_DEPTH = 5
@@ -713,6 +714,9 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
             errors.append(f"{path}: is a submodule, and the pins inside it are not checked")
             continue
         if raw not in scope:
+            continue
+        if path.rpartition("/")[2] == ".gitattributes":
+            errors.append(f"{path}: {GITATTRIBUTES}")
             continue
         if checked_as_text(path) and int(size) > MAX_BLOB_BYTES:
             errors.append(f"{path}: is {size} bytes, over the {MAX_BLOB_BYTES} byte limit for a file with pins")

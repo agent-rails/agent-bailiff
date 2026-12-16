@@ -1424,6 +1424,9 @@ def test_a_wrong_pin_on_a_line_that_is_not_utf8_is_still_checked(repository, mon
     ]
 
 
+GITATTRIBUTES = "is a .gitattributes file, which can make the checkout differ from the commit the pins are read from"
+
+
 def test_a_wrong_pin_in_a_file_checked_out_in_another_encoding_is_still_checked(repository, tmp_path):
     (repository / "deploy").mkdir()
     (repository / "deploy" / "run.sh").write_bytes(
@@ -1441,8 +1444,36 @@ def test_a_wrong_pin_in_a_file_checked_out_in_another_encoding_is_still_checked(
     assert (clone / "deploy" / "run.sh").read_bytes()[:2] in (b"\xff\xfe", b"\xfe\xff")
     resolve, _ = upstream({("python", "3.13.18-slim"): NODE, ("docker.io/library/busybox", "1.37.0"): NODE})
     assert verify_pins.verify(clone, "HEAD^1", {"image": resolve, "action": resolve}) == [
-        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}"
+        f".gitattributes: {GITATTRIBUTES}",
+        f"python:3.13.18-slim@sha256:{ARBITRARY}: 3.13.18-slim resolves to sha256:{NODE}",
     ]
+
+
+@pytest.mark.parametrize("attributes", [".gitattributes", "app/.gitattributes"])
+def test_a_pin_that_only_appears_in_the_checkout_is_refused(attributes, repository, tmp_path):
+    hidden = f"FROM python:3.13.18@sha256:{ARBITRARY}\n"
+    target = "Dockerfile" if attributes.startswith("app/") else "app/Dockerfile"
+    commit(
+        repository,
+        {
+            attributes: f"{target} working-tree-encoding=UTF-16BE\n",
+            "app/Dockerfile": hidden,
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+        },
+    )
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "--quiet", str(repository), str(clone))
+    assert (clone / "app" / "Dockerfile").read_text() == hidden
+    resolve, calls = upstream(
+        {
+            ("python", "3.13.18-slim"): NODE,
+            ("docker.io/library/busybox", "1.37.0"): NODE,
+            ("actions/checkout", "v7.0.1"): CHECKOUT,
+        }
+    )
+    problems = verify_pins.verify(clone, None, {"image": resolve, "action": resolve})
+    assert problems == [f"{attributes}: {GITATTRIBUTES}"]
+    assert ("python", "3.13.18") not in calls
 
 
 def test_every_pin_is_resolved_without_a_base(repository):
