@@ -435,6 +435,16 @@ def start_bench(script, workdir, *arguments):
     return process, read
 
 
+def printed_pids(process, count=2):
+    line = process.stdout.readline()
+    fields = line.split()
+    if len(fields) == count and all(field.isdigit() for field in fields):
+        return [int(field) for field in fields]
+    process.kill()
+    _, errors = process.communicate()
+    raise AssertionError(f"the bench printed {line!r}, not {count} pids, and exited {process.returncode}: {errors}")
+
+
 def finish(process, read, pids):
     for pid in pids:
         try:
@@ -446,19 +456,27 @@ def finish(process, read, pids):
     os.close(read)
 
 
+def test_a_bench_that_dies_before_printing_its_pids_is_reported_with_its_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "GROUP_SCRIPT", "import sys\nsys.exit('bench died early')\n")
+
+    with pytest.raises(AssertionError, match="exited 1.*bench died early"):
+        test_the_bench_s_grouped_children_die_with_it(tmp_path, signal.SIGTERM)
+
+
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
 def test_the_bench_s_grouped_children_die_with_it(tmp_path, signum):
     workdir = tmp_path / "work"
     workdir.mkdir()
     process, read = start_bench(GROUP_SCRIPT, workdir, "kept", int(signum))
+    pgid = None
     try:
-        _child, pgid = process.stdout.readline().split()
+        _child, pgid = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert process.returncode == -signum, process.stderr.read()
         assert exited(read)
     finally:
-        finish(process, read, [int(pgid)])
+        finish(process, read, [] if pgid is None else [pgid])
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
@@ -467,55 +485,59 @@ def test_the_bench_s_workdir_is_removed_whichever_signal_ends_it(tmp_path, signu
     workdir.mkdir()
     (workdir / "kept").touch()
     process, read = start_bench(GROUP_SCRIPT, workdir, "kept", int(signum))
+    pgid = None
     try:
-        _child, pgid = process.stdout.readline().split()
+        _child, pgid = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert removed(workdir)
     finally:
-        finish(process, read, [int(pgid)])
+        finish(process, read, [] if pgid is None else [pgid])
 
 
 def test_the_bench_still_dies_by_sigterm_when_its_cleanup_fails(tmp_path):
     workdir = tmp_path / "work"
     workdir.mkdir()
     process, read = start_bench(GROUP_SCRIPT, workdir, "gone", int(signal.SIGTERM))
+    pgid = None
     try:
-        _child, pgid = process.stdout.readline().split()
+        _child, pgid = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert process.returncode == -signal.SIGTERM, process.stderr.read()
         assert exited(read)
     finally:
-        finish(process, read, [int(pgid)])
+        finish(process, read, [] if pgid is None else [pgid])
 
 
 def test_the_group_dies_when_its_leader_dies_before_the_bench(tmp_path):
     workdir = tmp_path / "work"
     workdir.mkdir()
     process, read = start_bench(LEADER_SCRIPT, workdir, "kept")
+    pgid = None
     try:
-        _child, pgid = process.stdout.readline().split()
+        _child, pgid = printed_pids(process)
 
         assert exited(read)
         assert process.poll() is None
     finally:
-        finish(process, read, [int(pgid)])
+        finish(process, read, [] if pgid is None else [pgid])
 
 
 def test_the_janitor_still_cleans_up_when_the_leader_dies_before_the_bench(tmp_path):
     workdir = tmp_path / "work"
     workdir.mkdir()
     process, read = start_bench(LEADER_THEN_BENCH_SCRIPT, workdir, "kept")
+    pgid = worker = None
     try:
-        worker, pgid = process.stdout.readline().split()
+        worker, pgid = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert process.returncode == -signal.SIGKILL, process.stderr.read()
         assert removed(workdir)
         assert exited(read)
     finally:
-        finish(process, read, [int(pgid), int(worker)])
+        finish(process, read, [] if pgid is None else [pgid, worker])
 
 
 def test_the_watcher_never_signals_the_group_after_the_janitor_reaps_its_leader(monkeypatch):
@@ -555,14 +577,15 @@ def test_the_group_leader_exits_when_the_janitor_is_killed(tmp_path):
     workdir.mkdir()
     process, read = start_bench(JANITOR_SCRIPT, workdir, "kept")
     leader_ended = False
+    pgid = None
     try:
-        janitor, pgid = map(int, process.stdout.readline().split())
+        janitor, pgid = printed_pids(process)
         os.kill(janitor, signal.SIGKILL)
         leader_ended = ended(pgid)
 
         assert leader_ended
     finally:
-        finish(process, read, [] if leader_ended else [pgid])
+        finish(process, read, [] if leader_ended or pgid is None else [pgid])
 
 
 def test_a_ps_that_times_out_is_asked_again_until_the_process_has_ended(monkeypatch):
@@ -585,7 +608,7 @@ def test_a_child_forked_from_the_bench_does_not_hold_off_the_janitor_s_cleanup(t
     process, read = start_bench(FORKED_SCRIPT, workdir, "kept")
     forked = None
     try:
-        forked, pgid = map(int, process.stdout.readline().split())
+        forked, pgid = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert process.returncode == -signal.SIGKILL, process.stderr.read()
@@ -606,7 +629,7 @@ def test_a_child_forked_while_the_group_starts_does_not_hold_off_the_janitor_s_c
     process, read = start_bench(EARLY_FORK_SCRIPT, workdir, "kept")
     forked = None
     try:
-        forked, pgid = map(int, process.stdout.readline().split())
+        forked, pgid = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert process.returncode == -signal.SIGKILL, process.stderr.read()
@@ -639,13 +662,14 @@ def test_a_scan_worker_the_bench_recorded_is_killed_with_it(tmp_path):
     workdir = tmp_path / "work"
     workdir.mkdir()
     process, read = start_bench(WORKER_SCRIPT, workdir, "kept")
+    pgid = worker = None
     try:
-        worker, pgid = process.stdout.readline().split()
+        worker, pgid = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert exited(read)
     finally:
-        finish(process, read, [int(pgid), int(worker)])
+        finish(process, read, [] if pgid is None else [pgid, worker])
 
 
 def test_a_recorded_pid_that_started_at_another_time_is_not_killed(tmp_path):
@@ -654,7 +678,7 @@ def test_a_recorded_pid_that_started_at_another_time_is_not_killed(tmp_path):
     process, read = start_bench(UNRELATED_SCRIPT, workdir, "kept")
     unrelated = None
     try:
-        unrelated, pgid = map(int, process.stdout.readline().split())
+        unrelated, pgid = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert removed(workdir)
@@ -929,7 +953,7 @@ def test_a_sigterm_stops_only_the_children_the_bench_tracks_and_lets_them_clean_
     process, read = start_bench(CHILDREN_SCRIPT, workdir, "kept", marker)
     bystander = None
     try:
-        mine, bystander = map(int, process.stdout.readline().split())
+        mine, bystander = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert process.returncode == -signal.SIGTERM, process.stderr.read()
@@ -953,15 +977,16 @@ def test_a_sigterm_runs_the_earlier_handler_once_and_still_ends_the_bench(tmp_pa
     marker = tmp_path / "marker"
     marker.touch()
     process, read = start_bench(CHAIN_SCRIPT, workdir, mode, marker)
+    pgid = None
     try:
-        pgid = int(process.stdout.readline())
+        [pgid] = printed_pids(process, 1)
         process.wait(EXIT_SECONDS)
 
         assert process.returncode == -signal.SIGTERM, process.stderr.read()
         assert marker.read_text().splitlines() == earlier_runs
         assert not workdir.exists()
     finally:
-        finish(process, read, [pgid])
+        finish(process, read, [] if pgid is None else [pgid])
 
 
 def test_the_janitor_removes_the_workdir_when_the_bench_cannot(tmp_path):
@@ -969,14 +994,15 @@ def test_the_janitor_removes_the_workdir_when_the_bench_cannot(tmp_path):
     workdir.mkdir()
     (workdir / "kept").touch()
     process, read = start_bench(GROUP_SCRIPT, workdir, "refused", int(signal.SIGTERM))
+    pgid = None
     try:
-        _child, pgid = process.stdout.readline().split()
+        _child, pgid = printed_pids(process)
         process.wait(EXIT_SECONDS)
 
         assert process.returncode == -signal.SIGTERM, process.stderr.read()
         assert removed(workdir)
     finally:
-        finish(process, read, [int(pgid)])
+        finish(process, read, [] if pgid is None else [pgid])
 
 
 def test_a_pipe_reports_a_child_exit_that_kill_zero_misses():
