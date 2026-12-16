@@ -78,6 +78,7 @@ MAX_LIST_OBJECTS = 25_000
 MAX_INVENTORY_OBJECTS = 50_000
 MAX_SLICE_BYTES = 1 << 20
 MAX_BOUND_GROUPS = 5_000
+MAX_CONTINUE_LENGTH = 4096
 NODE_NAME_MAX_LENGTH = 253
 LONG_NODE_NAME = f"webhook audit API returned a node name longer than {NODE_NAME_MAX_LENGTH} characters"
 GROUP_NAME_MAX_LENGTH = 1024
@@ -816,6 +817,11 @@ class WebhookAudit:
                 raise ValueError(f"webhook audit API returned {kind} with an invalid continue token")
             if not token:
                 return listed
+            if len(token) > MAX_CONTINUE_LENGTH:
+                raise ValueError(
+                    f"webhook audit API returned {kind} with a continue token longer than {MAX_CONTINUE_LENGTH} "
+                    "characters"
+                )
             digest = hashlib.sha256(token.encode(errors="surrogatepass")).digest()
             if digest in tokens:
                 raise ValueError(f"webhook audit API returned {kind} with a continue token it returned before")

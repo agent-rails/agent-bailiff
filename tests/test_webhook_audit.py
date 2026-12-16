@@ -2233,6 +2233,28 @@ def test_a_continue_token_the_list_already_returned_stops_the_audit_at_once(toke
     assert api.reviews == []
 
 
+@pytest.mark.parametrize("length", [4097, 1 << 16])
+def test_a_continue_token_past_its_bound_stops_the_audit_before_the_next_page(length):
+    manifests = manifests_in("webhook-ns")
+    api = RepeatedSliceTokens(manifests, ["x" * length])
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        f"{SLICES} EndpointSlices with a continue token longer than 4096 characters; rerun audit"
+    )
+    assert api.pages == 1
+    assert api.reviews == []
+
+
+def test_a_continue_token_at_its_bound_is_sent():
+    manifests = manifests_in("webhook-ns")
+    api = RepeatedSliceTokens(manifests, ["x" * 4096, ""])
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    assert any("no ready webhook pod" in problem for problem in audit.check())
+    assert api.pages == 2
+
+
 @pytest.mark.parametrize(
     ("page", "message"),
     [
