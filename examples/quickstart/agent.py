@@ -24,7 +24,7 @@ from agent_warrant.identity import encode_public_key
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
-from agent_bailiff.client import BailiffClient, Holder, Outcome, PreparedCall, Refused, Result
+from agent_bailiff.client import BailiffClient, Holder, Outcome, OutcomeUnknown, PreparedCall, Refused, Result
 from agent_bailiff.routes import ToolRoutes
 
 STATE = Path("/var/lib/bailiff")
@@ -189,6 +189,7 @@ def run_load(clients: int, calls: int) -> dict[str, Any]:
     key = load_key()
     start = threading.Barrier(clients + 1)
     samples: list[list[tuple[float, str]]] = [[] for _ in range(clients)]
+    details: list[list[str]] = [[] for _ in range(clients)]
     errors: list[BaseException] = []
 
     def drive(index: int) -> None:
@@ -200,6 +201,8 @@ def run_load(clients: int, calls: int) -> dict[str, Any]:
                 began = time.perf_counter()
                 outcome = client.call(SERVICE, "list_issues", {"owner": ORG, "repo": "demo"})
                 samples[index].append((time.perf_counter() - began, describe(outcome)))
+                if isinstance(outcome, OutcomeUnknown):
+                    details[index].append(outcome.detail)
             client.close()
         except BaseException as error:
             errors.append(error)
@@ -209,10 +212,12 @@ def run_load(clients: int, calls: int) -> dict[str, Any]:
     for thread in threads:
         thread.start()
     start.wait()
+    started_at = time.time()
     began = time.perf_counter()
     for thread in threads:
         thread.join()
     elapsed = time.perf_counter() - began
+    ended_at = time.time()
     if errors:
         raise ScenarioFailed(f"a load client failed: {errors[0]!r}")
     latencies = [latency for client in samples for latency, _ in client]
@@ -226,6 +231,9 @@ def run_load(clients: int, calls: int) -> dict[str, Any]:
         "p99_ms": round(percentile(latencies, 0.99) * 1000, 1),
         "outcomes": dict(sorted(outcomes.items())),
         "docket_unavailable_rate": round(outcomes["refused: docket_unavailable"] / len(latencies), 4),
+        "unknown_details": dict(Counter(detail for client in details for detail in client)),
+        "started_at": started_at,
+        "ended_at": ended_at,
     }
 
 
