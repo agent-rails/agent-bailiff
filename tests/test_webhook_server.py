@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 import json
 import socket
@@ -76,6 +77,69 @@ def test_pins_with_a_skew_within_the_bound_build_an_admission(skew):
 def test_pins_with_a_skew_outside_the_bound_are_refused(skew):
     with pytest.raises(ValueError, match=f"skew_seconds must be 0..{MAX_SKEW_SECONDS}"):
         _admission({**_pins(), "skew_seconds": skew, "enforce": True}, CATALOG)
+
+
+def _rendered(ca_pem, pins):
+    document = generate_manifests(
+        namespace="bailiff-webhook",
+        image="registry.example/bailiff@sha256:" + "a" * 64,
+        ca_pem=ca_pem,
+        pins=pins,
+        catalog=CATALOG,
+        deployers=["gitops"],
+        enforce=False,
+    )
+    config_map = next(item for item in document["items"] if item["kind"] == "ConfigMap")
+    deployment = next(item for item in document["items"] if item["kind"] == "Deployment")
+    return config_map["data"]["webhook.json"], deployment["spec"]["template"]
+
+
+def test_a_pins_change_rolls_the_webhook_pods(tmp_path):
+    issue_serving_certificate(tmp_path / "certs", NAME, "bailiff-webhook")
+    ca_pem = (tmp_path / "certs" / "ca.crt").read_bytes()
+    pins_json, template = _rendered(ca_pem, _pins())
+    changed_json, changed_template = _rendered(ca_pem, {**_pins(), "max_clearance_lifetime": 30})
+    for data, rendered in ((pins_json, template), (changed_json, changed_template)):
+        digest = rendered["metadata"]["annotations"]["bailiff.dev/pins-digest"]
+        assert digest == hashlib.sha256(data.encode()).hexdigest()
+    assert changed_json != pins_json
+    assert changed_template != template
+
+
+@pytest.mark.parametrize(
+    ("pins", "message"),
+    [
+        (
+            {key: value for key, value in _pins().items() if key != "skew_seconds"},
+            "webhook config fields or catalog digest do not match",
+        ),
+        ({**_pins(), "skew_seconds": 3}, "skew_seconds must be 0..2"),
+        ([], "pins must be an object"),
+    ],
+)
+def test_manifests_with_invalid_pins_is_a_usage_error(tmp_path, capsys, pins, message):
+    issue_serving_certificate(tmp_path / "certs", NAME, "bailiff-webhook")
+    (tmp_path / "pins.json").write_text(json.dumps(pins))
+    with pytest.raises(SystemExit) as error:
+        webhook_main(
+            [
+                "manifests",
+                "--namespace",
+                "bailiff-webhook",
+                "--image",
+                "registry.example/bailiff@sha256:" + "a" * 64,
+                "--ca",
+                str(tmp_path / "certs" / "ca.crt"),
+                "--pins",
+                str(tmp_path / "pins.json"),
+                "--deployer",
+                "gitops",
+            ]
+        )
+    assert error.value.code == 2
+    err = capsys.readouterr().err
+    assert f"agent-bailiff-webhook: error: {message}" in err
+    assert "Traceback" not in err
 
 
 def test_tls_review_and_manifest_keep_private_keys_out(tmp_path, monkeypatch):

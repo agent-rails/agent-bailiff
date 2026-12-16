@@ -170,9 +170,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if problems else 0
     catalog = OperationCatalog.load(args.catalog)
     if args.command == "manifests":
-        pins = _pins(args.pins)
-        _admission({**pins, "enforce": args.enforce}, catalog)
         try:
+            pins = _pins(args.pins)
+            _admission({**pins, "enforce": args.enforce}, catalog)
             generated = generate_manifests(
                 namespace=args.namespace,
                 image=args.image,
