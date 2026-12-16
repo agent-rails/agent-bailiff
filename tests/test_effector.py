@@ -664,7 +664,65 @@ def test_a_broken_token_logs_its_traceback_once_per_change(token_file, caplog):
         assert call(4)["content"][0]["text"] == "effector_token_unusable"
     assert len(tracebacks()) == 3
     events = [json.loads(r.getMessage())["event"] for r in caplog.records if r.name.endswith("server")]
-    assert events == ["effector_token_unusable"] * 6
+    assert events == ["effector_token_unusable"] * 2
+
+
+def token_refusal_events(caplog):
+    return [
+        json.loads(r.getMessage()) for r in caplog.records if r.getMessage().startswith('{"event": "effector_token_')
+    ]
+
+
+@pytest.mark.parametrize("reason", ["token_expired", "token_unusable", "token_unchecked"])
+def test_a_release_retried_while_its_token_is_refused_logs_one_event(token_file, caplog, reason):
+    clock = broken_clock if reason == "token_unchecked" else lambda: NOW + 2
+    if reason == "token_expired":
+        token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 600) + "\n")
+    if reason == "token_unusable":
+        os.chmod(token_file, 0o644)
+    instance, transport, docket = effector(token_file, clock=clock)
+    release = release_for()
+    other = release_for(clearance_for(op_id="op-other"))
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        for _ in range(100):
+            assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == f"effector_{reason}"
+        assert instance.call(scale_params(), other, NOW + 2)["content"][0]["text"] == f"effector_{reason}"
+    assert (transport.requests, docket.entries) == ([], [])
+    assert [(event["event"], event["op_id"]) for event in token_refusal_events(caplog)] == [
+        (f"effector_{reason}", "op-scale_deployment-3"),
+        (f"effector_{reason}", "op-other"),
+    ]
+
+
+def test_a_release_logs_its_token_refusal_again_for_a_new_reason(token_file, caplog):
+    os.chmod(token_file, 0o644)
+    instance, _, _ = effector(token_file)
+    release = release_for()
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unusable"
+        token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 600) + "\n")
+        os.chmod(token_file, 0o600)
+        for _ in range(2):
+            assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_expired"
+    assert [event["event"] for event in token_refusal_events(caplog)] == [
+        "effector_token_unusable",
+        "effector_token_expired",
+    ]
+
+
+def test_token_refusals_past_the_tracking_limit_are_logged_on_every_call(token_file, caplog, monkeypatch):
+    monkeypatch.setattr("agent_bailiff.effector.server.MAX_TRACKED_RELEASES", 1)
+    os.chmod(token_file, 0o644)
+    instance, _, _ = effector(token_file)
+    first, second = release_for(), release_for(clearance_for(op_id="op-other"))
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        for release in (first, second, first, second):
+            assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unusable"
+    assert [event["op_id"] for event in token_refusal_events(caplog)] == [
+        "op-scale_deployment-3",
+        "op-other",
+        "op-other",
+    ]
 
 
 def test_a_success_read_before_a_failure_does_not_clear_it_after(token_file, caplog, monkeypatch):
