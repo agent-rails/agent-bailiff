@@ -44,6 +44,7 @@ WIDE_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, code
 WIDE_DIGESTS = tuple("@sha256:".encode(codec) for codec in WIDE_CODECS)
 WIDE_DIGEST_OVERLAP = max(len(digest) for digest in WIDE_DIGESTS) - 1
 ASCII_TEXT = re.compile(r"[\t\n\r\x20-\x7e]+")
+WIDE_SAMPLE_BYTES = 32
 WIDE_TEXT = "is UTF-16 or UTF-32 text, which git grep cannot search for pins"
 GITATTRIBUTES = "is a .gitattributes file, which can make the checkout differ from the commit the pins are read from"
 SYMLINK = "is a symbolic link, and the pins in the file it points to may not be checked"
@@ -658,7 +659,9 @@ def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[
 
 
 def starts_as_wide_ascii(content: bytes, codec: str) -> bool:
-    head = content[: min(8, len(content) // 4 * 4)]
+    if len(content) < WIDE_SAMPLE_BYTES:
+        return False
+    head = content[:WIDE_SAMPLE_BYTES]
     try:
         return ASCII_TEXT.fullmatch(head.decode(codec)) is not None
     except UnicodeDecodeError:

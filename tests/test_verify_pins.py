@@ -2239,6 +2239,8 @@ READABLE_FILES = {
     "binary_over_the_size_cap": ("docs/blob.bin", random.Random(0).randbytes(verify_pins.MAX_BLOB_BYTES + 1)),
     "latin1_script": ("deploy/run.sh", f"docker run python:3.13.18-slim@sha256:{NODE} # caf\xe9\n".encode("latin-1")),
     "utf16_under_top_level_tests": ("tests/run.sh", WIDE_PIN.encode("utf-16")),
+    "short_utf16_looking_binary": ("docs/a.bin", b"a\0b\0"),
+    "utf32_looking_binary_header": ("docs/b.bin", b"\x20\0\0\0\x21\0\0\0" + random.Random(1).randbytes(64)),
 }
 
 
