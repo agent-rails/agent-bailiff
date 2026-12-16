@@ -404,7 +404,7 @@ def test_a_listener_address_on_the_mcp_listener_port_is_refused(listener, key, h
 @pytest.mark.parametrize("threads", [0, 1, 4, "4", None])
 def test_worker_threads_are_refused(threads):
     problems = problems_after(lambda config: config["config"].update(workerThreads=threads))
-    assert "config has keys check-config does not validate: workerThreads" in problems
+    assert "config has keys check-config does not validate: 'workerThreads'" in problems
 
 
 @pytest.mark.parametrize(
@@ -418,7 +418,7 @@ def test_worker_threads_are_refused(threads):
 )
 def test_mcp_keys_no_shipped_config_uses_are_refused(key, value):
     problems = problems_after(lambda config: config["mcp"].update({key: value}))
-    assert f"mcp has keys check-config does not validate: {key}" in problems
+    assert f"mcp has keys check-config does not validate: {key!r}" in problems
 
 
 @pytest.mark.parametrize("listener", ["mcp.port", "gateways"])
@@ -477,7 +477,7 @@ UNUSED_POLICIES = {
 def test_mcp_policies_no_shipped_config_uses_are_refused(name):
     key, value = UNUSED_POLICIES[name]
     problems = problems_after(lambda config: config["mcp"]["policies"].update({key: value}))
-    assert f"mcp.policies has keys check-config does not validate: {key}" in problems
+    assert f"mcp.policies has keys check-config does not validate: {key!r}" in problems
 
 
 @pytest.mark.parametrize(
@@ -501,11 +501,11 @@ def test_logging_that_adds_filters_or_ships_access_log_fields_is_refused(logging
 V1_8_KEYS = {
     "mcp.endpoints": (
         lambda config: config["mcp"].update(endpoints=[{"path": "/second", "targets": ["deploy"]}]),
-        "mcp has keys check-config does not validate: endpoints",
+        "mcp has keys check-config does not validate: 'endpoints'",
     ),
     "mcp.policies.compression": (
         lambda config: config["mcp"]["policies"].update(compression={"response": {"algorithms": ["zstd"]}}),
-        "mcp.policies has keys check-config does not validate: compression",
+        "mcp.policies has keys check-config does not validate: 'compression'",
     ),
     "frontendPolicies.http.normalize": (
         lambda config: config["frontendPolicies"].update(http={"maxBufferSize": 2 * 1024 * 1024, "normalize": {}}),
@@ -513,19 +513,19 @@ V1_8_KEYS = {
     ),
     "config.database": (
         lambda config: config["config"].update(database={"url": "postgres://bailiff@127.0.0.1/logs"}),
-        "config has keys check-config does not validate: database",
+        "config has keys check-config does not validate: 'database'",
     ),
     "config.fileAccess": (
         lambda config: config["config"].update(fileAccess={"allow": ["/etc"]}),
-        "config has keys check-config does not validate: fileAccess",
+        "config has keys check-config does not validate: 'fileAccess'",
     ),
     "config.dns": (
         lambda config: config["config"].update(dns={"maxTtl": "1h"}),
-        "config has keys check-config does not validate: dns",
+        "config has keys check-config does not validate: 'dns'",
     ),
     "config.standardAttributes": (
         lambda config: config["config"].update(standardAttributes={"user": "request.headers.authorization"}),
-        "config has keys check-config does not validate: standardAttributes",
+        "config has keys check-config does not validate: 'standardAttributes'",
     ),
     "config.logging.database": (
         lambda config: config["config"].update(logging={"database": {"enabled": True}}),
@@ -586,7 +586,7 @@ def test_any_tracing_or_metrics_block_is_refused(key, telemetry):
         config["config"][key] = telemetry
 
     assert any(
-        problem == f"config has keys check-config does not validate: {key}" for problem in problems_after(change)
+        problem == f"config has keys check-config does not validate: {key!r}" for problem in problems_after(change)
     )
 
 
@@ -1379,6 +1379,51 @@ def test_check_config_refuses_and_lists_problems(owned_files):
     result = run_check(owned_files, config)
     assert result.returncode == 1
     assert "failClosed" in result.stderr
+
+
+HOSTILE_NAMES = {
+    "ansi": "\x1b[2J\x1b[32mcheck-config ok",
+    "newline": "a\ncheck-config refused: fake",
+    "carriage return": "a\rb",
+    "bidi": "‮evil",
+    "nul": "a\x00b",
+}
+NAME_PLACES = {
+    "mcp key": lambda config, name: config["mcp"].update({name: 1}),
+    "target key": lambda config, name: config["mcp"]["targets"][0].update({name: 1}),
+    "target name": lambda config, name: config["mcp"]["targets"].append(
+        {"name": name, "mcp": {"host": "http://127.0.0.1:9/mcp"}}
+    ),
+    "credential header path": lambda config, name: config["mcp"].update({name: "X-Api-Key"}),
+    "decide allowlist": lambda config, name: processors(config)[DECIDE]["requestHeaders"]["allowed"].append(name),
+    "removed chain header": lambda config, name: config["mcp"]["policies"]["requestHeaderModifier"]["remove"].append(
+        f"x-bailiff-{name}"
+    ),
+}
+
+
+@pytest.mark.parametrize("place", sorted(NAME_PLACES))
+@pytest.mark.parametrize("name", sorted(HOSTILE_NAMES))
+def test_names_from_the_config_are_printed_escaped(place, name):
+    problems = problems_after(lambda config: NAME_PLACES[place](config, HOSTILE_NAMES[name]))
+    assert problems
+    assert all(problem.isprintable() for problem in problems), problems
+
+
+def test_a_flood_of_unknown_keys_lists_only_the_first_few():
+    keys = {f"k{index:05d}": 0 for index in range(50_000)}
+    problems = problems_after(lambda config: config["mcp"].update(keys))
+    listed = ", ".join(repr(f"k{index:05d}") for index in range(10))
+    assert problems == (f"mcp has keys check-config does not validate: {listed} and 49990 more",)
+
+
+def test_check_config_prints_a_bounded_number_of_problems(owned_files):
+    config = gateway_config()
+    config["mcp"]["targets"].extend({"name": f"t{index}"} for index in range(10_000))
+    result = run_check(owned_files, config)
+    lines = result.stderr.splitlines()
+    assert (result.returncode, len(lines)) == (1, 51), result.stderr[-500:]
+    assert lines[-1] == "check-config refused: and 9950 more problems"
 
 
 @pytest.mark.parametrize("text", ["{", '{"mcp": {}, "mcp": {}}', '{"mcp": NaN}'])

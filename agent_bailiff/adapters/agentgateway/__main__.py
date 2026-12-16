@@ -13,6 +13,7 @@ from agent_bailiff.routes import ToolRoutes
 from agent_bailiff.strict_json import parse_strict_json
 
 MAX_CONFIG_BYTES = 1 << 20
+MAX_PRINTED_PROBLEMS = 50
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -63,8 +64,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"check-config refused: {exc}", file=sys.stderr)
         return 1
     problems = validate_gateway_config(document, expected)
-    for problem in problems:
+    for problem in problems[:MAX_PRINTED_PROBLEMS]:
         print(f"check-config refused: {problem}", file=sys.stderr)
+    if len(problems) > MAX_PRINTED_PROBLEMS:
+        print(f"check-config refused: and {len(problems) - MAX_PRINTED_PROBLEMS} more problems", file=sys.stderr)
     if problems:
         return 1
     print("ok")

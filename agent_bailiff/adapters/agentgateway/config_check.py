@@ -55,6 +55,7 @@ SESSION_LOG_FIELD = "agentgateway.session"
 HOST_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
 MAX_HOST_NAME = 253
 APPROVED_HOST_FLAGS = {"stack_hosts": "--stack-host", "upstream_hosts": "--upstream-host"}
+MAX_LISTED_KEYS = 10
 
 REFUSAL_SHAPE = (
     "has(mcp.result.isError) && mcp.result.isError == true"
@@ -528,7 +529,7 @@ def _check_header_filter(problems: list[str], label: str, header_filter: object)
         return
     _only_keys(problems, f"the {label} processor requestHeaders", header_filter, HEADER_FILTER_KEYS)
     names = {name.lower() for name in allowed}
-    extra = sorted(name for name in allowed if name.lower() not in CALL_HEADERS)
+    extra = sorted(repr(name) for name in allowed if name.lower() not in CALL_HEADERS)
     if extra:
         problems.append(f"the {label} processor allowlist forwards headers it must not see: {', '.join(extra)}")
     missing = sorted(REQUIRED_HEADERS - names)
@@ -538,7 +539,7 @@ def _check_header_filter(problems: list[str], label: str, header_filter: object)
     if not isinstance(disallowed, list) or not all(isinstance(name, str) for name in disallowed):
         problems.append(f"the {label} processor requestHeaders disallowed must be a list of names")
         return
-    dropped = sorted(name for name in disallowed if name.lower() in CALL_HEADERS)
+    dropped = sorted(repr(name) for name in disallowed if name.lower() in CALL_HEADERS)
     if dropped:
         problems.append(f"the {label} processor disallowed list drops chain headers: {', '.join(dropped)}")
 
@@ -563,7 +564,7 @@ def _check_header_modifier(problems: list[str], modifier: object, credential_hea
     missing = sorted(required - names)
     if missing:
         problems.append(f"mcp.policies.requestHeaderModifier remove is missing {', '.join(missing)}")
-    chain = sorted(name for name in names if name.startswith(CHAIN_HEADER_PREFIX) or name == TRACEPARENT_HEADER)
+    chain = sorted(repr(name) for name in names if name.startswith(CHAIN_HEADER_PREFIX) or name == TRACEPARENT_HEADER)
     if chain:
         problems.append(f"mcp.policies.requestHeaderModifier must not remove chain headers: {', '.join(chain)}")
 
@@ -578,7 +579,7 @@ def _check_credential_headers(problems: list[str], document: object, headers: fr
             continue
         for header, pattern in patterns.items():
             if pattern.search(text):
-                problems.append(f"credential header {header} appears in the gateway config at {path}")
+                problems.append(f"credential header {header} appears in the gateway config at {path!r}")
 
 
 def _strings(value: object, path: str) -> Iterator[tuple[str, str]]:
@@ -594,6 +595,9 @@ def _strings(value: object, path: str) -> Iterator[tuple[str, str]]:
 
 
 def _only_keys(problems: list[str], label: str, mapping: Mapping[str, Any], allowed: frozenset[str]) -> None:
-    unknown = sorted(str(key) for key in mapping if key not in allowed)
-    if unknown:
-        problems.append(f"{label} has keys check-config does not validate: {', '.join(unknown)}")
+    unknown = sorted(repr(str(key)) for key in mapping if key not in allowed)
+    if not unknown:
+        return
+    listed = ", ".join(unknown[:MAX_LISTED_KEYS])
+    more = f" and {len(unknown) - MAX_LISTED_KEYS} more" if len(unknown) > MAX_LISTED_KEYS else ""
+    problems.append(f"{label} has keys check-config does not validate: {listed}{more}")
