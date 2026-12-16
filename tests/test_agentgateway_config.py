@@ -1066,6 +1066,7 @@ ONLY_MCP_EXAMPLE = GatewayExpectations(**{**EXPECTED.__dict__, "upstream_hosts":
         ({"host": "https://10.0.0.5:8443/mcp"}, "10.0.0.5"),
         ({"host": "http://127.0.0.1:8080/mcp"}, "127.0.0.1"),
         ({"host": "[::1]", "port": 8080, "path": "/mcp"}, "::1"),
+        ({"host": "https://mcp.example.com../mcp"}, "mcp.example.com.."),
     ],
 )
 def test_a_gateway_bound_target_to_a_host_no_one_approved_is_refused(target, host):
@@ -1082,6 +1083,65 @@ def test_an_approved_host_is_accepted_on_any_port_and_path_without_case_or_a_tra
     config = gateway_config()
     config["mcp"]["targets"][0].update(mcp={"host": host})
     assert validate_gateway_config(config, ONLY_MCP_EXAMPLE) == ()
+
+
+NOT_HOSTS = {
+    "a url": "https://mcp.example.com",
+    "a wildcard": "*",
+    "a percent escape": "mcp%2eexample.com",
+    "a leading space": " mcp.example.com",
+    "a tab": "mcp.example.com\t",
+    "a dot": ".",
+    "two dots": "..",
+    "empty": "",
+    "two trailing dots": "mcp.example.com..",
+    "an empty label": "mcp..example.com",
+    "a port": "mcp.example.com:443",
+    "the kelvin sign": "K.example",
+    "a non-ascii name": "bücher.example",
+    "a short ipv4 address": "127.1",
+    "a hex ipv4 address": "0x7f.0.0.1",
+    "an ipv4 address with a leading zero": "010.0.0.1",
+    "an ipv4 address in brackets": "[127.0.0.1]",
+    "a scoped ipv6 address": "fe80::1%eth0",
+    "a label starting with a hyphen": "-mcp.example.com",
+}
+
+
+@pytest.mark.parametrize("field", ["stack_hosts", "upstream_hosts"])
+@pytest.mark.parametrize("name", sorted(NOT_HOSTS))
+def test_an_approved_host_that_is_not_a_host_name_or_ip_address_is_refused(field, name):
+    with pytest.raises(ValueError, match="must be an ASCII DNS host name or an IP address"):
+        GatewayExpectations(**{**EXPECTED.__dict__, field: frozenset({NOT_HOSTS[name]})})
+
+
+def test_approved_hosts_are_normalized_once():
+    expected = GatewayExpectations(
+        **{
+            **EXPECTED.__dict__,
+            "upstream_hosts": frozenset({"MCP.Example.COM.", "[::1]", "2001:DB8:0::1", "10.0.0.5"}),
+            "stack_hosts": frozenset({"Stub-Upstream"}),
+        }
+    )
+    assert expected.upstream_hosts == {"mcp.example.com", "::1", "2001:db8::1", "10.0.0.5"}
+    assert expected.stack_hosts == {"stub-upstream"}
+
+
+@pytest.mark.parametrize(
+    ("name", "host"),
+    [("[2001:db8::1]", "https://[2001:DB8:0:0::1]:8443/mcp"), ("2001:db8::1", "https://[2001:db8::1]/mcp")],
+)
+def test_an_approved_ipv6_address_matches_with_or_without_brackets_in_any_form(name, host):
+    expected = GatewayExpectations(**{**EXPECTED.__dict__, "upstream_hosts": frozenset({name})})
+    config = gateway_config(upstream=host)
+    assert validate_gateway_config(config, expected) == ()
+
+
+def test_check_config_refuses_an_upstream_host_that_is_a_url(owned_files):
+    arguments = ("--no-stack-hosts", "--upstream-host", "127.0.0.1", "--upstream-host", "https://mcp.example.com")
+    result = run_check(owned_files, gateway_config(), arguments=arguments)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "check-config refused: --upstream-host 'https://mcp.example.com' must be" in result.stderr
 
 
 def test_a_stack_host_is_approved_without_an_upstream_host():

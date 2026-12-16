@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import urllib.parse
@@ -51,6 +52,9 @@ REMOVE_PATH = "$.mcp.policies.requestHeaderModifier.remove"
 CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
 SESSION_LOG_FIELD = "agentgateway.session"
+HOST_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+MAX_HOST_NAME = 253
+APPROVED_HOST_FLAGS = {"stack_hosts": "--stack-host", "upstream_hosts": "--upstream-host"}
 
 REFUSAL_SHAPE = (
     "has(mcp.result.isError) && mcp.result.isError == true"
@@ -92,10 +96,8 @@ class GatewayExpectations:
             raise ValueError("services must be a non-empty set of non-empty str")
         if not all(isinstance(item, str) and HEADER_NAME.fullmatch(item) for item in self.credential_headers):
             raise ValueError("credential_headers must be HTTP field names")
-        if not all(isinstance(item, str) and item for item in self.stack_hosts):
-            raise ValueError("stack_hosts must be a set of non-empty str")
-        if not all(isinstance(item, str) and item for item in self.upstream_hosts):
-            raise ValueError("upstream_hosts must be a set of non-empty str")
+        for field, flag in APPROVED_HOST_FLAGS.items():
+            object.__setattr__(self, field, frozenset(_approved_host(name, flag) for name in getattr(self, field)))
 
 
 def validate_gateway_config(document: object, expected: GatewayExpectations) -> tuple[str, ...]:
@@ -347,7 +349,39 @@ def _is_valid_target_path(path: object) -> bool:
 
 
 def _names_host(host: str, names: frozenset[str]) -> bool:
-    return host.rstrip(".") in {name.lower().rstrip(".") for name in names}
+    canonical = _canonical_host(host)
+    return canonical is not None and canonical in names
+
+
+def _approved_host(name: object, flag: str) -> str:
+    host = _canonical_host(name) if isinstance(name, str) else None
+    if host is None:
+        raise ValueError(
+            f"{flag} {name!r} must be an ASCII DNS host name or an IP address, without a scheme, port or path; "
+            "write an internationalized host in its IDNA form"
+        )
+    return host
+
+
+def _canonical_host(text: str) -> str | None:
+    if not text.isascii():
+        return None
+    bracketed = text.startswith("[") and text.endswith("]")
+    host = text[1:-1] if bracketed else text.lower().removesuffix(".")
+    try:
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
+        return None
+    if bracketed:
+        return str(address) if isinstance(address, ipaddress.IPv6Address) else None
+    if address is not None:
+        return str(address)
+    labels = host.split(".")
+    if len(host) > MAX_HOST_NAME or not all(HOST_LABEL.fullmatch(label) for label in labels) or labels[-1].isdigit():
+        return None
+    return host
 
 
 def _has_backend_root(target: Mapping[str, Any]) -> bool:
