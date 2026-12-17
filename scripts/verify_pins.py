@@ -407,7 +407,7 @@ def local_directory(root: Path, value: object) -> bool:
     return resolved.is_relative_to(root.resolve()) and resolved.is_dir()
 
 
-def build_errors(root: Path, path: str, name: str, build: object, seen: set[str]) -> list[str]:
+def build_errors(root: Path, path: str, name: str, build: object, seen: set[str], files: Collection[str]) -> list[str]:
     prefix = f"{path}: service {name}"
     if not isinstance(build, Mapping):
         return [f"{prefix}: cannot check a build that is not a mapping: {build}"]
@@ -433,11 +433,10 @@ def build_errors(root: Path, path: str, name: str, build: object, seen: set[str]
     if inline is not None:
         return errors + dockerfile_errors(f"{prefix}: dockerfile_inline", str(inline))
     dockerfile = build.get("dockerfile", "Dockerfile")
-    real_root = root.resolve()
     file = (Path(str(context)) / str(dockerfile)).resolve()
-    if not file.is_relative_to(real_root) or not file.is_file():
-        return [*errors, f"{prefix}: Dockerfile is not a file in the repository: {dockerfile}"]
-    relative = file.relative_to(real_root).as_posix()
+    relative = file.relative_to(root.resolve(), walk_up=True).as_posix()
+    if relative not in files:
+        return [*errors, f"{prefix}: Dockerfile is not a tracked file in the repository: {dockerfile}"]
     if relative.startswith("tests/") and not path.startswith("tests/"):
         return [*errors, f"{prefix}: {UNDER_TESTS}: {relative}"]
     if relative in seen:
@@ -460,7 +459,11 @@ def volume_errors(prefix: str, volumes: object) -> list[str]:
 
 
 def compose_errors(
-    root: Path, path: str, text: str, services: Callable[[], Mapping[str, Mapping[str, object]]]
+    root: Path,
+    path: str,
+    text: str,
+    services: Callable[[], Mapping[str, Mapping[str, object]]],
+    files: Collection[str],
 ) -> list[str]:
     candidates = [
         (number, line)
@@ -479,7 +482,7 @@ def compose_errors(
         if "image" in service and not allowed_image(service):
             errors.append(f"{path}: service {name}: {UNPINNED}: image: {service.get('image')}")
         if "build" in service:
-            errors += build_errors(root, path, name, service["build"], seen)
+            errors += build_errors(root, path, name, service["build"], seen, files)
         if "volumes" in service:
             errors += volume_errors(f"{path}: service {name}", service["volumes"])
         if "models" in service:
@@ -819,6 +822,7 @@ def site_errors(root: Path, deadline: float) -> list[str]:
     for path, text in texts.items():
         unreadable += yaml_errors(path, text) + link_errors(root, path, text, texts)
     errors += unreadable
+    files = set(tracked(root, deadline=deadline))
     for path, text in texts.items():
         errors += syntax_arg_errors(path, text)
         resolver: Callable[[], Mapping[str, Mapping[str, object]]] = partial(
@@ -829,7 +833,7 @@ def site_errors(root: Path, deadline: float) -> list[str]:
             resolver = not_compose
         if unreadable:
             resolver = unresolved
-        errors += compose_errors(root, path, text, resolver)
+        errors += compose_errors(root, path, text, resolver, files)
     for path in tracked(root, ".github/workflows", deadline=deadline):
         if (text := readable(root, path, errors)) is not None:
             errors += yaml_errors(path, text) + workflow_errors(path, text)

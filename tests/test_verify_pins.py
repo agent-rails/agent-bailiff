@@ -298,6 +298,7 @@ def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
                     "worker": {"image": "worker:dev", "build": BUILD, "pull_policy": "never"},
                 }
             ),
+            ROOT_FILES,
         )
         == []
     )
@@ -321,7 +322,7 @@ def test_a_compose_file_may_use_pinned_images_and_images_it_builds():
 )
 def test_a_compose_image_that_is_not_one_literal_pin_is_refused(line):
     text = f"services:\n  app:\n    environment:\n      build: .\n{line}\n  other:\n    build: .\n"
-    assert verify_pins.compose_errors(ROOT, "compose.yaml", text, local_services({})) == [
+    assert verify_pins.compose_errors(ROOT, "compose.yaml", text, local_services({}), ROOT_FILES) == [
         f"compose.yaml:5: {UNPINNED}: {line.strip()}"
     ]
 
@@ -355,6 +356,7 @@ def local_services(services):
 
 
 BUILD = {"context": str(ROOT), "dockerfile": "examples/quickstart/Dockerfile"}
+ROOT_FILES = {"examples/quickstart/Dockerfile"}
 
 
 def service(policy, build=True, image="app:dev"):
@@ -371,7 +373,10 @@ APP_IMAGE = "services:\n  app:\n    image: app:dev\n"
 
 @pytest.mark.parametrize("policy", ["build", "never"])
 def test_an_image_built_locally_that_is_never_pulled_is_allowed(policy):
-    assert verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, local_services({"app": service(policy)})) == []
+    assert (
+        verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, local_services({"app": service(policy)}), ROOT_FILES)
+        == []
+    )
 
 
 @pytest.mark.parametrize(
@@ -385,14 +390,14 @@ def test_an_image_built_locally_that_is_never_pulled_is_allowed(policy):
     ],
 )
 def test_an_image_that_is_not_built_and_never_pulled_in_the_resolved_file_is_refused(services):
-    errors = verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, local_services(services))
+    errors = verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, local_services(services), ROOT_FILES)
     assert len(errors) == 1
     assert errors[0].startswith("c.yaml: service ")
     assert errors[0].endswith(f"{UNPINNED}: image: app:dev")
 
 
 def test_a_literal_image_line_that_resolves_to_no_service_is_refused():
-    assert verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, local_services({})) == [
+    assert verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, local_services({}), ROOT_FILES) == [
         f"c.yaml:3: {UNPINNED}: image: app:dev"
     ]
 
@@ -400,7 +405,7 @@ def test_a_literal_image_line_that_resolves_to_no_service_is_refused():
 @pytest.mark.parametrize("line", ['image: "app:dev" # c', "image: 'app:dev'", "image: app:dev # c"])
 def test_a_quoted_or_commented_literal_that_resolves_to_a_safe_image_is_allowed(line):
     text = f"services:\n  app:\n    {line}\n"
-    assert verify_pins.compose_errors(ROOT, "c.yaml", text, local_services({"app": service("never")})) == []
+    assert verify_pins.compose_errors(ROOT, "c.yaml", text, local_services({"app": service("never")}), ROOT_FILES) == []
 
 
 def test_every_resolved_image_is_checked_not_only_the_literal_lines():
@@ -411,7 +416,7 @@ def test_every_resolved_image_is_checked_not_only_the_literal_lines():
         "ok": {"image": PINNED},
         "bare": {"build": BUILD},
     }
-    assert verify_pins.compose_errors(ROOT, "c.yaml", text, local_services(services)) == [
+    assert verify_pins.compose_errors(ROOT, "c.yaml", text, local_services(services), ROOT_FILES) == [
         f"c.yaml: service evil: {UNPINNED}: image: evil:latest"
     ]
 
@@ -419,15 +424,15 @@ def test_every_resolved_image_is_checked_not_only_the_literal_lines():
 def test_a_file_without_image_lines_include_or_extends_is_still_resolved_and_its_build_checked():
     services = {"app": {"build": {"context": str(ROOT), "dockerfile": "tests/missing/Dockerfile"}}}
     assert verify_pins.compose_errors(
-        ROOT, "c.yaml", "services:\n  app:\n    build: .\n", local_services(services)
-    ) == ["c.yaml: service app: Dockerfile is not a file in the repository: tests/missing/Dockerfile"]
+        ROOT, "c.yaml", "services:\n  app:\n    build: .\n", local_services(services), ROOT_FILES
+    ) == ["c.yaml: service app: Dockerfile is not a tracked file in the repository: tests/missing/Dockerfile"]
 
 
 def test_a_compose_file_that_cannot_be_resolved_is_refused_and_named():
     def broken():
         raise RuntimeError("no such file")
 
-    assert verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, broken) == [
+    assert verify_pins.compose_errors(ROOT, "c.yaml", APP_IMAGE, broken, ROOT_FILES) == [
         "c.yaml: cannot resolve the compose file: no such file",
         f"c.yaml:3: {UNPINNED}: image: app:dev",
     ]
@@ -441,9 +446,11 @@ def test_the_compose_file_is_resolved_once_per_check_even_without_a_local_image(
         return {"a": service("never"), "b": service("never", image="b:dev")}
 
     text = f"services:\n  p:\n    image: {PINNED}\n  a:\n    image: app:dev\n  b:\n    image: b:dev\n"
-    assert verify_pins.compose_errors(ROOT, "c.yaml", text, count) == []
+    assert verify_pins.compose_errors(ROOT, "c.yaml", text, count, ROOT_FILES) == []
     assert len(calls) == 1
-    assert verify_pins.compose_errors(ROOT, "c.yaml", f"services:\n  p:\n    image: {PINNED}\n", count) == []
+    assert (
+        verify_pins.compose_errors(ROOT, "c.yaml", f"services:\n  p:\n    image: {PINNED}\n", count, ROOT_FILES) == []
+    )
     assert len(calls) == 2
 
 
@@ -548,7 +555,11 @@ def test_the_real_compose_config_decides_whether_a_local_image_is_pulled(name, t
     (tmp_path / "compose.yaml").write_text(text)
     (tmp_path / "Dockerfile").write_text(f"FROM {PINNED}\n")
     errors = verify_pins.compose_errors(
-        tmp_path, "compose.yaml", text, lambda: verify_pins.compose_services(tmp_path, "compose.yaml", later())
+        tmp_path,
+        "compose.yaml",
+        text,
+        lambda: verify_pins.compose_services(tmp_path, "compose.yaml", later()),
+        {"Dockerfile"},
     )
     assert (errors == []) is allowed
 
@@ -587,7 +598,11 @@ def test_a_pullable_image_reached_through_include_or_extends_is_refused(name, tm
         (tmp_path / relative).parent.mkdir(exist_ok=True)
         (tmp_path / relative).write_text(content)
     errors = verify_pins.compose_errors(
-        tmp_path, "examples/c.yaml", text, lambda: verify_pins.compose_services(tmp_path, "examples/c.yaml", later())
+        tmp_path,
+        "examples/c.yaml",
+        text,
+        lambda: verify_pins.compose_services(tmp_path, "examples/c.yaml", later()),
+        {"examples/Dockerfile"},
     )
     assert (errors == []) is (name in SAFE_LINKED)
     assert any("evil:latest" in error for error in errors) is (name not in SAFE_LINKED)
@@ -1733,7 +1748,7 @@ BUILDS = {
     "dockerfile_outside": (
         "      context: .\n      dockerfile: /etc/hosts\n",
         {},
-        "examples/c.yaml: service app: Dockerfile is not a file in the repository: /etc/hosts",
+        "examples/c.yaml: service app: Dockerfile is not a tracked file in the repository: /etc/hosts",
     ),
     "remote_url": (
         "      context: https://github.com/evil/repo.git\n",
@@ -1868,6 +1883,29 @@ def test_a_local_build_from_a_pinned_dockerfile_under_tests_is_refused(build, do
     )
     assert verify_pins.verify(repository, None, {"image": resolve, "action": resolve}) == [
         f"examples/c.yaml: service app: {UNDER_TESTS}: {dockerfile}"
+    ]
+    assert ("evil/base", "1.0") not in calls
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+def test_a_local_build_from_a_dockerfile_named_in_another_letter_case_is_refused(repository):
+    commit(
+        repository,
+        {
+            "examples/c.yaml": LOCAL_BUILD + "      context: ..\n      dockerfile: Tests/Dockerfile\n",
+            "tests/Dockerfile": f"FROM evil/base:1.0@sha256:{ARBITRARY}\n",
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+        },
+    )
+    resolve, calls = upstream(
+        {
+            ("python", "3.13.18-slim"): NODE,
+            ("docker.io/library/busybox", "1.37.0"): NODE,
+            ("actions/checkout", "v7.0.1"): CHECKOUT,
+        }
+    )
+    assert verify_pins.verify(repository, None, {"image": resolve, "action": resolve}) == [
+        "examples/c.yaml: service app: Dockerfile is not a tracked file in the repository: Tests/Dockerfile"
     ]
     assert ("evil/base", "1.0") not in calls
 
