@@ -83,6 +83,8 @@ def _load_json(path: Path, label: str) -> Any:
         return parse_strict_json(raw)
     except (ValueError, UnicodeDecodeError) as exc:
         raise ValueError(f"the {label} is not valid JSON: {exc}") from None
+    except RecursionError:
+        raise ValueError(f"the {label} is nested too deeply to parse") from None
 
 
 if __name__ == "__main__":

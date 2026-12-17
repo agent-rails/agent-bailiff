@@ -587,16 +587,17 @@ def _check_credential_headers(problems: list[str], document: object, headers: fr
                 problems.append(f"credential header {_shown(header)} appears in the gateway config at {_shown(path)}")
 
 
-def _strings(value: object, path: str) -> Iterator[tuple[str, str]]:
-    if isinstance(value, str):
-        yield path, value
-    elif isinstance(value, dict):
-        for key, inner in value.items():
-            yield path, str(key)
-            yield from _strings(inner, f"{path}.{key}")
-    elif isinstance(value, list):
-        for index, inner in enumerate(value):
-            yield from _strings(inner, f"{path}[{index}]")
+def _strings(document: object, root: str) -> Iterator[tuple[str, str]]:
+    pending: list[tuple[object, str]] = [(document, root)]
+    while pending:
+        value, path = pending.pop()
+        if isinstance(value, str):
+            yield path, value
+        elif isinstance(value, dict):
+            children = [entry for key, inner in value.items() for entry in ((str(key), path), (inner, f"{path}.{key}"))]
+            pending.extend(reversed(children))
+        elif isinstance(value, list):
+            pending.extend(reversed([(inner, f"{path}[{index}]") for index, inner in enumerate(value)]))
 
 
 def _only_keys(problems: list[str], label: str, mapping: Mapping[str, Any], allowed: frozenset[str]) -> None:

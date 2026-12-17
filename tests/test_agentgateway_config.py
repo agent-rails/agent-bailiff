@@ -1486,6 +1486,28 @@ def test_a_duplicate_key_near_the_config_size_cap_prints_a_bounded_refusal(owned
     assert len(result.stderr) < MAX_REFUSAL_CHARS, result.stderr[:500]
 
 
+@pytest.mark.parametrize("depth", [1_000, 9_998, 100_000])
+def test_check_config_refuses_deeply_nested_arrays_in_one_line(owned_files, depth):
+    text = json.dumps(gateway_config()).replace('"mcp": {', f'"mcp": {{"nested": {"[" * depth}{"]" * depth}, ', 1)
+    result = run_check(owned_files, text)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "Traceback" not in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr[-500:]
+    assert result.stderr.startswith("check-config refused: ")
+
+
+def test_credential_headers_are_found_in_config_order():
+    def change(config):
+        config["mcp"].update({"a": [{"b": "X-Api-Key"}, "x-api-key"], "c": {"X-Api-Key": 1}})
+
+    problems = [problem for problem in problems_after(change) if problem.startswith("credential header")]
+    assert problems == [
+        "credential header 'X-Api-Key' appears in the gateway config at '$.mcp.a[0].b'",
+        "credential header 'X-Api-Key' appears in the gateway config at '$.mcp.a[1]'",
+        "credential header 'X-Api-Key' appears in the gateway config at '$.mcp.c'",
+    ]
+
+
 def test_a_long_key_is_printed_cut_to_128_characters_and_an_ellipsis():
     key = "k" * 200
     problems = problems_after(lambda config: config["mcp"].update({key: 0}))
