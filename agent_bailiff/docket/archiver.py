@@ -452,18 +452,19 @@ class DocketArchiver:
         receipt = self._receipts.read(entry.segment)
         if receipt is None:
             return
+        problem = "or its receipt differs from its manifest entry"
         try:
             copied = _hash_copy(copy_name(entry.segment), copies)
-        except (FileNotFoundError, ArchiveMismatch):
+        except (OSError, ArchiveMismatch) as exc:
             copied = None
+            problem = f"cannot be read ({type(exc).__name__}: {exc})"
         expected = (docket_id, entry.size, entry.sha256, dict(entry.end_heads))
         if copied != (entry.size, entry.sha256) or _receipt_fields(receipt) != expected:
             self._receipts.remove(entry.segment, fsync=self._fsync)
             logger.error(
-                "the archived copy of docket segment %d is missing, is not a regular file or differs from its "
-                "manifest entry; "
-                "its receipt was removed, so the segment is kept",
+                "the archived copy of docket segment %d %s; its receipt was removed, so the segment is kept",
                 entry.segment,
+                problem,
             )
             return
         self._check_pinned(docket_id)

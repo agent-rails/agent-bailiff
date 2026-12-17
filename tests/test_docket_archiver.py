@@ -830,7 +830,7 @@ def test_refresh_removes_the_receipt_of_a_missing_copy(layout, caplog):
     run(layout)
     assert receipt(layout, 1) is None
     assert receipt(layout, 2) is not None
-    assert "is missing, is not a regular file or differs from its manifest entry" in caplog.text
+    assert "segment 1 cannot be read (FileNotFoundError: " in caplog.text
 
 
 def replace_with_directory(path):
@@ -847,10 +847,26 @@ def test_refresh_removes_the_receipt_of_a_copy_that_is_not_a_regular_file(layout
     assert refusal_without_blocking(copy, lambda: run(layout)) == []
     assert receipt(layout, 1) is None
     assert receipt(layout, 2) is not None
-    assert "segment 1 is missing, is not a regular file or differs from its manifest entry" in caplog.text
+    assert (
+        "segment 1 cannot be read (ArchiveMismatch: seg-000000000001 in the archive is not a regular file)"
+        in caplog.text
+    )
 
 
-def test_refresh_removes_the_receipt_of_a_changed_copy(layout):
+def test_refresh_removes_the_receipt_of_a_copy_replaced_by_a_symlink(layout, caplog):
+    _, docket = layout
+    manifest = two_segments(docket)
+    assert run(layout) == 2
+    copy = copies(layout, manifest) / "seg-000000000001"
+    copy.unlink()
+    copy.symlink_to(segment_path(docket.path, 1))
+    run(layout)
+    assert receipt(layout, 1) is None
+    assert receipt(layout, 2) is not None
+    assert "segment 1 cannot be read (OSError: " in caplog.text
+
+
+def test_refresh_removes_the_receipt_of_a_changed_copy(layout, caplog):
     manifest = two_segments(layout[1])
     assert run(layout) == 2
     copy = copies(layout, manifest) / "seg-000000000002"
@@ -859,6 +875,7 @@ def test_refresh_removes_the_receipt_of_a_changed_copy(layout):
     run(layout)
     assert receipt(layout, 2) is None
     assert receipt(layout, 1) is not None
+    assert "segment 2 or its receipt differs from its manifest entry" in caplog.text
 
 
 def test_refresh_removes_a_receipt_differing_from_its_manifest_entry(layout):
