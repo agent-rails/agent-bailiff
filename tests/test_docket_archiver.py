@@ -681,6 +681,59 @@ def test_a_follower_refuses_an_archived_copy_cut_short(layout):
         follow_archive(layout)
 
 
+def replace_with_fifo(path):
+    path.unlink()
+    os.mkfifo(path)
+    os.chmod(path, 0o640)
+
+
+def refusal_without_blocking(fifo, operation):
+    raised = []
+
+    def attempt():
+        try:
+            operation()
+        except ArchiveMismatch as exc:
+            raised.append(str(exc))
+
+    opener = threading.Thread(target=attempt, daemon=True)
+    opener.start()
+    opener.join(5)
+    try:
+        assert not opener.is_alive()
+    finally:
+        if opener.is_alive():
+            os.close(os.open(fifo, os.O_WRONLY))
+            opener.join()
+    return raised
+
+
+@pytest.mark.parametrize("name", ["seg-000000000001.json", "seg-000000000001"])
+def test_a_follower_refuses_a_fifo_in_the_archive_without_waiting_for_a_writer(layout, name):
+    manifest, _ = archived_and_removed(layout)
+    fifo = copies(layout, manifest) / name
+    replace_with_fifo(fifo)
+    assert refusal_without_blocking(fifo, lambda: follow_archive(layout)) == [
+        f"{name} in the archive is not a regular file"
+    ]
+
+
+@pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"])
+def test_a_rebuild_refuses_a_fifo_in_the_archive_without_waiting_for_a_writer(layout, name):
+    _, docket = layout
+    manifest = two_segments(docket)
+    assert run(layout) == 2
+    first, second = manifest.segments
+    write_manifest(
+        manifest_path(docket.path),
+        Manifest(manifest.docket_id, manifest.generation + 1, Base(1, first.entries, first.end_heads), (second,)),
+    )
+    fifo = copies(layout, manifest) / name
+    replace_with_fifo(fifo)
+    (layout[0] / "state" / "archiver.json").unlink()
+    assert refusal_without_blocking(fifo, lambda: run(layout)) == [f"{name} in the archive is not a regular file"]
+
+
 class Clock:
     def __init__(self, now=NOW):
         self.now = now
