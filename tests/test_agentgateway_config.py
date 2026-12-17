@@ -1196,6 +1196,16 @@ def test_check_config_refuses_a_target_host_no_flag_approves(owned_files):
     assert (result.returncode, result.stdout.strip()) == (0, "ok"), result.stderr
 
 
+@pytest.mark.parametrize("name", ["mcp_server", "stub_upstream.internal"])
+@pytest.mark.parametrize("flag", ["--stack-host", "--upstream-host"])
+def test_check_config_approves_a_host_with_an_underscore_for_either_flag_and_its_target(owned_files, flag, name):
+    config = gateway_config(upstream=f"https://{name}:8443/mcp")
+    config["mcp"]["targets"][0]["policies"] = {"backendTLS": {"root": "/etc/gateway/ca.pem"}}
+    arguments = (flag, name) if flag == "--stack-host" else ("--no-stack-hosts", flag, name)
+    result = run_check(owned_files, config, arguments=arguments)
+    assert (result.returncode, result.stdout.strip()) == (0, "ok"), result.stderr
+
+
 def test_check_config_refuses_a_stack_host_target_without_a_backend_root(owned_files):
     config = gateway_config(upstream="https://stub-upstream:8443/mcp")
     result = run_check(owned_files, config, arguments=("--stack-host", "stub-upstream"))
