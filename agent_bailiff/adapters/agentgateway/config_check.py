@@ -53,6 +53,7 @@ CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
 SESSION_LOG_FIELD = "agentgateway.session"
 HOST_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
 MAX_HOST_NAME = 253
 APPROVED_HOST_FLAGS = {"stack_hosts": "--stack-host", "upstream_hosts": "--upstream-host"}
 MAX_LISTED_KEYS = 10
@@ -380,7 +381,9 @@ def _canonical_host(text: str) -> str | None:
     if address is not None:
         return str(address)
     labels = host.split(".")
-    if len(host) > MAX_HOST_NAME or not all(HOST_LABEL.fullmatch(label) for label in labels) or labels[-1].isdigit():
+    if len(host) > MAX_HOST_NAME or not all(HOST_LABEL.fullmatch(label) for label in labels):
+        return None
+    if NUMERIC_LABEL.fullmatch(labels[-1]):
         return None
     return host
 

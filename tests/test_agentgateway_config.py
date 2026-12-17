@@ -1105,7 +1105,13 @@ NOT_HOSTS = {
     "an ipv4 address in brackets": "[127.0.0.1]",
     "a scoped ipv6 address": "fe80::1%eth0",
     "a label starting with a hyphen": "-mcp.example.com",
+    "a hex last label after a dotted address": "127.0.0.0x1",
+    "a hex ipv4 address in one label": "0x7f000001",
+    "a name ending in a hex label": "a.0x1f",
+    "a bare hex prefix": "0x",
+    "a name ending in an upper-case hex label": "mcp.0X1F",
 }
+ENDS_IN_A_NUMBER = ["127.0.0.0x1", "0x7f000001", "a.0x1f", "0x", "mcp.0X1F", "mcp.0x1f."]
 
 
 @pytest.mark.parametrize("field", ["stack_hosts", "upstream_hosts"])
@@ -1113,6 +1119,25 @@ NOT_HOSTS = {
 def test_an_approved_host_that_is_not_a_host_name_or_ip_address_is_refused(field, name):
     with pytest.raises(ValueError, match="must be an ASCII DNS host name or an IP address"):
         GatewayExpectations(**{**EXPECTED.__dict__, field: frozenset({NOT_HOSTS[name]})})
+
+
+@pytest.mark.parametrize("field", ["stack_hosts", "upstream_hosts"])
+@pytest.mark.parametrize("name", ["0x1f.example.com", "mcp.0x1g", "mcp.example.com1", "10.0.0.5"])
+def test_a_name_whose_last_label_is_not_a_number_is_approved(field, name):
+    expected = GatewayExpectations(**{**EXPECTED.__dict__, field: frozenset({name})})
+    assert getattr(expected, field) == {name}
+
+
+@pytest.mark.parametrize("host", ENDS_IN_A_NUMBER)
+def test_a_target_host_that_ends_in_a_number_is_refused_even_if_a_flag_named_it(host):
+    expected = GatewayExpectations(**EXPECTED.__dict__)
+    object.__setattr__(expected, "upstream_hosts", frozenset({host.lower().removesuffix(".")}))
+    config = gateway_config()
+    config["mcp"]["targets"][0].update(mcp={"host": f"https://{host}/mcp"})
+    assert validate_gateway_config(config, expected) == (
+        f"gateway-bound service 'deploy' targets {host.lower()!r}, which no --upstream-host or --stack-host names; "
+        "the custodian would release the service's credential to that host",
+    )
 
 
 def test_approved_hosts_are_normalized_once():
