@@ -1,8 +1,11 @@
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -183,11 +186,13 @@ import sys
 import time
 
 arguments = sys.argv[1:]
-with open({log!r}, "a") as log:
-    log.write(json.dumps({{"argv": arguments, "env": sorted(os.environ)}}) + "\\n")
+start = time.time()
 text = " ".join(arguments)
 if any(part in text for part in {sleeps!r}):
     time.sleep(30)
+time.sleep({hold!r})
+with open({log!r}, "a") as log:
+    log.write(json.dumps({{"argv": arguments, "env": sorted(os.environ), "start": start, "end": time.time()}}) + "\\n")
 sys.stderr.write({stderr!r})
 sys.exit(next((code for part, code in {codes!r}.items() if part in text), 0))
 """
@@ -247,10 +252,12 @@ def cosign(tmp_path, monkeypatch):
     log = tmp_path / "cosign.log"
     monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
 
-    def install(codes=None, stderr="", sleeps=()):
+    def install(codes=None, stderr="", sleeps=(), hold=0.0):
         path = folder / "cosign"
         path.write_text(
-            FAKE_COSIGN.format(python=sys.executable, log=str(log), codes=codes or {}, stderr=stderr, sleeps=sleeps)
+            FAKE_COSIGN.format(
+                python=sys.executable, log=str(log), codes=codes or {}, stderr=stderr, sleeps=sleeps, hold=hold
+            )
         )
         path.chmod(0o755)
 
@@ -812,11 +819,6 @@ def test_a_checksum_pinned_add_rewritten_as_a_plain_add_fails_as_a_dropped_signe
     assert cosign.calls() == []
 
 
-def test_a_changed_signed_download_fails_closed_until_downloads_are_checked(kubectl, cosign):
-    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=ARBITRARY)})
-    assert pull_request(kubectl) == [f"{KUBECTL} sha256:{ARBITRARY}: cannot check a signed download yet"]
-
-
 def test_a_new_unsigned_npm_upstream_only_in_head_needs_a_policy_first_pull_request(repository, cosign):
     lock = (
         '{"lockfileVersion": 3, "packages": {"": {}, "node_modules/left-pad": {"version": "1.3.0",'
@@ -835,3 +837,234 @@ def test_all_names_downloads_without_an_entry(repository, cosign):
     assert verify_provenance.verify(repository, "all", None) == [
         f"tools/Dockerfile: {KUBECTL} sha256:{NODE}: no entry in {verify_provenance.POLICY}"
     ]
+
+
+KUBECTL_BYTES = b"kubectl binary"
+KUBECTL_SHA = hashlib.sha256(KUBECTL_BYTES).hexdigest()
+
+
+class Response:
+    def __init__(self, body, url, headers=None, delay=0.0, size=4, served=None):
+        self.chunks = [body[index : index + size] for index in range(0, len(body), size)]
+        self.url = url
+        self.headers = headers or {}
+        self.delay = delay
+        self.served = served
+
+    def __enter__(self):
+        if self.served:
+            self.served.enter()
+        return self
+
+    def __exit__(self, *exc):
+        if self.served:
+            self.served.leave()
+        return False
+
+    def read1(self, size):
+        time.sleep(self.delay)
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+class Served:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = 0
+        self.peak = 0
+        self.requested = []
+        self.routes = {}
+
+    def enter(self):
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+
+    def leave(self):
+        with self.lock:
+            self.active -= 1
+
+    def route(self, url, body, **options):
+        self.routes[url] = lambda: Response(body, options.pop("final", url), **options)
+
+    def open(self, url, timeout):
+        assert timeout > 0
+        self.requested.append(url)
+        return self.routes[url]()
+
+
+@pytest.fixture
+def served(monkeypatch, tmp_path):
+    served = Served()
+    for suffix, body in ((".sig", b"sig"), (".cert", b"cert"), (".sigstore.json", b"{}")):
+        served.route(KUBECTL + suffix, body)
+    served.route(KUBECTL, KUBECTL_BYTES)
+    monkeypatch.setattr(verify_provenance, "urlopen", served.open)
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    served.temporary = temporary
+    return served
+
+
+def artifact_argv(call):
+    *flags, separator, artifact = call
+    assert separator == "--"
+    assert Path(artifact).name == "artifact"
+    files = ("--signature=", "--certificate=", "--bundle=")
+    return [
+        flag.split("=")[0] + "=" + Path(flag.split("=")[1]).name if flag.startswith(files) else flag for flag in flags
+    ]
+
+
+@pytest.mark.parametrize(
+    ("scheme", "signature", "fetched"),
+    [
+        ("sig-cert", ["--signature=signature", "--certificate=certificate"], [".sig", ".cert"]),
+        ("bundle", ["--bundle=bundle"], [".sigstore.json"]),
+    ],
+)
+def test_a_changed_signed_download_is_fetched_checked_and_verified(
+    kubectl, cosign, served, trusted, scheme, signature, fetched
+):
+    policy = POLICY_TEXT + SIGNED_BLOB.replace("sig-cert", scheme)
+    trusted.write_text(policy)
+    commit(kubectl, {verify_provenance.POLICY: policy, "tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == []
+    assert served.requested == [KUBECTL, *(KUBECTL + suffix for suffix in fetched)]
+    [call] = cosign.argv()
+    assert artifact_argv(call) == [
+        "verify-blob",
+        "--certificate-identity=krel-staging@x",
+        f"--certificate-oidc-issuer={GOOGLE}",
+        *signature,
+    ]
+    assert list(served.temporary.iterdir()) == []
+
+
+def test_a_downloaded_sha256_that_differs_from_the_pin_fails_without_cosign(kubectl, cosign, served):
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=ARBITRARY)})
+    assert pull_request(kubectl) == [
+        f"{KUBECTL} sha256:{ARBITRARY}: downloaded sha256 {KUBECTL_SHA}, pinned {ARBITRARY}"
+    ]
+    assert served.requested == [KUBECTL]
+    assert cosign.calls() == []
+    assert list(served.temporary.iterdir()) == []
+
+
+def test_a_download_that_fails_signature_verification_names_the_identity(kubectl, cosign, served):
+    cosign.install({"verify-blob": 12}, stderr="none of the expected identities matched")
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [
+        f"{KUBECTL} sha256:{KUBECTL_SHA}: no signature by krel-staging@x ({GOOGLE}): cosign exit 12:"
+        " none of the expected identities matched"
+    ]
+    assert list(served.temporary.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("length", "reason"),
+    [("14", "Content-Length 14 is over the 4 byte cap"), ("+1", "Content-Length '+1' is not a byte count")],
+)
+def test_a_content_length_over_the_cap_or_unreadable_fails_before_reading(
+    kubectl, cosign, served, monkeypatch, length, reason
+):
+    monkeypatch.setattr(verify_provenance, "MAX_DOWNLOAD_BYTES", 4)
+    served.route(KUBECTL, b"", headers={"Content-Length": length})
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL}: {reason}"]
+    assert list(served.temporary.iterdir()) == []
+
+
+def test_a_stream_over_the_cap_stops(kubectl, cosign, served, monkeypatch):
+    monkeypatch.setattr(verify_provenance, "MAX_DOWNLOAD_BYTES", 8)
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL}: is over the 8 byte cap"]
+    assert cosign.calls() == []
+    assert list(served.temporary.iterdir()) == []
+
+
+def test_a_dripping_download_stops_at_the_deadline(tmp_path, served):
+    served.route(KUBECTL, b"x" * 200, delay=0.05, size=1)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        verify_provenance.fetch(KUBECTL, tmp_path / "artifact", 10_000, time.monotonic() + 0.5)
+    assert time.monotonic() - started < 2
+
+
+def test_a_download_redirected_to_http_fails_without_printing_the_redirect(kubectl, cosign, served, capsys):
+    served.route(KUBECTL, KUBECTL_BYTES, final="http://mirror.example/kubectl?jwt=token&sig=secret")
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert verify_provenance.main(["--root", str(kubectl), "--mode", "pr", "--base", "HEAD^1"]) == 1
+    printed = capsys.readouterr()
+    assert printed.err == f"{KUBECTL}: was redirected away from https\n"
+    assert "secret" not in printed.out + printed.err
+
+
+def test_a_redirect_with_signed_query_text_stays_out_of_every_error(kubectl, cosign, served, capsys):
+    served.route(KUBECTL, b"other bytes", final="https://objects.example/kubectl?jwt=token&sig=secret&se=1")
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert verify_provenance.main(["--root", str(kubectl), "--mode", "pr", "--base", "HEAD^1"]) == 1
+    printed = capsys.readouterr()
+    assert printed.err.startswith(f"{KUBECTL} sha256:{KUBECTL_SHA}: downloaded sha256 ")
+    assert not [part for part in ("jwt", "secret", "objects.example") if part in printed.out + printed.err]
+
+
+def test_a_signed_download_marked_unsigned_in_head_fails_without_a_download(kubectl, cosign, served):
+    head = POLICY_TEXT.replace(BUSYBOX, BUSYBOX + ']\nblob = ["dl.k8s.io/release"')
+    commit(kubectl, {verify_provenance.POLICY: head, "tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [
+        f"{KUBECTL} sha256:{KUBECTL_SHA}: a signed upstream cannot become unsigned in a pull request; owner bypass"
+    ]
+    assert served.requested == []
+    assert cosign.calls() == []
+
+
+def overlap(intervals):
+    events = sorted([(start, 1) for start, _ in intervals] + [(end, -1) for _, end in intervals])
+    active = peak = 0
+    for _, change in events:
+        active += change
+        peak = max(peak, active)
+    return peak
+
+
+def test_all_runs_image_checks_on_a_bounded_pool_and_reports_in_a_fixed_order(kubectl, cosign, served):
+    digests = [hashlib.sha256(str(number).encode()).hexdigest() for number in range(7)]
+    commit(
+        kubectl,
+        {
+            f"gateway{number}.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.{number}@sha256:{digest}\n"
+            for number, digest in enumerate(digests)
+        },
+    )
+    cosign.install({"verify-blob": 0, "verify": 12}, hold=0.3)
+    first = verify_provenance.verify(kubectl, "all", None)
+    assert 1 < overlap([(call["start"], call["end"]) for call in cosign.calls()]) <= verify_provenance.IMAGE_WORKERS
+    pins = sorted(
+        [Pin("image", GATEWAY, "v1.8.1", NODE)]
+        + [Pin("image", GATEWAY, f"v1.8.{number}", digest) for number, digest in enumerate(digests)],
+        key=str,
+    )
+    assert [problem.split(": no signature by ")[0] for problem in first] == [
+        f"{KUBECTL} sha256:{NODE}: downloaded sha256 {KUBECTL_SHA}, pinned {NODE}",
+        *(str(pin) for pin in pins),
+    ]
+    assert verify_provenance.verify(kubectl, "all", None) == first
+
+
+def test_all_runs_downloads_on_a_bounded_pool_and_fetches_each_once(kubectl, cosign, served):
+    files = {}
+    for number in range(5):
+        url = KUBECTL.replace("v1.37.3", f"v1.37.{number + 4}")
+        body = f"kubectl {number}".encode()
+        served.route(url, body, delay=0.1, served=served)
+        served.route(url + ".sig", b"sig")
+        served.route(url + ".cert", b"cert")
+        add = f"ADD --checksum=sha256:{hashlib.sha256(body).hexdigest()} {url} /k{number}\n"
+        files[f"tools{number}/Dockerfile"] = add
+        files[f"again{number}/Dockerfile"] = add
+    commit(kubectl, {"tools/Dockerfile": None, **files})
+    assert verify_provenance.verify(kubectl, "all", None) == []
+    assert 1 < served.peak <= verify_provenance.DOWNLOAD_WORKERS
+    artifacts = [url for url in served.requested if url.endswith("/kubectl")]
+    assert sorted(artifacts) == sorted(set(artifacts)) and len(artifacts) == 5

@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -9,12 +10,25 @@ import time
 import tomllib
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
-from verify_pins import DIGEST, LOOKUP_DEADLINE_SECONDS, Pin, call_timeout, excerpt, grep, instructions, pins_at
+from verify_pins import (
+    DIGEST,
+    LOOKUP_DEADLINE_SECONDS,
+    MAX_BLOB_BYTES,
+    Pin,
+    call_timeout,
+    excerpt,
+    grep,
+    instructions,
+    pins_at,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = ".github/upstream-signers.toml"
@@ -23,6 +37,14 @@ SCHEMES = ("sig-cert", "bundle")
 MODES = ("pr", "all")
 NO_SIGNATURES_EXIT = 10
 COSIGN_ENVIRONMENT = ("PATH", "HOME")
+MAX_DOWNLOAD_BYTES = 3 * 147_143_814
+CHUNK = 1_048_576
+IMAGE_WORKERS = 3
+DOWNLOAD_WORKERS = 2
+SIGNATURE_FILES = {
+    "sig-cert": ((".sig", "signature"), (".cert", "certificate")),
+    "bundle": ((".sigstore.json", "bundle"),),
+}
 VERSION_SEGMENT = re.compile(r"v?\d+(?:\.\d+)+")
 MARKER_PATTERN = 'sha256sum|shasum|--checksum=|"integrity":'
 MARKER = re.compile(MARKER_PATTERN)
@@ -451,6 +473,55 @@ def unsigned_probe_errors(pin: Pin, deadline: float) -> list[str]:
     return [f"{pin}: cannot tell whether upstream signs this digest: {exit_text(code, stderr)}"]
 
 
+def fetch(url: str, path: Path, cap: int, deadline: float) -> str:
+    digest = hashlib.sha256()
+    total = 0
+    with urlopen(url, timeout=call_timeout(deadline)) as response, path.open("wb") as output:
+        if urlsplit(response.url).scheme != "https":
+            raise CheckError(f"{url}: was redirected away from https")
+        length = response.headers.get("Content-Length")
+        if length is not None and not length.isdecimal():
+            raise CheckError(f"{url}: Content-Length {length!r} is not a byte count")
+        if length is not None and int(length) > cap:
+            raise CheckError(f"{url}: Content-Length {length} is over the {cap} byte cap")
+        while True:
+            call_timeout(deadline)
+            chunk = response.read1(CHUNK)
+            if not chunk:
+                return digest.hexdigest()
+            total += len(chunk)
+            if total > cap:
+                raise CheckError(f"{url}: is over the {cap} byte cap")
+            digest.update(chunk)
+            output.write(chunk)
+
+
+def blob_errors(download: Download, entry: Signed, deadline: float) -> list[str]:
+    if entry.signature is None:
+        raise CheckError(f"{download}: the signer entry names no signature files")
+    pin = download.pin
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "artifact"
+        sha = fetch(download.url, artifact, MAX_DOWNLOAD_BYTES, deadline)
+        if sha != pin.digest:
+            return [f"{download}: downloaded sha256 {sha}, pinned {pin.digest}"]
+        signature_args = []
+        for suffix, name in SIGNATURE_FILES[entry.signature]:
+            fetch(download.url + suffix, Path(directory) / name, MAX_BLOB_BYTES, deadline)
+            signature_args.append(f"--{name}={Path(directory) / name}")
+        identity = entry.identity.replace("{tag}", pin.tag)
+        code, stderr = cosign(
+            "verify-blob",
+            f"--certificate-identity={identity}",
+            f"--certificate-oidc-issuer={entry.issuer}",
+            *signature_args,
+            "--",
+            str(artifact),
+            deadline=deadline,
+        )
+        return signature_errors(str(download), identity, entry.issuer, code, stderr)
+
+
 def flip_errors(item: Item) -> list[str]:
     return [f"{item}: a signed upstream cannot become unsigned in a pull request; owner bypass"]
 
@@ -459,7 +530,7 @@ def check(item: Item, entry: Entry, deadline: float) -> list[str]:
     if isinstance(entry, Unsigned):
         return []
     if isinstance(item, Download):
-        return [f"{item}: cannot check a signed download yet"]
+        return blob_errors(item, entry, deadline)
     return image_errors(item, entry, deadline)
 
 
@@ -493,7 +564,17 @@ def dropped_errors(base_found: Found, found: Found, policy: Policy) -> list[str]
 
 
 def run_checks(jobs: list[Job]) -> list[str]:
-    return [error for _, job in jobs for error in job()]
+    with (
+        ThreadPoolExecutor(IMAGE_WORKERS) as images,
+        ThreadPoolExecutor(DOWNLOAD_WORKERS) as downloads,
+    ):
+        futures: list[Future[list[str]]] = [(downloads if kind == "blob" else images).submit(job) for kind, job in jobs]
+        try:
+            return [error for future in futures for error in future.result()]
+        except BaseException:
+            images.shutdown(cancel_futures=True)
+            downloads.shutdown(cancel_futures=True)
+            raise
 
 
 def pull_request_mode_errors(root: Path, base: str, found: Found, policy: Policy, deadline: float) -> list[str]:
