@@ -153,6 +153,19 @@ def test_every_image_scan_exception_is_scoped_explained_and_expiring():
         assert now < expires <= now + timedelta(days=MAX_IGNORE_DAYS), entry
 
 
+def written_paths(image_file):
+    text = re.sub(r"\\\n\s*", " ", (ROOT / image_file).read_text())
+    return {args.split()[-1].lstrip("/") for args in re.findall(r"^(?:COPY|ADD)\s+(.+)$", text, re.MULTILINE)}
+
+
+def test_every_image_scan_exception_names_a_literal_path_an_image_writes():
+    written = {path for image_file in tracked_image_files() for path in written_paths(image_file)}
+    for entry in json.loads(SCAN_IGNORES.read_text())["vulnerabilities"]:
+        for path in entry["paths"]:
+            assert not re.search(r"[*?\[\]{}]", path), entry
+            assert path in written, entry
+
+
 def test_the_image_scan_applies_and_reports_the_exceptions():
     text = IMAGE_SCAN.read_text()
     assert "--ignorefile .trivyignore.yaml --show-suppressed" in text
