@@ -372,6 +372,8 @@ The step upgrades only packages the image scan flags at HIGH or above; other pen
 
 Remove a package from the step once every python stage pins a base digest whose installed version of it is at or above its floor, checked in the built image.
 
+The `purls` in a `.trivyignore.yaml` entry do not narrow it for a finding without a PURL: trivy 0.76.2 matches such a finding regardless of `purls` (`pkg/result/ignore.go` lines 118 to 120), so only the literal path scopes it, and on 2026-12-17 every Go finding in the live-run image's kubectl carries a PURL.
+
 ### Why
 
 The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. On 2026-12-09 the tag still resolves to that digest, which ships glibc `2.41-12+deb13u5`. On 2026-12-17 it still does, and ships `login.defs` and `passwd` `1:4.17.4-2`. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
