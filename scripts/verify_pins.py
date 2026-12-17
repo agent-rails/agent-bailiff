@@ -25,7 +25,8 @@ WORKERS = 8
 LOOKUP_DEADLINE_SECONDS = 480
 JITTER = random.random
 NO_PULL = ("build", "never")
-COMPOSE_ENVIRONMENT = ("PATH", "HOME")
+CHILD_ENVIRONMENT = ("PATH", "HOME")
+DOCKER_ENVIRONMENT = "DOCKER_"
 STATUS = r"(?:429|5\d\d)"
 GITHUB_LIMIT = r"^gh: .*(?:(?i:rate limit).*\(HTTP 403\)|\(HTTP 429\))$"
 GITHUB_STATUS = re.compile(r"HTTP/\S+ (\d{3})")
@@ -282,6 +283,11 @@ def call_timeout(deadline: float) -> float:
     return timeout
 
 
+def child_environment(*prefixes: str) -> dict[str, str]:
+    kept = {key: value for key, value in os.environ.items() if key in CHILD_ENVIRONMENT or key.startswith(prefixes)}
+    return {**kept, "LC_ALL": "C"}
+
+
 def compose_services(root: Path, path: str, deadline: float) -> Mapping[str, Mapping[str, object]]:
     result = subprocess.run(
         [
@@ -299,9 +305,7 @@ def compose_services(root: Path, path: str, deadline: float) -> Mapping[str, Map
             "--no-interpolate",
         ],
         cwd=root,
-        env={
-            key: value for key, value in os.environ.items() if key in COMPOSE_ENVIRONMENT or key.startswith("DOCKER_")
-        },
+        env=child_environment(DOCKER_ENVIRONMENT),
         capture_output=True,
         text=True,
         timeout=call_timeout(deadline),
@@ -610,6 +614,7 @@ def tracked(root: Path, *paths: str, deadline: float) -> list[str]:
     result = subprocess.run(
         ["git", "ls-files", "-z", "--", *paths],
         cwd=root,
+        env=child_environment(),
         capture_output=True,
         text=True,
         timeout=call_timeout(deadline),
@@ -684,7 +689,12 @@ def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[
     expired = threading.Event()
     try:
         with subprocess.Popen(
-            command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            command,
+            cwd=root,
+            env=child_environment(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         ) as process:
             if process.stdin is None or process.stdout is None:
                 raise subprocess.SubprocessError("git cat-file --batch started without pipes")
@@ -750,6 +760,7 @@ def image_scope(root: Path, deadline: float) -> set[bytes]:
     empty = subprocess.run(
         ["git", "hash-object", "-t", "tree", os.devnull],
         cwd=root,
+        env=child_environment(),
         capture_output=True,
         text=True,
         timeout=call_timeout(deadline),
@@ -758,6 +769,7 @@ def image_scope(root: Path, deadline: float) -> set[bytes]:
     listing = subprocess.run(
         ["git", "diff-tree", "-r", "-z", "--name-only", empty, "HEAD", "--", *IMAGE_PATHS],
         cwd=root,
+        env=child_environment(),
         capture_output=True,
         timeout=call_timeout(deadline),
         check=True,
@@ -769,6 +781,7 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
     listing = subprocess.run(
         ["git", "ls-tree", "-r", "-l", "-z", "HEAD"],
         cwd=root,
+        env=child_environment(),
         capture_output=True,
         timeout=call_timeout(deadline),
         check=True,
@@ -852,9 +865,7 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: 
     expired = threading.Event()
     with (
         tempfile.TemporaryFile() as stderr,
-        subprocess.Popen(
-            command, cwd=root, env={**os.environ, "LC_ALL": "C"}, stdout=subprocess.PIPE, stderr=stderr
-        ) as process,
+        subprocess.Popen(command, cwd=root, env=child_environment(), stdout=subprocess.PIPE, stderr=stderr) as process,
     ):
         if process.stdout is None:
             raise subprocess.SubprocessError("git grep started without a pipe")
@@ -914,7 +925,7 @@ def run(
     deadline: float,
     host: str,
     wait: Callable[[str, str, int], float] = no_wait,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str],
 ) -> str:
     settled = 0.0
     for attempt in range(1, ATTEMPTS + 1):
@@ -996,7 +1007,7 @@ def github_api(path: str, deadline: float) -> Any:
         deadline=deadline,
         host=GITHUB_HOST,
         wait=github_wait,
-        env={**os.environ, **GITHUB_CREDENTIALS},
+        env={**child_environment(), **GITHUB_CREDENTIALS},
     )
     status, separator, body = stdout.partition("\n\n")
     if not status.startswith("HTTP/") or not separator:
@@ -1021,6 +1032,7 @@ def image_digest(name: str, tag: str, deadline: float) -> str:
             f"{name}:{tag}",
             deadline=deadline,
             host=registry_host(name),
+            env=child_environment(DOCKER_ENVIRONMENT),
         )
     )
     digest: str = manifest["digest"]

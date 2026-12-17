@@ -496,7 +496,8 @@ def test_compose_runs_with_only_the_environment_it_needs_and_never_the_github_to
         os.environ["HOME"],
         "unix:///run/docker.sock",
     )
-    assert all(key in ("PATH", "HOME") or key.startswith("DOCKER_") for key in env)
+    assert env["LC_ALL"] == "C"
+    assert all(key in ("PATH", "HOME", "LC_ALL") or key.startswith("DOCKER_") for key in env)
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
@@ -1095,8 +1096,8 @@ def test_a_command_gets_the_time_left_capped_at_the_call_timeout(monkeypatch):
         return subprocess.CompletedProcess(command, 0, "out", "")
 
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
-    verify_pins.run("x", host="h", deadline=time.monotonic() + 10)
-    verify_pins.run("x", host="h", deadline=time.monotonic() + 1000)
+    verify_pins.run("x", host="h", deadline=time.monotonic() + 10, env={})
+    verify_pins.run("x", host="h", deadline=time.monotonic() + 1000, env={})
     assert 9 < seen[0] <= 10
     assert seen[1] == verify_pins.TIMEOUT_SECONDS
 
@@ -1104,7 +1105,7 @@ def test_a_command_gets_the_time_left_capped_at_the_call_timeout(monkeypatch):
 def test_no_command_starts_once_the_deadline_has_passed(monkeypatch):
     commands = recorded({CHECKOUT_REF: [(0, "x", "")]}, monkeypatch)
     with pytest.raises(TimeoutError, match="lookup deadline passed"):
-        verify_pins.run(*CHECKOUT_REF, host="h", deadline=time.monotonic() - 1)
+        verify_pins.run(*CHECKOUT_REF, host="h", deadline=time.monotonic() - 1, env={})
     assert commands == []
 
 
@@ -1119,7 +1120,7 @@ def test_a_retry_that_would_sleep_past_the_deadline_stops_at_once(monkeypatch):
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
     with pytest.raises(TimeoutError, match="lookup deadline would pass"):
-        verify_pins.run("x", host="h", deadline=time.monotonic() + 1.5)
+        verify_pins.run("x", host="h", deadline=time.monotonic() + 1.5, env={})
     assert len(commands) == 2
     assert sleeps == [1]
 
@@ -1313,7 +1314,7 @@ def test_the_retry_backoff_is_jittered(monkeypatch):
     monkeypatch.setattr(verify_pins.time, "sleep", sleeps.append)
     monkeypatch.setattr(verify_pins, "JITTER", lambda: 0.5)
     with pytest.raises(RuntimeError):
-        verify_pins.run(*CHECKOUT_REF, host="h", deadline=later())
+        verify_pins.run(*CHECKOUT_REF, host="h", deadline=later(), env={})
     assert sleeps == [1.5, 3.0]
 
 
@@ -1685,6 +1686,55 @@ def test_only_gh_gets_the_github_token(repository, tmp_path, monkeypatch):
     monkeypatch.setattr(verify_pins, "GITHUB_CREDENTIALS", {}, raising=False)
     assert verify_pins.main(["--root", str(repository)]) == 0
     assert set(log.read_text().splitlines()) == {"git unset", "docker unset", "gh token-value"}
+
+
+def test_each_child_gets_only_its_allowlisted_environment(repository, tmp_path, monkeypatch):
+    commit(
+        repository,
+        {
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+            "examples/compose.yaml": f"services:\n  a:\n    image: {PINNED}\n",
+        },
+    )
+    seen = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        seen.append((command[0], kwargs.get("env")))
+        if command[0] == "git":
+            return real_run(command, **kwargs)
+        if command[:2] == ["docker", "compose"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps({"services": {"a": {"image": PINNED}}}), "")
+        if command[0] == "docker":
+            return subprocess.CompletedProcess(command, 0, json.dumps({"digest": f"sha256:{NODE}"}), "")
+        body = github(json.dumps({"object": {"type": "commit", "sha": CHECKOUT}}))
+        return subprocess.CompletedProcess(command, 0, body, "")
+
+    class Popen(subprocess.Popen):
+        def __init__(self, args, **kwargs):
+            seen.append((args[0], kwargs.get("env")))
+            super().__init__(args, **kwargs)
+
+    for key in [key for key in os.environ if key.startswith("DOCKER_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///run/docker.sock")
+    monkeypatch.setenv("RUNNER_SECRET", "runner-value")
+    monkeypatch.setenv("GH_TOKEN", "gh-value")
+    monkeypatch.setenv("GITHUB_TOKEN", "github-value")
+    monkeypatch.setattr(verify_pins, "GITHUB_CREDENTIALS", {})
+    monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    monkeypatch.setattr(verify_pins.subprocess, "Popen", Popen)
+    assert verify_pins.main(["--root", str(repository)]) == 0
+    base = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "LC_ALL": "C"}
+    expected = {
+        "git": base,
+        "docker": {**base, "DOCKER_HOST": "unix:///run/docker.sock"},
+        "gh": {**base, "GH_TOKEN": "gh-value", "GITHUB_TOKEN": "github-value"},
+    }
+    assert {name for name, _ in seen} == {"git", "docker", "gh"}
+    assert [(name, env) for name, env in seen if env != expected[name]] == []
 
 
 def recorded_resolutions(monkeypatch):
