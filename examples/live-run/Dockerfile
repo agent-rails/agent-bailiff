@@ -3,10 +3,10 @@ FROM node:26.15.0-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede
 WORKDIR /opt/claude
 COPY examples/live-run/package.json examples/live-run/package-lock.json ./
 RUN npm ci --no-audit --no-fund && ./node_modules/.bin/claude --version
-ADD --checksum=sha256:9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c --chmod=0755 \
-    https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl /tools/amd64/kubectl
-ADD --checksum=sha256:da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f --chmod=0755 \
-    https://dl.k8s.io/release/v1.37.3/bin/linux/arm64/kubectl /tools/arm64/kubectl
+ADD --checksum=sha256:dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8 --chmod=0755 \
+    https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl /tools/amd64/kubectl
+ADD --checksum=sha256:266da77a984d697e61062c7e37ddfee81b95804913ea7e564a9188a04784d871 --chmod=0755 \
+    https://dl.k8s.io/release/v1.37.4/bin/linux/arm64/kubectl /tools/arm64/kubectl
 ADD --checksum=sha256:69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191 --chmod=0755 \
     https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-amd64 \
     /tools/amd64/agentgateway-linux-amd64
