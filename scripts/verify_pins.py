@@ -39,6 +39,8 @@ STDERR_LIMIT = 500
 GITLINK_MODE = "160000"
 SYMLINK_MODE = "120000"
 MAX_BLOB_BYTES = 1_048_576
+MAX_PATH_BYTES = 4096
+GREP_RECORD_BYTES = MAX_PATH_BYTES + 1 + MAX_BLOB_BYTES + 1
 IMAGE_PATHS = (".", ":(exclude)tests")
 WIDE_CODECS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
 WIDE_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)
@@ -258,6 +260,15 @@ def excerpt(stderr: str) -> str:
     if len(text) <= STDERR_LIMIT:
         return text
     return f"{text[:STDERR_LIMIT]}... ({len(text) - STDERR_LIMIT} more characters)"
+
+
+def file_excerpt(file: IO[bytes]) -> str:
+    size = file.seek(0, os.SEEK_END)
+    file.seek(0)
+    text = file.read(STDERR_LIMIT).decode("utf-8", errors="replace").strip()
+    if size <= STDERR_LIMIT:
+        return text
+    return f"{text}... ({size - STDERR_LIMIT} more bytes)"
 
 
 def remaining(deadline: float) -> float:
@@ -851,13 +862,15 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: 
         timer = threading.Timer(timeout, expire)
         timer.start()
         try:
-            while (record := process.stdout.readline(MAX_BLOB_BYTES + 1)) and not expired.is_set():
-                if len(record) > MAX_BLOB_BYTES:
+            while (record := process.stdout.readline(GREP_RECORD_BYTES)) and not expired.is_set():
+                path, separator, content = record.removesuffix(b"\n").partition(b"\0")
+                if len(content) > MAX_BLOB_BYTES or (len(record) == GREP_RECORD_BYTES and not record.endswith(b"\n")):
                     raise subprocess.SubprocessError(f"git grep printed a line over the {MAX_BLOB_BYTES} byte limit")
-                path, separator, text = record.decode("utf-8", errors="replace").removesuffix("\n").partition("\0")
+                name = path.decode("utf-8", errors="replace")
                 if not separator:
-                    raise RuntimeError(f"git grep printed a line without its file name: {excerpt(text)}")
-                yield from ((path.removeprefix(prefix), line) for line in text.splitlines())
+                    raise RuntimeError(f"git grep printed a line without its file name: {excerpt(name)}")
+                text = content.decode("utf-8", errors="replace")
+                yield from ((name.removeprefix(prefix), line) for line in text.splitlines())
             returncode = process.wait()
         finally:
             timer.cancel()
@@ -866,8 +879,7 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: 
         if expired.is_set():
             raise subprocess.TimeoutExpired(command, timeout)
         if returncode not in (0, 1):
-            stderr.seek(0)
-            raise RuntimeError(f"git grep failed: {excerpt(stderr.read().decode('utf-8', errors='replace'))}")
+            raise RuntimeError(f"git grep failed: {file_excerpt(stderr)}")
 
 
 def occurrences(

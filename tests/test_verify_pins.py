@@ -2181,17 +2181,84 @@ def test_a_failing_compose_config_reports_a_bounded_stderr(monkeypatch):
     assert str(raised.value).endswith("... (99500 more characters)")
 
 
-def test_a_failing_git_grep_reports_a_bounded_stderr(tmp_path, monkeypatch):
+class ReadRecorder:
+    def __init__(self, file):
+        self.file = file
+        self.reads = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.file.close()
+
+    def fileno(self):
+        return self.file.fileno()
+
+    def seek(self, *args):
+        return self.file.seek(*args)
+
+    def read(self, size=-1):
+        self.reads.append(size)
+        return self.file.read(size)
+
+
+def test_a_failing_git_grep_reads_and_reports_a_bounded_stderr(tmp_path, monkeypatch):
     directory = tmp_path / "bin"
     directory.mkdir()
     script = directory / "git"
     script.write_text("#!/bin/sh\nhead -c 100000 /dev/zero | tr '\\0' z >&2\nexit 2\n")
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
+    files = []
+    temporary = verify_pins.tempfile.TemporaryFile
+
+    def recorded_file():
+        files.append(ReadRecorder(temporary()))
+        return files[-1]
+
+    monkeypatch.setattr(verify_pins.tempfile, "TemporaryFile", recorded_file)
     with pytest.raises(RuntimeError) as raised:
         list(verify_pins.grep(ROOT, None, "x", ".", deadline=later()))
     assert len(str(raised.value)) < 600
-    assert str(raised.value).endswith("... (99500 more characters)")
+    assert str(raised.value).endswith("... (99500 more bytes)")
+    assert [file.reads for file in files] == [[verify_pins.STDERR_LIMIT]]
+
+
+def test_a_grep_line_is_capped_on_its_content_not_its_file_name(repository, monkeypatch):
+    pin = f"python:3.13.18-slim@sha256:{ARBITRARY}"
+    line = "x" * (verify_pins.MAX_BLOB_BYTES - len(pin) - 1) + " " + pin
+    commit(
+        repository,
+        {
+            "docs/a-long-directory-name/big.txt": line + "\n",
+            "kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n',
+        },
+    )
+    recorded_resolutions(monkeypatch)
+    resolve, _ = upstream({("python", "3.13.18-slim"): NODE, ("docker.io/library/busybox", "1.37.0"): NODE})
+    assert verify_pins.verify(repository, "HEAD^1", {"image": resolve, "action": resolve}) == [
+        f"{pin}: 3.13.18-slim resolves to sha256:{NODE}"
+    ]
+
+
+def test_a_grep_line_cut_short_by_a_long_file_name_fails_the_check(repository):
+    path = "d/" * 2600 + "big.txt"
+    blob = (
+        subprocess.run(
+            ["git", "-C", str(repository), "hash-object", "-w", "--stdin"],
+            input=("y" * verify_pins.MAX_BLOB_BYTES + f" @sha256:{ARBITRARY}\n").encode(),
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        .stdout.decode()
+        .strip()
+    )
+    git(repository, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+    git(repository, "commit", "--quiet", "--no-gpg-sign", "--message", "long name")
+    with pytest.raises(subprocess.SubprocessError, match="byte limit"):
+        list(verify_pins.grep(repository, "HEAD", verify_pins.DIGEST.pattern, ".", deadline=later()))
 
 
 def test_a_short_stderr_is_reported_whole(monkeypatch):
