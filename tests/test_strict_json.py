@@ -41,6 +41,19 @@ def test_a_document_in_another_json_encoding_still_parses(encoding):
     assert parse_strict_json('{"a": "\U0001f600"}'.encode(encoding)) == {"a": "\U0001f600"}
 
 
+def test_a_short_duplicate_key_is_named_whole():
+    with pytest.raises(ValueError) as refusal:
+        parse_strict_json(b'{"version": 1, "version": 2}')
+    assert str(refusal.value) == "duplicate key 'version'"
+
+
+def test_a_long_duplicate_key_is_cut_to_128_characters_and_marked():
+    key = "a" * 125 + "\x1b"
+    with pytest.raises(ValueError) as refusal:
+        parse_strict_json(f'{{"{key}": 1, "{key}": 2}}'.replace("\x1b", "\\u001b").encode())
+    assert str(refusal.value) == f"duplicate key {repr(key)[:128]}..."
+
+
 def test_the_binding_table_refuses_a_duplicate_key(tmp_path):
     path = tmp_path / "bindings.json"
     path.write_text('{"bindings": [], "bindings": []}')

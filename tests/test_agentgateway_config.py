@@ -1482,6 +1482,7 @@ def test_a_duplicate_key_near_the_config_size_cap_prints_a_bounded_refusal(owned
     result = run_check(owned_files, f'{{"{key}": 1, "{key}": 2}}')
     assert result.returncode == 1
     assert "duplicate key 'aaa" in result.stderr
+    assert result.stderr.rstrip().endswith("...")
     assert len(result.stderr) < MAX_REFUSAL_CHARS, result.stderr[:500]
 
 
