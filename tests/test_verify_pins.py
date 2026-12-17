@@ -2282,6 +2282,23 @@ def test_a_tracked_env_file_is_refused(path, repository, monkeypatch):
     assert f"{path}: {DOTENV}" in verify_pins.site_errors(repository, later())
 
 
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        (".GitAttributes", GITATTRIBUTES),
+        ("app/.GITATTRIBUTES", GITATTRIBUTES),
+        (".ENV", DOTENV),
+        ("examples/.Env", DOTENV),
+        ("Compose.Override.YAML", OVERRIDE),
+        ("examples/DOCKER-COMPOSE.override.yml", OVERRIDE),
+    ],
+)
+def test_a_refused_file_name_is_refused_in_any_letter_case(path, message, repository, monkeypatch):
+    commit(repository, {path: "x\n"})
+    recorded_resolutions(monkeypatch)
+    assert f"{path}: {message}" in verify_pins.site_errors(repository, later())
+
+
 def test_a_submodule_gitlink_is_refused(repository, monkeypatch):
     add_gitlink(repository, "vendor/sub")
     recorded_resolutions(monkeypatch)

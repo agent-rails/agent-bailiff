@@ -773,7 +773,7 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
             continue
         if raw not in scope:
             continue
-        name = path.rpartition("/")[2]
+        name = path.rpartition("/")[2].casefold()
         if name == ".gitattributes":
             errors.append(f"{path}: {GITATTRIBUTES}")
             continue
