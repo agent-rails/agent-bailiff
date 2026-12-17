@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_bailiff.adapters.agentgateway.__main__ import MAX_CONFIG_BYTES
 from agent_bailiff.adapters.agentgateway.config_check import (
     REFUSAL_GUARD,
     GatewayExpectations,
@@ -1459,6 +1460,42 @@ def test_check_config_prints_a_bounded_number_of_problems(owned_files):
     lines = result.stderr.splitlines()
     assert (result.returncode, len(lines)) == (1, 51), result.stderr[-500:]
     assert lines[-1] == "check-config refused: and 9950 more problems"
+
+
+MAX_REFUSAL_CHARS = 4096
+
+
+@pytest.mark.parametrize("place", sorted(NAME_PLACES))
+def test_a_name_near_the_config_size_cap_prints_a_bounded_refusal(owned_files, place):
+    config = gateway_config()
+    name = "a" * (MAX_CONFIG_BYTES - len(json.dumps(config)) - 100)
+    NAME_PLACES[place](config, name)
+    assert MAX_CONFIG_BYTES - 200 < len(json.dumps(config)) <= MAX_CONFIG_BYTES
+    result = run_check(owned_files, config)
+    assert result.returncode == 1
+    assert "larger than" not in result.stderr
+    assert len(result.stderr) < MAX_REFUSAL_CHARS, result.stderr[:500]
+
+
+def test_a_duplicate_key_near_the_config_size_cap_prints_a_bounded_refusal(owned_files):
+    key = "a" * (MAX_CONFIG_BYTES // 2 - 100)
+    result = run_check(owned_files, f'{{"{key}": 1, "{key}": 2}}')
+    assert result.returncode == 1
+    assert "duplicate key 'aaa" in result.stderr
+    assert len(result.stderr) < MAX_REFUSAL_CHARS, result.stderr[:500]
+
+
+def test_a_long_key_is_printed_cut_to_128_characters_and_an_ellipsis():
+    key = "k" * 200
+    problems = problems_after(lambda config: config["mcp"].update({key: 0}))
+    assert problems == (f"mcp has keys check-config does not validate: {repr(key)[:128]}...",)
+
+
+def test_a_flood_of_allowlisted_headers_lists_only_the_first_few():
+    names = [f"h{index:05d}" for index in range(50_000)]
+    problems = problems_after(lambda config: processors(config)[DECIDE]["requestHeaders"]["allowed"].extend(names))
+    listed = ", ".join(repr(f"h{index:05d}") for index in range(10))
+    assert problems == (f"the decide processor allowlist forwards headers it must not see: {listed} and 49990 more",)
 
 
 @pytest.mark.parametrize("text", ["{", '{"mcp": {}, "mcp": {}}', '{"mcp": NaN}'])
