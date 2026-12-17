@@ -785,8 +785,6 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
         if mode == GITLINK_MODE:
             errors.append(f"{path}: is a submodule, and the pins inside it are not checked")
             continue
-        if raw not in scope:
-            continue
         name = path.rpartition("/")[2].casefold()
         if name == ".gitattributes":
             errors.append(f"{path}: {GITATTRIBUTES}")
@@ -796,6 +794,8 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
             continue
         if name == ".env":
             errors.append(f"{path}: {DOTENV}")
+            continue
+        if raw not in scope:
             continue
         if mode == SYMLINK_MODE:
             errors.append(f"{path}: {SYMLINK}")

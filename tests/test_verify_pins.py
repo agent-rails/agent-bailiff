@@ -2412,6 +2412,16 @@ def test_a_refused_file_name_is_refused_in_any_letter_case(path, message, reposi
     assert f"{path}: {message}" in verify_pins.site_errors(repository, later())
 
 
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [("tests/.env", DOTENV), ("tests/.gitattributes", GITATTRIBUTES), ("tests/compose.override.yaml", OVERRIDE)],
+)
+def test_a_refused_file_name_is_refused_under_tests(path, message, repository, monkeypatch):
+    commit(repository, {path: "x\n"})
+    recorded_resolutions(monkeypatch)
+    assert f"{path}: {message}" in verify_pins.site_errors(repository, later())
+
+
 def test_a_submodule_gitlink_is_refused(repository, monkeypatch):
     add_gitlink(repository, "vendor/sub")
     recorded_resolutions(monkeypatch)
