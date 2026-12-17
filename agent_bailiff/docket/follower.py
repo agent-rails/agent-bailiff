@@ -156,7 +156,7 @@ def load_checkpoint(path: Path) -> Checkpoint | LegacyCheckpoint | None:
     directory_fd = open_private_dir(path.parent)
     try:
         try:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory_fd)
         except FileNotFoundError:
             return None
         with os.fdopen(fd, "rb") as checkpoint:

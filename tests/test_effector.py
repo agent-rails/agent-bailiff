@@ -24,6 +24,7 @@ from test_docket import RunningSink
 from test_quickstart_bootstrap import issue_certificate, pem, private_pem
 
 from agent_bailiff.client.client import REFUSAL_REASONS
+from agent_bailiff.custodian.files import OwnedFileError
 from agent_bailiff.custodian.release import ReleaseSigner
 from agent_bailiff.decide.clearance import Clearance, encode_clearance
 from agent_bailiff.decide.identity import snapshot_args
@@ -173,6 +174,7 @@ def effector(
     rbac_healthy=True,
     started_at=NOW - 1,
     clock=lambda: NOW + 2,
+    effector_clock=lambda: NOW + 2,
 ):
     transport = transport or FakeTransport()
     docket = docket or RecordingDocket()
@@ -184,6 +186,7 @@ def effector(
         Suspended(suspended),
         docket,
         Verified(rbac_healthy),
+        effector_clock,
     )
     return instance, transport, docket
 
@@ -325,6 +328,33 @@ def test_verifying_a_release_claims_nothing():
     assert check.verify("scale_deployment", SCALE_ARGS, release, NOW + 3) == checked
     with pytest.raises(ReleaseRefused, match="release_replayed"):
         check.claim(checked, NOW + 3)
+
+
+def test_a_release_is_not_claimed_at_or_after_its_expiry():
+    check = ReleaseCheck(CONFIG, CATALOG, NOW - 1)
+    checked = check.verify("scale_deployment", SCALE_ARGS, release_for(), NOW + 2)
+    with pytest.raises(ReleaseRefused, match="release_expired"):
+        check.claim(checked, checked.release.exp)
+    check.claim(checked, checked.release.exp - 1)
+
+
+@pytest.mark.parametrize("past", [0, 1])
+def test_a_release_that_expires_during_the_token_check_is_refused_unclaimed(token_file, monkeypatch, past):
+    clock = [NOW + 2]
+    instance, transport, docket = effector(token_file, effector_clock=lambda: clock[0])
+    release = release_for()
+    checked = instance._check.verify("scale_deployment", SCALE_ARGS, release, NOW + 2)
+    token_state = instance._client.token_state
+
+    def slow_token_state():
+        state = token_state()
+        clock[0] = checked.release.exp + past
+        return state
+
+    monkeypatch.setattr(instance._client, "token_state", slow_token_state)
+    assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_release_expired"
+    assert (transport.requests, docket.entries) == ([], [])
+    instance._check.unclaimed(checked, NOW + 2)
 
 
 def test_a_verified_release_from_before_the_start_is_refused_at_claim():
@@ -664,7 +694,189 @@ def test_a_broken_token_logs_its_traceback_once_per_change(token_file, caplog):
         assert call(4)["content"][0]["text"] == "effector_token_unusable"
     assert len(tracebacks()) == 3
     events = [json.loads(r.getMessage())["event"] for r in caplog.records if r.name.endswith("server")]
-    assert events == ["effector_token_unusable"] * 6
+    assert events == ["effector_token_unusable"] * 2
+
+
+def test_an_unusable_token_logs_the_error_that_made_it_unusable(token_file, caplog):
+    os.chmod(token_file, 0o644)
+    instance, _, _ = effector(token_file)
+    with caplog.at_level(logging.ERROR, logger="agent_bailiff.effector.kubernetes"):
+        assert instance._client.token_state() == "unusable"
+    [record] = caplog.records
+    assert record.exc_info is not None
+    cause = record.exc_info[1].__cause__
+    assert isinstance(cause, OwnedFileError) and cause.__traceback__ is not None
+    assert str(cause) in str(record.exc_info[1])
+
+
+def token_refusal_events(caplog):
+    return [
+        json.loads(r.getMessage()) for r in caplog.records if r.getMessage().startswith('{"event": "effector_token_')
+    ]
+
+
+@pytest.mark.parametrize("reason", ["token_expired", "token_unusable", "token_unchecked"])
+def test_a_release_retried_while_its_token_is_refused_logs_one_event(token_file, caplog, reason):
+    clock = broken_clock if reason == "token_unchecked" else lambda: NOW + 2
+    if reason == "token_expired":
+        token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 600) + "\n")
+    if reason == "token_unusable":
+        os.chmod(token_file, 0o644)
+    instance, transport, docket = effector(token_file, clock=clock)
+    release = release_for()
+    other = release_for(clearance_for(op_id="op-other"))
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        for _ in range(100):
+            assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == f"effector_{reason}"
+        assert instance.call(scale_params(), other, NOW + 2)["content"][0]["text"] == f"effector_{reason}"
+    assert (transport.requests, docket.entries) == ([], [])
+    assert [(event["event"], event["op_id"]) for event in token_refusal_events(caplog)] == [
+        (f"effector_{reason}", "op-scale_deployment-3"),
+        (f"effector_{reason}", "op-other"),
+    ]
+
+
+def test_a_release_logs_its_token_refusal_again_for_a_new_reason(token_file, caplog):
+    os.chmod(token_file, 0o644)
+    instance, _, _ = effector(token_file)
+    release = release_for()
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unusable"
+        token_file.write_text(service_account_token("effector", issued_at=NOW + 2 - 600) + "\n")
+        os.chmod(token_file, 0o600)
+        for _ in range(2):
+            assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_expired"
+    assert [event["event"] for event in token_refusal_events(caplog)] == [
+        "effector_token_unusable",
+        "effector_token_expired",
+    ]
+
+
+def test_token_refusals_past_the_tracking_limit_are_logged_on_every_call(token_file, caplog, monkeypatch):
+    monkeypatch.setattr("agent_bailiff.effector.server.MAX_TRACKED_RELEASES", 1)
+    os.chmod(token_file, 0o644)
+    instance, _, _ = effector(token_file)
+    first, second = release_for(), release_for(clearance_for(op_id="op-other"))
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        for release in (first, second, first, second):
+            assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unusable"
+    assert [event["op_id"] for event in token_refusal_events(caplog)] == [
+        "op-scale_deployment-3",
+        "op-other",
+        "op-other",
+    ]
+
+
+class CountingRefusals(dict):
+    def __init__(self):
+        super().__init__()
+        self.examined = 0
+
+    def items(self):
+        for item in super().items():
+            self.examined += 1
+            yield item
+
+    def values(self):
+        for value in super().values():
+            self.examined += 1
+            yield value
+
+
+def test_a_full_table_of_live_token_refusals_is_swept_only_once_an_entry_expires(token_file, caplog, monkeypatch):
+    monkeypatch.setattr("agent_bailiff.effector.server.MAX_TRACKED_RELEASES", 2)
+    os.chmod(token_file, 0o644)
+    instance, _, _ = effector(token_file)
+    instance._token_refusals = CountingRefusals()
+    later = release_for(clearance_for(op_id="op-later", iat=NOW + 10, exp=NOW + 70), now=NOW + 11)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        for index in range(52):
+            release = release_for(clearance_for(op_id=f"op-{index}"))
+            assert instance.call(scale_params(), release, NOW + 2)["content"][0]["text"] == "effector_token_unusable"
+        assert instance._token_refusals.examined == 0
+        for _ in range(2):
+            assert instance.call(scale_params(), later, NOW + 12)["content"][0]["text"] == "effector_token_unusable"
+    assert instance._token_refusals.examined == 2
+    assert [event["op_id"] for event in token_refusal_events(caplog)] == [
+        *(f"op-{index}" for index in range(52)),
+        "op-later",
+    ]
+
+
+def suppressed_events(caplog):
+    return [json.loads(r.getMessage()) for r in caplog.records if "_refusals_suppressed" in r.getMessage()]
+
+
+@pytest.mark.parametrize("next_call", ["refused", "sent"])
+def test_the_retries_a_token_refusal_suppressed_are_counted_once_its_release_expires(token_file, caplog, next_call):
+    os.chmod(token_file, 0o644)
+    instance, transport, _ = effector(token_file)
+    release = release_for()
+    later = release_for(clearance_for(op_id="op-later", iat=NOW + 10, exp=NOW + 70), now=NOW + 11)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.effector.server"):
+        for index in range(100):
+            now = NOW + 2 if index < 50 else NOW + 5
+            assert instance.call(scale_params(), release, now)["content"][0]["text"] == "effector_token_unusable"
+        assert suppressed_events(caplog) == []
+        if next_call == "sent":
+            os.chmod(token_file, 0o600)
+        assert instance.call(scale_params(), later, NOW + 12)["isError"] is (next_call == "refused")
+    assert suppressed_events(caplog) == [
+        {
+            "event": "effector_token_refusals_suppressed",
+            "op_id": "op-scale_deployment-3",
+            "reason": "token_unusable",
+            "count": 99,
+            "first_seen": NOW + 2,
+            "last_seen": NOW + 5,
+            "tenant": "tenant-a",
+            "task": "task-1",
+        }
+    ]
+    assert len(transport.requests) == (next_call == "sent")
+
+
+def test_a_success_read_before_a_failure_does_not_clear_it_after(token_file, caplog, monkeypatch):
+    instance, _, _ = effector(token_file)
+    client = instance._client
+    observed, waiting, resume = threading.Event(), threading.Event(), threading.Event()
+    lock = client._problem_lock
+
+    class AnnouncedLock:
+        def __enter__(self):
+            acquired = lock.acquire(blocking=False)
+            if threading.current_thread().name == "failure":
+                waiting.set()
+            if not acquired:
+                lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    def paused_after_reading(token, now):
+        result = expired(token, now)
+        if threading.current_thread().name == "success":
+            observed.set()
+            resume.wait()
+        return result
+
+    monkeypatch.setattr(client, "_problem_lock", AnnouncedLock())
+    monkeypatch.setattr("agent_bailiff.effector.kubernetes.expired", paused_after_reading)
+    success = threading.Thread(target=client.token_state, name="success")
+    failure = threading.Thread(target=client.token_state, name="failure")
+    with caplog.at_level(logging.ERROR, logger="agent_bailiff.effector.kubernetes"):
+        try:
+            success.start()
+            assert observed.wait(5)
+            os.chmod(token_file, 0o644)
+            failure.start()
+            assert waiting.wait(5)
+        finally:
+            resume.set()
+        success.join()
+        failure.join()
+        assert client.token_state() == "unusable"
+    assert len([record for record in caplog.records if record.exc_info is not None]) == 1
 
 
 def test_an_unverified_call_is_not_told_that_the_token_expired(token_file):
