@@ -486,18 +486,20 @@ def test_compose_runs_with_only_the_environment_it_needs_and_never_the_github_to
     monkeypatch.setenv("GITHUB_TOKEN", "token-value")
     monkeypatch.setenv("COMPOSE_FILE", "evil.yaml")
     monkeypatch.setenv("DOCKER_HOST", "unix:///run/docker.sock")
+    monkeypatch.setenv("DOCKER_AUTH_CONFIG", "auth-value")
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     verify_pins.compose_services(tmp_path, "c.yaml", later())
     env = seen["env"]
     assert env is not None
     assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env and "COMPOSE_FILE" not in env
+    assert "DOCKER_AUTH_CONFIG" not in env
     assert (env["PATH"], env["HOME"], env["DOCKER_HOST"]) == (
         os.environ["PATH"],
         os.environ["HOME"],
         "unix:///run/docker.sock",
     )
     assert env["LC_ALL"] == "C"
-    assert all(key in ("PATH", "HOME", "LC_ALL") or key.startswith("DOCKER_") for key in env)
+    assert set(env) <= {"PATH", "HOME", "LC_ALL", *verify_pins.DOCKER_ENVIRONMENT}
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
@@ -1720,6 +1722,8 @@ def test_each_child_gets_only_its_allowlisted_environment(repository, tmp_path, 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("LC_ALL", "C.UTF-8")
     monkeypatch.setenv("DOCKER_HOST", "unix:///run/docker.sock")
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "docker"))
+    monkeypatch.setenv("DOCKER_AUTH_CONFIG", "auth-value")
     monkeypatch.setenv("RUNNER_SECRET", "runner-value")
     monkeypatch.setenv("GH_TOKEN", "gh-value")
     monkeypatch.setenv("GITHUB_TOKEN", "github-value")
@@ -1730,7 +1734,7 @@ def test_each_child_gets_only_its_allowlisted_environment(repository, tmp_path, 
     base = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "LC_ALL": "C"}
     expected = {
         "git": base,
-        "docker": {**base, "DOCKER_HOST": "unix:///run/docker.sock"},
+        "docker": {**base, "DOCKER_HOST": "unix:///run/docker.sock", "DOCKER_CONFIG": str(tmp_path / "docker")},
         "gh": {**base, "GH_TOKEN": "gh-value", "GITHUB_TOKEN": "github-value"},
     }
     assert {name for name, _ in seen} == {"git", "docker", "gh"}

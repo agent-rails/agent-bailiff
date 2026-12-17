@@ -26,7 +26,7 @@ LOOKUP_DEADLINE_SECONDS = 480
 JITTER = random.random
 NO_PULL = ("build", "never")
 CHILD_ENVIRONMENT = ("PATH", "HOME")
-DOCKER_ENVIRONMENT = "DOCKER_"
+DOCKER_ENVIRONMENT = ("DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
 STATUS = r"(?:429|5\d\d)"
 GITHUB_LIMIT = r"^gh: .*(?:(?i:rate limit).*\(HTTP 403\)|\(HTTP 429\))$"
 GITHUB_STATUS = re.compile(r"HTTP/\S+ (\d{3})")
@@ -283,8 +283,8 @@ def call_timeout(deadline: float) -> float:
     return timeout
 
 
-def child_environment(*prefixes: str) -> dict[str, str]:
-    kept = {key: value for key, value in os.environ.items() if key in CHILD_ENVIRONMENT or key.startswith(prefixes)}
+def child_environment(*names: str) -> dict[str, str]:
+    kept = {key: os.environ[key] for key in (*CHILD_ENVIRONMENT, *names) if key in os.environ}
     return {**kept, "LC_ALL": "C"}
 
 
@@ -305,7 +305,7 @@ def compose_services(root: Path, path: str, deadline: float) -> Mapping[str, Map
             "--no-interpolate",
         ],
         cwd=root,
-        env=child_environment(DOCKER_ENVIRONMENT),
+        env=child_environment(*DOCKER_ENVIRONMENT),
         capture_output=True,
         text=True,
         timeout=call_timeout(deadline),
@@ -1032,7 +1032,7 @@ def image_digest(name: str, tag: str, deadline: float) -> str:
             f"{name}:{tag}",
             deadline=deadline,
             host=registry_host(name),
-            env=child_environment(DOCKER_ENVIRONMENT),
+            env=child_environment(*DOCKER_ENVIRONMENT),
         )
     )
     digest: str = manifest["digest"]
