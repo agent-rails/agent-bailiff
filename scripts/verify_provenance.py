@@ -1,5 +1,7 @@
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -9,9 +11,10 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
-from verify_pins import LOOKUP_DEADLINE_SECONDS, Pin, call_timeout, excerpt, pins_at
+from verify_pins import DIGEST, LOOKUP_DEADLINE_SECONDS, Pin, call_timeout, excerpt, grep, instructions, pins_at
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = ".github/upstream-signers.toml"
@@ -20,6 +23,24 @@ SCHEMES = ("sig-cert", "bundle")
 MODES = ("pr", "all")
 NO_SIGNATURES_EXIT = 10
 COSIGN_ENVIRONMENT = ("PATH", "HOME")
+VERSION_SEGMENT = re.compile(r"v?\d+(?:\.\d+)+")
+MARKER_PATTERN = 'sha256sum|shasum|--checksum=|"integrity":'
+MARKER = re.compile(MARKER_PATTERN)
+WORKFLOW_MARKERS = r"_SHA256|[0-9a-f]{64}"
+WORKFLOWS = ".github/workflows/"
+SCAN_PATHS = (".", ":(exclude)tests", ":(exclude)*.md", ":(exclude)scripts/verify_provenance.py")
+SUMS_PATHS = ("*.sha256", ":(exclude)tests")
+CHECKSUM_ADD = re.compile(r"ADD --checksum=sha256:([0-9a-f]{64})(?: --chmod=[0-7]{3,4})? (https://\S+) \S+")
+UNREADABLE_DOWNLOAD = "cannot check a checksum-pinned download written this way"
+WORKFLOW_VERSION = re.compile(r"\s+([A-Z][A-Z0-9_]*)_VERSION: (\S+)")
+WORKFLOW_SHA256 = re.compile(r"\s+([A-Z][A-Z0-9_]*)_SHA256: ([0-9a-f]{64})")
+HEX = re.compile(r"[0-9a-f]{64}")
+CHECKSUM_TOOL = re.compile(r"sha256sum|shasum")
+URL = re.compile(r"https://[^\s\"']+")
+CURL = re.compile(r"\bcurl\b")
+ASSIGNMENT = re.compile(r"([A-Z_]+)=([^$\s\"'`()]+)")
+VARIABLE = re.compile(r"\$(?:\{([A-Z_]+)\}|([A-Z_]+))")
+SUM_LINE = re.compile(r"([0-9a-f]{64})  (\S+)")
 IMAGE_FIELDS = ("issuer", "identity")
 BLOB_FIELDS = ("issuer", "identity", "signature")
 
@@ -40,9 +61,22 @@ class Unsigned:
     pass
 
 
+@dataclass(frozen=True, order=True)
+class Download:
+    pin: Pin
+    url: str
+
+    def __str__(self) -> str:
+        if self.pin.kind == "npm":
+            return f"{self.pin.name}@{self.pin.tag}"
+        return f"{self.url} sha256:{self.pin.digest}"
+
+
 Entry = Signed | Unsigned
 Policy = dict[tuple[str, str], Entry]
-Found = Counter[tuple[str, Pin]]
+Item = Pin | Download
+Found = Counter[tuple[str, Item]]
+Sites = tuple[set[Download], list[str]]
 Job = tuple[str, Callable[[], list[str]]]
 
 
@@ -112,15 +146,216 @@ def base_policy() -> Policy:
     return parse_policy((ROOT / POLICY).read_text(encoding="utf-8"), POLICY)
 
 
-def key(item: Pin) -> tuple[str, str]:
-    return item.kind, item.name
+def key(item: Item) -> tuple[str, str]:
+    pin = item.pin if isinstance(item, Download) else item
+    return pin.kind, pin.name
+
+
+def order(item: Item) -> tuple[str, str, str]:
+    return (*key(item), str(item))
 
 
 def coverage_errors(found: Found, policy: Policy) -> list[str]:
-    paths: dict[Pin, str] = {}
-    for path, item in sorted(found):
+    paths: dict[Item, str] = {}
+    for path, item in sorted(found, key=lambda entry: (entry[0], *order(entry[1]))):
         paths.setdefault(item, path)
-    return [f"{path}: {item}: no entry in {POLICY}" for item, path in sorted(paths.items()) if key(item) not in policy]
+    return [
+        f"{path}: {item}: no entry in {POLICY}"
+        for item, path in sorted(paths.items(), key=lambda entry: order(entry[0]))
+        if key(item) not in policy
+    ]
+
+
+def upstream(url: str) -> tuple[str, str]:
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.query or parts.fragment or parts.netloc != parts.hostname:
+        raise ValueError("must be an https URL with no port, user, query or fragment")
+    segments = parts.path.split("/")[1:]
+    for index, segment in enumerate(segments):
+        if segment in ("", ".", ".."):
+            raise ValueError("has an empty or dot segment before its version")
+        if VERSION_SEGMENT.fullmatch(segment):
+            return "/".join([parts.netloc, *segments[:index]]), segment
+    raise ValueError("has no version segment")
+
+
+def release(url: str, digest: str, path: str, errors: list[str]) -> set[Download]:
+    try:
+        name, tag = upstream(url)
+    except ValueError as error:
+        errors.append(f"{path}: {url}: {error}")
+        return set()
+    return {Download(Pin("blob", name, tag, digest), url)}
+
+
+def dockerfile_downloads(path: str, text: str) -> Sites:
+    downloads: set[Download] = set()
+    errors: list[str] = []
+    for line in instructions(text.splitlines()):
+        if not MARKER.search(line):
+            continue
+        words = " ".join(line.split())
+        match = CHECKSUM_ADD.fullmatch(words)
+        if match is None:
+            errors.append(f"{path}: {UNREADABLE_DOWNLOAD}: {words}")
+            continue
+        downloads |= release(match[2], match[1], path, errors)
+    return downloads, errors
+
+
+def workflow_pairs(path: str, lines: list[str], errors: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    versions: dict[str, str] = {}
+    sums: dict[str, str] = {}
+    for line in lines:
+        version = WORKFLOW_VERSION.fullmatch(line)
+        if version and version[1] in versions:
+            errors.append(f"{path}: {version[1]}_VERSION is set twice")
+        if version:
+            versions[version[1]] = version[2]
+        if "_SHA256:" not in line:
+            continue
+        digest = WORKFLOW_SHA256.fullmatch(line)
+        if digest is None:
+            errors.append(f"{path}: cannot read a _SHA256 line: {line.strip()}")
+            continue
+        if digest[1] in sums:
+            errors.append(f"{path}: {digest[1]}_SHA256 is set twice")
+        sums[digest[1]] = digest[2]
+    return versions, sums
+
+
+def workflow_downloads(path: str, text: str) -> Sites:
+    lines = text.splitlines()
+    errors: list[str] = []
+    versions, sums = workflow_pairs(path, lines, errors)
+    downloads: set[Download] = set()
+    for name, digest in sorted(sums.items()):
+        if name not in versions:
+            errors.append(f"{path}: {name}_SHA256 has no {name}_VERSION")
+            continue
+        variable = f"${{{name}_VERSION}}"
+        urls = {
+            url.replace(variable, versions[name]) for line in lines if variable in line for url in URL.findall(line)
+        }
+        if len(urls) != 1:
+            reason = "download URLs differ" if urls else f"no download URL uses {variable}"
+            errors.append(f"{path}: {name}_VERSION: {reason}")
+            continue
+        downloads |= release(urls.pop(), digest, path, errors)
+    for line in lines:
+        errors += [
+            f"{path}: {digest} is not a paired _SHA256 value"
+            for digest in HEX.findall(DIGEST.sub("", line))
+            if digest not in sums.values()
+        ]
+    if not sums and CHECKSUM_TOOL.search(text):
+        errors.append(f"{path}: has sha256sum or shasum but no _VERSION and _SHA256 pair")
+    return downloads, errors
+
+
+def substitute(text: str, variables: dict[str, str]) -> str:
+    return VARIABLE.sub(lambda match: variables.get(match[1] or match[2], match[0]), text)
+
+
+def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
+    lines = text.splitlines()
+    variables = {match[1]: match[2] for line in lines if (match := ASSIGNMENT.fullmatch(line))}
+    urls = [url for line in lines if CURL.search(line) for url in URL.findall(line)]
+    if len(urls) != 1:
+        return set(), [f"{path}: needs exactly one https URL on a curl line"]
+    url = substitute(urls[0], variables)
+    try:
+        name, tag = upstream(url.partition("$")[0])
+    except ValueError:
+        return set(), [f"{path}: an unset variable comes at or before the version in {url}"]
+    resolved = substitute(text, variables)
+    owned = sorted(sums_path for sums_path in sums if PurePosixPath(sums_path).name in resolved)
+    if not owned:
+        return set(), [f"{path}: claims no *.sha256 file"]
+    downloads: set[Download] = set()
+    errors: list[str] = []
+    for sums_path in owned:
+        claimed.add(sums_path)
+        for line in sums[sums_path]:
+            match = SUM_LINE.fullmatch(line)
+            if match is None:
+                errors.append(f"{sums_path}: cannot read checksum line: {line}")
+                continue
+            downloads.add(Download(Pin("blob", name, tag, match[1]), f"https://{name}/{tag}/{match[2]}"))
+    return downloads, errors
+
+
+def lock_downloads(path: str, text: str) -> Sites:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as error:
+        return set(), [f"{path}: is not JSON: {error}"]
+    if not isinstance(data, dict) or data.get("lockfileVersion") not in (2, 3):
+        return set(), [f"{path}: lockfileVersion must be 2 or 3"]
+    packages = data.get("packages")
+    if not isinstance(packages, dict):
+        return set(), [f"{path}: packages must be an object"]
+    downloads: set[Download] = set()
+    errors: list[str] = []
+    for location, entry in packages.items():
+        if location == "":
+            continue
+        fields = entry if isinstance(entry, dict) else {}
+        version, integrity, resolved = fields.get("version"), fields.get("integrity"), fields.get("resolved")
+        if not (
+            isinstance(version, str)
+            and version
+            and isinstance(integrity, str)
+            and integrity
+            and isinstance(resolved, str)
+            and resolved.startswith("https://")
+        ):
+            errors.append(f"{path}: {location}: needs version, integrity and an https resolved")
+            continue
+        name = location.rsplit("node_modules/", 1)[-1]
+        downloads.add(Download(Pin("npm", name, version, integrity), resolved))
+    return downloads, errors
+
+
+def show(root: Path, revision: str, path: str, deadline: float) -> str:
+    result = subprocess.run(
+        ["git", "show", f"{revision}:{path}"],
+        cwd=root,
+        capture_output=True,
+        timeout=call_timeout(deadline),
+        check=True,
+    )
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def site_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
+    name = PurePosixPath(path).name
+    if "dockerfile" in name.lower() or "containerfile" in name.lower():
+        return dockerfile_downloads(path, text)
+    if path.startswith(WORKFLOWS):
+        return workflow_downloads(path, text)
+    if name.endswith(".sh"):
+        return shell_downloads(path, text, sums, claimed)
+    if name == "package-lock.json":
+        return lock_downloads(path, text)
+    return set(), [f"{path}: has a checksum marker this check cannot read"]
+
+
+def downloads_at(root: Path, revision: str, deadline: float) -> tuple[Found, list[str]]:
+    marked = {path for path, _ in grep(root, revision, MARKER_PATTERN, *SCAN_PATHS, deadline=deadline)}
+    marked |= {path for path, _ in grep(root, revision, WORKFLOW_MARKERS, WORKFLOWS, deadline=deadline)}
+    sums: dict[str, list[str]] = {}
+    for path, line in grep(root, revision, "^", *SUMS_PATHS, deadline=deadline):
+        sums.setdefault(path, []).append(line)
+    found: Found = Counter()
+    errors: list[str] = []
+    claimed: set[str] = set()
+    for path in sorted(marked):
+        downloads, site_errors = site_downloads(path, show(root, revision, path, deadline), sums, claimed)
+        found.update((path, download) for download in downloads)
+        errors += site_errors
+    errors += [f"{path}: no shell site claims this checksum file" for path in sorted(set(sums) - claimed)]
+    return found, errors
 
 
 def head_policy(root: Path, deadline: float) -> Policy:
@@ -138,9 +373,11 @@ def head_policy(root: Path, deadline: float) -> Policy:
     return parse_policy(result.stdout, f"HEAD:{POLICY}")
 
 
-def images_at(root: Path, revision: str, deadline: float) -> Found:
-    found, _ = pins_at(root, revision, deadline)
-    return Counter({(path, item): count for (path, item), count in found.items() if item.kind == "image"})
+def items_at(root: Path, revision: str, deadline: float) -> tuple[Found, list[str]]:
+    pins, _ = pins_at(root, revision, deadline)
+    found: Found = Counter({(path, item): count for (path, item), count in pins.items() if item.kind == "image"})
+    downloads, errors = downloads_at(root, revision, deadline)
+    return found + downloads, errors
 
 
 def cosign(*args: str, deadline: float) -> tuple[int, str]:
@@ -214,18 +451,20 @@ def unsigned_probe_errors(pin: Pin, deadline: float) -> list[str]:
     return [f"{pin}: cannot tell whether upstream signs this digest: {exit_text(code, stderr)}"]
 
 
-def flip_errors(item: Pin) -> list[str]:
+def flip_errors(item: Item) -> list[str]:
     return [f"{item}: a signed upstream cannot become unsigned in a pull request; owner bypass"]
 
 
-def check(item: Pin, entry: Entry, deadline: float) -> list[str]:
+def check(item: Item, entry: Entry, deadline: float) -> list[str]:
     if isinstance(entry, Unsigned):
         return []
+    if isinstance(item, Download):
+        return [f"{item}: cannot check a signed download yet"]
     return image_errors(item, entry, deadline)
 
 
-def pull_request_errors(item: Pin, base: Entry | None, head: Entry | None, deadline: float) -> list[str]:
-    if isinstance(head, Unsigned) and not isinstance(base, Signed) and item.kind == "image":
+def pull_request_errors(item: Item, base: Entry | None, head: Entry | None, deadline: float) -> list[str]:
+    if isinstance(head, Unsigned) and not isinstance(base, Signed) and isinstance(item, Pin):
         return unsigned_probe_errors(item, deadline)
     if base is None or head is None:
         return [f"{item}: no entry in the {'base' if base is None else 'head'} signer policy"]
@@ -236,10 +475,10 @@ def pull_request_errors(item: Pin, base: Entry | None, head: Entry | None, deadl
     return check(item, base, deadline) + check(item, head, deadline)
 
 
-def targets(found: Found, base_found: Found, base: Policy, head: Policy) -> list[Pin]:
+def targets(found: Found, base_found: Found, base: Policy, head: Policy) -> list[Item]:
     changed = {item for _, item in found - base_found}
     changed |= {item for _, item in found if base.get(key(item)) != head.get(key(item))}
-    return sorted(changed, key=lambda item: (*key(item), str(item)))
+    return sorted(changed, key=order)
 
 
 def dropped_errors(base_found: Found, found: Found, policy: Policy) -> list[str]:
@@ -259,30 +498,30 @@ def run_checks(jobs: list[Job]) -> list[str]:
 
 def pull_request_mode_errors(root: Path, base: str, found: Found, policy: Policy, deadline: float) -> list[str]:
     head = head_policy(root, deadline)
-    base_found = images_at(root, base, deadline)
+    base_found, _ = items_at(root, base, deadline)
     jobs: list[Job] = [
-        (item.kind, partial(pull_request_errors, item, policy.get(key(item)), head.get(key(item)), deadline))
+        (key(item)[0], partial(pull_request_errors, item, policy.get(key(item)), head.get(key(item)), deadline))
         for item in targets(found, base_found, policy, head)
     ]
     return run_checks(jobs) + dropped_errors(base_found, found, policy)
 
 
 def all_mode_errors(found: Found, policy: Policy, deadline: float) -> list[str]:
-    signed = sorted({item for _, item in found if isinstance(policy.get(key(item)), Signed)})
-    jobs: list[Job] = [(item.kind, partial(check, item, policy[key(item)], deadline)) for item in signed]
+    signed = sorted({item for _, item in found if isinstance(policy.get(key(item)), Signed)}, key=order)
+    jobs: list[Job] = [(key(item)[0], partial(check, item, policy[key(item)], deadline)) for item in signed]
     return coverage_errors(found, policy) + run_checks(jobs)
 
 
 def verify(root: Path, mode: str, base: str | None) -> list[str]:
     deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
     try:
-        found = images_at(root, "HEAD", deadline)
+        found, errors = items_at(root, "HEAD", deadline)
         if not found:
-            return ["found no pins"]
+            return [*errors, "found no pins"]
         policy = base_policy()
         if mode == "pr" and base is not None:
-            return pull_request_mode_errors(root, base, found, policy, deadline)
-        return all_mode_errors(found, policy, deadline)
+            return errors + pull_request_mode_errors(root, base, found, policy, deadline)
+        return errors + all_mode_errors(found, policy, deadline)
     except CheckError as error:
         return [str(error)]
     except (subprocess.SubprocessError, TimeoutError, OSError) as error:
@@ -290,7 +529,9 @@ def verify(root: Path, mode: str, base: str | None) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Check each pinned image against the upstream signer policy.")
+    parser = argparse.ArgumentParser(
+        description="Check each pinned image and download against the upstream signer policy."
+    )
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument("--base", help="pr mode: check only the pins and policy entries changed since this revision")

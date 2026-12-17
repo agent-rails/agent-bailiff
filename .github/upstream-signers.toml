@@ -10,6 +10,21 @@ identity = "https://github.com/github/github-mcp-server/.github/workflows/docker
 issuer = "https://accounts.google.com"
 identity = "krel-trust@k8s-releng-prod.iam.gserviceaccount.com"
 
+[blob."dl.k8s.io/release"]
+issuer = "https://accounts.google.com"
+identity = "krel-staging@k8s-releng-prod.iam.gserviceaccount.com"
+signature = "sig-cert"
+
+[blob."github.com/aquasecurity/trivy/releases/download"]
+issuer = "https://token.actions.githubusercontent.com"
+identity = "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/{tag}"
+signature = "bundle"
+
+[blob."github.com/sigstore/cosign/releases/download"]
+issuer = "https://accounts.google.com"
+identity = "keyless@projectsigstore.iam.gserviceaccount.com"
+signature = "bundle"
+
 [unsigned]
 image = [
     "python",
@@ -18,4 +33,16 @@ image = [
     "docker.gitea.com/gitea-mcp-server",
     "jaegertracing/jaeger",
     "docker.io/library/busybox",
+]
+blob = ["github.com/agentgateway/agentgateway/releases/download"]
+npm = [
+    "@anthropic-ai/claude-code",
+    "@anthropic-ai/claude-code-darwin-arm64",
+    "@anthropic-ai/claude-code-darwin-x64",
+    "@anthropic-ai/claude-code-linux-arm64",
+    "@anthropic-ai/claude-code-linux-arm64-musl",
+    "@anthropic-ai/claude-code-linux-x64",
+    "@anthropic-ai/claude-code-linux-x64-musl",
+    "@anthropic-ai/claude-code-win32-arm64",
+    "@anthropic-ai/claude-code-win32-x64",
 ]
