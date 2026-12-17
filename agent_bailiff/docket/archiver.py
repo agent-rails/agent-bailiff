@@ -454,13 +454,14 @@ class DocketArchiver:
             return
         try:
             copied = _hash_copy(copy_name(entry.segment), copies)
-        except FileNotFoundError:
+        except (FileNotFoundError, ArchiveMismatch):
             copied = None
         expected = (docket_id, entry.size, entry.sha256, dict(entry.end_heads))
         if copied != (entry.size, entry.sha256) or _receipt_fields(receipt) != expected:
             self._receipts.remove(entry.segment, fsync=self._fsync)
             logger.error(
-                "the archived copy of docket segment %d is missing or differs from its manifest entry; "
+                "the archived copy of docket segment %d is missing, is not a regular file or differs from its "
+                "manifest entry; "
                 "its receipt was removed, so the segment is kept",
                 entry.segment,
             )
