@@ -2218,7 +2218,7 @@ def test_a_failing_git_grep_reads_and_reports_a_bounded_stderr(tmp_path, monkeyp
         return files[-1]
 
     monkeypatch.setattr(verify_pins.tempfile, "TemporaryFile", recorded_file)
-    with pytest.raises(RuntimeError) as raised:
+    with pytest.raises(subprocess.SubprocessError) as raised:
         list(verify_pins.grep(ROOT, None, "x", ".", deadline=later()))
     assert len(str(raised.value)) < 600
     assert str(raised.value).endswith("... (99500 more bytes)")
@@ -2259,6 +2259,14 @@ def test_a_grep_line_cut_short_by_a_long_file_name_fails_the_check(repository):
     git(repository, "commit", "--quiet", "--no-gpg-sign", "--message", "long name")
     with pytest.raises(subprocess.SubprocessError, match="byte limit"):
         list(verify_pins.grep(repository, "HEAD", verify_pins.DIGEST.pattern, ".", deadline=later()))
+
+
+def test_a_tracked_file_name_with_a_newline_is_a_check_that_cannot_finish(repository, monkeypatch):
+    commit(repository, {"a\nb.txt": f"docker run python:3.13.18-slim@sha256:{NODE}\n"})
+    recorded_resolutions(monkeypatch)
+    assert verify_pins.verify(repository, None, {}) == [
+        "cannot finish the checks: SubprocessError: git grep printed a line without its file name: a"
+    ]
 
 
 def test_a_short_stderr_is_reported_whole(monkeypatch):

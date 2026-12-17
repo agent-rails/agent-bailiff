@@ -866,11 +866,11 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: 
                 path, separator, content = record.removesuffix(b"\n").partition(b"\0")
                 if len(content) > MAX_BLOB_BYTES or (len(record) == GREP_RECORD_BYTES and not record.endswith(b"\n")):
                     raise subprocess.SubprocessError(f"git grep printed a line over the {MAX_BLOB_BYTES} byte limit")
-                name = path.decode("utf-8", errors="replace")
+                name = path.decode("utf-8", errors="replace").removeprefix(prefix)
                 if not separator:
-                    raise RuntimeError(f"git grep printed a line without its file name: {excerpt(name)}")
+                    raise subprocess.SubprocessError(f"git grep printed a line without its file name: {excerpt(name)}")
                 text = content.decode("utf-8", errors="replace")
-                yield from ((name.removeprefix(prefix), line) for line in text.splitlines())
+                yield from ((name, line) for line in text.splitlines())
             returncode = process.wait()
         finally:
             timer.cancel()
@@ -879,7 +879,7 @@ def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: 
         if expired.is_set():
             raise subprocess.TimeoutExpired(command, timeout)
         if returncode not in (0, 1):
-            raise RuntimeError(f"git grep failed: {file_excerpt(stderr)}")
+            raise subprocess.SubprocessError(f"git grep failed: {file_excerpt(stderr)}")
 
 
 def occurrences(
