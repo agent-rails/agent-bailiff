@@ -1,0 +1,21 @@
+[image."ghcr.io/agentgateway/agentgateway"]
+issuer = "https://token.actions.githubusercontent.com"
+identity = "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/{tag}"
+
+[image."ghcr.io/github/github-mcp-server"]
+issuer = "https://token.actions.githubusercontent.com"
+identity = "https://github.com/github/github-mcp-server/.github/workflows/docker-publish.yml@refs/tags/{tag}"
+
+[image."registry.k8s.io/pause"]
+issuer = "https://accounts.google.com"
+identity = "krel-trust@k8s-releng-prod.iam.gserviceaccount.com"
+
+[unsigned]
+image = [
+    "python",
+    "node",
+    "gitea/gitea",
+    "docker.gitea.com/gitea-mcp-server",
+    "jaegertracing/jaeger",
+    "docker.io/library/busybox",
+]
