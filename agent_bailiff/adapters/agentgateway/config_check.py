@@ -254,6 +254,7 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
     if not isinstance(targets, list):
         problems.append("mcp.targets must be a list")
         return
+    approved_hosts = expected.stack_hosts | expected.upstream_hosts
     seen: dict[str, Mapping[str, Any]] = {}
     for index, target in enumerate(targets):
         if not isinstance(target, dict) or not isinstance(target.get("name"), str):
@@ -311,7 +312,7 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
                 f"gateway-bound service {service!r} targets a host in the stack over https and must set "
                 "policies.backendTLS.root; with the system roots any public CA can vouch for that name"
             )
-        elif not _names_host(host, expected.stack_hosts | expected.upstream_hosts):
+        elif not _names_host(host, approved_hosts):
             problems.append(
                 f"gateway-bound service {service!r} targets {host!r}, which no --upstream-host or --stack-host "
                 "names; the custodian would release the service's credential to that host"
