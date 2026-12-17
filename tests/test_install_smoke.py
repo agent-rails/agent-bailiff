@@ -80,6 +80,22 @@ def test_a_build_dependency_missing_from_the_lock_fails_the_build(tmp_path):
     assert "setuptools" in done.stderr
 
 
+@needs_install
+def test_a_build_dependency_with_a_wrong_hash_in_the_lock_fails_the_build(tmp_path):
+    lock = tmp_path / "requirements.txt"
+    wrong = re.sub(
+        r"^setuptools==.*?(?=^\S)",
+        lambda block: re.sub(r"sha256:[0-9a-f]{64}", "sha256:" + "0" * 64, block.group()),
+        LOCK.read_text(),
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    lock.write_text(wrong)
+    assert "sha256:" + "0" * 64 in wrong
+    done = uv(build_command(committed_source(tmp_path), tmp_path / "dist", lock), tmp_path)
+    assert done.returncode != 0
+    assert "Hash mismatch for `setuptools==" in done.stderr
+
+
 @pytest.fixture(scope="module")
 def installed(tmp_path_factory):
     work = tmp_path_factory.mktemp("install")
