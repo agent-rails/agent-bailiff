@@ -2,7 +2,7 @@
 
 This log records design decisions for agent-bailiff. Each entry records what was decided and why. Later entries supersede earlier ones where they differ.
 
-Each entry is headed `D<n>. <title>` and has a Decision section and a Why section. Some entries add sections: Limits, Rejected, Bundled zstd, Memory bound, At 10 times the load, Not goals, or Revisit when.
+Each entry is headed `D<n>. <title>` and has a Decision section and a Why section. Some entries add sections: Limits, Rejected, Bundled zstd, Memory bound, Start cost, At 10 times the load, Not goals, or Revisit when.
 
 Contents:
 
@@ -42,6 +42,8 @@ Contents:
 | D26 | [A bounded wait on the credential store](#d26-a-bounded-wait-on-the-credential-store) |
 | D27 | [Response admission: claim, then size, then slot](#d27-response-admission-claim-then-size-then-slot) |
 | D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
+| D29 | [Scan call results in worker processes](#d29-scan-call-results-in-worker-processes) |
+| D30 | [One result per scan worker, under a seccomp allowlist](#d30-one-result-per-scan-worker-under-a-seccomp-allowlist) |
 
 ## Credits
 
@@ -600,7 +602,7 @@ Client certificates on the agent listener today (the agent holds the key); a cus
 
 The custodian no longer parses a call result in its own interpreter unless an echo is in one of its keys. `response_workers` (default 4, at most 16) exec'd worker processes strict-parse each result and return its keys and strings joined by NUL; the custodian searches those bytes for the released credential's forms (D20). Only on a match does it ask the same worker to locate the result's strings of at least 12 characters, check that table and replace the strings that hold an echo in the upstream's bytes (see Locate on an echo below). The forms never leave the custodian. A worker failure refuses the result as `response_internal_error` by the deadline; the failed worker is killed and the next result to take its slot starts a new one, so the failing call does not hold an admission slot for a restart. In the custodian each result has one 5 s deadline that covers the wait for a worker, any replacement start, the scan and any locate request; a result with less than 300 ms left starts no replacement and is refused. The deadline is soft: the child's spawn and the kill and reap of a failed child are not timed, measured at most 18 ms late on one host. Workers start with an empty environment, `cwd` `/`, no inherited descriptors, a 5 s deadline per result, and on Linux a 256 MiB address-space cap and `oom_score_adj` 1000; each scans a probe result before it takes one. [AGENTGATEWAY.md](AGENTGATEWAY.md#scan-worker-processes) has the operating details, upgrade and rollback.
 
-Workers share the custodian's trust domain: same uid, so a parser exploit can open the key file and the credential store, and every worker sees every tenant's results. The process boundary stops accidental inheritance only. A separate uid or sandbox is a later decision (#260); until it exists, keeping the forms out of the worker and checking its locate table guard against a faulty worker, not a compromised one, which can read the credential store directly.
+Workers share the custodian's trust domain: same uid, so a parser exploit can open the key file and the credential store, and every worker sees every tenant's results. The process boundary stops accidental inheritance only. Keeping the forms out of the worker and checking its locate table guard against a faulty worker, not a compromised one, which can read the credential store directly. D30 supersedes this paragraph on Linux: each worker serves one result under a seccomp allowlist.
 
 ### Why
 
@@ -657,7 +659,77 @@ More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2
 
 ### Revisit when
 
-A sandbox or separate uid for the workers is available in the deployment targets (#260).
+Each result now pays for a worker start (D30). Build a zygote, a clean parent that never reads a result and forks each worker with its modules already imported, when the sustained result rate times the CPU per result (26.8 ms on arm64 and 32.7 ms on amd64 CI runners, D30) passes half of the cores the custodian may use, or when the quickstart load run sheds a call at 16 clients on the CI runner. A zygote needs its own architecture review: every worker would inherit its memory, so it must never hold a key, a credential or a result.
+
+## D30. One result per scan worker, under a seccomp allowlist
+
+### Decision
+
+Each scan worker (D29) serves one result and is then killed, whether the result was readable or not. The custodian starts its replacement on a background thread under the 2 s start deadline; after consecutive failed replacement starts it waits 0.125 s, doubling to at most 2 s, before the next. A replacement that fails leaves its slot empty, and the next result to take that slot starts a worker within its own deadline, as before.
+
+On Linux each worker installs a seccomp filter (`agent_bailiff/scan_filter.py`) after its resource limits and before its ready frame, so before it reads any result. The filter allows 16 system calls, `read`, `write`, `close`, `mmap`, `munmap`, `brk`, `mremap`, `madvise`, `exit`, `exit_group`, `rt_sigreturn`, `rt_sigprocmask`, `rt_sigaction`, `futex`, `setitimer` and `clock_gettime`, with a table for aarch64 and one for x86_64. Any other call, a call through another architecture's ABI, and an x32 call on x86_64 kill the process (`SECCOMP_RET_KILL_PROCESS`). The worker sets `PR_SET_NO_NEW_PRIVS` and installs the filter with `prctl`, which needs no capability, so it installs under the quickstart's `cap_drop: ALL` and `no-new-privileges`.
+
+Before it installs the filter the worker:
+- refuses to install unless `/proc/self/status` shows `Threads: 1`, since the filter covers only the calling thread;
+- encodes and decodes through the 8 codecs `json.detect_encoding` can pick, since a codec imported later would open a file and be killed;
+- replaces `sys.excepthook` with an exit with status 70, since printing a traceback reads source files.
+
+A worker that cannot install the filter exits before its ready frame, which fails its start.
+
+After the ready frame the custodian reads the worker's `Seccomp_filters` from `/proc/<pid>/status` and refuses the worker unless it is one more than the custodian's own count, which it reads when it builds the pool. A count it cannot read, its own or the worker's, fails the start closed. The field exists from Linux 5.9 (proc_pid_status(5)), so a confined custodian needs Linux 5.9 or later. A worker killed by SIGSYS is reported as "hit the scan filter (unlisted syscall)", and its result is refused as `response_internal_error`.
+
+The custodian config key `scan_workers_unconfined` is required, and `init` writes `false`. Set to `true`, workers start without the filter and the count is not checked, and the custodian logs a warning at every start. Off Linux the custodian refuses to start unless it is `true`.
+
+The quickstart and live-run images compile every module under `/usr/local/lib/python3.13` and `/app` to bytecode at build time (`compileall`, `--invalidation-mode unchecked-hash`); see Start cost.
+
+### Why
+
+D29's workers ran as the custodian's uid and served result after result, for every tenant. A parser exploit in one could read the key file and the credential store, stay to see every later result of every tenant, and use its replies on one tenant's results as a channel to another. The filter removes file, network, process and signal access; one result per worker removes the foothold and the channel. A worker now holds only the result it was given and its pipes to the custodian.
+
+The first design for #260 was a sidecar container with its own uid, reached over a Unix socket. It was dropped: the quickstart's `cap_drop: ALL` and `no-new-privileges` leave a second container as the only way to a second uid, which covers compose only and needs a socket protocol with peer checks at both ends. The filter needs no privilege, no second container and no socket, and applies wherever the custodian runs on Linux 5.9 or later. A filter on worker threads in the custodian was not possible: a seccomp filter applies to a thread and its children, and the custodian's own threads must keep their system calls.
+
+The custodian checks the filter count rather than trusting the ready frame, so a worker started from a package that lacks the filter is refused. Under Docker's default profile every process already has one filter, so a check for `Seccomp: 2` alone would pass an unfiltered worker; one more than the custodian's own count does not.
+
+`SECCOMP_RET_KILL_PROCESS` was chosen over returning `EPERM`: a parser that sees an error from an unlisted call could carry on in a state nobody tested, and a Python or base image upgrade that adds a system call would fail quietly. A kill fails the start probe, and the scan-filter CI job runs the filtered tests in the built quickstart image on native amd64 and arm64 runners, so such an upgrade fails CI first.
+
+### Start cost
+
+A single-use worker costs a start per result. The first CI run with single-use workers, run 49793862496, failed the quickstart load run in both jobs, while the same diagnostic workflow on main passed (run 49793869570, 37.3 and 50.4 calls a second at 32 clients). The images set `PYTHONDONTWRITEBYTECODE=1` on a read-only root and shipped 267 compiled modules, so each worker compiled its imports again: the worker module's import took 76 to 106 ms and a start 88 to 132 ms of CPU p50 across both runs, and 126 to 189 ms p50 under load. The failing jobs had 395 and 408 calls end as `OutcomeUnknown` (393 and 408 shed at the 16 admission slots, 2 abandoned), the host 95.7 and 98.4% busy at 32 clients, and no worker failure.
+
+Compiling at build time cut the worker module's import to 13.2 and 14.2 ms and a start's CPU p50 to 18.2 and 24.5 ms on the CI runners (run 49803275180). On an arm64 OrbStack host (kernel 7.2.12, 10 CPUs, host load average 8 to 10, 2026-12-17) the import, read-only root, five runs each, took 80 to 110 ms in main's quickstart image and 13.3 to 14.7 ms in this one. The cost is image size, measured on the same host:
+
+| Image | Before | After | Compiled modules |
+|---|---|---|---|
+| quickstart | 308,547,912 B | 329,415,071 B (+6.8%) | 267 to 1,009 |
+| live-run | 1,277,224,637 B | 1,298,041,335 B (+1.6%) | 1,877 to 2,513 |
+
+The margin is thin, and the load run is not reliably green. With precompiled single-use workers it passed in 4 of 6 jobs: commits dcfb87f, 8bef35a and 4b4e262 (filter on, run 49862563903: 52.3 calls a second at 16 clients and 39.0 at 32, every call a result) and one job of run 49803275180 (filter not yet on: 63.3 at 16, 47.6 at 32). It failed in the other job of run 49803275180 (42.3 at 16, 32.1 at 32) and in run 49868790952 at commit 5f231f2 (27.2 at 32), each time with 1 of 640 calls at 32 clients ending as `OutcomeUnknown`; in the second the custodian logged it as shed at the 16-check limit. Whether to build the zygote (see Revisit when in D29) or change the load run is open for the owner.
+
+The scan-filter job measures a confined pool of 4 single-use workers, 4 client threads scanning small results back to back, in the quickstart image on 4-CPU GitHub runners (run 49868790952, 2026-12-16; `tests/test_scan_worker_start_bench.py`):
+
+| Runner | Results per second | CPU per result | Cores busy | Unconfined start, wall p50 and p99 |
+|---|---|---|---|---|
+| amd64 | 118.9 | 32.7 ms | 3.89 | 21.9 and 22.7 ms |
+| arm64 | 147.1 | 26.8 ms | 3.94 | 24.6 and 25.3 ms |
+
+CPU per result counts the bench process and every reaped worker, and includes the start, the probe, the scan and the exit. With all 4 cores busy, the rate is the cores divided by the CPU per result: start cost, not the scan, bounds single-use throughput. The same bench on the OrbStack host above, three runs, gave 175.9 to 186.5 results a second at 20.0 to 21.9 ms of CPU each.
+
+### At 10 times the load
+
+At 16 clients the load run reached 52.3 calls a second with the filter on, which at 26.8 to 32.7 ms of CPU per result is 1.4 to 1.7 cores of worker starts. At 10 times that rate the starts alone need 14 to 17 cores; the custodian host saturates first, and the 16 admission slots then shed results after the upstream acted. The fix is the zygote in D29's Revisit when, not more workers or slots, which add CPU demand on a host already saturated.
+
+### Not goals
+
+- Proof of the filter's rules. The count shows that the worker added one filter after the custodian's, not which calls it allows.
+- Argument checks. Within the 16 calls a worker can map executable memory and write to the descriptors it holds, its pipes to the custodian.
+- A worker that lies about its own result. A compromised worker can still hide an echo in the result it was given or call it readable when it is not JSON (D29).
+- A loud signal for a worker that keeps failing to start. Replacement failures are logged at most once every 10 seconds and refuse results as `response_internal_error`; the quickstart healthcheck checks only the custodian's socket, so the service stays healthy. Custodian start fails closed, since every worker started at service start must pass.
+- Linux before 5.9, macOS and amd64 emulation. They need `scan_workers_unconfined`, and their workers keep D29's trust domain, one result each. Under amd64 emulation on an arm64 OrbStack host (kernel 7.2.12, 2026-12-17) `PR_SET_SECCOMP` fails with `EINVAL`, so a confined custodian does not start there.
+- GKE Container-Optimized OS and containerd's default seccomp profile. Not tested.
+
+### Rejected
+
+A sidecar with its own uid (see Why); returning `EPERM` for unlisted calls (see Why); synchronizing the filter to other threads with `SECCOMP_FILTER_FLAG_TSYNC` (the worker requires one thread instead); one tenant per worker (keeps the channel between one tenant's results); more workers or a higher admission limit for the start cost (the host was already saturated); relaxing the load test.
 
 ## Deferred
 
