@@ -639,3 +639,20 @@ def test_nested_attribute_files_and_submodule_config_need_the_owner():
     assert {"**/.gitattributes", "/.gitmodules"} <= patterns
     assert "/.gitattributes" not in patterns
     assert all(owners == ["@voltagebots"] for _, *owners in entries)
+
+
+PROVENANCE_OWNED = (
+    "/.github/upstream-signers.toml",
+    "/scripts/verify_provenance.py",
+    "/tests/test_verify_provenance.py",
+    "/adapters/agentgateway/agentgateway-v*.sha256",
+    "/adapters/agentgateway/scripts/fetch_gateway.sh",
+    "/examples/live-run/package-lock.json",
+)
+
+
+def test_the_signer_policy_its_checker_and_the_checksum_pins_need_the_owner():
+    owners = {pattern: owner for pattern, *owner in (line.split() for line in CODEOWNERS.read_text().splitlines())}
+    assert {pattern: owners.get(pattern) for pattern in PROVENANCE_OWNED} == dict.fromkeys(
+        PROVENANCE_OWNED, ["@voltagebots"]
+    )
