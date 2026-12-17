@@ -1,3 +1,4 @@
+import errno
 import functools
 import hashlib
 import json
@@ -703,8 +704,12 @@ def refusal_without_blocking(fifo, operation):
         assert not opener.is_alive()
     finally:
         if opener.is_alive():
-            os.close(os.open(fifo, os.O_WRONLY))
-            opener.join()
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError as exc:
+                if exc.errno != errno.ENXIO:
+                    raise
+            opener.join(5)
     return raised
 
 

@@ -319,8 +319,12 @@ def test_a_fifo_at_an_owned_path_is_refused_without_waiting_for_a_writer(directo
         assert not opener.is_alive()
     finally:
         if opener.is_alive():
-            os.close(os.open(fifo, os.O_WRONLY))
-            opener.join()
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError as exc:
+                if exc.errno != errno.ENXIO:
+                    raise
+            opener.join(5)
     assert raised == [f"the {LABEL} is not a regular file"]
 
 
