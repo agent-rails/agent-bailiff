@@ -166,6 +166,11 @@ def test_every_image_scan_exception_names_a_literal_path_an_image_writes():
             assert path in written, entry
 
 
+def test_only_the_live_run_image_writes_kubectl():
+    writers = [path for path in tracked_image_files() if "usr/local/bin/kubectl" in written_paths(path)]
+    assert writers == ["examples/live-run/Dockerfile"]
+
+
 def test_the_image_scan_applies_and_reports_the_exceptions():
     text = IMAGE_SCAN.read_text()
     assert "--ignorefile .trivyignore.yaml --show-suppressed" in text
