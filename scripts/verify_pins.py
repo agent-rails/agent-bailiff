@@ -436,6 +436,18 @@ def build_errors(root: Path, path: str, name: str, build: object, seen: set[str]
     return errors if text is None else errors + dockerfile_errors(f"{path}: {relative}", text)
 
 
+def volume_errors(prefix: str, volumes: object) -> list[str]:
+    if not isinstance(volumes, list):
+        return [f"{prefix}: cannot check volumes that are not a list: {volumes}"]
+    return [
+        f"{prefix}: {UNPINNED}: volume source: {volume.get('source')}"
+        for volume in volumes
+        if isinstance(volume, Mapping)
+        and volume.get("type") == "image"
+        and not PINNED_FULL.fullmatch(str(volume.get("source")))
+    ]
+
+
 def compose_errors(
     root: Path, path: str, text: str, services: Callable[[], Mapping[str, Mapping[str, object]]]
 ) -> list[str]:
@@ -457,6 +469,8 @@ def compose_errors(
             errors.append(f"{path}: service {name}: {UNPINNED}: image: {service.get('image')}")
         if "build" in service:
             errors += build_errors(root, path, name, service["build"], seen)
+        if "volumes" in service:
+            errors += volume_errors(f"{path}: service {name}", service["volumes"])
         if "models" in service:
             errors.append(f"{path}: service {name}: {MODELS}: {service['models']}")
         if "provider" in service:

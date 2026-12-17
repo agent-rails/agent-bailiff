@@ -1937,6 +1937,23 @@ def test_a_compose_model_or_service_provider_is_refused(name, repository):
     assert any(error.startswith(expected) for error in errors), errors
 
 
+IMAGE_VOLUME = f"services:\n  a:\n    image: {PINNED}\n    volumes:\n      - type: image\n        target: /data\n"
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI absent")
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("busybox:latest", [f"examples/c.yaml: service a: {UNPINNED}: volume source: busybox:latest"]),
+        ('"${SRC}"', [f"examples/c.yaml: service a: {UNPINNED}: volume source: ${{SRC}}"]),
+        (PINNED, []),
+    ],
+)
+def test_an_image_volume_source_must_be_one_literal_pin(source, expected, repository):
+    commit(repository, {"examples/c.yaml": IMAGE_VOLUME + f"        source: {source}\n"})
+    assert verify_pins.site_errors(repository, later()) == expected
+
+
 NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
 
 
