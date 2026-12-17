@@ -225,6 +225,7 @@ check-config refuses a gateway config with any of:
 - missing or unbounded upstream timeouts;
 - a non-Unix processor target;
 - a gateway-bound upstream over `http` to a host other than `127.0.0.1` or `[::1]`;
+- a gateway-bound upstream on a host no `--upstream-host` or `--stack-host` names;
 - a `backendTLS` with any key but `root`;
 - a `gateways` entry other than one `default` TLS listener, or `mcp.port` beside it.
 

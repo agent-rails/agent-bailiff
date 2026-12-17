@@ -13,6 +13,7 @@ from agent_bailiff.routes import ToolRoutes
 from agent_bailiff.strict_json import parse_strict_json
 
 MAX_CONFIG_BYTES = 1 << 20
+MAX_PRINTED_PROBLEMS = 50
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -37,6 +38,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="no target host is served by a private CA; required when no --stack-host is given",
     )
+    check.add_argument(
+        "--upstream-host",
+        action="append",
+        default=[],
+        help="a host a gateway-bound service may target, besides each --stack-host; any other host is refused "
+        "(repeatable)",
+    )
     args = parser.parse_args(argv)
     try:
         document = _load_json(args.gateway_config, "gateway config")
@@ -50,13 +58,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             credential_headers=frozenset(binding.header_name for binding in bindings.credential_bindings),
             effector_services=routes.catalog_services,
             stack_hosts=frozenset(args.stack_host),
+            upstream_hosts=frozenset(args.upstream_host),
         )
     except (OSError, ValueError, OwnedFileError) as exc:
         print(f"check-config refused: {exc}", file=sys.stderr)
         return 1
     problems = validate_gateway_config(document, expected)
-    for problem in problems:
+    for problem in problems[:MAX_PRINTED_PROBLEMS]:
         print(f"check-config refused: {problem}", file=sys.stderr)
+    if len(problems) > MAX_PRINTED_PROBLEMS:
+        print(f"check-config refused: and {len(problems) - MAX_PRINTED_PROBLEMS} more problems", file=sys.stderr)
     if problems:
         return 1
     print("ok")
@@ -72,6 +83,8 @@ def _load_json(path: Path, label: str) -> Any:
         return parse_strict_json(raw)
     except (ValueError, UnicodeDecodeError) as exc:
         raise ValueError(f"the {label} is not valid JSON: {exc}") from None
+    except RecursionError:
+        raise ValueError(f"the {label} is nested too deeply to parse") from None
 
 
 if __name__ == "__main__":

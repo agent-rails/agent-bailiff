@@ -496,7 +496,12 @@ def bench_gateway(sockets, upstream_url):
         sockets["decide"], sockets["custodian"], upstream_url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
     )
     expected = GatewayExpectations(
-        sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+        sockets["decide"],
+        sockets["custodian"],
+        sockets["redactor"],
+        ROUTES.services,
+        frozenset({"Authorization"}),
+        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     return config, expected
 
