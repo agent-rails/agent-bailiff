@@ -2,15 +2,16 @@ import ctypes
 import json
 import os
 import resource
+import signal
 import sys
 import threading
 import time
 
 sys.path.insert(0, sys.argv[1])
 
-from agent_bailiff import scan_zygote  # noqa: E402
+from agent_bailiff import scan_worker, scan_zygote  # noqa: E402
 
-HOOKS = set(filter(None, sys.argv[2].split(",")))
+HOOKS = dict(hook.partition("=")[::2] for hook in filter(None, sys.argv[2].split(",")))
 PR_GET_DUMPABLE = 3
 LOWERED_SOFT = 64
 ZYGOTE = os.getpid()
@@ -66,20 +67,49 @@ if "thread" in HOOKS:
 
     scan_zygote._received = threaded
 
-if "slow_intermediate" in HOOKS:
+if "opening" in HOOKS:
+    scan_worker.locate_strings = lambda result: open(scan_worker.__file__, "rb").read()
+
+FIXED_REPLIES = {"pid_zero": lambda: 0, "own_pid": os.getpid, "pid_one": lambda: 1}
+fixed = [reply for name, reply in FIXED_REPLIES.items() if name in HOOKS]
+if fixed:
+    scan_zygote._forked = lambda control, fds, deadline: fixed[0]()
+
+requests = 0
+if "kill_intermediate" in HOOKS:
+    forked = scan_zygote._forked
+
+    def counted(control, fds, deadline):
+        global requests
+        requests += 1
+        return forked(control, fds, deadline)
+
+    scan_zygote._forked = counted
+
+REPLY_DELAYS = {"slow_reply": 0.4, "stalled_reply": 3.0}
+if {"slow_intermediate", "kill_intermediate", "kill_at_reply"} & HOOKS.keys() or REPLY_DELAYS.keys() & HOOKS.keys():
     pid_format = scan_zygote.PID
 
-    class SlowInIntermediate:
+    class HookedPid:
         size = pid_format.size
 
         def pack(self, pid):
-            if os.getpid() != ZYGOTE:
-                time.sleep(2)
+            if os.getpid() == ZYGOTE:
+                for name, delay in REPLY_DELAYS.items():
+                    if name in HOOKS:
+                        time.sleep(delay)
+                if "kill_at_reply" in HOOKS and pid:
+                    os.kill(os.getpid(), signal.SIGKILL)
+            else:
+                if "slow_intermediate" in HOOKS:
+                    time.sleep(2)
+                if "kill_intermediate" in HOOKS and requests <= int(HOOKS["kill_intermediate"] or 1):
+                    os.kill(os.getpid(), signal.SIGKILL)
             return pid_format.pack(pid)
 
         def unpack(self, data):
             return pid_format.unpack(data)
 
-    scan_zygote.PID = SlowInIntermediate()
+    scan_zygote.PID = HookedPid()
 
 sys.exit(scan_zygote.main(sys.argv[3:]))

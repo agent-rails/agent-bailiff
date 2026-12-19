@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -81,9 +82,28 @@ class WorkerProcess(Protocol):
     def kill(self) -> None: ...
 
 
+class Launcher(Protocol):
+    def start(self, deadline: float) -> None: ...
+
+    def launch(self, deadline: float) -> tuple[WorkerProcess, int]: ...
+
+    def close(self) -> None: ...
+
+    def stats(self) -> dict[str, int | float]: ...
+
+
 class SpawnLauncher:
     def __init__(self, command: Sequence[str]) -> None:
         self._command = tuple(command)
+
+    def start(self, deadline: float) -> None:
+        return
+
+    def close(self) -> None:
+        return
+
+    def stats(self) -> dict[str, int | float]:
+        return {}
 
     def launch(self, deadline: float) -> tuple[WorkerProcess, int]:
         try:
@@ -270,7 +290,7 @@ class ScanWorkers:
         start_deadline: float = START_DEADLINE,
         *,
         confined: bool,
-        launcher: SpawnLauncher | None = None,
+        launcher: Launcher | None = None,
     ) -> None:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError("count must be an integer of at least 1")
@@ -281,7 +301,7 @@ class ScanWorkers:
         self._count = count
         self._deadline = deadline
         self._start_deadline = start_deadline
-        self._launcher = SpawnLauncher(worker_command(deadline, confine=confined)) if launcher is None else launcher
+        self._launcher = _default_launcher(deadline, confined) if launcher is None else launcher
         self._lock = threading.Lock()
         self._started_all = threading.Condition(self._lock)
         self._starting = 0
@@ -293,9 +313,11 @@ class ScanWorkers:
         self._tracked: set[ScanWorker] = set()
         self._idle: queue.SimpleQueue[ScanWorker | None] = queue.SimpleQueue()
         self._failures = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
+        self._on_demand = 0
 
     def start(self) -> None:
         try:
+            self._launcher.start(time.monotonic() + self._start_deadline)
             for _ in range(self._count):
                 self._give_back(self._started(time.monotonic() + self._start_deadline))
         except BaseException:
@@ -331,6 +353,12 @@ class ScanWorkers:
                 self._retire(slot)
         for worker in tracked:
             worker.reap()
+        try:
+            self._launcher.close()
+        finally:
+            with self._lock:
+                stats = {"on_demand_starts": self._on_demand} | self._launcher.stats()
+            logger.info("scan worker stats: %s", json.dumps(stats, sort_keys=True))
 
     def _scanned(self, result: bytes, wanted: Callable[[bytes], bool]) -> tuple[bytes, bytes | None]:
         deadline = time.monotonic() + self._deadline
@@ -348,6 +376,8 @@ class ScanWorkers:
                         f"scan worker not started: {max(0.0, left) * 1000:.0f} ms of the deadline left, "
                         f"under the {MIN_START_BUDGET * 1000:.0f} ms a start needs"
                     )
+                with self._lock:
+                    self._on_demand += 1
                 slot = self._started(deadline)
             worker = slot
             used = True
@@ -476,6 +506,14 @@ class ScanWorkers:
         due = self._failures.add()
         if due is not None:
             logger.warning("%d scan worker failures (%d since start), the last: %s", *due, problem)
+
+
+def _default_launcher(deadline: float, confined: bool) -> Launcher:
+    if sys.platform == "linux" and confined:
+        from agent_bailiff.custodian.zygote import ZygoteLauncher, zygote_command
+
+        return ZygoteLauncher(zygote_command(deadline))
+    return SpawnLauncher(worker_command(deadline, confine=confined))
 
 
 def _nothing_wanted(strings: bytes) -> bool:

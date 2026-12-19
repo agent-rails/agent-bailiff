@@ -1,0 +1,525 @@
+import ctypes
+import errno
+import json
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+if sys.platform != "linux":
+    pytest.skip("the scan zygote runs only on Linux", allow_module_level=True)
+
+from agent_bailiff.custodian import scan_workers, zygote
+from agent_bailiff.custodian.scan_workers import (
+    ADDRESS_SPACE_BYTES,
+    REPLACE_BACKOFF,
+    ScanWorker,
+    ScanWorkerFailed,
+    ScanWorkers,
+    worker_command,
+)
+from agent_bailiff.custodian.zygote import Zygote, ZygoteDied, ZygoteLauncher
+
+PACKAGE_ROOT = worker_command(5.0, confine=True)[4]
+HOOKS = str(Path(__file__).with_name("scan_zygote_hooks.py"))
+PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
+WAIT = 10.0
+SMALL = b'{"a": "b"}'
+ECHO = b'{"a": "twelve chars", "b": ["x", "say twelve chars"]}'
+NEW_ZYGOTE = r"; a new zygote is being started$"
+STATS = {
+    "forks",
+    "fork_lock_wait_p99_ms",
+    "on_demand_starts",
+    "strays_reaped",
+    "sweep_max_ms",
+    "sweeps",
+    "zygote_starts",
+}
+
+
+def wanted(strings):
+    return b"twelve chars" in strings
+
+
+def prctl(option, argument=0):
+    libc = ctypes.CDLL(None, use_errno=True)
+    value = ctypes.c_int(argument)
+    pointer = ctypes.byref(value) if option == PR_GET_CHILD_SUBREAPER else argument
+    if libc.prctl(option, pointer, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl failed")
+    return value.value
+
+
+def parent_and_state(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None, None
+    fields = stat.rsplit(")", 1)[1].split()
+    return int(fields[1]), fields[0]
+
+
+def child_pids():
+    return {
+        pid for pid in map(int, filter(str.isdigit, os.listdir("/proc"))) if parent_and_state(pid)[0] == os.getpid()
+    }
+
+
+def zombies():
+    return sorted(pid for pid in child_pids() if parent_and_state(pid)[1] == "Z")
+
+
+def eventually(condition):
+    limit = time.monotonic() + WAIT
+    while not condition():
+        assert time.monotonic() < limit
+        time.sleep(0.01)
+
+
+@pytest.fixture(autouse=True)
+def no_child_left():
+    was = prctl(PR_GET_CHILD_SUBREAPER)
+    before = child_pids()
+    try:
+        yield before
+        limit = time.monotonic() + WAIT
+        while child_pids() - before and time.monotonic() < limit:
+            time.sleep(0.01)
+        left = {pid: parent_and_state(pid)[1] for pid in child_pids() - before}
+        for pid in left:
+            os.kill(pid, signal.SIGKILL)
+            os.waitid(os.P_PID, pid, os.WEXITED)
+        assert left == {}
+    finally:
+        prctl(PR_SET_CHILD_SUBREAPER, was)
+
+
+def hooked(*hooks):
+    return (sys.executable, "-I", HOOKS, PACKAGE_ROOT, ",".join(hooks), str(ADDRESS_SPACE_BYTES), "5.0")
+
+
+@pytest.fixture
+def launchers():
+    opened = []
+
+    def start(*hooks):
+        launcher = ZygoteLauncher(hooked(*hooks))
+        opened.append(launcher)
+        launcher.start(time.monotonic() + WAIT)
+        return launcher
+
+    yield start
+    for launcher in opened:
+        launcher.close()
+
+
+@pytest.fixture
+def pools():
+    opened = []
+
+    def start(count, launcher=None):
+        workers = ScanWorkers(count, start_deadline=WAIT, confined=True, launcher=launcher)
+        opened.append(workers)
+        workers.start()
+        return workers
+
+    yield start
+    for workers in opened:
+        workers.close()
+
+
+def launched(launcher, budget=WAIT):
+    process, _generation = launcher.launch(time.monotonic() + budget)
+    return process
+
+
+def ended(process):
+    process.stdin.close()
+    try:
+        return process.wait(WAIT)
+    finally:
+        process.stdout.close()
+
+
+def line_of(process):
+    data = bytearray()
+    while not data.endswith(b"\n"):
+        chunk = process.stdout.read(1)
+        assert chunk
+        data += chunk
+    return json.loads(data)
+
+
+def current(launcher):
+    with launcher._fork_lock:
+        return launcher._current
+
+
+def zygote_pid(launcher):
+    return current(launcher).process.pid
+
+
+def settled(workers):
+    with workers._lock:
+        assert workers._replaced.wait_for(lambda: workers._replacing == 0, timeout=WAIT)
+    slots = []
+    while not workers._idle.empty():
+        slots.append(workers._idle.get_nowait())
+    for slot in slots:
+        workers._idle.put(slot)
+    return slots
+
+
+def test_confined_linux_pools_fork_from_the_zygote():
+    assert isinstance(ScanWorkers(1, confined=True)._launcher, ZygoteLauncher)
+
+
+@pytest.mark.parametrize("handler", [signal.SIG_IGN, lambda number, frame: None], ids=["ignored", "handled"])
+def test_start_refuses_when_sigchld_not_default(handler):
+    previous = signal.signal(signal.SIGCHLD, handler)
+    try:
+        with pytest.raises(ValueError, match="^scan zygote needs SIGCHLD at its default disposition"):
+            ZygoteLauncher(hooked()).start(time.monotonic() + WAIT)
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
+def test_start_makes_the_custodian_a_subreaper(launchers):
+    prctl(PR_SET_CHILD_SUBREAPER, 0)
+    launchers()
+    assert prctl(PR_GET_CHILD_SUBREAPER) == 1
+
+
+def test_forked_child_parent_is_custodian(launchers):
+    process = launched(launchers())
+    assert parent_and_state(process.pid)[0] == os.getpid()
+    assert ended(process) == 0
+
+
+def test_forked_child_stderr_is_dev_null(launchers):
+    process = launched(launchers("report"))
+    report = line_of(process)
+    ended(process)
+    assert report["stderr"] == "/dev/null"
+
+
+def test_forked_process_kill_after_reap_ignores_esrch(launchers):
+    process = launched(launchers())
+    process.stdin.close()
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+    process.kill()
+    assert process.wait(WAIT) == 0
+    process.kill()
+    process.stdout.close()
+
+
+def test_forked_process_wait_after_reap_returns_code(launchers):
+    process = launched(launchers())
+    process.kill()
+    assert process.wait(WAIT) == -signal.SIGKILL
+    assert process.wait(WAIT) == -signal.SIGKILL
+    assert process.poll() == -signal.SIGKILL
+    process.stdin.close()
+    process.stdout.close()
+
+
+def test_forked_process_wait_times_out_while_running(launchers):
+    process = launched(launchers())
+    with pytest.raises(subprocess.TimeoutExpired):
+        process.wait(0.05)
+    assert process.poll() is None
+    assert ended(process) == 0
+
+
+def test_forked_process_echild_without_own_reap_raises(launchers):
+    process = launched(launchers())
+    process.stdin.close()
+    os.waitid(os.P_PID, process.pid, os.WEXITED)
+    try:
+        with pytest.raises(
+            ChildProcessError,
+            match=rf"^scan worker {process.pid} was reaped by another wait; the custodian must be its only reaper$",
+        ):
+            process.wait(WAIT)
+    finally:
+        os.close(process._pidfd)
+        process.stdout.close()
+
+
+def test_forked_worker_sigsys_reported(pools):
+    workers = pools(1, ZygoteLauncher(hooked("opening")))
+    with pytest.raises(
+        ScanWorkerFailed, match=r"^scan worker closed its output; the child hit the scan filter \(unlisted syscall\)$"
+    ):
+        workers.scan(ECHO, wanted)
+
+
+def test_zygote_killed_mid_pool(pools):
+    workers = pools(4)
+    first = zygote_pid(workers._launcher)
+    outcomes = []
+    lock = threading.Lock()
+
+    def client():
+        for _ in range(30):
+            try:
+                outcome = workers.strings(SMALL)
+            except ScanWorkerFailed as error:
+                outcome = error
+            with lock:
+                outcomes.append(outcome)
+
+    clients = [threading.Thread(target=client) for _ in range(4)]
+    for thread in clients:
+        thread.start()
+    eventually(lambda: len(outcomes) >= 20)
+    os.kill(first, signal.SIGKILL)
+    for thread in clients:
+        thread.join()
+    assert len(outcomes) == 120
+    assert all(outcome == b"a\0b" or isinstance(outcome, ScanWorkerFailed) for outcome in outcomes)
+    eventually(lambda: workers._launcher.stats()["zygote_starts"] == 2)
+    assert workers.strings(SMALL) == b"a\0b"
+    slots = settled(workers)
+    assert len(slots) == 4
+    assert all(isinstance(slot, ScanWorker) for slot in slots)
+    workers.close()
+    assert zombies() == []
+
+
+def test_slots_equal_count_after_zygote_death(pools):
+    workers = pools(2)
+    old = zygote_pid(workers._launcher)
+    os.kill(old, signal.SIGKILL)
+    for _ in range(4):
+        assert workers.strings(SMALL) == b"a\0b"
+    eventually(lambda: workers._launcher.stats()["zygote_starts"] == 2)
+    slots = settled(workers)
+    assert len(slots) == 2
+    assert all(isinstance(slot, ScanWorker) for slot in slots)
+    assert zygote_pid(workers._launcher) != old
+
+
+def test_sweep_skips_known_pids(launchers, no_child_left):
+    launcher = launchers()
+    process = launched(launcher)
+    stray = os.posix_spawn("/bin/sleep", ["sleep", "30"], {})
+    with launcher._fork_lock:
+        launcher._sweep()
+    with pytest.raises(ChildProcessError):
+        os.waitid(os.P_PID, stray, os.WEXITED | os.WNOHANG)
+    assert process.poll() is None
+    assert child_pids() - no_child_left == {zygote_pid(launcher), process.pid}
+    assert launcher.stats()["strays_reaped"] == 1
+    assert ended(process) == 0
+
+
+def test_sweep_zero_zombies_after_intermediate_sigkill(launchers, no_child_left):
+    launcher = launchers("kill_intermediate=1")
+    kept = zygote_pid(launcher)
+    with pytest.raises(ScanWorkerFailed, match="^scan zygote could not fork a worker$"):
+        launched(launcher)
+    assert child_pids() - no_child_left == {kept}
+    assert zombies() == []
+    assert launcher.stats()["sweeps"] == 1
+    assert launcher.stats()["strays_reaped"] == 1
+    assert ended(launched(launcher)) == 0
+    assert zygote_pid(launcher) == kept
+
+
+def test_sweep_kills_live_stray_after_zygote_sigkill(launchers, no_child_left):
+    launcher = launchers("kill_at_reply")
+    with pytest.raises(ScanWorkerFailed, match=r"^scan zygote (exited|closed its control socket)" + NEW_ZYGOTE):
+        launched(launcher)
+    stats = launcher.stats()
+    assert stats["strays_reaped"] == 1
+    assert stats["sweeps"] >= 1
+    eventually(lambda: current(launcher) is not None)
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+    assert zombies() == []
+
+
+def test_fork_after_50_intermediate_kills_under_pids_limit_24(launchers, no_child_left):
+    limit = os.environ.get("AGENT_BAILIFF_TEST_PIDS_LIMIT")
+    if limit is not None:
+        assert Path("/sys/fs/cgroup/pids.max").read_text().strip() == limit
+    launcher = launchers("kill_intermediate=50")
+    for _ in range(50):
+        with pytest.raises(ScanWorkerFailed, match="^scan zygote could not fork a worker$"):
+            launched(launcher)
+    assert ended(launched(launcher)) == 0
+    assert zombies() == []
+    assert launcher.stats()["strays_reaped"] == 50
+
+
+def test_post_reply_emfile_leaves_no_child(launchers, no_child_left, monkeypatch):
+    launcher = launchers()
+    kept = zygote_pid(launcher)
+    opened = os.pidfd_open
+    refused = []
+
+    def first_refused(pid, flags=0):
+        if not refused:
+            refused.append(pid)
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return opened(pid, flags)
+
+    monkeypatch.setattr(zygote.os, "pidfd_open", first_refused)
+    with pytest.raises(ScanWorkerFailed, match=r"^scan worker \d+ could not be registered: \[Errno 24\] "):
+        launched(launcher)
+    monkeypatch.undo()
+    assert child_pids() - no_child_left == {kept}
+    assert zombies() == []
+    assert launcher.stats()["strays_reaped"] == 1
+    assert launcher.stats()["sweeps"] == 1
+
+
+@pytest.mark.parametrize("failing", [0, 1], ids=["first-pipe", "second-pipe"])
+def test_pipe_oserror_raises_scan_worker_failed(launchers, monkeypatch, failing):
+    launcher = launchers()
+    descriptors = set(os.listdir("/proc/self/fd"))
+    made = os.pipe
+    calls = []
+
+    def pipe():
+        calls.append(None)
+        if len(calls) - 1 == failing:
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return made()
+
+    monkeypatch.setattr(zygote.os, "pipe", pipe)
+    with pytest.raises(ScanWorkerFailed, match="^scan worker pipes could not be made: Too many open files$"):
+        launched(launcher)
+    monkeypatch.undo()
+    assert set(os.listdir("/proc/self/fd")) == descriptors
+    assert launcher.stats()["forks"] == 0
+
+
+def test_slow_zygote_short_caller_deadline_keeps_zygote(launchers):
+    launcher = launchers("slow_reply")
+    kept = current(launcher)
+    with pytest.raises(
+        ScanWorkerFailed, match="^scan worker fork outlasted the caller deadline; the worker was retired$"
+    ):
+        launched(launcher, budget=0.3)
+    assert current(launcher) is kept
+    assert kept.process.poll() is None
+    assert kept.generation == 0
+    began = time.monotonic()
+    assert ended(launched(launcher)) == 0
+    assert time.monotonic() - began < 0.4 + REPLACE_BACKOFF
+    assert launcher.stats()["zygote_starts"] == 1
+    assert launcher.stats()["forks"] == 2
+
+
+def test_fork_lock_wait_timeout_keeps_zygote(launchers):
+    launcher = launchers()
+    kept = current(launcher)
+    with launcher._fork_lock:
+        with pytest.raises(ScanWorkerFailed, match="^scan worker fork lock wait passed the deadline$"):
+            launched(launcher, budget=0.1)
+    assert current(launcher) is kept
+    assert ended(launched(launcher)) == 0
+    assert launcher.stats()["zygote_starts"] == 1
+
+
+def test_fork_reply_fixed_timeout_kills_zygote(launchers, no_child_left):
+    launcher = launchers("stalled_reply")
+    old = current(launcher)
+    began = time.monotonic()
+    with pytest.raises(ScanWorkerFailed, match="^scan zygote sent no fork reply within 2000 ms" + NEW_ZYGOTE):
+        launched(launcher)
+    assert 2.0 <= time.monotonic() - began < 3.0
+    assert old.process.returncode == -signal.SIGKILL
+    assert launcher.stats()["strays_reaped"] == 1
+    eventually(lambda: current(launcher) is not None)
+    assert current(launcher).generation == 1
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+
+
+def test_zygote_pidfd_readable_is_death():
+    control, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    process = subprocess.Popen([sys.executable, "-I", "-c", ""], stdin=subprocess.DEVNULL)
+    dead = Zygote(process, control, 0)
+    request_read, request_write = os.pipe()
+    try:
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        with pytest.raises(ZygoteDied, match="^exited$"):
+            dead.request((request_read, request_write))
+    finally:
+        os.close(request_read)
+        os.close(request_write)
+        dead.reap()
+        theirs.close()
+
+
+def test_fork_failed_reply_keeps_zygote(launchers):
+    launcher = launchers("pid_zero")
+    kept = current(launcher)
+    with pytest.raises(ScanWorkerFailed, match="^scan zygote could not fork a worker$"):
+        launched(launcher)
+    assert current(launcher) is kept
+    assert launcher.stats()["sweeps"] == 1
+    assert launcher._troubles == 0
+
+
+@pytest.mark.parametrize(
+    ("hook", "refusal"),
+    [("own_pid", "which is already in use"), ("pid_one", "which is not a child of the custodian")],
+)
+def test_duplicate_pid_refused(launchers, hook, refusal):
+    launcher = launchers(hook)
+    old = current(launcher)
+    with pytest.raises(ScanWorkerFailed, match=rf"^scan zygote reported pid \d+, {refusal}" + NEW_ZYGOTE):
+        launched(launcher)
+    assert old.process.returncode == -signal.SIGKILL
+    assert launcher.stats()["sweeps"] == 1
+    eventually(lambda: current(launcher) is not None)
+    assert current(launcher).generation == 1
+
+
+def test_zygote_eof_restarts_after_backoff(launchers):
+    launcher = launchers()
+    old = zygote_pid(launcher)
+    os.kill(old, signal.SIGKILL)
+    os.waitid(os.P_PID, old, os.WEXITED | os.WNOWAIT)
+    with pytest.raises(ScanWorkerFailed, match=NEW_ZYGOTE):
+        launched(launcher)
+    failed = time.monotonic()
+    process, generation = launcher.launch(time.monotonic() + WAIT)
+    assert time.monotonic() - failed >= REPLACE_BACKOFF
+    assert generation == 1
+    assert ended(process) == 0
+    assert zygote_pid(launcher) != old
+    assert launcher.stats()["zygote_starts"] == 2
+
+
+def test_stats_line_at_close(pools, caplog):
+    workers = pools(1)
+    assert workers.strings(SMALL) == b"a\0b"
+    assert len(settled(workers)) == 1
+    with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
+        workers.close()
+    (line,) = [
+        record.getMessage() for record in caplog.records if record.getMessage().startswith("scan worker stats: ")
+    ]
+    stats = json.loads(line.removeprefix("scan worker stats: "))
+    assert set(stats) == STATS
+    assert stats["zygote_starts"] == 1
+    assert stats["forks"] == 2
+    assert stats["on_demand_starts"] == 0
+    assert stats["sweeps"] == 1
+    assert stats["sweep_max_ms"] > 0
+
+
+def test_unconfined_linux_uses_spawn_launcher():
+    assert isinstance(ScanWorkers(1, confined=False)._launcher, scan_workers.SpawnLauncher)

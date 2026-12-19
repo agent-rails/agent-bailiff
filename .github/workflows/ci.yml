@@ -166,7 +166,15 @@ jobs:
           -c "import platform, sys; print(platform.machine()); sys.path.append('/opt/pytest'); import pytest;
           sys.exit(pytest.main(sys.argv[1:]))"
           -q -rs -p no:cacheprovider tests/test_scan_filter.py tests/test_scan_worker.py tests/test_scan_workers.py
+          tests/test_scan_zygote.py tests/test_zygote.py tests/test_single_reaper.py
           | tee "$RUNNER_TEMP/pytest.out"
+      - run: >-
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp
+          --pids-limit 24 --env AGENT_BAILIFF_TEST_PIDS_LIMIT=24
+          --volume "$PWD/tests:/app/tests:ro" --volume "$RUNNER_TEMP/pytest:/opt/pytest:ro" bailiff-quickstart
+          -c "import sys; sys.path.append('/opt/pytest'); import pytest; sys.exit(pytest.main(sys.argv[1:]))"
+          -q -rs -p no:cacheprovider tests/test_zygote.py -k pids_limit_24
+          | tee --append "$RUNNER_TEMP/pytest.out"
       - run: >-
           docker run --rm --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp
           --tmpfs /app/benchmarks --env AGENT_BAILIFF_TEST_SCAN_START_BENCH=1

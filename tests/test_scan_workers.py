@@ -1,6 +1,7 @@
 import errno
 import inspect
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -167,6 +168,20 @@ def test_the_worker_command_runs_this_package_in_isolated_mode(confine, confinem
     assert (executable, isolated, address_space, deadline) == (sys.executable, "-I", str(ADDRESS_SPACE_BYTES), "5.0")
     assert asked == confinement
     assert os.path.samefile(os.path.join(package_root, "agent_bailiff", "scan_worker.py"), scan_worker.__file__)
+
+
+def test_workers_off_linux_start_from_a_spawn_launcher(monkeypatch):
+    monkeypatch.setattr(scan_workers.sys, "platform", "darwin")
+    launcher = ScanWorkers(1, confined=False)._launcher
+    assert isinstance(launcher, SpawnLauncher)
+    assert launcher._command == worker_command(scan_workers.SCAN_DEADLINE, confine=False)
+
+
+def test_closing_spawned_workers_logs_their_stats(stubbed, caplog):
+    workers = stubbed()
+    with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
+        workers.close()
+    assert 'scan worker stats: {"on_demand_starts": 0}' in caplog.messages
 
 
 def test_real_workers_return_the_strings_of_a_result(assert_no_child_is_left):

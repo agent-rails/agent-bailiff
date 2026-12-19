@@ -705,12 +705,19 @@ def test_the_custodian_passes_a_clean_result_through_its_scan_workers(stack, liv
     assert result.WhichOneof("result") == "pass", result
 
 
+ZYGOTE_PROCESSES = 1 if sys.platform == "linux" else 0
+
+
+def is_scan_process(command):
+    return "scan_worker.main" in command or "scan_zygote.main" in command
+
+
 def scan_worker_children():
     listing = subprocess.run(
         ["ps", "-A", "-ww", "-o", "ppid=,command="], capture_output=True, text=True, check=True
     ).stdout
     children = [line.split(None, 1) for line in listing.splitlines()]
-    return [command for parent, command in children if int(parent) == os.getpid() and "scan_worker.main" in command]
+    return [command for parent, command in children if int(parent) == os.getpid() and is_scan_process(command)]
 
 
 def scan_worker_pids():
@@ -718,15 +725,13 @@ def scan_worker_pids():
         ["ps", "-A", "-ww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, check=True
     )
     rows = [line.split(None, 2) for line in listing.stdout.splitlines()]
-    return sorted(
-        int(pid) for pid, parent, command in rows if int(parent) == os.getpid() and "scan_worker.main" in command
-    )
+    return sorted(int(pid) for pid, parent, command in rows if int(parent) == os.getpid() and is_scan_process(command))
 
 
 def test_the_custodian_runs_response_workers_scan_workers_and_closing_ends_them(stack, deployment):
     before = len(scan_worker_children())
     stack.custodian.close()
-    assert before - len(scan_worker_children()) == 2
+    assert before - len(scan_worker_children()) == 2 + ZYGOTE_PROCESSES
     stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
 
 
@@ -782,9 +787,8 @@ def test_a_confined_custodian_starts_filtered_scan_workers_without_a_warning(sta
         stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
     assert "scan_workers_unconfined" not in caplog.text
     own = status_count("self", "Seccomp_filters")
-    workers = scan_worker_pids()
-    assert len(workers) == 2
-    assert [status_count(str(pid), "Seccomp_filters") for pid in workers] == [own + 1, own + 1]
+    filters = sorted(status_count(str(pid), "Seccomp_filters") for pid in scan_worker_pids())
+    assert filters == [own, own + 1, own + 1]
 
 
 @pytest.mark.skipif(sys.platform == "linux", reason="the scan filter installs on Linux")
