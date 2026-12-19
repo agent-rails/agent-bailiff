@@ -91,8 +91,16 @@ CURL_SHORT_FLAGS = re.compile(r"-[fsSL]*(o?)")
 UNREADABLE_FETCH = "cannot read this fetch; write one curl [-fsSL] -o <file> <https URL> command on its own line"
 FETCH_WINDOW = 2
 ASSIGNMENT = re.compile(r"([A-Z_]+)=([^$\s\"'`()]+)")
-VARIABLE = re.compile(r"\$(?:\{([A-Z_]+)\}|([A-Z_]+))")
-SUM_LINE = re.compile(r"([0-9a-f]{64})  (\S+)")
+VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+SHELL_VALUE = r"(?:[^\s\"'`()$;\\]|\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*)+"
+SHELL_ASSIGNMENT = re.compile(rf"([A-Za-z_]\w*)=({SHELL_VALUE})")
+CASE_ARM = re.compile(rf"\s*[^\s()]+\) ([A-Za-z_]\w*)=({SHELL_VALUE}) ;;")
+ARM_PATTERN = re.compile(r"\s*[^\s()]+\)")
+ARM_EXIT = re.compile(r"exit [1-9][0-9]*")
+OPENERS = ("if", "case", "for", "while", "until")
+CLOSERS = ("fi", "esac", "done")
+MAX_EXPANSIONS = 64
+SUM_LINE = re.compile(r"([0-9a-f]{64})  ((?!\.\.?$)[A-Za-z0-9._+-]+)")
 SAME_CHECKOUT = "pr mode must run the checker and its signer policy from a checkout other than --root"
 DOCKER_HUB = "docker.io"
 DOCKER_HUB_HOSTS = (DOCKER_HUB, "index.docker.io", "registry-1.docker.io")
@@ -397,6 +405,125 @@ def substitute(text: str, variables: dict[str, str]) -> str:
     return VARIABLE.sub(lambda match: variables.get(match[1] or match[2], match[0]), text)
 
 
+def block_depths(lines: list[str]) -> list[int] | None:
+    depths = []
+    depth = 0
+    for line in lines:
+        words = line.split()
+        first, last = (words[0], words[-1]) if words else ("", "")
+        if first in (*CLOSERS, "}"):
+            depth -= 1
+        if depth < 0:
+            return None
+        depths.append(depth)
+        if first in OPENERS or (line.rstrip().endswith("{") and first not in (*CLOSERS, "}")):
+            depth += 1
+            if last in (*CLOSERS, "}") and len(words) > 1:
+                depth -= 1
+    return depths if depth == 0 else None
+
+
+@dataclass(frozen=True)
+class ShellScript:
+    lines: list[str]
+    depths: list[int]
+    fetch: int
+
+    def assignments(self, name: str) -> list[tuple[int, str, bool]]:
+        found = []
+        for index, line in enumerate(self.lines):
+            top = SHELL_ASSIGNMENT.fullmatch(line.strip()) if self.depths[index] == 0 else None
+            arm = CASE_ARM.fullmatch(line)
+            found += [
+                (index, match[2], in_arm) for match, in_arm in ((top, False), (arm, True)) if match and match[1] == name
+            ]
+        return found
+
+    def case_block(self, index: int) -> tuple[int, int] | None:
+        depth = self.depths[index] - 1
+        starts = [start for start in range(index) if self.first(start) == "case" and self.depths[start] == depth]
+        ends = [
+            end for end in range(index + 1, len(self.lines)) if self.first(end) == "esac" and self.depths[end] == depth
+        ]
+        return (starts[-1], ends[0]) if starts and ends and depth == 0 else None
+
+    def first(self, index: int) -> str:
+        words = self.lines[index].split()
+        return words[0] if words else ""
+
+    def exhaustive(self, name: str, block: tuple[int, int]) -> bool:
+        for arm in "\n".join(self.lines[block[0] + 1 : block[1]]).split(";;"):
+            body = [line.strip() for line in ARM_PATTERN.sub("", arm, count=1).splitlines() if line.strip()]
+            assigned = CASE_ARM.fullmatch(f"{arm.strip()} ;;")
+            if arm.strip() and not (assigned and assigned[1] == name) and not (body and ARM_EXIT.fullmatch(body[-1])):
+                return False
+        return True
+
+    def values(self, name: str) -> list[str]:
+        unreadable = ValueError(f"${name} in the fetch URL is unset, or set in a way this check cannot read")
+        found = self.assignments(name)
+        mentions = sum(len(re.findall(rf"(?<![\w${{]){re.escape(name)}(?!\w)", line)) for line in self.lines)
+        if not found or mentions != len(found) or any(index > self.fetch for index, _, _ in found):
+            raise unreadable
+        arms = [index for index, _, in_arm in found if in_arm]
+        if not arms:
+            if len(found) != 1:
+                raise unreadable
+            return [found[0][1]]
+        blocks = {self.case_block(index) for index in arms}
+        block = blocks.pop() if len(blocks) == 1 else None
+        if len(arms) != len(found) or block is None or not self.exhaustive(name, block):
+            raise unreadable
+        return [value for _, value, _ in found]
+
+    def expand(self, text: str, seen: tuple[str, ...] = ()) -> set[str]:
+        match = VARIABLE.search(text)
+        if match is None:
+            if "$" in text or "`" in text:
+                raise ValueError(f"cannot resolve every part of {text}")
+            return {text}
+        name = match[1] or match[2]
+        if name in seen:
+            raise ValueError(f"${name} refers to itself")
+        heads = {value for raw in self.values(name) for value in self.expand(raw, (*seen, name))}
+        tails = self.expand(text[match.end() :], seen)
+        expanded = {f"{text[: match.start()]}{head}{tail}" for head in heads for tail in tails}
+        if len(expanded) > MAX_EXPANSIONS:
+            raise ValueError(f"has more than {MAX_EXPANSIONS} expansions")
+        return expanded
+
+
+def sums_entries(owned: list[str], sums: dict[str, list[str]], errors: list[str]) -> dict[str, tuple[str, str]]:
+    entries: dict[str, tuple[str, str]] = {}
+    for sums_path in owned:
+        for line in sums[sums_path]:
+            match = SUM_LINE.fullmatch(line)
+            if match is None:
+                errors.append(f"{sums_path}: cannot read checksum line: {line}")
+                continue
+            if match[2] in entries:
+                errors.append(f"{sums_path}: {match[2]} has more than one checksum line")
+                continue
+            entries[match[2]] = (match[1], sums_path)
+    return entries
+
+
+def shell_download(path: str, url: str, entries: dict[str, tuple[str, str]], errors: list[str]) -> set[Download]:
+    try:
+        name, tag = upstream(url)
+    except ValueError as error:
+        errors.append(f"{path}: {url}: {error}")
+        return set()
+    entry = url.removeprefix(f"https://{name}/{tag}/")
+    if "/" in entry:
+        errors.append(f"{path}: {url}: must end in its version segment and one file name")
+        return set()
+    if entry not in entries:
+        errors.append(f"{path}: {url}: no claimed checksum file has a line for {entry}")
+        return set()
+    return {Download(Pin("blob", name, tag, entries[entry][0]), url)}
+
+
 def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
     lines = text.splitlines()
     variables = {match[1]: match[2] for line in lines if (match := ASSIGNMENT.fullmatch(line))}
@@ -412,25 +539,31 @@ def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: s
         return set(), [f"{path}: an https URL outside the fetch command: {strays[0]}"]
     if not checked(lines, fetches[0], target, ""):
         return set(), [f"{path}: the fetched file {target} is not checked by the next checksum line"]
-    url = substitute(written, variables)
+    depths = block_depths(lines)
+    if depths is None:
+        return set(), [f"{path}: cannot read its if, case and loop nesting"]
+    if depths[fetches[0]] != 0:
+        return set(), [f"{path}: the fetch must not be inside an if, case, loop or function"]
     try:
-        name, tag = upstream(url.partition("$")[0].rpartition("/")[0])
-    except ValueError:
-        return set(), [f"{path}: an unset variable comes at or before the version in {url}"]
+        urls = ShellScript(lines, depths, fetches[0]).expand(written)
+    except ValueError as error:
+        return set(), [f"{path}: {error}"]
     resolved = substitute(text, variables)
     owned = sorted(sums_path for sums_path in sums if PurePosixPath(sums_path).name in resolved)
     if not owned:
         return set(), [f"{path}: claims no *.sha256 file"]
-    downloads: set[Download] = set()
+    claimed.update(owned)
     errors: list[str] = []
-    for sums_path in owned:
-        claimed.add(sums_path)
-        for line in sums[sums_path]:
-            match = SUM_LINE.fullmatch(line)
-            if match is None:
-                errors.append(f"{sums_path}: cannot read checksum line: {line}")
-                continue
-            downloads |= release(f"https://{name}/{tag}/{match[2]}", match[1], sums_path, errors)
+    entries = sums_entries(owned, sums, errors)
+    downloads: set[Download] = set()
+    for url in sorted(urls):
+        downloads |= shell_download(path, url, entries, errors)
+    fetched = {download.url.rpartition("/")[2] for download in downloads}
+    errors += [
+        f"{sums_path}: {entry}: {path} never fetches this file"
+        for entry, (_, sums_path) in sorted(entries.items())
+        if entry not in fetched
+    ]
     return downloads, errors
 
 

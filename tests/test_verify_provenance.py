@@ -732,13 +732,11 @@ def test_a_checksum_pinned_add_of_a_traversal_url_is_an_error():
 
 
 def test_a_checksum_file_line_that_climbs_out_of_the_release_is_an_error():
-    sums = {GATEWAY_SUMS: [f"{NODE}  ../../../../attacker/evil/releases/download/v9.9/agentgateway"]}
+    line = f"{NODE}  ../../../../attacker/evil/releases/download/v9.9/agentgateway"
+    sums = {GATEWAY_SUMS: [*gateway_sums()[GATEWAY_SUMS], line]}
     downloads, errors = verify_provenance.shell_downloads("s.sh", SHELL, sums, set())
-    assert downloads == set()
-    assert errors == [
-        f"{GATEWAY_SUMS}: https://{GATEWAY_RELEASES}/v1.8.1/../../../../attacker/evil/releases/download/v9.9/"
-        "agentgateway: has an empty, dot or percent-encoded segment"
-    ]
+    assert len(downloads) == 3
+    assert errors == [f"{GATEWAY_SUMS}: cannot read checksum line: {line}"]
 
 
 def test_a_checksum_pinned_add_with_a_continuation_gives_a_download():
@@ -915,18 +913,31 @@ def test_the_gateway_fetch_script_gives_one_download_per_checksum_line():
     assert claimed == {GATEWAY_SUMS}
 
 
-SHELL = """VERSION=v1.8.1
-PINS=agentgateway-$VERSION.sha256
+SHELL = """set -eu
+VERSION=v1.8.1
+PINS=$(cd "$(dirname "$0")/.." && pwd)/agentgateway-$VERSION.sha256
+case "$(uname -s)-$(uname -m)" in
+Darwin-arm64) PLATFORM=darwin-arm64 ;;
+Linux-x86_64) PLATFORM=linux-amd64 ;;
+Linux-aarch64) PLATFORM=linux-arm64 ;;
+*)
+	echo "no pinned agentgateway $VERSION binary" >&2
+	exit 1
+	;;
+esac
+NAME=agentgateway-$PLATFORM
+SUM=$(grep "  $NAME\\$" "$PINS" | cut -d' ' -f1)
 curl -o out "https://github.com/agentgateway/agentgateway/releases/download/$VERSION/$NAME"
 echo "$SUM  out" | shasum -a 256 -c -
 """
+SHELL_URL = "https://github.com/agentgateway/agentgateway/releases/download/$VERSION/$NAME"
 
 
 @pytest.mark.parametrize(
     ("text", "error"),
     [
-        (SHELL.replace("VERSION=v1.8.1\n", ""), "s.sh: an unset variable comes at or before the version"),
-        (SHELL.replace("agentgateway/releases", "$OWNER/releases"), "s.sh: an unset variable comes at or before"),
+        (SHELL.replace("VERSION=v1.8.1\n", ""), "s.sh: $VERSION in the fetch URL is unset"),
+        (SHELL.replace("agentgateway/releases", "$OWNER/releases"), "s.sh: $OWNER in the fetch URL is unset"),
         (SHELL + 'curl -o two "https://example.com/v1/x"\n', "s.sh: needs exactly one fetch command"),
         (SHELL.replace("curl", "wget"), "s.sh: cannot read this fetch"),
         (SHELL.replace("agentgateway-$VERSION.sha256", "pins.sha256"), "s.sh: claims no *.sha256 file"),
@@ -958,7 +969,118 @@ def test_a_shell_download_that_cannot_be_reconstructed_is_an_error(text, error):
 def test_a_malformed_checksum_line_is_an_error():
     sums = {GATEWAY_SUMS: [f"{NODE} agentgateway-linux-amd64"]}
     _, errors = verify_provenance.shell_downloads("s.sh", SHELL, sums, set())
-    assert errors == [f"{GATEWAY_SUMS}: cannot read checksum line: {NODE} agentgateway-linux-amd64"]
+    assert errors[0] == f"{GATEWAY_SUMS}: cannot read checksum line: {NODE} agentgateway-linux-amd64"
+
+
+SHELL_TRAVERSAL = "$NAME/../../../../../../../attacker/evil/releases/download/v1.8.1/agentgateway-linux-amd64"
+
+
+def test_a_gateway_fetch_url_that_climbs_after_an_expanded_name_is_an_error():
+    text = (ROOT / FETCH_GATEWAY).read_text()
+    url = f"https://{GATEWAY_RELEASES}/$VERSION/$NAME"
+    assert text.count(url) == 1
+    downloads, errors = verify_provenance.shell_downloads(
+        FETCH_GATEWAY, text.replace(url, url.replace("$NAME", SHELL_TRAVERSAL)), gateway_sums(), set()
+    )
+    assert downloads == set()
+    climbing = [error for error in errors if error.endswith("has an empty, dot or percent-encoded segment")]
+    assert len(climbing) == 3, errors
+    assert all("/../" in error for error in climbing)
+
+
+@pytest.mark.parametrize(
+    ("tail", "error"),
+    [
+        ("$NAME/$TAIL", "s.sh: $TAIL in the fetch URL is unset"),
+        ("$ARCH/../../../../../attacker/evil/releases/download/v9.9/tool", "s.sh: $ARCH in the fetch URL is unset"),
+        ("${ARCH}/../../../../../attacker/evil/releases/download/v9.9/tool", "s.sh: $ARCH in the fetch URL is unset"),
+        ("$ASSET", "s.sh: $ASSET in the fetch URL is unset"),
+        ("${NAME:-x}", "s.sh: cannot resolve every part of"),
+        ("$(id)", "s.sh: cannot resolve every part of"),
+        ("$1", "s.sh: cannot resolve every part of"),
+        ("`id`", "s.sh: cannot resolve every part of"),
+        ("$NAMEx", "s.sh: $NAMEx in the fetch URL is unset"),
+        ("sub/$NAME", "must end in its version segment and one file name"),
+    ],
+)
+def test_a_shell_fetch_url_with_an_unresolved_part_or_a_path_after_its_version_is_an_error(tail, error):
+    text = SHELL.replace(SHELL_URL, SHELL_URL.replace("$NAME", tail))
+    downloads, errors = verify_provenance.shell_downloads("s.sh", text, gateway_sums(), set())
+    assert downloads == set()
+    assert any(error in found for found in errors), errors
+
+
+@pytest.mark.parametrize(
+    ("change", "variable"),
+    [
+        (("VERSION=v1.8.1\n", "VERSION=v1.8.1\nVERSION=$(cat version)\n"), "VERSION"),
+        (("VERSION=v1.8.1\n", "VERSION=v1.8.1\nread VERSION\n"), "VERSION"),
+        (("VERSION=v1.8.1\n", "export VERSION=v1.8.1\n"), "VERSION"),
+        (("VERSION=v1.8.1\n", "if false; then\nVERSION=v1.8.1\nfi\n"), "VERSION"),
+        (("VERSION=v1.8.1\n", "VERSION=v1.8.1\nVERSION=v1.8.2\n"), "VERSION"),
+        (("NAME=agentgateway-$PLATFORM\n", ""), "NAME"),
+        (("NAME=agentgateway-$PLATFORM\n", "for NAME in a b; do :; done\n"), "NAME"),
+        (("\texit 1\n", ""), "PLATFORM"),
+        (("*)\n", "*) ;;\nx)\n"), "PLATFORM"),
+        (("Linux-aarch64) PLATFORM=linux-arm64 ;;\n", "Linux-aarch64) PLATFORM=$(cat p) ;;\n"), "PLATFORM"),
+        (("esac\n", "esac\ncase x in\ny) PLATFORM=linux-arm64 ;;\n*) exit 1 ;;\nesac\n"), "PLATFORM"),
+    ],
+)
+def test_a_shell_fetch_url_variable_that_may_be_unset_or_set_another_way_is_an_error(change, variable):
+    text = SHELL.replace(*change)
+    assert text != SHELL
+    downloads, errors = verify_provenance.shell_downloads("s.sh", text, gateway_sums(), set())
+    assert downloads == set()
+    assert errors == [f"s.sh: ${variable} in the fetch URL is unset, or set in a way this check cannot read"]
+
+
+def test_a_shell_variable_set_after_the_fetch_is_an_error():
+    text = SHELL.replace("VERSION=v1.8.1\n", "").replace("shasum -a 256 -c -\n", "shasum -a 256 -c -\nVERSION=v1.8.1\n")
+    _, errors = verify_provenance.shell_downloads("s.sh", text, gateway_sums(), set())
+    assert errors == ["s.sh: $VERSION in the fetch URL is unset, or set in a way this check cannot read"]
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (("curl -o out", "if true; then\ncurl -o out"), "s.sh: cannot read its if, case and loop nesting"),
+        (("curl -o out", "fi\ncurl -o out"), "s.sh: cannot read its if, case and loop nesting"),
+        (("curl -o out", "f() {\ncurl -o out"), "s.sh: cannot read its if, case and loop nesting"),
+    ],
+)
+def test_a_shell_fetch_whose_nesting_cannot_be_read_is_an_error(change, error):
+    _, errors = verify_provenance.shell_downloads("s.sh", SHELL.replace(*change), gateway_sums(), set())
+    assert errors == [error]
+
+
+def test_a_shell_fetch_inside_a_block_is_an_error():
+    text = SHELL.replace("curl -o out", "if true; then\ncurl -o out").replace("-c -\n", "-c -\nfi\n")
+    _, errors = verify_provenance.shell_downloads("s.sh", text, gateway_sums(), set())
+    assert errors == ["s.sh: the fetch must not be inside an if, case, loop or function"]
+
+
+def test_a_checksum_line_the_shell_fetch_never_downloads_is_an_error():
+    text = SHELL.replace("Linux-aarch64) PLATFORM=linux-arm64 ;;\n", "")
+    downloads, errors = verify_provenance.shell_downloads("s.sh", text, gateway_sums(), set())
+    assert len(downloads) == 2
+    assert errors == [f"{GATEWAY_SUMS}: agentgateway-linux-arm64: s.sh never fetches this file"]
+
+
+def test_a_shell_fetch_of_a_file_without_a_checksum_line_is_an_error():
+    sums = {GATEWAY_SUMS: gateway_sums()[GATEWAY_SUMS][:2]}
+    downloads, errors = verify_provenance.shell_downloads("s.sh", SHELL, sums, set())
+    assert len(downloads) == 2
+    assert len(errors) == 1 and errors[0].endswith("no claimed checksum file has a line for agentgateway-linux-arm64")
+
+
+def test_the_gateway_fetch_script_downloads_carry_the_exact_fetched_urls():
+    downloads, _ = verify_provenance.shell_downloads(
+        FETCH_GATEWAY, (ROOT / FETCH_GATEWAY).read_text(), gateway_sums(), set()
+    )
+    assert {download.url for download in downloads} == {
+        f"https://{GATEWAY_RELEASES}/v1.8.1/agentgateway-{platform}"
+        for platform in ("darwin-arm64", "linux-amd64", "linux-arm64")
+    }
 
 
 LOCK = "examples/live-run/package-lock.json"
