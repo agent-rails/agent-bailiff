@@ -40,8 +40,9 @@ RESTART_EVENTS = {
     ANNOTATION_INVALID: (
         "bailiff_restart_annotation_invalid",
         "bailiff_restart_annotation_would_be_invalid",
-        "restartedAt is unreadable, in the future, or changed since this operation wrote it; "
-        "find the writer in managedFields and Kubernetes audit events, then correct it",
+        "restartedAt is unreadable, in the future, or not the value the stored restart-op wrote; "
+        "if managedFields and Kubernetes audit events show another writer, correct it; "
+        "if they show only Bailiff, this op-id was released twice, so issue a new operation",
     ),
 }
 

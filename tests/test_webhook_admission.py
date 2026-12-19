@@ -3,6 +3,7 @@ import json
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from test_effector import CATALOG, CONFIG, NOW, clearance_for, release_for
@@ -11,6 +12,7 @@ from agent_bailiff.custodian.release import RELEASE_LIFETIME
 from agent_bailiff.effector.catalog import restarted_at
 from agent_bailiff.webhook.admission import (
     MAX_SKEW_SECONDS,
+    RESTART_EVENTS,
     RESTART_INTERVAL_BOUNDS,
     Admission,
     MalformedReview,
@@ -316,6 +318,7 @@ def test_a_restart_within_the_interval_of_the_last_one_is_refused(caplog, annota
         ({RESTARTED_AT: restarted_at(IAT), RESTART_OP: OP_ID}, IAT, None),
         ({RESTARTED_AT: restarted_at(IAT), RESTART_OP: "op-other"}, IAT, "restart_too_recent"),
         ({RESTARTED_AT: restarted_at(IAT)}, IAT, "restart_too_recent"),
+        ({RESTARTED_AT: restarted_at(IAT - W), RESTART_OP: "op-other"}, IAT, None),
     ],
 )
 def test_only_the_exact_same_restart_again_is_a_no_op(caplog, annotations, iat, expected):
@@ -432,25 +435,25 @@ def test_the_restart_reasons_keep_their_own_code(code):
 
 
 @pytest.mark.parametrize(
-    ("value", "code", "enforce_event", "audit_event", "action"),
+    ("value", "code", "enforce_event", "audit_event", "actions"),
     [
         (
             stamp(1),
             "restart_too_recent",
             "bailiff_restart_too_recent",
             "bailiff_restart_would_be_too_recent",
-            "no incident",
+            ("no incident",),
         ),
         (
             "yesterday",
             "restart_annotation_invalid",
             "bailiff_restart_annotation_invalid",
             "bailiff_restart_annotation_would_be_invalid",
-            "managedFields",
+            ("managedFields", "another writer, correct it", "released twice, so issue a new operation"),
         ),
     ],
 )
-def test_a_restart_refusal_has_its_own_event_and_action(caplog, value, code, enforce_event, audit_event, action):
+def test_a_restart_refusal_has_its_own_event_and_action(caplog, value, code, enforce_event, audit_event, actions):
     document = restart_review(old_annotations={RESTARTED_AT: value})
     for enforce, name in ((True, enforce_event), (False, audit_event)):
         allowed, event = denial(caplog, document, enforce=enforce)
@@ -458,8 +461,15 @@ def test_a_restart_refusal_has_its_own_event_and_action(caplog, value, code, enf
         assert event["event"] == name
         assert event["reason_code"] == code
         assert event["mode"] == ("enforce" if enforce else "audit")
-        assert action in event["action"]
+        for action in actions:
+            assert action in event["action"]
         assert "revoke the effector token, and" not in event["action"]
+
+
+def test_the_release_webhook_doc_gives_each_restart_action():
+    text = (Path(__file__).resolve().parent.parent / "docs/RELEASE_WEBHOOK.md").read_text()
+    for enforce_event, audit_event, action in RESTART_EVENTS.values():
+        assert f"| `{enforce_event}` | `{audit_event}` | {action} |" in text
 
 
 def test_a_too_recent_restart_is_refused_with_the_fixed_message():
