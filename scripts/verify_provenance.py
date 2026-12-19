@@ -1,0 +1,836 @@
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from functools import partial
+from http.client import HTTPException, HTTPMessage, HTTPResponse
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+from typing import IO
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from verify_pins import (
+    DIGEST,
+    LOOKUP_DEADLINE_SECONDS,
+    MAX_BLOB_BYTES,
+    Pin,
+    call_timeout,
+    excerpt,
+    grep,
+    instructions,
+    pins_at,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+POLICY = ".github/upstream-signers.toml"
+KINDS = ("image", "blob", "npm")
+SCHEMES = ("sig-cert", "bundle")
+MODES = ("pr", "weekly", "all")
+NO_SIGNATURES_EXIT = 10
+COSIGN_ENVIRONMENT = ("PATH", "HOME")
+DOWNLOAD_CAPS = {
+    "dl.k8s.io/release": 125_000_000,
+    "github.com/aquasecurity/trivy/releases/download": 110_000_000,
+    "github.com/sigstore/cosign/releases/download": 300_000_000,
+}
+CHUNK = 1_048_576
+REDIRECT_HOSTS = ("release-assets.githubusercontent.com",)
+IMAGE_WORKERS = 3
+DOWNLOAD_WORKERS = 2
+PROBES_PER_WEEK = 5
+SIGNATURE_FILES = {
+    "sig-cert": ((".sig", "signature"), (".cert", "certificate")),
+    "bundle": ((".sigstore.json", "bundle"),),
+}
+VERSION_SEGMENT = re.compile(r"v?\d+(?:\.\d+)+")
+OTHER_HASH_PATTERN = "sha384sum|sha512sum|b2sum|openssl dgst|--hash="
+MARKER_PATTERN = f'sha256sum|shasum|--checksum=|"integrity":|{OTHER_HASH_PATTERN}'
+MARKER = re.compile(MARKER_PATTERN)
+OTHER_HASH = re.compile(OTHER_HASH_PATTERN)
+WORKFLOW_MARKERS = r"_SHA256|[0-9a-fA-F]{64}"
+WORKFLOWS = ".github/workflows/"
+PIP_HASH_LOCKS = (
+    "deploy/kubernetes/webhook-requirements.txt",
+    "examples/quickstart/trace-requirements.txt",
+    "requirements-aw030.txt",
+    "requirements-ci.txt",
+)
+SCAN_PATHS = (
+    ".",
+    ":(exclude)tests",
+    ":(exclude)*.md",
+    ":(exclude)scripts/verify_provenance.py",
+    *(f":(exclude,literal){path}" for path in PIP_HASH_LOCKS),
+)
+SUMS_PATHS = ("*.sha256", ":(exclude)tests")
+CHECKSUM_ADD = re.compile(r"ADD --checksum=sha256:([0-9a-f]{64})(?: --chmod=[0-7]{3,4})? (https://\S+) \S+")
+UNREADABLE_DOWNLOAD = "cannot check a checksum-pinned download written this way"
+UNREADABLE_HASH = "cannot read a download pinned with this hash form"
+WORKFLOW_VERSION = re.compile(r"\s+([A-Z][A-Z0-9_]*)_VERSION: (\S+)")
+WORKFLOW_SHA256 = re.compile(r"\s+([A-Z][A-Z0-9_]*)_SHA256: ([0-9a-f]{64})")
+HEX = re.compile(r"[0-9a-fA-F]{64}")
+CHECKSUM_TOOL = re.compile(r"sha256sum|shasum")
+URL = re.compile(r"https://[^\s\"']+")
+FETCH = re.compile(r"\b(?:curl|wget|aria2c|Invoke-WebRequest|iwr)\b")
+CURL_FLAGS = ("--fail", "--silent", "--show-error", "--location", "--tlsv1.2")
+CURL_SHORT_FLAGS = re.compile(r"-[fsSL]*(o?)")
+UNREADABLE_FETCH = "cannot read this fetch; write one curl [-fsSL] -o <file> <https URL> command on its own line"
+FETCH_WINDOW = 2
+ASSIGNMENT = re.compile(r"([A-Z_]+)=([^$\s\"'`()]+)")
+VARIABLE = re.compile(r"\$(?:\{([A-Z_]+)\}|([A-Z_]+))")
+SUM_LINE = re.compile(r"([0-9a-f]{64})  (\S+)")
+SAME_CHECKOUT = "pr mode must run the checker and its signer policy from a checkout other than --root"
+DOCKER_HUB = "docker.io"
+DOCKER_HUB_HOSTS = (DOCKER_HUB, "index.docker.io", "registry-1.docker.io")
+ISSUERS = ("https://token.actions.githubusercontent.com", "https://accounts.google.com")
+WORKFLOW_IDENTITY = re.compile(
+    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@refs/tags/\{tag\}"
+)
+EMAIL_IDENTITY = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+")
+IMAGE_FIELDS = ("issuer", "identity")
+BLOB_FIELDS = ("issuer", "identity", "signature")
+
+
+class CheckError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Signed:
+    issuer: str
+    identity: str
+    signature: str | None
+
+
+@dataclass(frozen=True)
+class Unsigned:
+    pass
+
+
+@dataclass(frozen=True, order=True)
+class Download:
+    pin: Pin
+    url: str
+
+    def __str__(self) -> str:
+        if self.pin.kind == "npm":
+            return f"{self.pin.name}@{self.pin.tag}"
+        return f"{self.url} sha256:{self.pin.digest}"
+
+
+Entry = Signed | Unsigned
+Policy = dict[tuple[str, str], Entry]
+Item = Pin | Download
+Found = Counter[tuple[str, Item]]
+Sites = tuple[set[Download], list[str]]
+Job = tuple[str, Callable[[], list[str]]]
+
+
+def signed_fields(kind: str) -> tuple[str, ...] | None:
+    return IMAGE_FIELDS if kind == "image" else BLOB_FIELDS if kind == "blob" else None
+
+
+def signed_entry(kind: str, expected: tuple[str, ...], name: str, fields: object, source: str) -> Signed:
+    if not isinstance(fields, dict) or set(fields) != set(expected):
+        raise CheckError(f"{source}: {kind} {name}: needs exactly {', '.join(expected)}")
+    for field in expected:
+        if not isinstance(fields[field], str) or not fields[field]:
+            raise CheckError(f"{source}: {kind} {name}: {field} must be a non-empty string")
+    if fields["issuer"] not in ISSUERS:
+        raise CheckError(f"{source}: {kind} {name}: issuer must be one of {', '.join(ISSUERS)}")
+    if not (WORKFLOW_IDENTITY.fullmatch(fields["identity"]) or EMAIL_IDENTITY.fullmatch(fields["identity"])):
+        raise CheckError(
+            f"{source}: {kind} {name}: identity must be a GitHub workflow URI ending @refs/tags/{{tag}} or an"
+            " email-form identity"
+        )
+    signature = fields.get("signature")
+    if signature is not None and signature not in SCHEMES:
+        raise CheckError(f"{source}: {kind} {name}: signature must be one of {', '.join(SCHEMES)}")
+    return Signed(fields["issuer"], fields["identity"], signature)
+
+
+def unsigned_entries(table: object, source: str) -> list[tuple[str, str]]:
+    if not isinstance(table, dict):
+        raise CheckError(f"{source}: unsigned must be a table")
+    keys = []
+    for kind, names in table.items():
+        if kind not in KINDS:
+            raise CheckError(f"{source}: unsigned: unknown kind {kind}")
+        valid = isinstance(names, list) and all(isinstance(name, str) and name for name in names)
+        if not valid or len(set(names)) != len(names):
+            raise CheckError(f"{source}: unsigned {kind}: names must be unique non-empty strings")
+        keys += [(kind, name) for name in names]
+    return keys
+
+
+def canonical_image(name: str) -> str:
+    first, _, rest = name.partition("/")
+    registry = bool(rest) and ("." in first or ":" in first or first.lower() == "localhost")
+    host, path = (first.lower(), rest) if registry else (DOCKER_HUB, name)
+    if host not in DOCKER_HUB_HOSTS:
+        return f"{host}/{path}"
+    return f"{DOCKER_HUB}/{path if '/' in path else f'library/{path}'}"
+
+
+def spelling_errors(policy: Policy, source: str) -> list[str]:
+    return [
+        f"{source}: image {name}: write it as {canonical_image(name)}"
+        for kind, name in policy
+        if kind == "image" and canonical_image(name) != name
+    ]
+
+
+def parse_policy(text: str, source: str) -> Policy:
+    if "@sha256:" in text:
+        raise CheckError(f"{source}: must not hold an @sha256: digest, which the pin scan would read as an image pin")
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise CheckError(f"{source}: {error}") from error
+    policy: Policy = {}
+    for table, entries in data.items():
+        if table == "unsigned":
+            continue
+        expected = signed_fields(table)
+        if expected is None:
+            raise CheckError(f"{source}: unknown table {table}")
+        if not isinstance(entries, dict):
+            raise CheckError(f"{source}: {table} must be a table of names")
+        for name, fields in entries.items():
+            if not name:
+                raise CheckError(f"{source}: {table}: names must be non-empty")
+            policy[table, name] = signed_entry(table, expected, name, fields, source)
+    for key in unsigned_entries(data.get("unsigned", {}), source):
+        if key in policy:
+            raise CheckError(f"{source}: {key[0]} {key[1]}: is both signed and unsigned")
+        policy[key] = Unsigned()
+    spellings = spelling_errors(policy, source)
+    if spellings:
+        raise CheckError(spellings[0])
+    return policy
+
+
+def base_policy() -> Policy:
+    return parse_policy((ROOT / POLICY).read_text(encoding="utf-8"), POLICY)
+
+
+def key(item: Item) -> tuple[str, str]:
+    pin = item.pin if isinstance(item, Download) else item
+    return pin.kind, canonical_image(pin.name) if pin.kind == "image" else pin.name
+
+
+def order(item: Item) -> tuple[str, str, str]:
+    return (*key(item), str(item))
+
+
+def coverage_errors(found: Found, policy: Policy) -> list[str]:
+    paths: dict[Item, str] = {}
+    for path, item in sorted(found, key=lambda entry: (entry[0], *order(entry[1]))):
+        paths.setdefault(item, path)
+    return [
+        f"{path}: {item}: no entry in {POLICY}"
+        for item, path in sorted(paths.items(), key=lambda entry: order(entry[0]))
+        if key(item) not in policy
+    ]
+
+
+def upstream(url: str) -> tuple[str, str]:
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.query or parts.fragment or parts.netloc != parts.hostname:
+        raise ValueError("must be an https URL with no port, user, query or fragment")
+    segments = parts.path.split("/")[1:]
+    if any(segment in ("", ".", "..") or "%" in segment for segment in segments):
+        raise ValueError("has an empty, dot or percent-encoded segment")
+    for index, segment in enumerate(segments):
+        if VERSION_SEGMENT.fullmatch(segment):
+            return "/".join([parts.netloc, *segments[:index]]), segment
+    raise ValueError("has no version segment")
+
+
+def release(url: str, digest: str, path: str, errors: list[str]) -> set[Download]:
+    try:
+        name, tag = upstream(url)
+    except ValueError as error:
+        errors.append(f"{path}: {url}: {error}")
+        return set()
+    return {Download(Pin("blob", name, tag, digest), url)}
+
+
+def dockerfile_downloads(path: str, text: str) -> Sites:
+    downloads: set[Download] = set()
+    errors: list[str] = []
+    for line in instructions(text.splitlines()):
+        if not MARKER.search(line):
+            continue
+        words = " ".join(line.split())
+        match = CHECKSUM_ADD.fullmatch(words)
+        if match is None:
+            errors.append(f"{path}: {UNREADABLE_DOWNLOAD}: {words}")
+            continue
+        downloads |= release(match[2], match[1], path, errors)
+    return downloads, errors
+
+
+def workflow_pairs(path: str, lines: list[str], errors: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    versions: dict[str, str] = {}
+    sums: dict[str, str] = {}
+    for line in lines:
+        version = WORKFLOW_VERSION.fullmatch(line)
+        if version and version[1] in versions:
+            errors.append(f"{path}: {version[1]}_VERSION is set twice")
+        if version:
+            versions[version[1]] = version[2]
+        if "_SHA256:" not in line:
+            continue
+        digest = WORKFLOW_SHA256.fullmatch(line)
+        if digest is None:
+            errors.append(f"{path}: cannot read a _SHA256 line: {line.strip()}")
+            continue
+        if digest[1] in sums:
+            errors.append(f"{path}: {digest[1]}_SHA256 is set twice")
+        sums[digest[1]] = digest[2]
+    return versions, sums
+
+
+def curl_fetch(line: str) -> tuple[str, str] | None:
+    try:
+        words = shlex.split(line)
+    except ValueError:
+        return None
+    if len(words) < 2 or words[0] != "curl" or not words[-1].startswith("https://"):
+        return None
+    targets: list[str] = []
+    flags = iter(words[1:-1])
+    for word in flags:
+        short = CURL_SHORT_FLAGS.fullmatch(word)
+        if word == "--proto" and next(flags, None) == "=https":
+            continue
+        if word in ("-o", "--output") or (short and short[1]):
+            targets.append(next(flags, "-"))
+            continue
+        if word not in CURL_FLAGS and short is None:
+            return None
+    if len(targets) != 1 or targets[0].startswith("-"):
+        return None
+    return targets[0], words[-1]
+
+
+def checked(lines: list[str], index: int, target: str, digest: str) -> bool:
+    following = lines[index + 1 : index + 1 + FETCH_WINDOW]
+    tool = next((offset for offset, line in enumerate(following) if CHECKSUM_TOOL.search(line)), None)
+    if tool is None:
+        return False
+    word = re.compile(rf"(?<![\w$/.-]){re.escape(target)}(?![\w/.-])")
+    return any(word.search(line) and digest in line for line in following[: tool + 1])
+
+
+def workflow_fetches(path: str, lines: list[str], sums: dict[str, str], errors: list[str]) -> dict[str, set[str]]:
+    variables = {f"${{{name}_VERSION}}": name for name in sums}
+    urls: dict[str, set[str]] = {}
+    for index, line in enumerate(lines):
+        if not FETCH.search(line):
+            errors += [
+                f"{path}: an https URL outside a fetch uses {variable}: {url}"
+                for url in URL.findall(line)
+                for variable in variables
+                if variable in url
+            ]
+            continue
+        fetch = curl_fetch(line)
+        if fetch is None:
+            errors.append(f"{path}: {UNREADABLE_FETCH}: {line.strip()}")
+            continue
+        target, url = fetch
+        names = sorted({name for variable, name in variables.items() if variable in url})
+        if len(names) != 1:
+            errors.append(f"{path}: fetch uses no paired _VERSION, or more than one: {url}")
+            continue
+        if not checked(lines, index, target, f"{names[0]}_SHA256"):
+            errors.append(f"{path}: {names[0]}: the fetched file {target} is not checked against {names[0]}_SHA256")
+        urls.setdefault(names[0], set()).add(url)
+    return urls
+
+
+def workflow_downloads(path: str, text: str) -> Sites:
+    lines = text.splitlines()
+    errors: list[str] = []
+    versions, sums = workflow_pairs(path, lines, errors)
+    fetched = workflow_fetches(path, lines, sums, errors) if sums else {}
+    downloads: set[Download] = set()
+    for name, digest in sorted(sums.items()):
+        if name not in versions:
+            errors.append(f"{path}: {name}_SHA256 has no {name}_VERSION")
+            continue
+        variable = f"${{{name}_VERSION}}"
+        urls = {url.replace(variable, versions[name]) for url in fetched.get(name, set())}
+        if len(urls) != 1:
+            reason = "download URLs differ" if urls else f"no download URL uses {variable}"
+            errors.append(f"{path}: {name}_VERSION: {reason}")
+            continue
+        downloads |= release(urls.pop(), digest, path, errors)
+    for line in lines:
+        errors += [
+            f"{path}: {digest} is not a paired _SHA256 value"
+            for digest in HEX.findall(DIGEST.sub("", line))
+            if digest not in sums.values()
+        ]
+    if not sums and CHECKSUM_TOOL.search(text):
+        errors.append(f"{path}: has sha256sum or shasum but no _VERSION and _SHA256 pair")
+    return downloads, errors
+
+
+def substitute(text: str, variables: dict[str, str]) -> str:
+    return VARIABLE.sub(lambda match: variables.get(match[1] or match[2], match[0]), text)
+
+
+def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
+    lines = text.splitlines()
+    variables = {match[1]: match[2] for line in lines if (match := ASSIGNMENT.fullmatch(line))}
+    fetches = [index for index, line in enumerate(lines) if FETCH.search(line)]
+    if len(fetches) != 1:
+        return set(), [f"{path}: needs exactly one fetch command"]
+    fetch = curl_fetch(lines[fetches[0]])
+    if fetch is None:
+        return set(), [f"{path}: {UNREADABLE_FETCH}: {lines[fetches[0]].strip()}"]
+    target, written = fetch
+    strays = [url for url in URL.findall(text) if url != written and url.strip("\"'") != written]
+    if strays:
+        return set(), [f"{path}: an https URL outside the fetch command: {strays[0]}"]
+    if not checked(lines, fetches[0], target, ""):
+        return set(), [f"{path}: the fetched file {target} is not checked by the next checksum line"]
+    url = substitute(written, variables)
+    try:
+        name, tag = upstream(url.partition("$")[0].rpartition("/")[0])
+    except ValueError:
+        return set(), [f"{path}: an unset variable comes at or before the version in {url}"]
+    resolved = substitute(text, variables)
+    owned = sorted(sums_path for sums_path in sums if PurePosixPath(sums_path).name in resolved)
+    if not owned:
+        return set(), [f"{path}: claims no *.sha256 file"]
+    downloads: set[Download] = set()
+    errors: list[str] = []
+    for sums_path in owned:
+        claimed.add(sums_path)
+        for line in sums[sums_path]:
+            match = SUM_LINE.fullmatch(line)
+            if match is None:
+                errors.append(f"{sums_path}: cannot read checksum line: {line}")
+                continue
+            downloads |= release(f"https://{name}/{tag}/{match[2]}", match[1], sums_path, errors)
+    return downloads, errors
+
+
+def lock_downloads(path: str, text: str) -> Sites:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as error:
+        return set(), [f"{path}: is not JSON: {error}"]
+    if not isinstance(data, dict) or data.get("lockfileVersion") not in (2, 3):
+        return set(), [f"{path}: lockfileVersion must be 2 or 3"]
+    packages = data.get("packages")
+    if not isinstance(packages, dict):
+        return set(), [f"{path}: packages must be an object"]
+    downloads: set[Download] = set()
+    errors: list[str] = []
+    for location, entry in packages.items():
+        if location == "":
+            continue
+        fields = entry if isinstance(entry, dict) else {}
+        version, integrity, resolved = fields.get("version"), fields.get("integrity"), fields.get("resolved")
+        if not (
+            isinstance(version, str)
+            and version
+            and isinstance(integrity, str)
+            and integrity
+            and isinstance(resolved, str)
+            and resolved.startswith("https://")
+        ):
+            errors.append(f"{path}: {location}: needs version, integrity and an https resolved")
+            continue
+        name = location.rsplit("node_modules/", 1)[-1]
+        downloads.add(Download(Pin("npm", name, version, integrity), resolved))
+    return downloads, errors
+
+
+def show(root: Path, revision: str, path: str, deadline: float) -> str:
+    result = subprocess.run(
+        ["git", "show", f"{revision}:{path}"],
+        cwd=root,
+        capture_output=True,
+        timeout=call_timeout(deadline),
+        check=True,
+    )
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def site_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
+    other = [f"{path}: {UNREADABLE_HASH}: {line.strip()}" for line in text.splitlines() if OTHER_HASH.search(line)]
+    downloads, errors = known_site_downloads(path, text, sums, claimed)
+    return downloads, other + errors
+
+
+def known_site_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
+    name = PurePosixPath(path).name
+    if "dockerfile" in name.lower() or "containerfile" in name.lower():
+        return dockerfile_downloads(path, text)
+    if path.startswith(WORKFLOWS):
+        return workflow_downloads(path, text)
+    if name.endswith(".sh"):
+        return shell_downloads(path, text, sums, claimed)
+    if name == "package-lock.json":
+        return lock_downloads(path, text)
+    return set(), [f"{path}: has a checksum marker this check cannot read"]
+
+
+def downloads_at(root: Path, revision: str, deadline: float) -> tuple[Found, list[str]]:
+    marked = {path for path, _ in grep(root, revision, MARKER_PATTERN, *SCAN_PATHS, deadline=deadline)}
+    marked |= {path for path, _ in grep(root, revision, WORKFLOW_MARKERS, WORKFLOWS, deadline=deadline)}
+    sums: dict[str, list[str]] = {}
+    for path, line in grep(root, revision, "^", *SUMS_PATHS, deadline=deadline):
+        sums.setdefault(path, []).append(line)
+    found: Found = Counter()
+    errors: list[str] = []
+    claimed: set[str] = set()
+    for path in sorted(marked):
+        downloads, site_errors = site_downloads(path, show(root, revision, path, deadline), sums, claimed)
+        found.update((path, download) for download in downloads)
+        errors += site_errors
+    errors += [f"{path}: no shell site claims this checksum file" for path in sorted(set(sums) - claimed)]
+    return found, errors
+
+
+def head_policy(root: Path, deadline: float) -> Policy:
+    result = subprocess.run(
+        ["git", "show", f"HEAD:{POLICY}"],
+        cwd=root,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=call_timeout(deadline),
+        check=False,
+    )
+    if result.returncode != 0:
+        raise CheckError(f"pull request head has no readable signer policy: {excerpt(result.stderr)}")
+    return parse_policy(result.stdout, f"HEAD:{POLICY}")
+
+
+def items_at(root: Path, revision: str, deadline: float) -> tuple[Found, list[str]]:
+    pins, pin_errors = pins_at(root, revision, deadline)
+    found: Found = Counter({(path, item): count for (path, item), count in pins.items() if item.kind == "image"})
+    downloads, errors = downloads_at(root, revision, deadline)
+    return found + downloads, pin_errors + errors
+
+
+def cosign(*args: str, deadline: float) -> tuple[int, str]:
+    path = shutil.which("cosign")
+    if path is None:
+        raise CheckError("cosign not on PATH")
+    result = subprocess.run(
+        [path, *args],
+        env={name: os.environ[name] for name in COSIGN_ENVIRONMENT if name in os.environ},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        timeout=call_timeout(deadline),
+        check=False,
+    )
+    return result.returncode, result.stderr
+
+
+def exit_text(code: int, stderr: str) -> str:
+    detail = excerpt(stderr)
+    return f"cosign exit {code}: {detail}" if detail else f"cosign exit {code}"
+
+
+def signature_errors(subject: str, identity: str, issuer: str, code: int, stderr: str) -> list[str]:
+    if code == 0:
+        return []
+    if code == NO_SIGNATURES_EXIT:
+        return [
+            f"{subject}: no signature found by {identity}, or the registry lookup failed;"
+            f" re-run before treating as unsigned (cosign exit {code})"
+        ]
+    return [f"{subject}: no signature by {identity} ({issuer}): {exit_text(code, stderr)}"]
+
+
+def reference(pin: Pin) -> str:
+    return f"{pin.name}@sha256:{pin.digest}"
+
+
+def image_errors(pin: Pin, entry: Signed, deadline: float) -> list[str]:
+    identity = entry.identity.replace("{tag}", pin.tag)
+    code, stderr = cosign(
+        "verify",
+        f"--certificate-identity={identity}",
+        f"--certificate-oidc-issuer={entry.issuer}",
+        "--",
+        reference(pin),
+        deadline=deadline,
+    )
+    return signature_errors(str(pin), identity, entry.issuer, code, stderr)
+
+
+def probe(pin: Pin, deadline: float) -> tuple[int, str]:
+    return cosign(
+        "verify",
+        "--certificate-identity-regexp=.*",
+        "--certificate-oidc-issuer-regexp=.*",
+        "--",
+        reference(pin),
+        deadline=deadline,
+    )
+
+
+def unsigned_probe_errors(pin: Pin, deadline: float) -> list[str]:
+    code, stderr = probe(pin, deadline)
+    if code == NO_SIGNATURES_EXIT:
+        return []
+    if code == 0:
+        return [f"{pin}: upstream signs this digest; record its signer in {POLICY}"]
+    return [f"{pin}: cannot tell whether upstream signs this digest: {exit_text(code, stderr)}"]
+
+
+def redirect_error(url: str, hop: str) -> str | None:
+    parts = urlsplit(hop)
+    if parts.scheme != "https":
+        return f"{url}: was redirected away from https"
+    if parts.hostname not in {urlsplit(url).hostname, *REDIRECT_HOSTS}:
+        return f"{url}: was redirected to {parts.hostname}, which is not an allowed download host"
+    return None
+
+
+class AllowedRedirects(HTTPRedirectHandler):
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def redirect_request(
+        self, req: Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
+    ) -> Request | None:
+        error = redirect_error(self.url, newurl)
+        if error is not None:
+            fp.close()
+            raise CheckError(error)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def urlopen(url: str, timeout: float) -> HTTPResponse:
+    response: HTTPResponse = build_opener(AllowedRedirects(url)).open(url, timeout=timeout)
+    return response
+
+
+def fetch(url: str, path: Path, cap: int, deadline: float) -> str:
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        opened = urlopen(url, timeout=call_timeout(deadline))
+    except (URLError, HTTPException) as error:
+        raise CheckError(f"{url}: cannot download: {type(error).__name__}: {error}") from error
+    with opened as response, path.open("wb") as output:
+        redirected = redirect_error(url, response.url)
+        if redirected is not None:
+            raise CheckError(redirected)
+        length = response.headers.get("Content-Length")
+        if length is not None and not length.isdecimal():
+            raise CheckError(f"{url}: Content-Length {length!r} is not a byte count")
+        if length is not None and int(length) > cap:
+            raise CheckError(f"{url}: Content-Length {length} is over the {cap} byte cap")
+        while True:
+            call_timeout(deadline)
+            try:
+                chunk = response.read1(CHUNK)
+            except (OSError, HTTPException) as error:
+                raise CheckError(f"{url}: cannot download: {type(error).__name__}: {error}") from error
+            if not chunk:
+                return digest.hexdigest()
+            total += len(chunk)
+            if total > cap:
+                raise CheckError(f"{url}: is over the {cap} byte cap")
+            digest.update(chunk)
+            output.write(chunk)
+
+
+def blob_errors(download: Download, entry: Signed, deadline: float) -> list[str]:
+    if entry.signature is None:
+        raise CheckError(f"{download}: the signer entry names no signature files")
+    pin = download.pin
+    if pin.name not in DOWNLOAD_CAPS:
+        raise CheckError(f"{download}: no download cap for {pin.name}")
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory) / "artifact"
+        sha = fetch(download.url, artifact, DOWNLOAD_CAPS[pin.name], deadline)
+        if sha != pin.digest:
+            return [f"{download}: downloaded sha256 {sha}, pinned {pin.digest}"]
+        signature_args = []
+        for suffix, name in SIGNATURE_FILES[entry.signature]:
+            fetch(download.url + suffix, Path(directory) / name, MAX_BLOB_BYTES, deadline)
+            signature_args.append(f"--{name}={Path(directory) / name}")
+        identity = entry.identity.replace("{tag}", pin.tag)
+        code, stderr = cosign(
+            "verify-blob",
+            f"--certificate-identity={identity}",
+            f"--certificate-oidc-issuer={entry.issuer}",
+            *signature_args,
+            "--",
+            str(artifact),
+            deadline=deadline,
+        )
+        return signature_errors(str(download), identity, entry.issuer, code, stderr)
+
+
+def flip_errors(item: Item) -> list[str]:
+    return [f"{item}: a signed upstream cannot become unsigned in a pull request; owner bypass"]
+
+
+def check(item: Item, entry: Entry, deadline: float) -> list[str]:
+    if isinstance(entry, Unsigned):
+        return []
+    if isinstance(item, Download):
+        return blob_errors(item, entry, deadline)
+    return image_errors(item, entry, deadline)
+
+
+def pull_request_errors(item: Item, base: Entry | None, head: Entry | None, deadline: float) -> list[str]:
+    if isinstance(head, Unsigned) and not isinstance(base, Signed) and isinstance(item, Pin):
+        return unsigned_probe_errors(item, deadline)
+    if base is None or head is None:
+        return [f"{item}: no entry in the {'base' if base is None else 'head'} signer policy"]
+    if base == head:
+        return check(item, base, deadline)
+    if isinstance(base, Signed) and isinstance(head, Unsigned):
+        return flip_errors(item)
+    return check(item, base, deadline) + check(item, head, deadline)
+
+
+def targets(found: Found, base_found: Found, base: Policy, head: Policy) -> list[Item]:
+    changed = {item for _, item in found - base_found}
+    changed |= {item for _, item in found if base.get(key(item)) != head.get(key(item))}
+    return sorted(changed, key=order)
+
+
+def dropped_errors(base_found: Found, found: Found, policy: Policy) -> list[str]:
+    head_keys = {key(item) for _, item in found}
+    dropped = sorted({key(item) for _, item in base_found} - head_keys)
+    return [
+        f"{kind} {name}: signed pin no longer found at head; a signed pin cannot be removed or hidden in a pull"
+        " request; owner bypass"
+        for kind, name in dropped
+        if isinstance(policy.get((kind, name)), Signed)
+    ]
+
+
+def run_checks(jobs: list[Job]) -> list[str]:
+    with (
+        ThreadPoolExecutor(IMAGE_WORKERS) as images,
+        ThreadPoolExecutor(DOWNLOAD_WORKERS) as downloads,
+    ):
+        futures: list[Future[list[str]]] = [(downloads if kind == "blob" else images).submit(job) for kind, job in jobs]
+        try:
+            return [error for future in futures for error in future.result()]
+        except BaseException:
+            images.shutdown(cancel_futures=True)
+            downloads.shutdown(cancel_futures=True)
+            raise
+
+
+def pull_request_mode_errors(root: Path, base: str, found: Found, policy: Policy, deadline: float) -> list[str]:
+    head = head_policy(root, deadline)
+    base_found, _ = items_at(root, base, deadline)
+    jobs: list[Job] = [
+        (key(item)[0], partial(pull_request_errors, item, policy.get(key(item)), head.get(key(item)), deadline))
+        for item in targets(found, base_found, policy, head)
+    ]
+    return run_checks(jobs) + dropped_errors(base_found, found, policy)
+
+
+def rotation(images: list[Pin], epoch_week: int) -> list[Pin]:
+    by_name: dict[str, set[Pin]] = {}
+    for pin in images:
+        by_name.setdefault(key(pin)[1], set()).add(pin)
+    names = sorted(by_name)
+    if len(names) > PROBES_PER_WEEK:
+        start = (epoch_week * PROBES_PER_WEEK) % len(names)
+        names = [names[(start + offset) % len(names)] for offset in range(PROBES_PER_WEEK)]
+    return [pin for name in names for pin in sorted(by_name[name], key=lambda pin: (pin.name, pin.tag, pin.digest))]
+
+
+def now_signed(pin: Pin, deadline: float) -> list[str]:
+    code, stderr = probe(pin, deadline)
+    if code == NO_SIGNATURES_EXIT:
+        return []
+    if code == 0:
+        return [f"{pin}: upstream now signs this image; record its signer in {POLICY}"]
+    return [f"{pin}: cannot tell whether upstream signs this image: {exit_text(code, stderr)}"]
+
+
+def now_signed_errors(found: Found, policy: Policy, deadline: float, epoch_week: int) -> list[str]:
+    unsigned = [item for _, item in found if isinstance(item, Pin) and isinstance(policy.get(key(item)), Unsigned)]
+    jobs: list[Job] = [("image", partial(now_signed, pin, deadline)) for pin in rotation(unsigned, epoch_week)]
+    return run_checks(jobs)
+
+
+def all_mode_errors(found: Found, policy: Policy, deadline: float) -> list[str]:
+    signed = sorted({item for _, item in found if isinstance(policy.get(key(item)), Signed)}, key=order)
+    jobs: list[Job] = [(key(item)[0], partial(check, item, policy[key(item)], deadline)) for item in signed]
+    return coverage_errors(found, policy) + run_checks(jobs)
+
+
+def same_checkout(root: Path) -> bool:
+    checker, target = ROOT.resolve(), root.resolve()
+    return checker.is_relative_to(target) or target.is_relative_to(checker)
+
+
+def verify(root: Path, mode: str, base: str | None, epoch_week: int) -> list[str]:
+    if mode == "pr" and same_checkout(root):
+        return [SAME_CHECKOUT]
+    deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
+    try:
+        found, errors = items_at(root, "HEAD", deadline)
+        if not found:
+            return [*errors, "found no pins"]
+        policy = base_policy()
+        if mode == "pr" and base is not None:
+            return errors + pull_request_mode_errors(root, base, found, policy, deadline)
+        if mode == "weekly":
+            return errors + coverage_errors(found, policy) + now_signed_errors(found, policy, deadline, epoch_week)
+        return errors + all_mode_errors(found, policy, deadline)
+    except CheckError as error:
+        return [str(error)]
+    except (subprocess.SubprocessError, TimeoutError, OSError) as error:
+        return [f"cannot finish the checks: {type(error).__name__}: {error}"]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Check each pinned image and download against the upstream signer policy."
+    )
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--mode", choices=MODES, required=True)
+    parser.add_argument("--base", help="pr mode: check only the pins and policy entries changed since this revision")
+    args = parser.parse_args(argv)
+    if (args.mode == "pr") != (args.base is not None):
+        parser.error("--base is required with --mode pr and refused otherwise")
+    epoch_week = (datetime.now(UTC).date() - date(1970, 1, 1)).days // 7
+    problems = verify(args.root, args.mode, args.base, epoch_week)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

