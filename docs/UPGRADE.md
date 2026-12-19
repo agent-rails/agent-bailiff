@@ -290,7 +290,7 @@ The release webhook's pins now require `restart_min_interval_seconds`, an intege
 
 The generated pod template now carries `bailiff.dev/pins-digest`, the SHA-256 of the ConfigMap's `webhook.json`, so a pins change rolls the webhook pods. `agent-bailiff-webhook audit` now also compares the Deployment's `bailiff.dev/*` pod-template annotations with the generated ones, so a Deployment left on older pins is reported.
 
-During the rollout the webhook Service sends reviews to old and new pods together, and an old pod admits a restart without the interval check. On OrbStack v1.36.5 with the generated 2 replicas, old and new pods both served reviews for about 12 s, on the upgrade and on the rollback below; on a larger or slower cluster the overlap lasts as long as the rollout. So hold Bailiff writes for the change. Do not switch an Enforce webhook to Audit instead: Audit admits every Bailiff write without the webhook's checks, and returning to Enforce takes the two-phase switch again.
+During the rollout the webhook Service sends reviews to old and new pods together, and an old pod admits a restart without the interval check. The overlap lasts until the rollout completes; neither the interval nor any other Bailiff setting bounds it. In one run on OrbStack v1.36.5 with the generated 2 replicas, old and new pods both served reviews for about 12 s on the upgrade and about 12 s on the rollback below; that is one observation, not a bound, and a larger or slower cluster can take longer. So hold Bailiff writes for the change. Do not switch an Enforce webhook to Audit instead: Audit admits every Bailiff write without the webhook's checks, and returning to Enforce takes the two-phase switch again.
 
 Upgrade as a deployer, in stages:
 

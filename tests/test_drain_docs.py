@@ -57,3 +57,9 @@ def test_each_control_command_is_followed_by_a_read_back():
     assert commands[0] == "set -eo pipefail"
     assert commands[suspend + 1] == "cat LEDGER.suspension/suspended"
     assert commands[resume + 1] == "test ! -e LEDGER.suspension/suspended"
+
+
+def test_the_upgrade_guide_does_not_bound_the_mixed_version_overlap():
+    text = (ROOT / "docs/UPGRADE.md").read_text()
+    assert "The overlap lasts until the rollout completes; neither the interval nor any other Bailiff setting" in text
+    assert "that is one observation, not a bound" in text
