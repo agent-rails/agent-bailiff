@@ -10,7 +10,7 @@ The webhook writes one-line JSON events to stdout for log collection:
 - `bailiff_admission_denied`: a request rejected in Enforce mode.
 - `bailiff_admission_invalid_request` and `bailiff_admission_internal_error`: the webhook could not evaluate a valid request. The registration uses `failurePolicy: Fail`, so API writes fail closed.
 - `bailiff_restart_too_recent` (Enforce) and `bailiff_restart_would_be_too_recent` (Audit): a Bailiff restart of a Deployment restarted within the restart interval. Expected, not an incident; see [Restart interval](#restart-interval).
-- `bailiff_restart_annotation_invalid` (Enforce) and `bailiff_restart_annotation_would_be_invalid` (Audit): a Bailiff restart of a Deployment whose `restartedAt` is unreadable or in the future.
+- `bailiff_restart_annotation_invalid` (Enforce) and `bailiff_restart_annotation_would_be_invalid` (Audit): a Bailiff restart of a Deployment whose `restartedAt` is unreadable or in the future, or was changed after this release's operation wrote it.
 
 Denial events, the restart events included, include `reason_code`, `mode`, AdmissionReview `request_uid`, username, operation, resource, subresource, namespace and name. They never include the release, op-id, request object, or exception text. Route `bailiff_admission_denied`, `bailiff_admission_would_deny` and the two `restart_annotation` events to the Kubernetes security/on-call log alert path. In Audit mode, alert on `bailiff_admission_would_deny` and `bailiff_restart_annotation_would_be_invalid`; in Enforce mode, alert on `bailiff_admission_denied`, `bailiff_restart_annotation_invalid` and the two availability events. Route the two `too_recent` events to the operations log, not the page: they are normal after a restart, and paging on them would bury real denials. Retain Kubernetes API audit events long enough to investigate the request UID and impersonated identity. Kubernetes audit events can include the impersonated `UserInfo`, which has an `extra` map; verify whether the release extra is recorded by the target provider and restrict audit-log readers accordingly. Treat a recorded live release as a short-lived write capability. Do not treat webhook stdout as a durable audit ledger.
 
@@ -34,7 +34,7 @@ Set W above the target's normal rollout time. W counts time since the last resta
 A restart request is checked in this order:
 
 1. The release and clearance, then the restart change check: only the two annotations bound to this op-id may change. A failure here keeps its existing reason, such as `object_change_mismatch`, and the `bailiff_admission_*` events, so an object change inside W is never reported as a recent restart.
-2. Exact no-op: if the stored `bailiff.dev/restart-op` is this release's op-id and `restartedAt` is the value this release writes, the request is admitted. It is the same release applied again; it changes nothing and starts no rollout.
+2. Same operation: if the stored `bailiff.dev/restart-op` is this release's op-id, the restart already landed. If `restartedAt` is the value this release writes, the request is admitted: it is the same release applied again, changes nothing and starts no rollout. Any other `restartedAt`, or none, means another writer changed it after the restart landed; the request is `restart_annotation_invalid`, so a replay of the release cannot roll the Deployment again.
 3. `restart_annotation_invalid`: the stored `restartedAt` is not a string in the strict form below, or is more than 12 s after `iat`.
 4. `restart_too_recent`: the stored `restartedAt` is less than W before `iat`. A value up to 12 s after `iat` (clock skew) lands here too.
 
@@ -45,7 +45,7 @@ Bailiff writes `restartedAt` from the release `iat`, so one Bailiff restart is m
 | Reason code | Enforce event | Audit event | Action in the event | Route |
 | --- | --- | --- | --- | --- |
 | `restart_too_recent` | `bailiff_restart_too_recent` | `bailiff_restart_would_be_too_recent` | expected after a recent restart; no incident; do not revoke the effector token or suspend the task; check the rollout before restarting again | operations log, not paged |
-| `restart_annotation_invalid` | `bailiff_restart_annotation_invalid` | `bailiff_restart_annotation_would_be_invalid` | restartedAt was not written by Bailiff and is unreadable or in the future; find the writer in managedFields and Kubernetes audit events, then correct it | security/on-call |
+| `restart_annotation_invalid` | `bailiff_restart_annotation_invalid` | `bailiff_restart_annotation_would_be_invalid` | restartedAt is unreadable, in the future, or changed since this operation wrote it; find the writer in managedFields and Kubernetes audit events, then correct it | security/on-call |
 
 The API server's 403 message stays `released operation required`, so the agent sees `effector_kubernetes_403` and cannot tell these refusals from another 403; see [CLIENT.md](CLIENT.md#outcomes-of-send-and-call). In Audit mode the rule logs the audit event and admits.
 
@@ -55,7 +55,7 @@ The API server's 403 message stays `released operation required`, so the agent s
 - A pod reads W once, at start. The generated pod template carries `bailiff.dev/pins-digest`, the SHA-256 of the ConfigMap's `webhook.json`, so a pins change rolls the pods, and the audit reports a Deployment whose `bailiff.dev/*` pod-template annotations differ from the generated ones. The audit compares the ConfigMap and the template and requires the rollout to have converged; it infers, and cannot observe, which W the running pods loaded.
 - Each refused retry costs one webhook review and no stored state.
 
-`tests/test_webhook_cluster.py` runs the webhook image against a real API server when `AGENT_BAILIFF_TEST_KUBE_CONTEXT`, `AGENT_BAILIFF_TEST_WEBHOOK_IMAGE` and `AGENT_BAILIFF_TEST_WEBHOOK_LOCAL_TAG` are set. It covers a fresh release refused after a landed restart, the exact same restart again, 20 rounds of four concurrent restarts (one 200 and three 403 each round), a response cut after the commit, dry runs inside and outside W, a restart after `kubectl rollout restart`, an unreadable `restartedAt` refused until corrected, and a rollover after W. It passed on OrbStack (v1.36.5) with W 12 s.
+`tests/test_webhook_cluster.py` runs the webhook image against a real API server when `AGENT_BAILIFF_TEST_KUBE_CONTEXT`, `AGENT_BAILIFF_TEST_WEBHOOK_IMAGE` and `AGENT_BAILIFF_TEST_WEBHOOK_LOCAL_TAG` are set. It covers a fresh release refused after a landed restart, the exact same restart again, the same release refused after another writer backdated its `restartedAt`, 20 rounds of four concurrent restarts (one 200 and three 403 each round), a response cut after the commit, dry runs inside and outside W, a restart after `kubectl rollout restart`, an unreadable `restartedAt` refused until corrected, and a rollover after W. It passed on OrbStack (v1.36.5) with W 12 s.
 
 ## Namespace and registration guards
 

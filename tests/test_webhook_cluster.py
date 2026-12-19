@@ -19,7 +19,7 @@ from agent_bailiff.custodian.release import ReleaseSigner
 from agent_bailiff.decide.clearance import encode_clearance
 from agent_bailiff.decide.identity import snapshot_args
 from agent_bailiff.effector import kubernetes
-from agent_bailiff.effector.catalog import RESTART_OP, RESTARTED_AT
+from agent_bailiff.effector.catalog import RESTART_OP, RESTARTED_AT, restarted_at
 from agent_bailiff.effector.kubernetes import HttpsTransport, KubernetesClient, KubernetesUnavailable
 from agent_bailiff.keys import key_id
 from agent_bailiff.webhook.audit import WebhookAudit
@@ -466,6 +466,17 @@ def test_the_exact_same_restart_again_changes_nothing(cluster, target):
     assert _restart(cluster, name, op_id=op_id, now=now) == 200
     again = _live(cluster, name)["metadata"]
     assert (again["generation"], again["resourceVersion"]) == (landed["generation"], landed["resourceVersion"])
+
+
+def test_the_same_restart_after_another_writer_backdated_it_is_refused(cluster, enforced, target):
+    name = target()
+    op_id, now = secrets.token_urlsafe(32), int(time.time())
+    assert _restart(cluster, name, op_id=op_id, now=now) == 200
+    _set_restarted_at(cluster, name, restarted_at(now - 100))
+    before = _live(cluster, name)["metadata"]["generation"]
+    assert _restart(cluster, name, op_id=op_id, now=now) == 403
+    assert _live(cluster, name)["metadata"]["generation"] == before
+    assert _logged(cluster, enforced, "bailiff_restart_annotation_invalid", name)
 
 
 def test_concurrent_restarts_with_distinct_releases_land_once(cluster, target):

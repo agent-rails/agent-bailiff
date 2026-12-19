@@ -40,7 +40,7 @@ RESTART_EVENTS = {
     ANNOTATION_INVALID: (
         "bailiff_restart_annotation_invalid",
         "bailiff_restart_annotation_would_be_invalid",
-        "restartedAt was not written by Bailiff and is unreadable or in the future; "
+        "restartedAt is unreadable, in the future, or changed since this operation wrote it; "
         "find the writer in managedFields and Kubernetes audit events, then correct it",
     ),
 }
@@ -256,10 +256,12 @@ class Admission:
 
     def _verify_recent_restart(self, old: dict[str, Any], issued_at: int, op_id: str) -> None:
         annotations = _map(_map(_map(old.get("spec")).get("template")).get("metadata")).get("annotations", {})
-        if RESTARTED_AT not in annotations:
+        value = annotations.get(RESTARTED_AT)
+        if annotations.get(RESTART_OP) == op_id:
+            if value != restarted_at(issued_at):
+                raise MalformedReview(ANNOTATION_INVALID)
             return
-        value = annotations[RESTARTED_AT]
-        if annotations.get(RESTART_OP) == op_id and value == restarted_at(issued_at):
+        if value is None:
             return
         age = datetime.fromtimestamp(issued_at, UTC) - _restarted_at(value)
         if -age > timedelta(seconds=RESTART_FUTURE_TOLERANCE):

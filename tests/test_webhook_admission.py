@@ -310,15 +310,28 @@ def test_a_restart_within_the_interval_of_the_last_one_is_refused(caplog, annota
     ("annotations", "iat", "expected"),
     [
         ({RESTARTED_AT: restarted_at(IAT), RESTART_OP: OP_ID}, IAT, None),
-        ({RESTARTED_AT: stamp(1), RESTART_OP: OP_ID}, IAT, "restart_too_recent"),
         ({RESTARTED_AT: restarted_at(IAT), RESTART_OP: "op-other"}, IAT, "restart_too_recent"),
         ({RESTARTED_AT: restarted_at(IAT)}, IAT, "restart_too_recent"),
-        ({RESTARTED_AT: restarted_at(IAT), RESTART_OP: OP_ID}, IAT + 1, "restart_too_recent"),
     ],
 )
 def test_only_the_exact_same_restart_again_is_a_no_op(caplog, annotations, iat, expected):
     document = restart_review(old_annotations=annotations, iat=iat)
     assert reason(caplog, document, now=iat + 1) == expected
+
+
+@pytest.mark.parametrize(
+    ("annotations", "iat"),
+    [
+        ({RESTARTED_AT: stamp(W + 100), RESTART_OP: OP_ID}, IAT),
+        ({RESTARTED_AT: "2020-01-01T00:00:00Z", RESTART_OP: OP_ID}, IAT),
+        ({RESTART_OP: OP_ID}, IAT),
+        ({RESTARTED_AT: stamp(1), RESTART_OP: OP_ID}, IAT),
+        ({RESTARTED_AT: restarted_at(IAT), RESTART_OP: OP_ID}, IAT + 1),
+    ],
+)
+def test_a_stored_op_id_with_another_restarted_at_is_invalid(caplog, annotations, iat):
+    document = restart_review(old_annotations=annotations, iat=iat)
+    assert reason(caplog, document, now=iat + 1) == "restart_annotation_invalid"
 
 
 def test_a_no_op_restart_changes_nothing(caplog):
