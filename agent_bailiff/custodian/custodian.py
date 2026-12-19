@@ -39,6 +39,7 @@ from agent_bailiff.custodian.store import (
     CredentialStore,
     CredentialStoreBusy,
     CredentialUnavailable,
+    TripSealInvalid,
     header_value,
 )
 from agent_bailiff.decide.clearance import Clearance, decode_clearance, verify_clearance
@@ -61,7 +62,7 @@ CLEARANCE_REFUSALS = {
     "expired": "clearance_expired",
     "not_yet_valid": "clearance_not_yet_valid",
 }
-ONCE_REFUSALS = frozenset({"already_issued", "task_denied", "chain_refused"})
+ONCE_REFUSALS = frozenset({"already_issued", "task_denied", "chain_refused", "echo_breaker_open"})
 RESPONSE_REASONS = frozenset(
     {
         "response_unmatched",
@@ -527,6 +528,7 @@ class Custodian:
             raise _Refusal("canary")
         self._precheck(clearance, now)
         header_value, exceptions, generation = self._decrypt(binding)
+        self._check_echo_breaker(binding, header_value, generation, entry)
         if self._suspension.suspended is not False:
             raise _Refusal("suspended")
         _warn_unredactable(header_value)
@@ -763,6 +765,41 @@ class Custodian:
             )
             raise _Refusal("credential_unredactable")
         return value, tuple(sorted(stored.exceptions)), stored.generation
+
+    def _check_echo_breaker(self, binding: CredentialBinding, value: str, generation: bytes, entry: Entry) -> None:
+        key = (binding.tenant, binding.credential_id, binding.target)
+        try:
+            self._claims.flush_pending()
+            trip = self._claims.echo_trip(*key)
+            if trip is None:
+                return
+            if trip.generation == generation:
+                raise _Refusal("echo_breaker_open")
+            try:
+                same_secret = self._store.matches_trip(*key, value, trip.seal)
+            except (BackendError, TripSealInvalid):
+                logger.error("echo trip for tenant %r credential %r target %r cannot be verified", *key, exc_info=True)
+                raise _Refusal("echo_breaker_open") from None
+            if same_secret:
+                if self._claims.retag_echo_trip(*key, trip.generation, generation):
+                    logger.error(
+                        "tenant %r credential %r target %r re-stored the echoed secret; its releases stay refused",
+                        *key,
+                    )
+                raise _Refusal("echo_breaker_open")
+            cleared = self._claims.clear_echo_trip(*key, trip.generation)
+        except ClaimsUnavailable:
+            raise _Refusal("claims_unavailable") from None
+        if cleared:
+            self._record_echo_reset(key, entry)
+
+    def _record_echo_reset(self, key: StoreKey, entry: Entry) -> None:
+        logger.warning("echo breaker reset for tenant %r credential %r target %r: a different secret is stored", *key)
+        reset = replace(entry, entry_id=uuid.uuid4().hex, decision="reset", reason="echo_breaker_reset")
+        try:
+            self._docket.append(reset)
+        except Exception:
+            logger.exception("echo breaker reset entry for op %s was not acknowledged", entry.op_id)
 
     def _record_refusal(self, clearance: Clearance, entry: Entry, reason: str, started: int) -> None:
         key = (clearance.tenant, clearance.task, clearance.op_id, reason)

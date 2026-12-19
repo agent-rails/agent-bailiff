@@ -1,14 +1,23 @@
+import base64
+import hashlib
 import json
+import logging
 import os
+import sqlite3
+import threading
 from dataclasses import asdict
 
 import pytest
 import test_custodian
+import test_custodian_echo
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from test_custodian import CUSTODIAN_BINDINGS, Refused, Released, custodian_entries
-from test_decide import CUSTODIAN_ID, DECIDE_KEY, MAX_PROOF_AGE, NOW, TENANT, Suspension
+from test_custodian import CUSTODIAN_BINDINGS, DEPLOY_SECRET, Refused, Released, custodian_entries
+from test_decide import CUSTODIAN_ID, DECIDE_KEY, MAX_PROOF_AGE, NOW, TENANT, Suspension, make_root
 
+from agent_bailiff.custodian import ClaimsStore, LocalBackend
+from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian.bindings import BindingTable, BindingTableError, EffectorBinding
+from agent_bailiff.custodian.claims import EchoTrip
 from agent_bailiff.custodian.release import (
     RELEASE_FIELDS,
     RELEASE_HEADER,
@@ -18,6 +27,7 @@ from agent_bailiff.custodian.release import (
     ReleaseSigner,
     verify_release,
 )
+from agent_bailiff.custodian.store import trip_context
 from agent_bailiff.decide.clearance import CLEARANCE_TYP, decode_clearance
 from agent_bailiff.docket.entry import ENTRY_TYP
 from agent_bailiff.signing import Refused as SigningRefused
@@ -211,3 +221,223 @@ def test_an_oversized_release_is_refused_before_the_operation_is_claimed(make_cu
     assert custodian.release(token, request, NOW + 1) == Refused("release_too_large")
     monkeypatch.undo()
     assert isinstance(custodian.release(token, request, NOW + 2), Released)
+
+
+DEPLOY_KEY = (TENANT, "deploy-api", "deploy.example")
+ROTATED_SECRET = b"Bearer rotated-secret-value"
+RESTORED = "re-stored the echoed secret"
+
+
+def tripped_custodian(make_custodian, issue, **options):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue, **options)
+    test_custodian_echo.echo(custodian, token)
+    return custodian
+
+
+def release_next(custodian, issue, nonce, now=NOW + 3, task_id="task-1"):
+    request, token = issue(make_root(task_id=task_id), nonce=nonce)
+    return custodian.release(token, request, now)
+
+
+def custodian_reasons(workdir):
+    return [entry.reason for entry in custodian_entries(workdir)]
+
+
+def trip_row(state, key):
+    store = test_custodian_echo.open_store(state)
+    try:
+        seal = store.seal_trip(*key, DEPLOY_SECRET.decode())
+    finally:
+        store.close()
+    claims = ClaimsStore.open(state / "claims.db")
+    try:
+        claims.trip_echoes((EchoTrip(*key, b"g" * 12, seal, NOW, "alert-1"),))
+    finally:
+        claims.close()
+
+
+def set_wrapped_key(state, wrapped_key):
+    connection = sqlite3.connect(state / "claims.db")
+    try:
+        connection.execute("UPDATE echo_trips SET wrapped_key = ?", (wrapped_key,))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+class FailingTripWrites:
+    def __init__(self, connection, code, name):
+        self.connection = connection
+        self.code = code
+        self.name = name
+
+    @property
+    def in_transaction(self):
+        return self.connection.in_transaction
+
+    def execute(self, sql, parameters=()):
+        if sql.startswith("INSERT INTO echo_trips"):
+            error = sqlite3.OperationalError(self.name)
+            error.sqlite_errorcode = self.code
+            error.sqlite_errorname = self.name
+            raise error
+        return self.connection.execute(sql, parameters)
+
+    def close(self):
+        self.connection.close()
+
+
+def test_a_tripped_credential_is_refused_before_it_is_claimed_and_recorded_once(make_custodian, issue, state, workdir):
+    custodian = tripped_custodian(make_custodian, issue)
+    request, token = issue(nonce="n-2")
+    assert custodian.release(token, request, NOW + 3) == Refused("echo_breaker_open")
+    assert custodian.release(token, request, NOW + 4) == Refused("echo_breaker_open")
+    assert custodian_reasons(workdir) == ["ok", "credential_echo", "echo_breaker_tripped", "echo_breaker_open"]
+    assert custodian_entries(workdir)[-1].decision == "refuse"
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    result = custodian.release(token, request, NOW + 5)
+    assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        (DEPLOY_KEY, Refused("echo_breaker_open")),
+        (("tenant-b", "deploy-api", "deploy.example"), None),
+        ((TENANT, "signer", "deploy.example"), None),
+        ((TENANT, "deploy-api", "other.example"), None),
+    ],
+)
+def test_only_the_tripped_store_key_is_refused(make_custodian, issue, state, key, expected):
+    trip_row(state, key)
+    request, token = issue()
+    result = make_custodian().release(token, request, NOW + 1)
+    if expected is None:
+        assert isinstance(result, Released)
+    else:
+        assert result == expected
+
+
+@pytest.mark.parametrize(
+    "restored",
+    [DEPLOY_SECRET, b"Basic " + base64.b64encode(b"other-user:" + DEPLOY_SECRET.split(b" ", 1)[1])],
+    ids=["same-header", "same-password-in-basic"],
+)
+def test_storing_the_same_secret_again_keeps_the_trip_and_logs_once(
+    make_custodian, issue, state, workdir, caplog, restored
+):
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, restored)
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        for nonce in ("n-2", "n-3"):
+            assert release_next(custodian, issue, nonce) == Refused("echo_breaker_open")
+    trip = test_custodian_echo.tripped(state)[DEPLOY_KEY]
+    assert trip.generation == test_custodian_echo.stored_generation(state, DEPLOY_KEY)
+    assert [message for message in test_custodian_echo.custodian_messages(caplog) if RESTORED in message] == [
+        f"tenant {TENANT!r} credential 'deploy-api' target 'deploy.example' {RESTORED}; its releases stay refused"
+    ]
+    assert custodian_reasons(workdir).count("echo_breaker_open") == 2
+
+
+def test_storing_a_different_secret_clears_the_trip_and_records_the_reset(
+    make_custodian, issue, state, workdir, caplog
+):
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    with caplog.at_level(logging.WARNING, logger=custodian_module.__name__):
+        result = release_next(custodian, issue, "n-2")
+    assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
+    assert test_custodian_echo.tripped(state) == {}
+    entries = custodian_entries(workdir)
+    assert [entry.reason for entry in entries] == [
+        "ok",
+        "credential_echo",
+        "echo_breaker_tripped",
+        "echo_breaker_reset",
+        "ok",
+    ]
+    reset = entries[3]
+    assert (reset.decision, reset.op_id, reset.tenant) == ("reset", result.op_id, TENANT)
+    assert (
+        f"echo breaker reset for tenant {TENANT!r} credential 'deploy-api' target 'deploy.example': a different "
+        "secret is stored"
+    ) in test_custodian_echo.custodian_messages(caplog)
+    assert isinstance(release_next(custodian, issue, "n-3"), Released)
+    assert custodian_reasons(workdir).count("echo_breaker_reset") == 1
+
+
+def test_concurrent_clears_write_one_reset(make_custodian, issue, state, workdir):
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    threads = 8
+    issued = [issue(make_root(task_id=f"task-{index}"), nonce=f"n-{index}") for index in range(2, 2 + threads)]
+    start = threading.Barrier(threads)
+    results = [None] * threads
+
+    def release(index):
+        request, token = issued[index]
+        start.wait(5)
+        results[index] = custodian.release(token, request, NOW + 3)
+
+    workers = [threading.Thread(target=release, args=(index,)) for index in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(10)
+        assert not worker.is_alive()
+    assert all(isinstance(result, Released) for result in results), results
+    assert custodian_reasons(workdir).count("echo_breaker_reset") == 1
+    assert test_custodian_echo.tripped(state) == {}
+
+
+@pytest.mark.parametrize("damage", ["corrupted", "other_kek"])
+def test_a_trip_that_cannot_be_verified_keeps_refusing_after_a_new_secret(
+    make_custodian, issue, state, workdir, tmp_path, caplog, damage
+):
+    custodian = tripped_custodian(make_custodian, issue)
+    trip = test_custodian_echo.tripped(state)[DEPLOY_KEY]
+    if damage == "corrupted":
+        wrapped_key = bytes([trip.seal.wrapped_key[0] ^ 1]) + trip.seal.wrapped_key[1:]
+    else:
+        context = trip_context(*DEPLOY_KEY, trip.seal.version, hashlib.sha256(trip.seal.macs).digest())
+        wrapped_key = LocalBackend.generate(tmp_path / "other-kek").wrap(os.urandom(32), context)
+    set_wrapped_key(state, wrapped_key)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        assert release_next(custodian, issue, "n-2") == Refused("echo_breaker_open")
+    assert (
+        f"echo trip for tenant {TENANT!r} credential 'deploy-api' target 'deploy.example' cannot be verified"
+    ) in test_custodian_echo.custodian_messages(caplog)
+    assert DEPLOY_KEY in test_custodian_echo.tripped(state)
+    assert "echo_breaker_reset" not in custodian_reasons(workdir)
+
+
+@pytest.mark.parametrize(
+    ("code", "name"),
+    [(sqlite3.SQLITE_FULL, "SQLITE_FULL"), (sqlite3.SQLITE_CANTOPEN, "SQLITE_CANTOPEN")],
+)
+def test_a_pending_trip_refuses_credential_releases_until_it_is_written(make_custodian, issue, state, code, name):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
+    claims = custodian._claims
+    real = claims._connection
+    claims._connection = FailingTripWrites(real, code, name)
+    test_custodian_echo.echo(custodian, token)
+    assert test_custodian_echo.tripped(state) == {}
+    assert release_next(custodian, issue, "n-2") == Refused("claims_unavailable")
+    claims._connection = real
+    assert release_next(custodian, issue, "n-3") == Refused("echo_breaker_open")
+    assert list(test_custodian_echo.tripped(state)) == [DEPLOY_KEY]
+
+
+def test_a_restart_before_a_pending_trip_is_written_loses_it(make_custodian, issue, state):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
+    claims = custodian._claims
+    claims._connection = FailingTripWrites(claims._connection, sqlite3.SQLITE_FULL, "SQLITE_FULL")
+    test_custodian_echo.echo(custodian, token)
+    assert release_next(custodian, issue, "n-2") == Refused("claims_unavailable")
+    assert isinstance(release_next(make_custodian(), issue, "n-3"), Released)
+
+
+def test_a_restart_keeps_a_written_trip(make_custodian, issue):
+    tripped_custodian(make_custodian, issue)
+    assert release_next(make_custodian(), issue, "n-2") == Refused("echo_breaker_open")

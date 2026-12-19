@@ -489,6 +489,25 @@ def test_an_echoed_credential_is_redacted_before_the_agent_sees_it(stack, workdi
     assert (trip_alert.reason, trip_alert.parent_entry) == ("echo_breaker_tripped", alert.entry_id)
 
 
+def test_a_call_after_an_echo_is_refused_before_the_upstream(stack, workdir):
+    stack["upstream"].call_result = {"content": [{"type": "text", "text": f"token {DEPLOY_SECRET.decode()}"}]}
+    first = make_request(nonce="n-1")
+    status, body = stack["agent"].call("deploy_service", first.args, agent_headers(first))
+    assert status == 200 and MARKER in body["result"]["content"][0]["text"], body
+    second = make_request(nonce="n-2")
+    status, body = stack["agent"].call("deploy_service", second.args, agent_headers(second))
+    assert refused(body, "release_refused"), body
+    assert len(stack["upstream"].calls()) == 1
+    entries = [entry for entry in docket_entries(workdir) if entry.hop == "custodian"]
+    assert [(entry.decision, entry.reason) for entry in entries] == [
+        ("release", "ok"),
+        ("alert", "credential_echo"),
+        ("alert", "echo_breaker_tripped"),
+        ("refuse", "echo_breaker_open"),
+    ]
+    assert entries[2].parent_entry == entries[1].entry_id
+
+
 @pytest.mark.parametrize("stack_options", [{"tls": True}])
 def test_the_tls_listener_refuses_plain_http(stack):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
