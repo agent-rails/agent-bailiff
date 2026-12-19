@@ -77,6 +77,41 @@ flowchart TD
     H -->|no| H2[return redacted result]
 ```
 
+### Echo breaker
+
+The first echo of a credential trips its echo breaker, and those of every other stored credential of the tenant that holds the same secret (D30 in [DECISIONS.md](DECISIONS.md)). The custodian then refuses their releases before the upstream acts. The agent sees `release_refused`.
+
+What the operator sees:
+
+- An ERROR log line `echo breaker tripped for credential '<id>' for target '<target>' of tenant '<tenant>' after an echo in op <op>` for each tripped credential.
+- In the docket, `alert/credential_echo`, then `alert/echo_breaker_tripped` with the echo alert as `parent_entry`, then `refuse/echo_breaker_open` for each later operation on a tripped credential.
+- `custodian check-credentials` lists each tripped credential with `echo breaker tripped at <time> (entry <id>); rotate at the provider, then store the new secret` and exits 1.
+
+To recover:
+
+1. Find the upstream call that echoed the credential, from the operation in the echo alert, and stop binding that upstream to a credential if it echoes by design ([ADOPT.md](ADOPT.md#limits)).
+2. Rotate the secret at the provider and revoke the old one there. Storing a new secret proves only that the stored value changed.
+3. Store the new secret with `custodian put-credential` for each credential `check-credentials` lists.
+4. Run `check-credentials` again. A credential stored with a different secret is no longer listed; the next release clears its trip and records `reset/echo_breaker_reset`.
+
+Storing the same secret again does not clear the trip: the custodian logs `re-stored the echoed secret` and keeps refusing.
+
+A trip listed as `echo trip cannot be verified; delete the row by hand after rotating` follows a key encryption key replacement or a damaged row. Rotate the secret, stop the custodian, delete that row from the `echo_trips` table of the claims database as the custodian's uid, start the custodian, and record the deletion in your change record; the docket does not.
+
+If the claims database cannot be written when a credential trips, the custodian logs `held pending` and refuses every credential release as `claims_unavailable` until the write succeeds. Restore the database's space or permissions before restarting the custodian: a restart first loses the trip.
+
+```mermaid
+flowchart TD
+    A[credential release, after decrypt] --> B{trip for this credential}
+    B -->|none| R[suspension check, claim, release]
+    B -->|same stored row| X[refuse echo_breaker_open]
+    B -->|stored again| C{seal verifies}
+    C -->|no| X
+    C -->|same secret| X
+    C -->|different secret| D[clear trip, record reset]
+    D --> R
+```
+
 ## Clearance visibility
 
 - Decide returns the signed clearance in the `metadata` bag of its `CheckRequest` result. agentgateway records that bag in its access log and exposes it to backend CEL as `mcpGuardrails.clearance`.

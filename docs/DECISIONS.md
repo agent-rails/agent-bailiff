@@ -42,6 +42,8 @@ Contents:
 | D26 | [A bounded wait on the credential store](#d26-a-bounded-wait-on-the-credential-store) |
 | D27 | [Response admission: claim, then size, then slot](#d27-response-admission-claim-then-size-then-slot) |
 | D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
+| D29 | [Scan call results in worker processes](#d29-scan-call-results-in-worker-processes) |
+| D30 | [Refuse releases of a credential an upstream reflected](#d30-refuse-releases-of-a-credential-an-upstream-reflected) |
 
 ## Credits
 
@@ -297,6 +299,8 @@ It matches the raw header value, the token after an auth scheme, a Basic credent
 A result with no matching entry, a size over 2 MiB, unreadable JSON or a redacted size over 4 MiB fails the call with a `response_*` reason; the client reports `OutcomeUnknown`. The custodian records the refusal as a `refuse` entry under the release, or, for `response_unmatched`, under decide's entry when the clearance's signature verifies (see AGENTGATEWAY.md).
 
 check-config requires the processor order decide, custodian, redactor, refusal guard, and `requestTimeout`, `backendRequestTimeout` and any `responseIdleTimeout` of at most 120 s.
+
+Since D30 the first echo also trips the credential's echo breaker, and the custodian refuses its later releases until a different secret is stored.
 
 ### Why
 
@@ -642,14 +646,14 @@ What a lying worker can do: given a truthful first reply, a lying table can only
 
 In the two-tenant bench with the credential echoed in every noisy result (macOS, 2026-12-09, 4 workers, through the relay, 6 runs per arm, 3 of them interleaved), the victim's release p99 was 123 to 746 ms after against 723 to 1,540 ms before, and lower after in each interleaved pair; the noisy tenant completed 83 to 419 results per run after against 30 to 159 before. The noisy scan p50 did not move consistently (176 to 1,219 ms after, 384 to 1,300 ms before). The host load average was 13 to 123, so these runs are not comparable with the tables above, and no arm met the bar.
 
-At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted (#150). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load; a per-binding breaker is #259.
+At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted (#150). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load. Since D30 an echoing credential costs one burst: the results already in flight plus one scan of its tenant's stored credentials per stored generation (about 100 ms per 10,000 rows, measured on macOS 2026-12-16 under load), after which its releases are refused before the upstream acts.
 
 The splice does work for each string it replaces, so a result where every string holds an echo costs more than one echo among many strings. On a 2 MiB array of 74,898 strings (macOS, 2026-12-09, host load average 12 to 13, best of 7, 3 runs each), the splice took 194 to 196 ms with an echo in every string against 93 ms for the earlier rewrite, and 36 ms with one echo against 67 to 68 ms. Profiling showed most of the first spent searching each echoed string again for every form after the count had found it. The splice now searches the joined strings once and marks each string from those matches, which brought it to 150 to 151 ms with an echo in every string, still slower than the earlier rewrite's 94 ms, and 57 ms with one echo, against 71 ms, after the scan for the opening quote. Its heap peak with an echo in every string rose from 36 to 40 MiB. No bound or cutoff is set for the number of echoed strings; that is the owner's decision. These figures are from macOS only; Docker was not answering on the host, so there is no Linux measurement.
 
 ### Not goals
 
 - Fairness between tenants (#150).
-- A per-binding echo circuit breaker (#259); it changes D20's contract.
+- Load from results without an echo, and sizing `response_workers` for it (#272). D30 bounds only the work an echoing credential causes.
 
 ### Rejected
 
@@ -658,6 +662,95 @@ More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2
 ### Revisit when
 
 A sandbox or separate uid for the workers is available in the deployment targets (#260).
+
+## D30. Refuse releases of a credential an upstream reflected
+
+### Decision
+
+The first call result in which the redactor finds an echo of a released credential (D20) trips that credential's echo breaker. The breaker is keyed by the stored credential, `(tenant, credential_id, target)`. The same echo also trips every other stored credential of the tenant that holds the same secret: one with a form (D20) equal to a form of the echoed value, under any scheme or Basic user. Credentials of other tenants are never tripped.
+
+On an echo the custodian:
+
+1. Seals a trip for each credential it trips (see Seal format below) and writes them all to the `echo_trips` table of its claims database in one transaction.
+2. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry whose `parent_entry` is that echo alert.
+3. Logs an ERROR naming the tenant, credential id and target of each tripped credential.
+
+If the claims database cannot be written, the trips are held in memory. Every credential release then first writes them, and while it cannot, the custodian refuses every credential release as `claims_unavailable`.
+
+At each credential release the custodian looks up the trip after it decrypts the credential and before it checks suspension, reserves or claims:
+
+| Stored credential | Result |
+|---|---|
+| Not tripped | Released as before. |
+| Tripped, same stored row (same generation) | Refused as `echo_breaker_open`, recorded once per operation. |
+| Stored again with the same secret | The trip moves to the new row, the custodian logs `re-stored the echoed secret` once, and the release is refused as `echo_breaker_open`. |
+| Stored again with a different secret | The trip is cleared, the release that cleared it records one `reset/echo_breaker_reset` entry, and the release proceeds. |
+| Trip seal cannot be verified | Refused as `echo_breaker_open`, logged as `cannot be verified`. |
+
+The agent sees the generic `release_refused`, as for every refusal at release. A stored row's generation is its AES-GCM nonce, which changes on every `put-credential`, including one of the same secret; it is only the fast path, and the MAC compare decides every clear.
+
+A late echo, of a secret the store has since replaced with a different one, does not trip that credential; it logs a WARNING and still trips the tenant's other credentials that hold the echoed secret. Each process scans a tenant for the same secret at most once per stored credential and generation; the record of scans holds at most `inflight_max` entries.
+
+`custodian check-credentials` (D22) lists every trip that still refuses, a trip that cannot be verified, and a trip of a deleted credential, and exits 1 if there is any. A trip whose stored secret has changed is not listed, since its next release clears it. The command is the source of truth for trips: a trip alert's parent can be missing when the echo alert was not written.
+
+The breaker is always on, with no config key. Effector releases (D13) carry no credential and are not covered.
+
+### Seal format
+
+Seal version 1. Each trip has its own random 32-byte key.
+
+- The MAC input for one form is `b"agent-bailiff/echo-trip-mac/v1\x00"`, then the length of the form's UTF-8 bytes as 4 bytes big-endian, then those bytes. The MAC is HMAC-SHA256 under the trip key.
+- The forms are the non-empty values D20 matches: the header value, the token after the scheme, and a Basic credential's `user:pass` and password. A form's role is not in the input, so the token of `Bearer X` matches the password of `Basic user:X`. Equal forms are taken once.
+- `macs` is the distinct MACs, sorted bytewise and concatenated: 1 to 4 blocks of 32 bytes.
+- The trip key is wrapped by the key encryption key backend under the canonical JSON context `{purpose: "echo-trip", seal_version, macs_sha256, tenant, credential_id, target}`, where `macs_sha256` is the hex SHA-256 of `macs`. It cannot equal a credential's context, which has no `purpose`.
+- A trip matches when any stored MAC equals any MAC of the current value's forms, compared in constant time.
+- A seal with another version, a malformed `macs`, or a changed `macs`, version or identifier fails the unwrap or the version check and cannot be verified, so the trip stays. A row whose columns have the wrong types is read as a claims database fault: the release is refused as `claims_unavailable`.
+
+An `echo_trips` row holds the generation, seal version, wrapped key, `macs`, the trip time and the trip alert's entry id. It holds no plaintext and no unkeyed hash, so a copy of the claims database without the key encryption key gives no offline guessing oracle.
+
+### Why
+
+An echo shows that this upstream has a reflection primitive for this credential. Redaction (D20) is best-effort, so the custodian stops supplying the secret rather than relying on catching every later reflection. The release is the one point before the upstream acts, so refusing there also saves the upstream call and the scan of its result.
+
+The breaker latches on the first echo. A circuit breaker with a failure count and a half-open probe suits transient faults, where a probe is harmless; here the probe would send the credential to the upstream that reflected it.
+
+The key is the stored credential, the asset that was reflected. Keying by binding would leave the credential releasable through another tool. Keying by target would let an agent that can make the upstream echo deny every tenant's credential for that target.
+
+Only a different secret clears a trip. Storing the same secret again changes the generation but not the secret, so the clear compares MACs. The reset goes through the store because the trip lives in the custodian's trust domain: control runs as decide's uid and cannot write the claims database, and a reset file decide can write would let decide lift a custodian control (D2). A separate reset command cannot write a docket entry while the custodian runs (one writer per process, [DOCKET.md](DOCKET.md#one-client-per-writer)), so the running custodian records the reset at the release that clears it.
+
+A per-trip key wrapped by the existing backend adds no long-lived key.
+
+### Limits
+
+- Any task of a tenant that can make an upstream echo can force a provider rotation of that secret across the tenant. It cannot trip another tenant's credentials.
+- An upstream that echoes its credential by design cannot be bound ([ADOPT.md](ADOPT.md#limits)). There is no opt-out.
+- The MAC compare proves that the stored value changed, not that the provider revoked the old secret. Revoke it at the provider.
+- The first reflection is not prevented: the credential has already reached the upstream, its logs and anything before the gateway. The breaker is automated containment that acts before anyone observes the echo and only stops repeats. NIST AI RMF 1.0's MANAGE function assumes a human response to an observed risk; this decision does not map the breaker there.
+- Replacing the key encryption key does not wrap the trip keys again. Every trip then cannot be verified and keeps refusing, and storing a new secret does not clear it, since a trip that cannot be verified must not clear or a same-secret store would too. Recovery is deleting the row by hand, which the docket does not record ([UPGRADE.md](UPGRADE.md#echo-breaker)).
+
+### Not goals
+
+- Reflections the redactor never sees: JSON-RPC error text and event-stream side messages (D28), and forms D20 does not match.
+- Results already in flight when the breaker trips. They are redacted, not refused.
+- A release that passed the trip check before the trip row was written proceeds.
+- A trip held in memory and lost by a restart before any release writes it. The ERROR log says `held pending`.
+- A crash before the trip transaction commits records no trip and no echo alert. A crash after it and before the alerts leaves trips the docket does not show.
+- One trip alert per echo for a key while the claims database cannot be written.
+- A credential stored again between the check before the commit and the commit keeps a trip at a stale generation; its next release clears it by MAC compare and records a reset.
+- The same secret stored under another tenant.
+- More than one custodian: trips are per claims database (D24).
+
+### At 10 times the load
+
+Trip rows and held trips are bounded by the stored credentials, each row at most 128 bytes of MACs and one wrapped key. A release adds one indexed lookup in the claims database: 6.7 µs p50 and 10.1 µs p99 on a 10,000-row table, against 357 and 744 µs for the claim insert (macOS, 2026-12-16). The MAC work runs only when the generation differs, once per store.
+
+The tenant scan costs about 100 ms per 10,000 stored credentials, holding the GIL (99 to 120 ms, macOS, 2026-12-16, load average 11 to 29). At 100,000 credentials in one tenant it would take about 1 s per stored generation and stall other tenants' scans for that time. If a Linux measurement at the largest real tenant exceeds 250 ms, move the scan for other credentials to its own thread after the own trip commits. No tenant near 10,000 credentials is known.
+
+Each new call for a tripped credential writes one refuse entry, as any refused release does; the client stops on `release_refused` and does not retry it.
+
+### Rejected
+
+A failure count and window, as code constants or config keys (more reflections per credential; every existing custodian config would need the new keys); a timed or half-open reset (the probe resends the credential); refusing results instead of releases (the upstream has already acted, and the credential keeps going to it); a reset through control or a new reset command (see Why); a distinct reason for the agent (confirms a reflection probe to a hijacked agent); a long-lived MAC key, a key derived from the key encryption key, or an unkeyed hash (a new long-lived secret, or an offline guessing oracle).
 
 ## Deferred
 

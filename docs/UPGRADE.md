@@ -11,6 +11,7 @@
 - [GitHub sidecar certificate](#github-sidecar-certificate)
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
+- [Echo breaker](#echo-breaker)
 
 ## Result size caps
 
@@ -282,3 +283,19 @@ An earlier release accepts such results again, and scans them without matching s
 The custodian and its scan workers now exchange frames with a kind byte, and a worker answers a second locate request for an echoed result (D29). A worker and a custodian from different releases do not understand each other's frames.
 
 The custodian starts each worker from the installed package. If the package is replaced while the custodian runs, the next worker it starts speaks the new protocol, and every result sent to that worker is refused as `response_internal_error`. Restart the custodian after replacing the package. A container image replaced as a whole is not affected.
+
+## Echo breaker
+
+The custodian now refuses releases of a credential after one of its results echoed it (D30 in [DECISIONS.md](DECISIONS.md)). It is always on, with no config key. The agent sees `release_refused`; the docket entry carries the new reason `echo_breaker_open`.
+
+- The first start after upgrading writes the `echo_trips` table into the claims database. A claims database the custodian cannot write stops it at start with an error that names the file; make it writable first.
+- Before upgrading, search the docket for `credential_echo` alerts. Each credential named there trips on its next echo. Move an upstream that echoes its credential by design off bailiff credentials first ([ADOPT.md](ADOPT.md#requirements)).
+- A trip also trips every other credential of the tenant that holds the same secret.
+- After a trip, rotate the credential at the provider, then store the new secret with `custodian put-credential`. The next release clears the trip and records `reset/echo_breaker_reset`. Storing the same secret again keeps the trip and logs `re-stored the echoed secret`. Storing a different secret does not prove the old one was revoked at the provider; revoke it there. [AGENTGATEWAY.md](AGENTGATEWAY.md#echo-breaker) has the runbook.
+- `custodian check-credentials` lists the tripped credentials and exits 1. It is the source of truth: a trip alert's parent entry can be missing if the echo alert was not written.
+- If the claims database cannot be written when a credential trips, every credential release is refused as `claims_unavailable` until it can. A restart before that write succeeds loses the trip; the ERROR log names the operation and says `held pending`.
+- Replacing the key encryption key does not wrap the trip keys again. Every trip then reads `echo trip cannot be verified` and keeps refusing, and storing a new secret does not clear it. After rotating at the provider, stop the custodian, delete the row from `echo_trips` as the custodian's uid, and start it again. The docket does not record the delete; note it in your change record.
+
+### Rollback
+
+The earlier release ignores the `echo_trips` table, so installing it turns enforcement off: a tripped credential is released again and its upstream can reflect it again. Stop the bindings `check-credentials` lists before downgrading, or accept that gap. No data migration is needed. After upgrading again, a trip whose stored secret changed meanwhile clears at the next release; a trip of the same secret stays.
