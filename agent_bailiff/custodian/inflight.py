@@ -16,11 +16,24 @@ class InflightFull(Exception):
 
 
 @dataclass(frozen=True)
+class CredentialKey:
+    tenant: str
+    credential_id: str
+    target: str
+    generation: bytes = field(repr=False)
+
+    @property
+    def store_key(self) -> tuple[str, str, str]:
+        return self.tenant, self.credential_id, self.target
+
+
+@dataclass(frozen=True)
 class InflightRelease:
     header_value: str = field(repr=False)
     tenant: str
     release_entry_id: str
     entry: Entry
+    credential: CredentialKey | None
     expires_at: int
 
 
@@ -85,12 +98,14 @@ class InflightReleases:
         _warn_expired(expired)
         return reservation
 
-    def commit(self, reservation: Reservation, release_entry_id: str, entry: Entry) -> None:
+    def commit(
+        self, reservation: Reservation, release_entry_id: str, entry: Entry, credential: CredentialKey | None
+    ) -> None:
         with self._lock:
             slot = self._pending(reservation)
             expires_at = self._monotonic_ns() + self._ttl_ns
             slot.release = InflightRelease(
-                reservation.header_value, reservation.tenant, release_entry_id, entry, expires_at
+                reservation.header_value, reservation.tenant, release_entry_id, entry, credential, expires_at
             )
             self._expiry[reservation.key] = expires_at
 

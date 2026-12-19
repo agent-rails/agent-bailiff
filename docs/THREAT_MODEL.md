@@ -139,6 +139,7 @@ Each entry names a threat and the mitigation for it. Short entries are in tables
 | An operator revokes a task root, link, task or tenant, or suspends every call, and a call still goes through | Control revokes through the ledger, which decide and the custodian both read. Suspension is checked by decide before it issues a clearance, and by the custodian just before it claims a release. |
 | Suspension state is swapped or faked | The suspension directory's parent must be owned by root or decide, be in the ledger group, and not be group or other writable. The directory is opened relative to that parent without following symlinks. Anything unverifiable counts as suspended. |
 | Canary credential use | A canary release is refused, denies the task in the claims database and writes an alert entry. Control can then revoke the task. |
+| An upstream that reflected a credential keeps receiving it on later calls | The first echo trips the credential's echo breaker, and every stored credential of the tenant holding the same secret, in the claims database. The custodian refuses their releases as `echo_breaker_open` before the upstream acts, until a different secret is stored. Decide cannot reset a trip. See [DECISIONS.md](DECISIONS.md) D31. |
 
 ### Upstream behaviour and credentials
 
@@ -149,7 +150,8 @@ Each entry names a threat and the mitigation for it. Short entries are in tables
 - Threat: An upstream returns the released credential in its `tools/call` result, raw or encoded, so it reaches the agent
   - Mitigation: The custodian keeps the released value for that call and its redactor, which check-config requires before the refusal guard, replaces each echo in the result's strings with a marker and writes a `credential_echo` alert linked to the release.
   - A result the redactor cannot match or read fails the call closed; the client reports `OutcomeUnknown`.
-  - See [DECISIONS.md](DECISIONS.md) D20.
+  - The first echo also trips the credential's echo breaker, so later releases of that secret in the tenant are refused before the upstream acts.
+  - See [DECISIONS.md](DECISIONS.md) D20 and D31.
 - Threat: A stored upstream token can do more than the bindings need, so a compromised upstream that receives it can too
   - Mitigation: For a Gitea upstream, `credential-check` refuses a token with scopes beyond `required_permissions` or reach outside `binding_resource` into a private repository or a `limited` or `private` owner, before `put-credential --expect-fingerprint` stores it.
   - A token stored anyway with `--accept-broader` carries `broader` in its exception set, and each release entry dockets the set.
@@ -261,6 +263,13 @@ These are known and accepted for the current release:
   - Only JSON keys and strings are scanned. A credential that appears as a JSON number, such as an all-digit key the upstream returns unquoted, is never found; this is a known non-goal.
   - A hex dump, re-wrapped base64, Unicode lookalikes, an echo split across JSON strings, or any other transformation (hashed, encrypted, reversed, re-encoded other than as listed in D20) is not found.
   - The control against an upstream that leaks its credential is a short-lived, target-bound credential. Only the credential released for the call is matched, not one released for another call.
+- **The echo breaker stops repeats, not the first reflection.** The credential has already reached the upstream, its logs and anything before the gateway (D31).
+  - An agent that can make an upstream echo can trip every credential of its own tenant holding that secret and so force a provider rotation. It cannot trip another tenant's credentials.
+  - Storing a different secret clears the trip, and `put-credential` refuses the echoed secret. That proves the stored value changed, not that the provider revoked the old secret.
+  - Results already in flight when it trips are redacted, not refused, and a release that passed the trip check before the trip was written proceeds.
+  - If the claims database cannot be written at the trip, every credential release is refused as `claims_unavailable` until it can. If the trip cannot be sealed, that credential's releases are refused as `echo_breaker_open` until it can. A restart before either write loses the trip and releases the credential again until its next echo; this is an accepted risk, tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+  - Replacing the key encryption key, or a corrupted trip row, leaves a trip that cannot be verified and keeps refusing until an operator deletes the row by hand, which the docket does not record.
+  - Downgrading to a release without the breaker turns it off; tripped credentials are released again.
 - **Response admission is one budget for all tenants, and a shed result has no docket entry.** The redactor admits at most 16 results at once and scans `response_workers` of them at a time (default 4, at most 16).
   - A result beyond that is shed after the upstream acted: its in-flight entry is freed, the client reports `OutcomeUnknown`, and the redactor logs a count at most once every 10 seconds but records no entry naming the operation, as it does for a call the gateway abandons while it waits. One tenant with many slow-to-scan results can therefore shed another tenant's results; this was not reproduced under load.
   - A docket sink that does not answer holds every refusal that records an entry, and with it the scan workers, until the docket client times out. Its timeout (5 seconds by default) applies to each blocking socket call and is not a deadline for an append, and appends wait for one client lock with no timeout, so a sink that keeps answering slowly holds them with no overall bound.

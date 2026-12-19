@@ -446,8 +446,9 @@ def test_a_released_credential_echoed_in_the_call_result_is_redacted(make_decide
     result = check_response(redactor, response)
     assert result_kind(result) == "mutated"
     assert json.loads(result.mutated)["content"][0]["text"] == f"sent {MARKER}"
-    release, alert = custodian_entries(workdir)
+    release, alert, trip_alert = custodian_entries(workdir)
     assert (alert.decision, alert.reason, alert.parent_entry) == ("alert", "credential_echo", release.entry_id)
+    assert (trip_alert.reason, trip_alert.parent_entry) == ("echo_breaker_tripped", alert.entry_id)
 
 
 class ActiveContext:

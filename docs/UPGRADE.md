@@ -11,6 +11,7 @@
 - [GitHub sidecar certificate](#github-sidecar-certificate)
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
+- [Echo breaker](#echo-breaker)
 
 ## Result size caps
 
@@ -123,7 +124,7 @@ The custodian, `put-credential` and `check-credentials` add a nullable `exceptio
 ```console
 $ agent-bailiff custodian check-credentials --config /var/lib/bailiff/custodian/config.json
 {"credential_id": "notes-token", "problem": "credential cannot be redacted from results and has no accepted exception: ...", "target": "notes", "tenant": "quickstart"}
-agent-bailiff check-credentials: 1 would be refused at release; 3 stored
+agent-bailiff check-credentials: 1 would be refused at release (0 echo-tripped); 3 stored
 ```
 
 Store each listed credential again with the new `put-credential`; the ones it refuses need a longer credential or `--accept-unredactable`. Run the check again until it exits 0. Exit 0 covers the stored credentials and the binding table only; the other release checks still run at release.
@@ -282,3 +283,19 @@ An earlier release accepts such results again, and scans them without matching s
 The custodian and its scan workers now exchange frames with a kind byte, and a worker answers a second locate request for an echoed result (D29). A worker and a custodian from different releases do not understand each other's frames.
 
 The custodian starts each worker from the installed package. If the package is replaced while the custodian runs, the next worker it starts speaks the new protocol, and every result sent to that worker is refused as `response_internal_error`. Restart the custodian after replacing the package. A container image replaced as a whole is not affected.
+
+## Echo breaker
+
+The custodian now refuses releases of a credential after one of its results echoed it (D31 in [DECISIONS.md](DECISIONS.md)). It is always on, with no config key. The agent sees `release_refused`; the docket entry carries the new reason `echo_breaker_open`.
+
+- The first start after upgrading writes the `echo_trips` table into the claims database. A claims database the custodian cannot write stops it at start with an error that names the file; make it writable first.
+- Before upgrading, search the docket for `credential_echo` alerts. Each credential named there trips on its next echo. Move an upstream that echoes its credential by design off bailiff credentials first ([ADOPT.md](ADOPT.md#requirements)).
+- A trip also trips every other credential of the tenant that holds the same secret.
+- After a trip, rotate the credential at the provider, then store the new secret with `custodian put-credential`. The next release clears the trip and records `reset/echo_breaker_reset`. `put-credential` refuses the echoed secret while its trip is live; it now reads the claims database, so run it where the custodian's claims database is readable. A row stored again with the same secret by other means keeps the trip and logs `re-stored the echoed secret`. Storing a different secret does not prove the old one was revoked at the provider; revoke it there. [AGENTGATEWAY.md](AGENTGATEWAY.md#echo-breaker) has the runbook.
+- `custodian check-credentials` lists the tripped credentials and exits 1. It is the source of truth: a trip alert's parent entry can be missing if the echo alert was not written.
+- If the claims database cannot be written when a credential trips, every credential release is refused as `claims_unavailable` until it can. If the trip cannot be sealed, such as when the key encryption key backend fails, that credential's releases are refused as `echo_breaker_open` until it can, and the ERROR log says `was not written`. A restart before either write succeeds loses the trip; the ERROR log names the operation. A durable record is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+- Replacing the key encryption key does not wrap the trip keys again. Every trip then reads `echo trip cannot be verified` and keeps refusing, and `put-credential` refuses every secret of that tenant. After rotating at the provider, stop the custodian, delete the row from `echo_trips` as the custodian's uid, and start it again. The docket does not record the delete; note it in your change record.
+
+### Rollback
+
+The earlier release ignores the `echo_trips` table, so installing it turns enforcement off: a tripped credential is released again and its upstream can reflect it again. Stop the bindings `check-credentials` lists before downgrading, or accept that gap. No data migration is needed. After upgrading again, a trip whose stored secret changed meanwhile clears at the next release; a trip of the same secret stays.

@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -20,14 +21,22 @@ from agent_bailiff.adapters.agentgateway.server import (
 )
 from agent_bailiff.control.control import Control
 from agent_bailiff.control.suspension import Suspension, SuspensionView
-from agent_bailiff.custodian.backend import LocalBackend
+from agent_bailiff.custodian.backend import BackendError, LocalBackend
 from agent_bailiff.custodian.bindings import BindingTable
-from agent_bailiff.custodian.claims import ClaimsStore
+from agent_bailiff.custodian.claims import ClaimsStore, EchoTrip
 from agent_bailiff.custodian.config import CustodianConfig
 from agent_bailiff.custodian.custodian import Custodian
 from agent_bailiff.custodian.release import ReleaseSigner
 from agent_bailiff.custodian.scan_workers import ScanWorkers
-from agent_bailiff.custodian.store import CredentialCheck, CredentialStore
+from agent_bailiff.custodian.store import (
+    CredentialCheck,
+    CredentialProblem,
+    CredentialStore,
+    CredentialStoreBusy,
+    CredentialUnavailable,
+    TripSealInvalid,
+    header_value,
+)
 from agent_bailiff.decide.config import DeciderConfig
 from agent_bailiff.decide.decider import Decider
 from agent_bailiff.docket.client import DocketClient
@@ -55,6 +64,11 @@ from agent_bailiff.service.settings import (
 
 logger = logging.getLogger(__name__)
 sink_euid = os.geteuid
+TRIP_UNVERIFIABLE = "echo trip cannot be verified; delete the row by hand after rotating"
+
+
+class EchoedSecret(ValueError):
+    pass
 
 
 class Closeable(Protocol):
@@ -232,6 +246,9 @@ def put_credential(
 ) -> None:
     store = CredentialStore.open(settings.credentials, LocalBackend.load(settings.kek))
     try:
+        value = header_value(secret) if isinstance(secret, bytes) else None
+        if value is not None:
+            _refuse_an_echoed_secret(settings, store, tenant, value)
         store.put(
             tenant,
             credential_id,
@@ -244,6 +261,29 @@ def put_credential(
         store.close()
 
 
+def _refuse_an_echoed_secret(settings: CustodianSettings, store: CredentialStore, tenant: str, value: str) -> None:
+    claims = ClaimsStore.open(settings.claims)
+    try:
+        trips = claims.echo_trips()
+    finally:
+        claims.close()
+    for trip in trips:
+        if trip.tenant != tenant:
+            continue
+        try:
+            echoed = store.matches_trip(*trip.store_key, value, trip.seal)
+        except (BackendError, TripSealInvalid):
+            raise EchoedSecret(
+                f"the echo trip of credential {trip.credential_id!r} for target {trip.target!r} cannot be verified; "
+                "delete the row by hand after rotating"
+            ) from None
+        if echoed:
+            raise EchoedSecret(
+                f"the secret matches credential {trip.credential_id!r} for target {trip.target!r} whose echo "
+                "breaker tripped; rotate it at the provider and store the new secret"
+            )
+
+
 def check_credentials(settings: CustodianSettings) -> CredentialCheck:
     bindings = BindingTable.load(settings.bindings)
     required = {
@@ -253,9 +293,41 @@ def check_credentials(settings: CustodianSettings) -> CredentialCheck:
     }
     store = CredentialStore.open(settings.credentials, LocalBackend.load(settings.kek))
     try:
-        return store.check(required)
+        claims = ClaimsStore.open(settings.claims)
+        try:
+            check = store.check(required)
+            trips = claims.echo_trips()
+        finally:
+            claims.close()
+        tripped = tuple(problem for problem in (_trip_problem(store, trip) for trip in trips) if problem is not None)
+        return CredentialCheck(check.checked, check.problems + tripped, len(tripped))
     finally:
         store.close()
+
+
+def _trip_problem(store: CredentialStore, trip: EchoTrip) -> CredentialProblem | None:
+    key = trip.store_key
+    try:
+        current = store.current(*key)
+    except CredentialStoreBusy:
+        raise
+    except CredentialUnavailable:
+        return CredentialProblem(*key, TRIP_UNVERIFIABLE)
+    if current is None:
+        return CredentialProblem(*key, "echo trip for a deleted credential")
+    generation, value = current
+    if generation != trip.generation:
+        try:
+            if not store.matches_trip(*key, value, trip.seal):
+                return None
+        except (BackendError, TripSealInvalid):
+            return CredentialProblem(*key, TRIP_UNVERIFIABLE)
+    tripped_at = datetime.fromtimestamp(trip.tripped_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return CredentialProblem(
+        *key,
+        f"echo breaker tripped at {tripped_at} (entry {trip.alert_entry}); "
+        "rotate at the provider, then store the new secret",
+    )
 
 
 async def serve_docket(settings: DocketSettings, stop: asyncio.Event) -> None:
