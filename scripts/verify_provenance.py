@@ -15,7 +15,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import partial
-from http.client import HTTPMessage, HTTPResponse
+from http.client import HTTPException, HTTPMessage, HTTPResponse
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import IO
@@ -632,7 +632,7 @@ def fetch(url: str, path: Path, cap: int, deadline: float) -> str:
     total = 0
     try:
         opened = urlopen(url, timeout=call_timeout(deadline))
-    except URLError as error:
+    except (URLError, HTTPException) as error:
         raise CheckError(f"{url}: cannot download: {type(error).__name__}: {error}") from error
     with opened as response, path.open("wb") as output:
         redirected = redirect_error(url, response.url)
@@ -645,7 +645,10 @@ def fetch(url: str, path: Path, cap: int, deadline: float) -> str:
             raise CheckError(f"{url}: Content-Length {length} is over the {cap} byte cap")
         while True:
             call_timeout(deadline)
-            chunk = response.read1(CHUNK)
+            try:
+                chunk = response.read1(CHUNK)
+            except (OSError, HTTPException) as error:
+                raise CheckError(f"{url}: cannot download: {type(error).__name__}: {error}") from error
             if not chunk:
                 return digest.hexdigest()
             total += len(chunk)

@@ -1,5 +1,6 @@
 import email.message
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -1135,6 +1136,8 @@ class Response:
 
     def read1(self, size):
         time.sleep(self.delay)
+        if not self.chunks and self.served and self.served.cut:
+            raise self.served.cut
         return self.chunks.pop(0) if self.chunks else b""
 
 
@@ -1145,6 +1148,7 @@ class Served:
         self.peak = 0
         self.requested = []
         self.routes = {}
+        self.cut = None
 
     def enter(self):
         with self.lock:
@@ -1302,6 +1306,25 @@ def test_a_signed_download_from_an_upstream_with_no_cap_fails_before_fetching(ku
     assert cosign.calls() == []
 
 
+@pytest.mark.parametrize(
+    ("cut", "reason"),
+    [
+        (http.client.IncompleteRead(b"kube", 10), "IncompleteRead: IncompleteRead(4 bytes read, 10 more expected)"),
+        (
+            ConnectionResetError(54, "Connection reset by peer"),
+            "ConnectionResetError: [Errno 54] Connection reset by peer",
+        ),
+    ],
+)
+def test_a_download_cut_off_mid_stream_fails_with_its_url(kubectl, cosign, served, cut, reason):
+    served.cut = cut
+    served.route(KUBECTL, KUBECTL_BYTES, served=served)
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL}: cannot download: {reason}"]
+    assert cosign.calls() == []
+    assert list(served.temporary.iterdir()) == []
+
+
 def test_a_dripping_download_stops_at_the_deadline(tmp_path, served):
     served.route(KUBECTL, b"x" * 200, delay=0.05, size=1)
     started = time.monotonic()
@@ -1418,6 +1441,8 @@ def test_a_redirect_hop_to_the_release_asset_host_is_followed():
     [
         (urllib.error.HTTPError(KUBECTL + ".sig", 404, "Not Found", {}, None), "HTTPError: HTTP Error 404: Not Found"),
         (urllib.error.URLError("no route"), "URLError: <urlopen error no route>"),
+        (http.client.RemoteDisconnected("closed"), "RemoteDisconnected: closed"),
+        (http.client.BadStatusLine("x"), "BadStatusLine: x"),
     ],
 )
 def test_a_signature_file_that_cannot_be_downloaded_names_its_url(kubectl, cosign, served, error, reason):
