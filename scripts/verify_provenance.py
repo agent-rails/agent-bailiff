@@ -15,11 +15,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import partial
+from http.client import HTTPMessage, HTTPResponse
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from typing import IO
 from urllib.error import URLError
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from verify_pins import (
     DIGEST,
@@ -42,6 +44,7 @@ NO_SIGNATURES_EXIT = 10
 COSIGN_ENVIRONMENT = ("PATH", "HOME")
 MAX_DOWNLOAD_BYTES = 3 * 147_143_814
 CHUNK = 1_048_576
+REDIRECT_HOSTS = ("release-assets.githubusercontent.com",)
 IMAGE_WORKERS = 3
 DOWNLOAD_WORKERS = 2
 PROBES_PER_WEEK = 5
@@ -592,6 +595,34 @@ def unsigned_probe_errors(pin: Pin, deadline: float) -> list[str]:
     return [f"{pin}: cannot tell whether upstream signs this digest: {exit_text(code, stderr)}"]
 
 
+def redirect_error(url: str, hop: str) -> str | None:
+    parts = urlsplit(hop)
+    if parts.scheme != "https":
+        return f"{url}: was redirected away from https"
+    if parts.hostname not in {urlsplit(url).hostname, *REDIRECT_HOSTS}:
+        return f"{url}: was redirected to {parts.hostname}, which is not an allowed download host"
+    return None
+
+
+class AllowedRedirects(HTTPRedirectHandler):
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def redirect_request(
+        self, req: Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
+    ) -> Request | None:
+        error = redirect_error(self.url, newurl)
+        if error is not None:
+            fp.close()
+            raise CheckError(error)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def urlopen(url: str, timeout: float) -> HTTPResponse:
+    response: HTTPResponse = build_opener(AllowedRedirects(url)).open(url, timeout=timeout)
+    return response
+
+
 def fetch(url: str, path: Path, cap: int, deadline: float) -> str:
     digest = hashlib.sha256()
     total = 0
@@ -600,8 +631,9 @@ def fetch(url: str, path: Path, cap: int, deadline: float) -> str:
     except URLError as error:
         raise CheckError(f"{url}: cannot download: {type(error).__name__}: {error}") from error
     with opened as response, path.open("wb") as output:
-        if urlsplit(response.url).scheme != "https":
-            raise CheckError(f"{url}: was redirected away from https")
+        redirected = redirect_error(url, response.url)
+        if redirected is not None:
+            raise CheckError(redirected)
         length = response.headers.get("Content-Length")
         if length is not None and not length.isdecimal():
             raise CheckError(f"{url}: Content-Length {length!r} is not a byte count")

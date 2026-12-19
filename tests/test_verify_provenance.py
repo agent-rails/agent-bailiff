@@ -1,4 +1,7 @@
+import email.message
 import hashlib
+import http.server
+import io
 import json
 import os
 import shutil
@@ -8,6 +11,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.request
 from collections import Counter
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -1282,12 +1286,97 @@ def test_a_download_redirected_to_http_fails_without_printing_the_redirect(kubec
 
 
 def test_a_redirect_with_signed_query_text_stays_out_of_every_error(kubectl, cosign, served, capsys):
-    served.route(KUBECTL, b"other bytes", final="https://objects.example/kubectl?jwt=token&sig=secret&se=1")
+    final = "https://release-assets.githubusercontent.com/kubectl?jwt=token&sig=secret&se=1"
+    served.route(KUBECTL, b"other bytes", final=final)
     commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
     assert verify_provenance.main(["--root", str(kubectl), "--mode", "pr", "--base", "HEAD^1"]) == 1
     printed = capsys.readouterr()
     assert printed.err.startswith(f"{KUBECTL} sha256:{KUBECTL_SHA}: downloaded sha256 ")
-    assert not [part for part in ("jwt", "secret", "objects.example") if part in printed.out + printed.err]
+    assert not [part for part in ("jwt", "secret", "release-assets") if part in printed.out + printed.err]
+
+
+def test_a_download_that_ends_on_a_host_off_the_allow_list_fails_without_printing_the_redirect(
+    kubectl, cosign, served, capsys
+):
+    served.route(KUBECTL, KUBECTL_BYTES, final="https://objects.example/kubectl?jwt=token&sig=secret")
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert verify_provenance.main(["--root", str(kubectl), "--mode", "pr", "--base", "HEAD^1"]) == 1
+    printed = capsys.readouterr()
+    assert printed.err == f"{KUBECTL}: was redirected to objects.example, which is not an allowed download host\n"
+    assert "secret" not in printed.out + printed.err
+    assert cosign.calls() == []
+
+
+class Counted(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.hits.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *args):
+        pass
+
+
+class Redirecting(Counted):
+    def do_GET(self):
+        self.server.hits.append(self.path)
+        self.send_response(302)
+        self.send_header("Location", self.server.location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def serving(handler):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.hits = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.fixture
+def redirect():
+    target = serving(Counted)
+    origin = serving(Redirecting)
+    yield origin, target
+    for server in (origin, target):
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("location", "reason"),
+    [
+        ("http://127.0.0.1:{port}/target?sig=secret", "was redirected away from https"),
+        (
+            "https://localhost:{port}/target?sig=secret",
+            "was redirected to localhost, which is not an allowed download host",
+        ),
+    ],
+)
+def test_a_redirect_hop_off_https_or_the_allow_list_is_never_requested(
+    monkeypatch, tmp_path, redirect, location, reason
+):
+    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    origin, target = redirect
+    origin.location = location.format(port=target.server_port)
+    url = f"http://127.0.0.1:{origin.server_port}/kubectl"
+    with pytest.raises(CheckError) as raised:
+        verify_provenance.fetch(url, tmp_path / "artifact", 10_000, time.monotonic() + 10)
+    assert str(raised.value) == f"{url}: {reason}"
+    assert origin.hits == ["/kubectl"]
+    assert target.hits == []
+    assert not (tmp_path / "artifact").exists()
+
+
+def test_a_redirect_hop_to_the_release_asset_host_is_followed():
+    handler = verify_provenance.AllowedRedirects(KUBECTL)
+    request = urllib.request.Request(KUBECTL)
+    hop = "https://release-assets.githubusercontent.com/asset?sig=x"
+    followed = handler.redirect_request(request, io.BytesIO(), 302, "Found", email.message.Message(), hop)
+    assert followed.full_url == hop
 
 
 @pytest.mark.parametrize(
