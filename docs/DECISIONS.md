@@ -667,7 +667,7 @@ A sandbox or separate uid for the workers is available in the deployment targets
 
 ### Decision
 
-The first call result in which the redactor finds an echo of a released credential (D20) trips that credential's echo breaker. The breaker is keyed by the stored credential, `(tenant, credential_id, target)`. The same echo also trips every other stored credential of the tenant that holds the same secret: one with a form (D20) equal to a form of the echoed value, under any scheme or Basic user. Credentials of other tenants are never tripped.
+The first call result in which the redactor finds an echo of a released credential (D20) trips that credential's echo breaker. The breaker is keyed by the stored credential, `(tenant, credential_id, target)`, and each trip row also by the generation it tripped, so a trip of an older generation that commits late never replaces a newer one. The same echo also trips every other stored credential of the tenant that holds the same secret: one with a form (D20) equal to a form of the echoed value, under any scheme or Basic user. Credentials of other tenants are never tripped.
 
 On an echo the custodian:
 
@@ -678,17 +678,21 @@ On an echo the custodian:
 
 If the claims database cannot be written, the trips are held in memory. Every credential release then first writes them, and while it cannot, the custodian refuses every credential release as `claims_unavailable`.
 
-At each credential release the custodian looks up the trip after it decrypts the credential and before it checks suspension, reserves or claims:
+If the echoed credential's trip cannot be sealed or written for another reason, such as a failing key encryption key backend, the custodian holds the released value in memory, logs `was not written`, and refuses that credential's releases as `echo_breaker_open` until a release seals and writes the trip. Storing a different secret drops the held trip.
+
+At each credential release the custodian looks up the credential's trips after it decrypts the credential and before it checks suspension, reserves or claims:
 
 | Stored credential | Result |
 |---|---|
 | Not tripped | Released as before. |
-| Tripped, same stored row (same generation) | Refused as `echo_breaker_open`, recorded once per operation. |
-| Stored again with the same secret | The trip moves to the new row, the custodian logs `re-stored the echoed secret` once, and the release is refused as `echo_breaker_open`. |
-| Stored again with a different secret | The trip is cleared, the release that cleared it records one `reset/echo_breaker_reset` entry, and the release proceeds. |
-| Trip seal cannot be verified | Refused as `echo_breaker_open`, logged as `cannot be verified`. |
+| A trip of the stored row's generation | Refused as `echo_breaker_open`, recorded once per operation. |
+| Stored again with the secret of any trip | That trip moves to the new row, the custodian logs `re-stored the echoed secret` once, and the release is refused as `echo_breaker_open`. |
+| Stored again with a secret no trip matches | The release records one `reset/echo_breaker_reset` entry, then clears every trip of the credential in one transaction, and proceeds. If the docket does not acknowledge the entry, the trips stay and the release is refused as `docket_unavailable`. |
+| Any trip seal cannot be verified | Refused as `echo_breaker_open`, logged as `cannot be verified`. |
 
 The agent sees the generic `release_refused`, as for every refusal at release. A stored row's generation is its AES-GCM nonce, which changes on every `put-credential`, including one of the same secret; it is only the fast path, and the MAC compare decides every clear.
+
+`put-credential` reads the claims database and refuses a secret that matches a trip of the same tenant, with `put-credential refused: the secret matches credential ... whose echo breaker tripped`. While a trip of the tenant cannot be verified it refuses every secret of that tenant, since it cannot tell whether the secret is the echoed one. A same-secret row stored by other means keeps its trip, as in the table.
 
 A late echo, of a secret the store has since replaced with a different one, does not trip that credential; it logs a WARNING and still trips the tenant's other credentials that hold the echoed secret. Each process scans a tenant for the same secret at most once per stored credential and generation; the record of scans holds at most `inflight_max` entries.
 

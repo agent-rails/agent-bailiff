@@ -94,9 +94,9 @@ To recover:
 3. Store the new secret with `custodian put-credential` for each credential `check-credentials` lists.
 4. Run `check-credentials` again. A credential stored with a different secret is no longer listed; the next release clears its trip and records `reset/echo_breaker_reset`.
 
-Storing the same secret again does not clear the trip: the custodian logs `re-stored the echoed secret` and keeps refusing.
+`put-credential` refuses the echoed secret. A row stored again with the same secret by other means does not clear the trip: the custodian logs `re-stored the echoed secret` and keeps refusing. If the release that would clear a trip cannot write `reset/echo_breaker_reset`, it is refused as `docket_unavailable` and the trip stays.
 
-A trip listed as `echo trip cannot be verified; delete the row by hand after rotating` follows a key encryption key replacement or a damaged row. Rotate the secret, stop the custodian, delete that row from the `echo_trips` table of the claims database as the custodian's uid, start the custodian, and record the deletion in your change record; the docket does not.
+A trip listed as `echo trip cannot be verified; delete the row by hand after rotating` follows a key encryption key replacement or a damaged row. `put-credential` refuses every secret of that tenant until the row is gone. Rotate the secret, stop the custodian, delete that row from the `echo_trips` table of the claims database as the custodian's uid, start the custodian, and record the deletion in your change record; the docket does not.
 
 If the claims database cannot be written when a credential trips, the custodian logs `held pending` and refuses every credential release as `claims_unavailable` until the write succeeds. Restore the database's space or permissions before restarting the custodian: a restart first loses the trip. If the trip cannot be sealed, the log says `was not written` and that credential's releases are refused as `echo_breaker_open` until it is; restore the key encryption key backend before restarting, for the same reason.
 
@@ -108,8 +108,10 @@ flowchart TD
     B -->|stored again| C{seal verifies}
     C -->|no| X
     C -->|same secret| X
-    C -->|different secret| D[clear trip, record reset]
-    D --> R
+    C -->|different secret| D[record reset]
+    D -->|docket acknowledged| E[clear trips]
+    D -->|not acknowledged| Y[refuse docket_unavailable]
+    E --> R
 ```
 
 ## Clearance visibility
