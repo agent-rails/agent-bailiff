@@ -11,6 +11,7 @@
 - [GitHub sidecar certificate](#github-sidecar-certificate)
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
+- [Restart interval](#restart-interval)
 
 ## Result size caps
 
@@ -282,3 +283,20 @@ An earlier release accepts such results again, and scans them without matching s
 The custodian and its scan workers now exchange frames with a kind byte, and a worker answers a second locate request for an echoed result (D29). A worker and a custodian from different releases do not understand each other's frames.
 
 The custodian starts each worker from the installed package. If the package is replaced while the custodian runs, the next worker it starts speaks the new protocol, and every result sent to that worker is refused as `response_internal_error`. Restart the custodian after replacing the package. A container image replaced as a whole is not affected.
+
+## Restart interval
+
+The release webhook's pins now require `restart_min_interval_seconds`, an integer from 12 to 86400, and the webhook refuses a Bailiff restart of a Deployment restarted within that many seconds ([RELEASE_WEBHOOK.md](RELEASE_WEBHOOK.md#restart-interval), D30). There is no default. Pins without the key are refused: `agent-bailiff-webhook manifests` exits 2 with a usage error, and `serve` exits at start, so a webhook pod given the old pins crash-loops. Choose a value above the normal rollout time of the Deployments Bailiff restarts; `examples/live-run` uses 300.
+
+The generated pod template now carries `bailiff.dev/pins-digest`, the SHA-256 of the ConfigMap's `webhook.json`, so a pins change rolls the webhook pods. `agent-bailiff-webhook audit` now also compares the Deployment's `bailiff.dev/*` pod-template annotations with the generated ones, so a Deployment left on older pins is reported.
+
+Upgrade as a deployer, in stages:
+
+1. Add the key to the pins file and render the new release's manifests with the new image. In Audit mode render the full bundle; in Enforce render `--enforce --phase prepare` and `--enforce --phase target`.
+2. Apply the ConfigMap and the Deployment together, from that one bundle. A ConfigMap applied alone makes any old pod that restarts exit on the extra key.
+3. Wait for `kubectl rollout status deployment/bailiff-release-webhook`.
+4. Run `agent-bailiff-webhook audit` against the full bundle (Audit) or the target (Enforce) until it is clean. The rule protects only once every serving pod runs the new image with the new pins. The audit checks the ConfigMap, the pod-template digest and that the rollout converged; it infers, and cannot observe, which value the running pods loaded.
+
+### Rollback
+
+Render the earlier release's manifests with its image and its pins, without the key, and apply the ConfigMap and the Deployment together as above. Do not roll back the image alone: the earlier code refuses the extra key, so its pods exit at start and crash-loop. `maxUnavailable: 0` keeps the current pods serving and the rollout never completes, which the audit reports; if those pods are lost meanwhile, no webhook pod is ready and, in Enforce, every Bailiff write is refused until the pins match the image. After a rollback the rule is gone: a fresh release can again repeat a restart that landed after `effector_outcome_unknown`.

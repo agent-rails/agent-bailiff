@@ -197,6 +197,8 @@ Each entry names a threat and the mitigation for it. Short entries are in tables
   - Mitigation: Its service account can only impersonate the synthetic users and only for the catalog's calls in the tenant namespaces.
   - Each synthetic user's own RBAC is limited to its identity's calls in its tenant's namespaces.
   - Admission denies synthetic users every write outside the catalog's writes and their tenant's namespaces, replicas outside the range, a restart that changes anything but the two allowed pod template annotations bound to its op-id, and requests without one well-formed op-id.
+- Threat: A retry after `outcome_unknown`, or a second task, repeats a restart that already landed
+  - Mitigation: In Enforce, the release webhook refuses a Bailiff restart when the stored Deployment was restarted less than the pinned restart interval before the release was issued; admission runs inside the API server's update, so concurrent restarts land once.
 - Threat: An untrusted workload joins the release webhook Service
   - Mitigation: The webhook namespace is a trusted boundary: before Enforce, access review must establish that untrusted principals cannot create Pods or workload controllers, exec/attach/ephemeral containers, mount the TLS Secret, or mutate Services, Endpoints or EndpointSlices there.
   - The webhook audit reports any serving endpoint that is not a Pod running the generated template (nested fields compared exactly after known defaults; scheduler fields and any pull secret names accepted; annotations not checked), any unconverged rollout, and access to Pod status, port-forward, `nodes/proxy`, service account tokens and mutating admission.
@@ -416,6 +418,13 @@ These are known and accepted for the current release:
 - **In Audit mode, or when the release webhook is absent, a stolen effector token can restart and scale any Deployment in tenant namespaces, repeatedly.** The effector itself refuses writes until its drift check sees the webhook registered fail-closed with a Service that selects only Enforce-mode pods (whether such pods serve, and with which CA, is the webhook audit's check), but the token works without the effector.
   - In Enforce mode, each write also needs a valid release for its exact change.
   - A captured release remains replayable until the webhook's clock reaches its 10-second expiry, and can undo an intervening write.
+- **The restart interval bounds repeated restarts in Enforce to one per Deployment per W; it does not prove that a restart landed or finished** (D30). This holds for a retry after `outcome_unknown`, two tasks restarting one Deployment, and a stolen effector token with live releases.
+  - A restart after W is admitted again, even while the previous rollout is still running (a rollover).
+  - Anyone who can write the Deployment can set an unreadable or future `restartedAt` and block Bailiff restarts of it until corrected. The webhook logs `bailiff_restart_annotation_invalid` on the security route; correcting the annotation starts a rollout. The same writer can already delete the Deployment.
+  - A `restartedAt` written by kubectl carries the client's clock: a client behind shortens the window by its lag, one more than 12 s ahead makes the annotation invalid.
+  - The release `iat` is anchored to the webhook's clock only within 12 s, so the window can be up to 12 s off.
+  - Audit mode, or an absent webhook, gives no bound (below).
+  - Hostile retries are linear and stateless: each costs one webhook review and stores nothing.
 - **A network peer that can reach the release webhook can exhaust its connection slots.** Each connection is cut after 5 s, but repeated connections still deny bailiff writes in Enforce and hide them from `would_deny` in Audit. Ingress must be restricted to the API server on the target cluster; this is not generated.
 - **Other admission webhooks and API audit-log readers see the release extra** and can replay a released write within its lifetime.
 - **The release webhook namespace is a trusted boundary.** A principal who can create a Pod there may mount the serving TLS Secret and spoof the Service selector.
