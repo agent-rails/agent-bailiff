@@ -1253,7 +1253,7 @@ def test_a_download_that_fails_signature_verification_names_the_identity(kubectl
 def test_a_content_length_over_the_cap_or_unreadable_fails_before_reading(
     kubectl, cosign, served, monkeypatch, length, reason
 ):
-    monkeypatch.setattr(verify_provenance, "MAX_DOWNLOAD_BYTES", 4)
+    monkeypatch.setattr(verify_provenance, "DOWNLOAD_CAPS", {"dl.k8s.io/release": 4})
     served.route(KUBECTL, b"", headers={"Content-Length": length})
     commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
     assert pull_request(kubectl) == [f"{KUBECTL}: {reason}"]
@@ -1261,11 +1261,45 @@ def test_a_content_length_over_the_cap_or_unreadable_fails_before_reading(
 
 
 def test_a_stream_over_the_cap_stops(kubectl, cosign, served, monkeypatch):
-    monkeypatch.setattr(verify_provenance, "MAX_DOWNLOAD_BYTES", 8)
+    monkeypatch.setattr(verify_provenance, "DOWNLOAD_CAPS", {"dl.k8s.io/release": 8})
     commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
     assert pull_request(kubectl) == [f"{KUBECTL}: is over the 8 byte cap"]
     assert cosign.calls() == []
     assert list(served.temporary.iterdir()) == []
+
+
+MEASURED_LARGEST_ASSET = {
+    "dl.k8s.io/release": 61_890_722,
+    "github.com/aquasecurity/trivy/releases/download": 52_714_130,
+    "github.com/sigstore/cosign/releases/download": 147_143_814,
+}
+
+
+def test_each_signed_download_upstream_is_capped_near_twice_its_largest_measured_asset():
+    signed = {
+        name
+        for (kind, name), entry in verify_provenance.base_policy().items()
+        if kind == "blob" and isinstance(entry, Signed)
+    }
+    assert set(verify_provenance.DOWNLOAD_CAPS) == signed == set(MEASURED_LARGEST_ASSET)
+    for name, size in MEASURED_LARGEST_ASSET.items():
+        assert 2 * size <= verify_provenance.DOWNLOAD_CAPS[name] <= 2 * size + 10_000_000
+
+
+def test_concurrent_downloads_use_at_most_two_of_the_largest_caps_on_disk():
+    largest = (
+        max(verify_provenance.DOWNLOAD_CAPS.values())
+        + len(verify_provenance.SIGNATURE_FILES["sig-cert"]) * verify_provenance.MAX_BLOB_BYTES
+    )
+    assert verify_provenance.DOWNLOAD_WORKERS * largest <= 605_000_000
+
+
+def test_a_signed_download_from_an_upstream_with_no_cap_fails_before_fetching(kubectl, cosign, served, monkeypatch):
+    monkeypatch.setattr(verify_provenance, "DOWNLOAD_CAPS", {})
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL} sha256:{KUBECTL_SHA}: no download cap for dl.k8s.io/release"]
+    assert served.requested == []
+    assert cosign.calls() == []
 
 
 def test_a_dripping_download_stops_at_the_deadline(tmp_path, served):

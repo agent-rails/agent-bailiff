@@ -42,7 +42,11 @@ SCHEMES = ("sig-cert", "bundle")
 MODES = ("pr", "weekly", "all")
 NO_SIGNATURES_EXIT = 10
 COSIGN_ENVIRONMENT = ("PATH", "HOME")
-MAX_DOWNLOAD_BYTES = 3 * 147_143_814
+DOWNLOAD_CAPS = {
+    "dl.k8s.io/release": 125_000_000,
+    "github.com/aquasecurity/trivy/releases/download": 110_000_000,
+    "github.com/sigstore/cosign/releases/download": 300_000_000,
+}
 CHUNK = 1_048_576
 REDIRECT_HOSTS = ("release-assets.githubusercontent.com",)
 IMAGE_WORKERS = 3
@@ -655,9 +659,11 @@ def blob_errors(download: Download, entry: Signed, deadline: float) -> list[str]
     if entry.signature is None:
         raise CheckError(f"{download}: the signer entry names no signature files")
     pin = download.pin
+    if pin.name not in DOWNLOAD_CAPS:
+        raise CheckError(f"{download}: no download cap for {pin.name}")
     with TemporaryDirectory() as directory:
         artifact = Path(directory) / "artifact"
-        sha = fetch(download.url, artifact, MAX_DOWNLOAD_BYTES, deadline)
+        sha = fetch(download.url, artifact, DOWNLOAD_CAPS[pin.name], deadline)
         if sha != pin.digest:
             return [f"{download}: downloaded sha256 {sha}, pinned {pin.digest}"]
         signature_args = []
