@@ -96,6 +96,11 @@ SUM_LINE = re.compile(r"([0-9a-f]{64})  (\S+)")
 SAME_CHECKOUT = "pr mode must run the checker and its signer policy from a checkout other than --root"
 DOCKER_HUB = "docker.io"
 DOCKER_HUB_HOSTS = (DOCKER_HUB, "index.docker.io", "registry-1.docker.io")
+ISSUERS = ("https://token.actions.githubusercontent.com", "https://accounts.google.com")
+WORKFLOW_IDENTITY = re.compile(
+    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@refs/tags/\{tag\}"
+)
+EMAIL_IDENTITY = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+")
 IMAGE_FIELDS = ("issuer", "identity")
 BLOB_FIELDS = ("issuer", "identity", "signature")
 
@@ -145,11 +150,13 @@ def signed_entry(kind: str, expected: tuple[str, ...], name: str, fields: object
     for field in expected:
         if not isinstance(fields[field], str) or not fields[field]:
             raise CheckError(f"{source}: {kind} {name}: {field} must be a non-empty string")
-    if not fields["issuer"].startswith("https://"):
-        raise CheckError(f"{source}: {kind} {name}: issuer must start with https://")
-    literal = fields["identity"].replace("{tag}", "")
-    if "{" in literal or "}" in literal:
-        raise CheckError(f"{source}: {kind} {name}: identity may hold no placeholder other than {{tag}}")
+    if fields["issuer"] not in ISSUERS:
+        raise CheckError(f"{source}: {kind} {name}: issuer must be one of {', '.join(ISSUERS)}")
+    if not (WORKFLOW_IDENTITY.fullmatch(fields["identity"]) or EMAIL_IDENTITY.fullmatch(fields["identity"])):
+        raise CheckError(
+            f"{source}: {kind} {name}: identity must be a GitHub workflow URI ending @refs/tags/{{tag}} or an"
+            " email-form identity"
+        )
     signature = fields.get("signature")
     if signature is not None and signature not in SCHEMES:
         raise CheckError(f"{source}: {kind} {name}: signature must be one of {', '.join(SCHEMES)}")

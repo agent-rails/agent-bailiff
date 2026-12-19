@@ -113,6 +113,8 @@ def test_the_repository_policy_loads():
     }
 
 
+ISSUERS = f"issuer must be one of {ACTIONS}, {GOOGLE}"
+IDENTITY_FORMS = "identity must be a GitHub workflow URI ending @refs/tags/{tag} or an email-form identity"
 SIGNED_IMAGE = f'[image."{GATEWAY}"]\nissuer = "{ACTIONS}"\nidentity = "{GATEWAY_IDENTITY}"\n'
 SIGNED_BLOB = f'[blob."dl.k8s.io/release"]\nissuer = "{GOOGLE}"\nidentity = "krel-staging@x"\nsignature = "sig-cert"\n'
 
@@ -140,8 +142,8 @@ def test_a_policy_with_signed_and_unsigned_entries_parses():
         ),
         (SIGNED_IMAGE + 'signature = "bundle"\n', f"image {GATEWAY}: needs exactly issuer, identity"),
         (SIGNED_BLOB.replace("sig-cert", "pgp"), "signature must be one of sig-cert, bundle"),
-        (SIGNED_IMAGE.replace("{tag}", "{version}"), "identity may hold no placeholder other than {tag}"),
-        (SIGNED_IMAGE.replace(ACTIONS, "http://issuer"), "issuer must start with https://"),
+        (SIGNED_IMAGE.replace("{tag}", "{version}"), IDENTITY_FORMS),
+        (SIGNED_IMAGE.replace(ACTIONS, "http://issuer"), ISSUERS),
         (SIGNED_IMAGE.replace(ACTIONS, ""), "issuer must be a non-empty string"),
         (SIGNED_IMAGE + f'[unsigned]\nimage = ["{GATEWAY}"]\n', f"image {GATEWAY}: is both signed and unsigned"),
         ('[unsigned]\nimage = ["python", "python"]\n', "unsigned image: names must be unique non-empty strings"),
@@ -157,6 +159,37 @@ def test_a_policy_is_refused_with_a_reason_that_names_its_source(text, reason):
         verify_provenance.parse_policy(text, "test.toml")
     assert str(caught.value).startswith("test.toml: ")
     assert reason in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("issuer", "identity", "reason"),
+    [
+        ("https://evil.example", GATEWAY_IDENTITY, ISSUERS),
+        ("https://token.actions.githubusercontent.com/", GATEWAY_IDENTITY, ISSUERS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("tags", "heads"), IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("{tag}", "v1.8.1"), IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY + "x", IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("https://", "http://"), IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("github.com", "evil.example"), IDENTITY_FORMS),
+        (ACTIONS, GATEWAY_IDENTITY.replace("/.github/workflows/", "/"), IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/agentgateway/.github/workflows/release.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, ".*", IDENTITY_FORMS),
+        (GOOGLE, "krel@k8s@x", IDENTITY_FORMS),
+        (GOOGLE, "krel staging@x", IDENTITY_FORMS),
+        (GOOGLE, "{tag}@x", IDENTITY_FORMS),
+    ],
+)
+def test_a_signer_must_name_an_allowed_issuer_and_a_workflow_or_email_identity(issuer, identity, reason):
+    text = f'[image."{GATEWAY}"]\nissuer = "{issuer}"\nidentity = "{identity}"\n'
+    with pytest.raises(CheckError) as caught:
+        verify_provenance.parse_policy(text, "test.toml")
+    assert str(caught.value) == f"test.toml: image {GATEWAY}: {reason}"
+
+
+def test_every_signer_in_the_policy_names_an_allowed_issuer_and_identity_form():
+    signed = [entry for entry in verify_provenance.base_policy().values() if isinstance(entry, Signed)]
+    assert {entry.issuer for entry in signed} == {ACTIONS, GOOGLE}
+    assert len(signed) == 6
 
 
 @pytest.mark.parametrize(
@@ -342,11 +375,11 @@ def test_a_literal_identity_is_passed_unchanged(repository, cosign):
 
 
 def test_a_head_identity_that_looks_like_a_flag_stays_inside_its_flag_value(repository, cosign):
-    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(GATEWAY_IDENTITY, "--output-file=x")})
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(GATEWAY_IDENTITY, "--output-file@x")})
     assert pull_request(repository) == []
     assert cosign.argv() == [
         verify_argv(GATEWAY_V181, ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
-        verify_argv("--output-file=x", ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
+        verify_argv("--output-file@x", ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
     ]
 
 
