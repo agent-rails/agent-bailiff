@@ -16,6 +16,7 @@ from test_decide import CUSTODIAN_ID, DECIDE_KEY, MAX_PROOF_AGE, NOW, TENANT, Su
 
 from agent_bailiff.custodian import ClaimsStore, LocalBackend
 from agent_bailiff.custodian import custodian as custodian_module
+from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.bindings import BindingTable, BindingTableError, EffectorBinding
 from agent_bailiff.custodian.claims import EchoTrip
 from agent_bailiff.custodian.release import (
@@ -465,7 +466,7 @@ def test_a_late_trip_of_an_older_generation_keeps_the_newer_generation_tripped(m
     custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
     older = test_custodian_echo.stored_generation(state, DEPLOY_KEY)
     held = custodian.claim_response(token, 0, NOW + 2)
-    late = custodian._own_echo_trip(held, held.credential, "alert-late", NOW + 2)
+    late = custodian._own_echo_trip(held.credential, held.header_value, "alert-late", NOW + 2)
     test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
     newer = test_custodian_echo.stored_generation(state, DEPLOY_KEY)
     echo_rotated(custodian, issue, "n-2")
@@ -505,3 +506,55 @@ def test_an_echo_committed_after_a_rotation_and_a_newer_echo_keeps_the_newer_tri
     test_custodian_echo.put(state, DEPLOY_KEY, b"Bearer third-secret-value")
     assert isinstance(release_next(custodian, issue, "n-4", now=NOW + 6), Released)
     assert trip_generations(state, DEPLOY_KEY) == set()
+
+
+class FailingWraps:
+    def __init__(self, wrap, failures):
+        self.real = wrap
+        self.failures = failures
+        self.calls = 0
+
+    def wrap(self, key, context):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise BackendError("kek backend down")
+        return self.real(key, context)
+
+
+def failing_wraps(monkeypatch, custodian, failures):
+    wraps = FailingWraps(custodian._store._backend.wrap, failures)
+    monkeypatch.setattr(custodian._store._backend, "wrap", wraps.wrap)
+    return wraps
+
+
+def test_an_echo_whose_trip_was_not_sealed_refuses_releases_until_it_is_written(
+    make_custodian, issue, state, monkeypatch
+):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
+    failing_wraps(monkeypatch, custodian, 1)
+    test_custodian_echo.echo(custodian, token)
+    assert test_custodian_echo.tripped(state) == {}
+    assert release_next(custodian, issue, "n-2") == Refused("echo_breaker_open")
+    assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
+    assert release_next(custodian, issue, "n-3", now=NOW + 5) == Refused("echo_breaker_open")
+
+
+def test_an_echo_whose_trip_cannot_be_sealed_keeps_refusing(make_custodian, issue, state, monkeypatch):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
+    failing_wraps(monkeypatch, custodian, 3)
+    test_custodian_echo.echo(custodian, token)
+    assert release_next(custodian, issue, "n-2") == Refused("echo_breaker_open")
+    assert release_next(custodian, issue, "n-3", now=NOW + 5) == Refused("echo_breaker_open")
+    assert test_custodian_echo.tripped(state) == {}
+    assert release_next(custodian, issue, "n-4", now=NOW + 6) == Refused("echo_breaker_open")
+    assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
+
+
+def test_an_unsealed_trip_is_dropped_once_a_different_secret_is_stored(make_custodian, issue, state, monkeypatch):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
+    failing_wraps(monkeypatch, custodian, 100)
+    test_custodian_echo.echo(custodian, token)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    result = release_next(custodian, issue, "n-2")
+    assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
+    assert custodian._unsealed == {}

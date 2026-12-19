@@ -112,6 +112,13 @@ ReleaseResult = Released | Refused
 
 
 @dataclass(frozen=True)
+class _UnsealedTrip:
+    value: str = field(repr=False)
+    alert_id: str
+    tripped_at: int
+
+
+@dataclass(frozen=True)
 class ResponseChecked:
     result: bytes | None
 
@@ -203,6 +210,8 @@ class Custodian:
         self._echo_scanned: dict[tuple[str, str, str, bytes], None] = {}
         self._echo_lock = threading.Lock()
         self._breaker_lock = threading.Lock()
+        self._unsealed: dict[StoreKey, dict[bytes, _UnsealedTrip]] = {}
+        self._unsealed_lock = threading.Lock()
         logger.info("custodian %s effective scope_v1_cutoff=%d", config.custodian_id, config.scope_v1_cutoff)
 
     def release(self, clearance_token: object, request: object, now: int) -> ReleaseResult:
@@ -338,20 +347,39 @@ class Custodian:
 
     def _trip_echo_breaker(self, release: InflightRelease, alert_id: str, now: int) -> None:
         tripped: tuple[StoreKey, ...] = ()
-        if release.credential is not None:
+        credential = release.credential
+        op_id = release.entry.op_id
+        if credential is not None:
+            tripped = self._trip_own_echo(credential, release.header_value, alert_id, now, op_id)
             try:
-                tripped = self._write_echo_trips(release, release.credential, alert_id, now)
+                sibling_trips = self._sibling_echo_trips(release, credential, alert_id, now)
+                tripped += self._write_echo_trips(sibling_trips, op_id)
             except Exception:
-                logger.exception("echo breaker for op %s failed with an internal error", release.entry.op_id)
+                logger.exception("same-secret trips for op %s failed with an internal error", op_id)
         self._alert_echo(release, alert_id, now)
         for key in tripped:
             self._alert_echo_trip(release, key, alert_id, now)
 
-    def _write_echo_trips(
-        self, release: InflightRelease, credential: CredentialKey, alert_id: str, now: int
+    def _trip_own_echo(
+        self, credential: CredentialKey, released: str, alert_id: str, now: int, op_id: str | None
     ) -> tuple[StoreKey, ...]:
-        trips = self._own_echo_trip(release, credential, alert_id, now)
-        trips += self._sibling_echo_trips(release, credential, alert_id, now)
+        try:
+            return self._write_echo_trips(self._own_echo_trip(credential, released, alert_id, now), op_id)
+        except Exception:
+            logger.exception(
+                "echo trip for credential %r for target %r of tenant %r after op %s was not written; its releases "
+                "are refused until it is",
+                credential.credential_id,
+                credential.target,
+                credential.tenant,
+                op_id,
+            )
+            with self._unsealed_lock:
+                held = self._unsealed.setdefault(credential.store_key, {})
+                held.setdefault(credential.generation, _UnsealedTrip(released, alert_id, now))
+            return (credential.store_key,)
+
+    def _write_echo_trips(self, trips: tuple[EchoTrip, ...], op_id: str | None) -> tuple[StoreKey, ...]:
         if not trips:
             return ()
         try:
@@ -360,14 +388,41 @@ class Custodian:
             logger.error(
                 "echo trip for op %s held pending; credential releases are refused until the claims database is "
                 "written",
-                release.entry.op_id,
+                op_id,
             )
             return tuple(trip.store_key for trip in trips)
         return tuple(trip.store_key for trip, flag in zip(trips, flags, strict=True) if flag)
 
-    def _own_echo_trip(
-        self, release: InflightRelease, credential: CredentialKey, alert_id: str, now: int
-    ) -> tuple[EchoTrip, ...]:
+    def _write_unsealed_trips(self, key: StoreKey) -> None:
+        with self._unsealed_lock:
+            held = self._unsealed.get(key)
+            if held is None:
+                return
+            try:
+                for generation, unsealed in tuple(held.items()):
+                    self._write_unsealed_trip(CredentialKey(*key, generation), unsealed)
+                    del held[generation]
+            except ClaimsUnavailable:
+                del held[generation]
+                raise
+            finally:
+                if not held:
+                    del self._unsealed[key]
+
+    def _write_unsealed_trip(self, credential: CredentialKey, unsealed: _UnsealedTrip) -> None:
+        try:
+            trips = self._own_echo_trip(credential, unsealed.value, unsealed.alert_id, unsealed.tripped_at)
+        except Exception:
+            logger.error(
+                "echo trip for tenant %r credential %r target %r is still not sealed; its releases stay refused",
+                *credential.store_key,
+                exc_info=True,
+            )
+            raise _Refusal("echo_breaker_open") from None
+        if trips:
+            self._claims.trip_echoes(trips)
+
+    def _own_echo_trip(self, credential: CredentialKey, released: str, alert_id: str, now: int) -> tuple[EchoTrip, ...]:
         tenant, credential_id, target = credential.store_key
         try:
             current = self._store.current(tenant, credential_id, target)
@@ -379,7 +434,7 @@ class Custodian:
                 target,
                 tenant,
             )
-            current = (credential.generation, release.header_value)
+            current = (credential.generation, released)
         if current is None:
             logger.warning(
                 "echoed credential %r for target %r of tenant %r is no longer stored; it was not tripped",
@@ -389,7 +444,7 @@ class Custodian:
             )
             return ()
         generation, value = current
-        if generation != credential.generation and not forms_intersect(value, release.header_value):
+        if generation != credential.generation and not forms_intersect(value, released):
             logger.warning(
                 "echo of a rotated credential %r for target %r of tenant %r; the stored secret differs, so it was "
                 "not tripped",
@@ -771,6 +826,7 @@ class Custodian:
         key = (binding.tenant, binding.credential_id, binding.target)
         try:
             self._claims.flush_pending()
+            self._write_unsealed_trips(key)
             if not self._claims.echo_trips_of(*key):
                 return
             with self._breaker_lock:
