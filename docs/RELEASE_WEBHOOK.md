@@ -38,7 +38,9 @@ A restart request is checked in this order:
 3. `restart_annotation_invalid`: the stored `restartedAt` is not a string in the strict form below, or is more than 12 s after `iat`.
 4. `restart_too_recent`: the stored `restartedAt` is less than W before `iat`. A value up to 12 s after `iat` (clock skew) lands here too.
 
-The strict form is `YYYY-MM-DDTHH:MM:SS`, an optional fraction of 1 to 9 digits (nanoseconds, as Go's RFC3339Nano writes; digits past the sixth are dropped, so the value is read to the microsecond, rounded down), then `Z` or `+HH:MM`/`-HH:MM`, every field in range and ASCII digits only. Lowercase `t` or `z`, which RFC 3339 section 5.6 allows, is refused: Bailiff and kubectl write uppercase, so lowercase comes from another writer. `-00:00`, which RFC 3339 reads as an unknown offset, is read as UTC. Basic format (`20261216T100000Z`), week dates, a space separator, an hour without minutes and a value without an offset are refused.
+The strict form is `YYYY-MM-DDTHH:MM:SS`, an optional fraction of 1 to 9 digits (nanoseconds, as Go's RFC3339Nano writes), then `Z` or `+HH:MM`/`-HH:MM`, every field in range and ASCII digits only. Lowercase `t` or `z`, which RFC 3339 section 5.6 allows, is refused: Bailiff and kubectl write uppercase, so lowercase comes from another writer. `-00:00`, which RFC 3339 reads as an unknown offset, is read as UTC. Basic format (`20261216T100000Z`), week dates, a space separator, an hour without minutes and a value without an offset are refused.
+
+A fraction is truncated to microseconds, not rounded: digits past the sixth are dropped, so a value written with more digits by another writer is read up to 1 µs early and can shorten W by less than 1 µs.
 
 Bailiff writes `restartedAt` from the release `iat`, so one Bailiff restart is measured against the next by the custodian's clock. `iat` itself is anchored to the webhook's clock only within 12 s, so the window can be up to 12 s off. kubectl writes the client's clock: a client behind shortens the window by its lag, and one more than 12 s ahead makes the annotation invalid until that time has passed.
 

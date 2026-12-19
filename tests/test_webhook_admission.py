@@ -472,6 +472,12 @@ def test_the_release_webhook_doc_gives_each_restart_action():
         assert f"| `{enforce_event}` | `{audit_event}` | {action} |" in text
 
 
+def test_the_release_webhook_doc_says_a_fraction_is_truncated_to_microseconds():
+    text = (Path(__file__).resolve().parent.parent / "docs/RELEASE_WEBHOOK.md").read_text()
+    assert "A fraction is truncated to microseconds, not rounded" in text
+    assert _restarted_at("2020-01-01T00:00:00.999999999Z") == datetime(2020, 1, 1, microsecond=999999, tzinfo=UTC)
+
+
 def test_a_too_recent_restart_is_refused_with_the_fixed_message():
     response = decide(restart_review(old_annotations={RESTARTED_AT: stamp(1)}))
     assert response["status"] == {"code": 403, "message": "released operation required"}
