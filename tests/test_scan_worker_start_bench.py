@@ -29,6 +29,9 @@ MAX_STARTS = 10_000
 MAX_BUSY_PROCESSES = 64
 MAX_CLIENTS = 64
 MAX_RESULTS = 100_000
+MAX_ROUNDS = 20
+ARMS = ("spawned", "zygote")
+MAX_ZYGOTE_CPU_RATIO = 0.3
 TENANT = "tenant-a"
 RESULT = b'{"content": [{"type": "text", "text": "deployed say twelve chars to staging"}]}'
 RESULT_STRINGS = b"content\0type\0text\0text\0deployed say twelve chars to staging"
@@ -142,14 +145,16 @@ def test_time_scan_worker_starts():
     assert len(starts) == starts_wanted
 
 
-@bench
-@pytest.mark.skipif(sys.platform != "linux", reason="seccomp filters install only on Linux")
-def test_time_filtered_single_use_results():
-    clients = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_CLIENTS", DEFAULT_RESPONSE_WORKERS, 1, MAX_CLIENTS)
-    per_client = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_RESULTS", 100, 1, MAX_RESULTS // MAX_CLIENTS)
-    label = label_setting()
-    recorded_host = host()
-    workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS, confined=True)
+def single_use_launcher(arm):
+    if arm == "spawned":
+        return SpawnLauncher(production_command(SCAN_DEADLINE, confine=True))
+    from agent_bailiff.custodian.zygote import ZygoteLauncher, zygote_command
+
+    return ZygoteLauncher(zygote_command(SCAN_DEADLINE))
+
+
+def single_use_round(arm, clients, per_client):
+    workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS, confined=True, launcher=single_use_launcher(arm))
     workers.start()
     failures = []
     try:
@@ -164,26 +169,60 @@ def test_time_filtered_single_use_results():
     finally:
         workers.close()
     cpu = cpu_seconds() - cpu_before
-    recorded_host["load_average_at_end"] = [round(value, 2) for value in os.getloadavg()]
     results = clients * per_client
+    return {
+        "failures": failures,
+        "seconds": round(elapsed, 2),
+        "results_per_second": round(results / elapsed, 1),
+        "cpu_ms_per_result": round(cpu * 1000 / results, 2),
+        "cores_busy": round(cpu / elapsed, 2),
+    }
+
+
+def arm_summary(rounds):
+    return {
+        "failures": sum(len(measured["failures"]) for measured in rounds),
+        "rounds": [{key: value for key, value in measured.items() if key != "failures"} for measured in rounds],
+        "median_results_per_second": round(statistics.median(m["results_per_second"] for m in rounds), 1),
+        "median_cpu_ms_per_result": round(statistics.median(m["cpu_ms_per_result"] for m in rounds), 2),
+        "median_cores_busy": round(statistics.median(m["cores_busy"] for m in rounds), 2),
+    }
+
+
+@bench
+@pytest.mark.skipif(sys.platform != "linux", reason="seccomp filters install only on Linux")
+def test_time_filtered_single_use_results():
+    clients = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_CLIENTS", DEFAULT_RESPONSE_WORKERS, 1, MAX_CLIENTS)
+    per_client = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_RESULTS", 100, 1, MAX_RESULTS // MAX_CLIENTS)
+    rounds = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_ROUNDS", 3, 1, MAX_ROUNDS)
+    label = label_setting()
+    recorded_host = host()
+    measured = {arm: [] for arm in ARMS}
+    for _ in range(rounds):
+        for arm in ARMS:
+            measured[arm].append(single_use_round(arm, clients, per_client))
+    recorded_host["load_average_at_end"] = [round(value, 2) for value in os.getloadavg()]
+    arms = {arm: arm_summary(measured[arm]) for arm in ARMS}
+    ratio = round(arms["zygote"]["median_cpu_ms_per_result"] / arms["spawned"]["median_cpu_ms_per_result"], 3)
     report = {
         "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "label": label,
         "host": recorded_host,
-        "measured": "a confined ScanWorkers pool of response_workers single-use workers; each client thread scans "
-        "one small result after another; cpu is this process plus every reaped worker, user and system, from the "
-        "first result to after close, so it also counts the starts of the workers still idle at close",
+        "measured": "a confined ScanWorkers pool of response_workers single-use workers per arm, spawned workers "
+        "or workers forked from the zygote, rounds interleaved; each client thread scans one small result after "
+        "another; cpu is this process plus every reaped worker, intermediate and zygote, user and system, from the "
+        "first result to after close, which reaps the zygote, so it also counts the starts of the workers still "
+        "idle at close and every zygote start",
         "response_workers": DEFAULT_RESPONSE_WORKERS,
         "clients": clients,
-        "results": results,
-        "failures": len(failures),
-        "seconds": round(elapsed, 2),
-        "results_per_second": round(results / elapsed, 1),
-        "cpu_ms_per_result": round(cpu * 1000 / results, 1),
-        "cores_busy": round(cpu / elapsed, 2),
+        "results_per_round": clients * per_client,
+        "arms": arms,
+        "zygote_to_spawned_cpu_ratio": ratio,
+        "max_zygote_to_spawned_cpu_ratio": MAX_ZYGOTE_CPU_RATIO,
     }
     BENCHMARKS.mkdir(exist_ok=True)
     path = BENCHMARKS / f"scan-worker-single-use-{label}-{datetime.now(UTC):%Y-%m-%d}.local.json"
     path.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
-    assert failures == []
+    assert [arms[arm]["failures"] for arm in ARMS] == [0, 0]
+    assert ratio <= MAX_ZYGOTE_CPU_RATIO

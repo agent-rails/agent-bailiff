@@ -134,7 +134,8 @@ jobs:
         env:
           AGENT_BAILIFF_TEST_QUICKSTART: "1"
           AGENT_BAILIFF_TEST_QUICKSTART_LOAD: "1"
-      - run: cat benchmarks/quickstart-*.json
+      - if: always()
+        run: cat benchmarks/quickstart-*.json
       - run: "! grep -q skipped \"$RUNNER_TEMP/pytest.out\""
       - if: always()
         run: docker compose --profile "*" down --volumes --remove-orphans
