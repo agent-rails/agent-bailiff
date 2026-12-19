@@ -815,6 +815,62 @@ def test_a_checksum_marker_outside_a_known_site_is_an_error_and_known_non_sites_
     ]
 
 
+OTHER_HASH = "cannot read a download pinned with this hash form"
+PIP_HASH_LOCKS = (
+    "deploy/kubernetes/webhook-requirements.txt",
+    "examples/quickstart/trace-requirements.txt",
+    "requirements-aw030.txt",
+    "requirements-ci.txt",
+)
+OTHER_HASH_FORMS = [
+    f"echo '{NODE}  x' | sha512sum -c",
+    f"echo '{NODE}  x' | sha384sum -c",
+    "b2sum -c x.b2",
+    "openssl dgst -sha256 x",
+    f"pip download --hash=sha256:{NODE} x",
+]
+
+
+def scope_repository(tmp_path, files):
+    repo = tmp_path / "scope"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    commit(repo, files)
+    return verify_provenance.downloads_at(repo, "HEAD", later())
+
+
+@pytest.mark.parametrize("form", OTHER_HASH_FORMS)
+@pytest.mark.parametrize(
+    ("path", "text", "line"),
+    [
+        ("Dockerfile", "FROM scratch\nRUN {form}\n", "RUN {form}"),
+        (".github/workflows/w.yml", WORKFLOW + "          {form}\n", "{form}"),
+        ("fetch.sh", "{form}\n", "{form}"),
+        ("tools/requirements.txt", "{form}\n", "{form}"),
+    ],
+)
+def test_a_download_pinned_with_another_hash_form_is_an_error(tmp_path, form, path, text, line):
+    _, errors = scope_repository(tmp_path, {path: text.replace("{form}", form)})
+    assert f"{path}: {OTHER_HASH}: {line.replace('{form}', form)}" in errors, errors
+
+
+def test_an_uppercase_digest_in_a_workflow_is_an_unpaired_value(tmp_path):
+    path = ".github/workflows/u.yml"
+    _, errors = scope_repository(tmp_path, {path: f"jobs:\n  a:\n    steps:\n      - run: echo {ARBITRARY.upper()}\n"})
+    assert errors == [f"{path}: {ARBITRARY.upper()} is not a paired _SHA256 value"]
+
+
+def test_only_the_listed_pip_hash_locks_are_out_of_scope(tmp_path):
+    lock = f"requests==2.32.5 \\\n    --hash=sha256:{NODE}\n"
+    assert scope_repository(tmp_path, dict.fromkeys(PIP_HASH_LOCKS, lock)) == (Counter(), [])
+
+
+@pytest.mark.parametrize("path", ["requirements-dev.txt", "deploy/requirements-ci.txt", "requirements-ci.txt.bak"])
+def test_a_pip_hash_lock_at_any_other_path_is_an_error(tmp_path, path):
+    _, errors = scope_repository(tmp_path, {path: f"x==1 --hash=sha256:{NODE}\n"})
+    assert f"{path}: {OTHER_HASH}: x==1 --hash=sha256:{NODE}" in errors, errors
+
+
 def test_every_download_pinned_in_the_repository_is_found_with_a_policy_entry():
     found, errors = verify_provenance.downloads_at(ROOT, "HEAD", later())
     assert errors == []

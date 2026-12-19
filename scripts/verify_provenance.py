@@ -49,17 +49,32 @@ SIGNATURE_FILES = {
     "bundle": ((".sigstore.json", "bundle"),),
 }
 VERSION_SEGMENT = re.compile(r"v?\d+(?:\.\d+)+")
-MARKER_PATTERN = 'sha256sum|shasum|--checksum=|"integrity":'
+OTHER_HASH_PATTERN = "sha384sum|sha512sum|b2sum|openssl dgst|--hash="
+MARKER_PATTERN = f'sha256sum|shasum|--checksum=|"integrity":|{OTHER_HASH_PATTERN}'
 MARKER = re.compile(MARKER_PATTERN)
-WORKFLOW_MARKERS = r"_SHA256|[0-9a-f]{64}"
+OTHER_HASH = re.compile(OTHER_HASH_PATTERN)
+WORKFLOW_MARKERS = r"_SHA256|[0-9a-fA-F]{64}"
 WORKFLOWS = ".github/workflows/"
-SCAN_PATHS = (".", ":(exclude)tests", ":(exclude)*.md", ":(exclude)scripts/verify_provenance.py")
+PIP_HASH_LOCKS = (
+    "deploy/kubernetes/webhook-requirements.txt",
+    "examples/quickstart/trace-requirements.txt",
+    "requirements-aw030.txt",
+    "requirements-ci.txt",
+)
+SCAN_PATHS = (
+    ".",
+    ":(exclude)tests",
+    ":(exclude)*.md",
+    ":(exclude)scripts/verify_provenance.py",
+    *(f":(exclude,literal){path}" for path in PIP_HASH_LOCKS),
+)
 SUMS_PATHS = ("*.sha256", ":(exclude)tests")
 CHECKSUM_ADD = re.compile(r"ADD --checksum=sha256:([0-9a-f]{64})(?: --chmod=[0-7]{3,4})? (https://\S+) \S+")
 UNREADABLE_DOWNLOAD = "cannot check a checksum-pinned download written this way"
+UNREADABLE_HASH = "cannot read a download pinned with this hash form"
 WORKFLOW_VERSION = re.compile(r"\s+([A-Z][A-Z0-9_]*)_VERSION: (\S+)")
 WORKFLOW_SHA256 = re.compile(r"\s+([A-Z][A-Z0-9_]*)_SHA256: ([0-9a-f]{64})")
-HEX = re.compile(r"[0-9a-f]{64}")
+HEX = re.compile(r"[0-9a-fA-F]{64}")
 CHECKSUM_TOOL = re.compile(r"sha256sum|shasum")
 URL = re.compile(r"https://[^\s\"']+")
 CURL = re.compile(r"\bcurl\b")
@@ -355,6 +370,12 @@ def show(root: Path, revision: str, path: str, deadline: float) -> str:
 
 
 def site_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
+    other = [f"{path}: {UNREADABLE_HASH}: {line.strip()}" for line in text.splitlines() if OTHER_HASH.search(line)]
+    downloads, errors = known_site_downloads(path, text, sums, claimed)
+    return downloads, other + errors
+
+
+def known_site_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
     name = PurePosixPath(path).name
     if "dockerfile" in name.lower() or "containerfile" in name.lower():
         return dockerfile_downloads(path, text)
