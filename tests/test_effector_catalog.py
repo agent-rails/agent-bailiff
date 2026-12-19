@@ -105,6 +105,21 @@ def test_only_the_listed_calls_are_allowed():
     }
 
 
+def test_every_write_is_classified_by_what_a_repeat_does():
+    def repeat(shape):
+        if shape.restarts:
+            return "new rollout, refused by the webhook within the restart interval"
+        if shape.body_argument == "replicas":
+            return "same absolute value, no further effect"
+        return None
+
+    writes = {shape.tool: repeat(shape) for key, shape in ALLOWED_CALLS.items() if key[4] not in ("get", "list")}
+    assert writes == {
+        "k8s.deployments.restart": "new rollout, refused by the webhook within the restart interval",
+        "k8s.deployments.scale": "same absolute value, no further effect",
+    }
+
+
 @pytest.mark.parametrize(
     "call",
     [
