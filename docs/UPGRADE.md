@@ -294,7 +294,7 @@ During the rollout the webhook Service sends reviews to old and new pods togethe
 
 Upgrade as a deployer, in stages:
 
-1. In Enforce, suspend through `agent-bailiff control suspend` and wait 10 s, the longest a release lives. In Audit the webhook refuses nothing, so the suspension is optional there.
+1. In Enforce, suspend and drain as in [Suspend and drain](#suspend-and-drain). In Audit the webhook refuses nothing, so the suspension is optional there.
 2. Add the key to the pins file and render the new release's manifests with the new image. In Audit mode render the full bundle; in Enforce render `--enforce --phase prepare` and `--enforce --phase target`.
 3. Apply the ConfigMap and the Deployment together, from that one bundle. A ConfigMap applied alone makes any old pod that restarts exit on the extra key, and a Deployment applied alone makes the new pods exit on the missing key; either way the old pods keep serving and the rollout does not complete.
 4. Wait for `kubectl rollout status deployment/bailiff-release-webhook`.
@@ -303,4 +303,8 @@ Upgrade as a deployer, in stages:
 
 ### Rollback
 
-Suspend and wait 10 s as above, render the earlier release's manifests with its image and its pins, without the key, apply the ConfigMap and the Deployment together, wait for the rollout and a clean audit, and resume. Do not roll back the image alone: the earlier code refuses the extra key, so its pods exit at start and crash-loop. `maxUnavailable: 0` keeps the current pods serving and the rollout never completes, which the audit reports; if those pods are lost meanwhile, no webhook pod is ready and, in Enforce, every Bailiff write is refused until the pins match the image. After a rollback the rule is gone: a fresh release can again repeat a restart that landed after `effector_outcome_unknown`.
+Suspend and drain as in [Suspend and drain](#suspend-and-drain), render the earlier release's manifests with its image and its pins, without the key, apply the ConfigMap and the Deployment together, wait for the rollout and a clean audit, and resume. Do not roll back the image alone: the earlier code refuses the extra key, so its pods exit at start and crash-loop. `maxUnavailable: 0` keeps the current pods serving and the rollout never completes, which the audit reports; if those pods are lost meanwhile, no webhook pod is ready and, in Enforce, every Bailiff write is refused until the pins match the image. After a rollback the rule is gone: a fresh release can again repeat a restart that landed after `effector_outcome_unknown`.
+
+### Suspend and drain
+
+A suspension stops new releases but does not cancel one already issued. The webhook admits a release until 10 s after its `iat` (`RELEASE_LIFETIME`), read on its own clock, which may differ from the custodian's by up to 2 s (`MAX_SKEW_SECONDS`), and an API server can still be waiting on a review for the webhook's 3 s timeout. So after suspending, read the suspension back and wait 15 s, 10 + 2 + 3, from that read-back before applying anything. The suspension is in force once `LEDGER.suspension/suspended` exists, where `LEDGER` is decide's `ledger.path`; time the 15 s from when that file is seen, not from when the suspend command was typed.
