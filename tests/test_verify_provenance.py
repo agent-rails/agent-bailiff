@@ -665,6 +665,44 @@ def test_a_url_without_a_plain_https_upstream_and_version_is_refused(url):
         verify_provenance.upstream(url)
 
 
+TRAVERSAL = f"https://{GATEWAY_RELEASES}/v1.8.1/../../../../attacker/evil/releases/download/v9.9/agentgateway"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        TRAVERSAL,
+        f"https://{GATEWAY_RELEASES}/v1.8.1/..%2f..%2fx",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/%2e%2e/x",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/a%41",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/./agentgateway",
+        f"https://{GATEWAY_RELEASES}/v1.8.1//agentgateway",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/",
+    ],
+)
+def test_a_url_with_a_dot_empty_or_encoded_segment_after_its_version_is_refused(url):
+    with pytest.raises(ValueError, match="empty, dot or percent-encoded segment"):
+        verify_provenance.upstream(url)
+
+
+def test_a_checksum_pinned_add_of_a_traversal_url_is_an_error():
+    line = f"ADD --checksum=sha256:{NODE} {TRAVERSAL} /bin/x"
+    assert verify_provenance.dockerfile_downloads("Dockerfile", f"FROM x\n{line}\n") == (
+        set(),
+        [f"Dockerfile: {TRAVERSAL}: has an empty, dot or percent-encoded segment"],
+    )
+
+
+def test_a_checksum_file_line_that_climbs_out_of_the_release_is_an_error():
+    sums = {GATEWAY_SUMS: [f"{NODE}  ../../../../attacker/evil/releases/download/v9.9/agentgateway"]}
+    downloads, errors = verify_provenance.shell_downloads("s.sh", SHELL, sums, set())
+    assert downloads == set()
+    assert errors == [
+        f"{GATEWAY_SUMS}: https://{GATEWAY_RELEASES}/v1.8.1/../../../../attacker/evil/releases/download/v9.9/"
+        "agentgateway: has an empty, dot or percent-encoded segment"
+    ]
+
+
 def test_a_checksum_pinned_add_with_a_continuation_gives_a_download():
     text = f"FROM scratch\nADD --checksum=sha256:{NODE} --chmod=0755 \\\n    {KUBECTL} /tools/amd64/kubectl\n"
     assert verify_provenance.dockerfile_downloads("Dockerfile", text) == (
@@ -1169,6 +1207,19 @@ def test_a_changed_signed_download_is_fetched_checked_and_verified(
         *signature,
     ]
     assert list(served.temporary.iterdir()) == []
+
+
+def test_a_signed_download_with_a_traversal_url_is_never_fetched(kubectl, cosign, served):
+    climbing = KUBECTL.replace("/bin/", "/../../../evil/release/v9.9/bin/")
+    served.route(climbing, b"evil")
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.replace(KUBECTL, climbing).format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [
+        f"tools/Dockerfile: {climbing}: has an empty, dot or percent-encoded segment",
+        "blob dl.k8s.io/release: signed pin no longer found at head; a signed pin cannot be removed or hidden in a"
+        " pull request; owner bypass",
+    ]
+    assert served.requested == []
+    assert cosign.calls() == []
 
 
 def test_a_downloaded_sha256_that_differs_from_the_pin_fails_without_cosign(kubectl, cosign, served):

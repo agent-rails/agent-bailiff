@@ -239,9 +239,9 @@ def upstream(url: str) -> tuple[str, str]:
     if parts.scheme != "https" or parts.query or parts.fragment or parts.netloc != parts.hostname:
         raise ValueError("must be an https URL with no port, user, query or fragment")
     segments = parts.path.split("/")[1:]
+    if any(segment in ("", ".", "..") or "%" in segment for segment in segments):
+        raise ValueError("has an empty, dot or percent-encoded segment")
     for index, segment in enumerate(segments):
-        if segment in ("", ".", ".."):
-            raise ValueError("has an empty or dot segment before its version")
         if VERSION_SEGMENT.fullmatch(segment):
             return "/".join([parts.netloc, *segments[:index]]), segment
     raise ValueError("has no version segment")
@@ -400,7 +400,7 @@ def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: s
         return set(), [f"{path}: the fetched file {target} is not checked by the next checksum line"]
     url = substitute(written, variables)
     try:
-        name, tag = upstream(url.partition("$")[0])
+        name, tag = upstream(url.partition("$")[0].rpartition("/")[0])
     except ValueError:
         return set(), [f"{path}: an unset variable comes at or before the version in {url}"]
     resolved = substitute(text, variables)
@@ -416,7 +416,7 @@ def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: s
             if match is None:
                 errors.append(f"{sums_path}: cannot read checksum line: {line}")
                 continue
-            downloads.add(Download(Pin("blob", name, tag, match[1]), f"https://{name}/{tag}/{match[2]}"))
+            downloads |= release(f"https://{name}/{tag}/{match[2]}", match[1], sums_path, errors)
     return downloads, errors
 
 
