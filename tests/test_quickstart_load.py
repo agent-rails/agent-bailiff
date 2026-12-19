@@ -98,8 +98,9 @@ def test_quickstart_load(stack):
         "host": {"machine": platform.machine(), "system": platform.system(), "docker": docker_version()},
         "calls_per_client": CALLS_PER_CLIENT,
         "tool": "list_issues",
-        "custodian_cpu": "custodian container cgroup v2 cpu.stat usage_usec over each level, every process in it "
-        "included: issue setup, direct baseline, calls through the bailiff and trace export",
+        "custodian_cpu": "custodian container cgroup v2 cpu.stat usage_usec, every process in it included, from "
+        "after a level's issue setup to after its trace export, so across the direct baseline and the calls "
+        "through the bailiff",
         "levels": levels,
         "scan_worker_stats": scan_worker_stats(stack),
     }
