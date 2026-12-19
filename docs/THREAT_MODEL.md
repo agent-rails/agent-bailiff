@@ -425,6 +425,7 @@ These are known and accepted for the current release:
   - A `restartedAt` written by kubectl carries the client's clock: a client behind shortens the window by its lag, one more than 12 s ahead makes the annotation invalid.
   - The release `iat` is anchored to the webhook's clock only within 12 s, so the window can be up to 12 s off.
   - Audit mode, or an absent webhook, gives no bound (below).
+  - While the webhook rolls to or from a release with the rule, old and new pods serve together and an old pod admits a restart without the check. UPGRADE.md suspends Bailiff writes for the rollout; a rollout run without that suspension has this gap until it completes.
   - Hostile retries are linear and stateless: each costs one webhook review and stores nothing.
 - **A network peer that can reach the release webhook can exhaust its connection slots.** Each connection is cut after 5 s, but repeated connections still deny bailiff writes in Enforce and hide them from `would_deny` in Audit. Ingress must be restricted to the API server on the target cluster; this is not generated.
 - **Other admission webhooks and API audit-log readers see the release extra** and can replay a released write within its lifetime.
