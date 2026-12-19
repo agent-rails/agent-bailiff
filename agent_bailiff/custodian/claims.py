@@ -29,7 +29,7 @@ CREATE TABLE echo_trips (
     macs BLOB NOT NULL CHECK (length(macs) BETWEEN 1 AND 1024),
     tripped_at INTEGER NOT NULL,
     alert_entry TEXT NOT NULL,
-    PRIMARY KEY (tenant, credential_id, target)
+    PRIMARY KEY (tenant, credential_id, target, generation)
 )
 """
 SCHEMA = f"""
@@ -45,16 +45,14 @@ CREATE TABLE denies (
 TRIP_COLUMNS = "generation, seal_version, wrapped_key, macs, tripped_at, alert_entry"
 UPSERT_TRIP = (
     f"INSERT INTO echo_trips (tenant, credential_id, target, {TRIP_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-    "ON CONFLICT (tenant, credential_id, target) DO UPDATE SET generation = excluded.generation, "
-    "seal_version = excluded.seal_version, wrapped_key = excluded.wrapped_key, macs = excluded.macs, "
-    "tripped_at = excluded.tripped_at, alert_entry = excluded.alert_entry "
-    "WHERE echo_trips.generation != excluded.generation"
+    "ON CONFLICT (tenant, credential_id, target, generation) DO NOTHING"
 )
 TRIP_WHERE = "WHERE tenant = ? AND credential_id = ? AND target = ?"
 
 
 ClaimResult = Literal["claimed", "already_issued", "task_denied"]
 StoreKey = tuple[str, str, str]
+TripKey = tuple[StoreKey, bytes]
 
 
 class ClaimsUnavailable(Exception):
@@ -75,13 +73,17 @@ class EchoTrip:
     def store_key(self) -> StoreKey:
         return self.tenant, self.credential_id, self.target
 
+    @property
+    def trip_key(self) -> TripKey:
+        return self.store_key, self.generation
+
 
 class ClaimsStore:
     def __init__(self, connection: sqlite3.Connection, pinned: PinnedFile) -> None:
         self._connection = connection
         self._pinned = pinned
         self._latched: set[tuple[str, str]] = set()
-        self._pending: dict[StoreKey, EchoTrip] = {}
+        self._pending: dict[TripKey, EchoTrip] = {}
         self._lock = threading.Lock()
 
     @classmethod
@@ -155,12 +157,10 @@ class ClaimsStore:
                 flags = self._write_trips(trips)
             except (sqlite3.Error, OwnedFileError):
                 for trip in trips:
-                    held = self._pending.get(trip.store_key)
-                    if held is None or held.generation != trip.generation:
-                        self._pending[trip.store_key] = trip
+                    self._pending.setdefault(trip.trip_key, trip)
                 raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
             for trip in trips:
-                self._pending.pop(trip.store_key, None)
+                self._pending.pop(trip.trip_key, None)
             return flags
 
     def flush_pending(self) -> None:
@@ -174,20 +174,18 @@ class ClaimsStore:
                 raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
             self._pending.clear()
 
-    def echo_trip(self, tenant: str, credential_id: str, target: str) -> EchoTrip | None:
+    def echo_trips_of(self, tenant: str, credential_id: str, target: str) -> tuple[EchoTrip, ...]:
         key = (tenant, credential_id, target)
         try:
             with self._lock:
-                held = self._pending.get(key)
-                if held is not None:
-                    return held
                 self._pinned.check()
-                row = self._connection.execute(
+                rows = self._connection.execute(
                     f"SELECT tenant, credential_id, target, {TRIP_COLUMNS} FROM echo_trips {TRIP_WHERE}", key
-                ).fetchone()
+                ).fetchall()
+                pending = {trip_key: trip for trip_key, trip in self._pending.items() if trip_key[0] == key}
         except (sqlite3.Error, OwnedFileError):
             raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
-        return None if row is None else _trip_from_row(row)
+        return _merged(rows, pending)
 
     def echo_trips(self) -> tuple[EchoTrip, ...]:
         try:
@@ -199,8 +197,7 @@ class ClaimsStore:
                 pending = dict(self._pending)
         except (sqlite3.Error, OwnedFileError):
             raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
-        trips = {trip.store_key: trip for trip in map(_trip_from_row, rows)} | pending
-        return tuple(trips[key] for key in sorted(trips))
+        return _merged(rows, pending)
 
     def retag_echo_trip(self, tenant: str, credential_id: str, target: str, old: bytes, new: bytes) -> bool:
         key = (tenant, credential_id, target)
@@ -208,31 +205,36 @@ class ClaimsStore:
             with self._lock:
                 self._pinned.check()
                 cursor = self._connection.execute(
-                    f"UPDATE echo_trips SET generation = ? {TRIP_WHERE} AND generation = ?", (new, *key, old)
+                    f"UPDATE OR IGNORE echo_trips SET generation = ? {TRIP_WHERE} AND generation = ?", (new, *key, old)
                 )
-                held = self._pending.get(key)
-                if held is not None and held.generation == old:
-                    self._pending[key] = replace(held, generation=new)
+                held = self._pending.pop((key, old), None)
+                if held is not None:
+                    self._pending.setdefault((key, new), replace(held, generation=new))
                     return True
         except (sqlite3.Error, OwnedFileError):
             raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
         return cursor.rowcount == 1
 
-    def clear_echo_trip(self, tenant: str, credential_id: str, target: str, generation: bytes) -> bool:
+    def clear_echo_trips(self, tenant: str, credential_id: str, target: str, generations: Iterable[bytes]) -> bool:
         key = (tenant, credential_id, target)
+        cleared = tuple(generations)
+
+        def delete() -> int:
+            return sum(
+                self._connection.execute(
+                    f"DELETE FROM echo_trips {TRIP_WHERE} AND generation = ?", (*key, generation)
+                ).rowcount
+                for generation in cleared
+            )
+
         try:
             with self._lock:
                 self._pinned.check()
-                cursor = self._connection.execute(
-                    f"DELETE FROM echo_trips {TRIP_WHERE} AND generation = ?", (*key, generation)
-                )
-                held = self._pending.get(key)
-                if held is not None and held.generation == generation:
-                    del self._pending[key]
-                    return True
+                deleted = _in_transaction(self._connection, delete)
+                held = [self._pending.pop((key, generation), None) for generation in cleared]
         except (sqlite3.Error, OwnedFileError):
             raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
-        return cursor.rowcount == 1
+        return deleted > 0 or any(trip is not None for trip in held)
 
     def close(self) -> None:
         with self._lock:
@@ -258,6 +260,11 @@ def _in_transaction[T](connection: sqlite3.Connection, work: Callable[[], T]) ->
                 exc.add_note(f"the rollback also failed ({database_error_name(rollback)})")
         raise
     return done
+
+
+def _merged(rows: Iterable[tuple[object, ...]], pending: dict[TripKey, EchoTrip]) -> tuple[EchoTrip, ...]:
+    trips = {trip.trip_key: trip for trip in map(_trip_from_row, rows)} | pending
+    return tuple(trips[key] for key in sorted(trips))
 
 
 def _create_echo_trips(connection: sqlite3.Connection) -> None:

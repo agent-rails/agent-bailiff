@@ -306,10 +306,10 @@ def test_claims_database_changed_after_open_is_refused(state, tamper):
         with pytest.raises(ClaimsUnavailable):
             claims.is_denied("tenant-a", "task-1")
         with pytest.raises(ClaimsUnavailable):
-            claims.echo_trip(*KEY)
+            claims.echo_trips_of(*KEY)
         with pytest.raises(ClaimsUnavailable):
             claims.trip_echoes((trip(),))
-        assert claims.echo_trip(*KEY) == trip()
+        assert claims._pending == {(KEY, trip().generation): trip()}
     finally:
         claims.close()
 
@@ -353,7 +353,8 @@ def stored_trips(path):
     connection = sqlite3.connect(path)
     try:
         return connection.execute(
-            "SELECT tenant, credential_id, target, generation, alert_entry FROM echo_trips"
+            "SELECT tenant, credential_id, target, generation, alert_entry FROM echo_trips "
+            "ORDER BY tenant, credential_id, target, generation"
         ).fetchall()
     finally:
         connection.close()
@@ -433,7 +434,7 @@ def test_open_adds_echo_trips_to_a_pre_259_database_and_keeps_claims_and_denies(
     try:
         assert claims.claim("op-1", "tenant-a", "task-2", NOW) == "already_issued"
         assert claims.is_denied("tenant-a", "task-1")
-        assert claims.echo_trip(*KEY) is None
+        assert claims.echo_trips_of(*KEY) == ()
         assert claims.trip_echoes((trip(),)) == (True,)
     finally:
         claims.close()
@@ -500,9 +501,17 @@ def test_a_trip_batch_is_one_transaction(state, claims):
 def test_a_trip_of_the_same_generation_keeps_the_first_alert_entry(state, claims):
     assert claims.trip_echoes((trip(),)) == (True,)
     assert claims.trip_echoes((trip(alert_entry="alert-2"),)) == (False,)
-    assert claims.echo_trip(*KEY).alert_entry == "alert-1"
+    assert claims.echo_trips_of(*KEY) == (trip(),)
     assert claims.trip_echoes((trip(generation=b"h" * 12, alert_entry="alert-3"),)) == (True,)
-    assert stored_trips(state / "claims.db") == [(*KEY, b"h" * 12, "alert-3")]
+    assert stored_trips(state / "claims.db") == [(*KEY, b"g" * 12, "alert-1"), (*KEY, b"h" * 12, "alert-3")]
+
+
+def test_a_late_trip_of_an_older_generation_does_not_replace_a_newer_one(state, claims):
+    newer = trip(generation=b"h" * 12, alert_entry="alert-2")
+    assert claims.trip_echoes((newer,)) == (True,)
+    assert claims.trip_echoes((trip(),)) == (True,)
+    assert claims.echo_trips_of(*KEY) == (trip(), newer)
+    assert claims.echo_trips_of(*SIBLING) == ()
 
 
 @WRITE_FAULTS
@@ -512,8 +521,8 @@ def test_a_failed_batch_holds_every_trip_pending_and_writes_nothing(state, claim
     with pytest.raises(ClaimsUnavailable):
         claims.trip_echoes(batch)
     assert stored_trips(state / "claims.db") == []
-    assert claims.echo_trip(*KEY) == batch[0]
-    assert claims.echo_trip(*SIBLING) == batch[1]
+    assert claims.echo_trips_of(*KEY) == batch[:1]
+    assert claims.echo_trips_of(*SIBLING) == batch[1:]
     assert claims.echo_trips() == batch
 
 
@@ -528,7 +537,7 @@ def test_a_real_journal_create_failure_holds_the_batch_pending_until_flushed(sta
     finally:
         os.chmod(state, 0o700)
     assert stored_trips(state / "claims.db") == []
-    assert claims.echo_trip(*KEY) == batch[0]
+    assert claims.echo_trips_of(*KEY) == batch[:1]
     claims.flush_pending()
     assert claims._pending == {}
     assert stored_trips(state / "claims.db") == [(*KEY, b"g" * 12, "alert-1"), (*SIBLING, b"g" * 12, "alert-1")]
@@ -564,26 +573,48 @@ def test_a_written_trip_drops_its_pending_entry(state, claims):
         claims.trip_echoes((trip(),))
     claims._connection = real
     assert claims.trip_echoes((trip(generation=b"h" * 12),)) == (True,)
+    assert claims._pending == {(KEY, b"g" * 12): trip()}
+    assert claims.trip_echoes((trip(alert_entry="alert-2"),)) == (True,)
     assert claims._pending == {}
+    assert stored_trips(state / "claims.db") == [(*KEY, b"g" * 12, "alert-2"), (*KEY, b"h" * 12, "alert-1")]
 
 
-def test_pending_keeps_the_newer_generation_and_the_first_alert_of_one(state, claims):
-    failing(claims, sqlite3.SQLITE_FULL, "SQLITE_FULL")
-    for generation, alert_entry in ((b"g" * 12, "alert-1"), (b"h" * 12, "alert-2"), (b"h" * 12, "alert-3")):
+def test_pending_keeps_every_generation_and_the_first_alert_of_each(state, claims):
+    real = failing(claims, sqlite3.SQLITE_FULL, "SQLITE_FULL")
+    for generation, alert_entry in ((b"h" * 12, "alert-1"), (b"g" * 12, "alert-2"), (b"h" * 12, "alert-3")):
         with pytest.raises(ClaimsUnavailable):
             claims.trip_echoes((trip(generation=generation, alert_entry=alert_entry),))
-    assert claims.echo_trip(*KEY) == trip(generation=b"h" * 12, alert_entry="alert-2")
+    held = (trip(alert_entry="alert-2"), trip(generation=b"h" * 12))
+    assert claims.echo_trips_of(*KEY) == held
+    claims._connection = real
+    claims.flush_pending()
+    assert stored_trips(state / "claims.db") == [(*KEY, b"g" * 12, "alert-2"), (*KEY, b"h" * 12, "alert-1")]
 
 
 def test_retag_and_clear_change_only_a_matching_generation(state, claims):
     claims.trip_echoes((trip(),))
     assert not claims.retag_echo_trip(*KEY, b"x" * 12, b"h" * 12)
     assert claims.retag_echo_trip(*KEY, b"g" * 12, b"h" * 12)
-    assert claims.echo_trip(*KEY).generation == b"h" * 12
-    assert not claims.clear_echo_trip(*KEY, b"g" * 12)
-    assert claims.clear_echo_trip(*KEY, b"h" * 12)
-    assert not claims.clear_echo_trip(*KEY, b"h" * 12)
-    assert claims.echo_trip(*KEY) is None
+    assert [held.generation for held in claims.echo_trips_of(*KEY)] == [b"h" * 12]
+    assert not claims.clear_echo_trips(*KEY, [b"g" * 12])
+    assert claims.clear_echo_trips(*KEY, [b"h" * 12])
+    assert not claims.clear_echo_trips(*KEY, [b"h" * 12])
+    assert claims.echo_trips_of(*KEY) == ()
+
+
+def test_a_retag_onto_a_tripped_generation_keeps_both_rows(state, claims):
+    claims.trip_echoes((trip(), trip(generation=b"h" * 12)))
+    assert not claims.retag_echo_trip(*KEY, b"g" * 12, b"h" * 12)
+    assert len(claims.echo_trips_of(*KEY)) == 2
+
+
+def test_a_clear_removes_only_the_named_generations_in_one_transaction(state, claims):
+    claims.trip_echoes((trip(), trip(generation=b"h" * 12), trip(generation=b"i" * 12), trip(SIBLING)))
+    statements = []
+    claims._connection.set_trace_callback(statements.append)
+    assert claims.clear_echo_trips(*KEY, [b"g" * 12, b"h" * 12])
+    assert [statement.split(" ")[0] for statement in statements] == ["BEGIN", "DELETE", "DELETE", "COMMIT"]
+    assert stored_trips(state / "claims.db") == [(*KEY, b"i" * 12, "alert-1"), (*SIBLING, b"g" * 12, "alert-1")]
 
 
 def test_retag_and_clear_change_a_matching_pending_trip(state, claims):
@@ -593,10 +624,10 @@ def test_retag_and_clear_change_a_matching_pending_trip(state, claims):
     claims._connection = real
     assert not claims.retag_echo_trip(*KEY, b"x" * 12, b"h" * 12)
     assert claims.retag_echo_trip(*KEY, b"g" * 12, b"h" * 12)
-    assert claims.echo_trip(*KEY).generation == b"h" * 12
-    assert not claims.clear_echo_trip(*SIBLING, b"x" * 12)
-    assert claims.clear_echo_trip(*SIBLING, b"g" * 12)
-    assert claims.echo_trip(*SIBLING) is None
+    assert [held.generation for held in claims.echo_trips_of(*KEY)] == [b"h" * 12]
+    assert not claims.clear_echo_trips(*SIBLING, [b"x" * 12])
+    assert claims.clear_echo_trips(*SIBLING, [b"g" * 12])
+    assert claims.echo_trips_of(*SIBLING) == ()
     claims.flush_pending()
     assert stored_trips(state / "claims.db") == [(*KEY, b"h" * 12, "alert-1")]
 
@@ -645,7 +676,7 @@ def test_a_delete_by_another_process_is_seen_without_reopening(state, claims):
     connection.execute("DELETE FROM echo_trips")
     connection.commit()
     connection.close()
-    assert claims.echo_trip(*KEY) is None
+    assert claims.echo_trips_of(*KEY) == ()
     assert claims.echo_trips() == ()
 
 
@@ -659,7 +690,7 @@ def test_a_malformed_trip_row_is_refused(state, claims, column, value):
     connection.commit()
     connection.close()
     with pytest.raises(ClaimsUnavailable, match="malformed echo trip"):
-        claims.echo_trip(*KEY)
+        claims.echo_trips_of(*KEY)
     with pytest.raises(ClaimsUnavailable, match="malformed echo trip"):
         claims.echo_trips()
 

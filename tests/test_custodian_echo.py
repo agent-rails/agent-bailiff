@@ -1229,7 +1229,8 @@ def test_a_trip_the_claims_database_did_not_take_is_held_pending(make_custodian,
         "is written"
     ) in custodian_messages(caplog)
     assert tripped(state) == {}
-    assert claims.echo_trip(*DEPLOY_KEY).generation == stored_generation(state, DEPLOY_KEY)
+    [held] = claims.echo_trips_of(*DEPLOY_KEY)
+    assert held.generation == stored_generation(state, DEPLOY_KEY)
     assert echo_reasons(workdir) == ["ok", "credential_echo", "echo_breaker_tripped"]
     claims._connection = real
     claims.flush_pending()

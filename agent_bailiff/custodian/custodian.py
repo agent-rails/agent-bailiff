@@ -202,6 +202,7 @@ class Custodian:
         self._unmatched_skipped = ReportedCount(monotonic_ns, UNMATCHED_LOG_INTERVAL_NS)
         self._echo_scanned: dict[tuple[str, str, str, bytes], None] = {}
         self._echo_lock = threading.Lock()
+        self._breaker_lock = threading.Lock()
         logger.info("custodian %s effective scope_v1_cutoff=%d", config.custodian_id, config.scope_v1_cutoff)
 
     def release(self, clearance_token: object, request: object, now: int) -> ReleaseResult:
@@ -770,11 +771,25 @@ class Custodian:
         key = (binding.tenant, binding.credential_id, binding.target)
         try:
             self._claims.flush_pending()
-            trip = self._claims.echo_trip(*key)
-            if trip is None:
+            if not self._claims.echo_trips_of(*key):
                 return
-            if trip.generation == generation:
-                raise _Refusal("echo_breaker_open")
+            with self._breaker_lock:
+                trips = self._claims.echo_trips_of(*key)
+                if not trips:
+                    return
+                self._refuse_an_open_breaker(key, value, generation, trips)
+                cleared = self._claims.clear_echo_trips(*key, (trip.generation for trip in trips))
+                if cleared:
+                    self._record_echo_reset(key, entry)
+        except ClaimsUnavailable:
+            raise _Refusal("claims_unavailable") from None
+
+    def _refuse_an_open_breaker(
+        self, key: StoreKey, value: str, generation: bytes, trips: tuple[EchoTrip, ...]
+    ) -> None:
+        if any(trip.generation == generation for trip in trips):
+            raise _Refusal("echo_breaker_open")
+        for trip in trips:
             try:
                 same_secret = self._store.matches_trip(*key, value, trip.seal)
             except (BackendError, TripSealInvalid):
@@ -787,11 +802,6 @@ class Custodian:
                         *key,
                     )
                 raise _Refusal("echo_breaker_open")
-            cleared = self._claims.clear_echo_trip(*key, trip.generation)
-        except ClaimsUnavailable:
-            raise _Refusal("claims_unavailable") from None
-        if cleared:
-            self._record_echo_reset(key, entry)
 
     def _record_echo_reset(self, key: StoreKey, entry: Entry) -> None:
         logger.warning("echo breaker reset for tenant %r credential %r target %r: a different secret is stored", *key)

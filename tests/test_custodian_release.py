@@ -441,3 +441,67 @@ def test_a_restart_before_a_pending_trip_is_written_loses_it(make_custodian, iss
 def test_a_restart_keeps_a_written_trip(make_custodian, issue):
     tripped_custodian(make_custodian, issue)
     assert release_next(make_custodian(), issue, "n-2") == Refused("echo_breaker_open")
+
+
+def echo_rotated(custodian, issue, nonce):
+    request, token = issue(nonce=nonce)
+    result = custodian.release(token, request, NOW + 3)
+    assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
+    checked = test_custodian_echo.check_response(
+        custodian, token, test_custodian_echo.call_result(f"got {ROTATED_SECRET.decode()}"), NOW + 4
+    )
+    assert checked.result is not None
+
+
+def trip_generations(state, key):
+    claims = ClaimsStore.open(state / "claims.db")
+    try:
+        return {trip.generation for trip in claims.echo_trips() if trip.store_key == key}
+    finally:
+        claims.close()
+
+
+def test_a_late_trip_of_an_older_generation_keeps_the_newer_generation_tripped(make_custodian, issue, state, workdir):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
+    older = test_custodian_echo.stored_generation(state, DEPLOY_KEY)
+    held = custodian.claim_response(token, 0, NOW + 2)
+    late = custodian._own_echo_trip(held, held.credential, "alert-late", NOW + 2)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    newer = test_custodian_echo.stored_generation(state, DEPLOY_KEY)
+    echo_rotated(custodian, issue, "n-2")
+    custodian._claims.trip_echoes(late)
+    assert trip_generations(state, DEPLOY_KEY) == {older, newer}
+    assert release_next(custodian, issue, "n-3", now=NOW + 5) == Refused("echo_breaker_open")
+    assert trip_generations(state, DEPLOY_KEY) == {older, newer}
+    assert "echo_breaker_reset" not in custodian_reasons(workdir)
+
+
+def test_an_echo_committed_after_a_rotation_and_a_newer_echo_keeps_the_newer_trip(make_custodian, issue, state):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
+    claims = custodian._claims
+    real = claims.trip_echoes
+    entered = threading.Event()
+    resume = threading.Event()
+    calls = []
+
+    def paused(trips):
+        calls.append(trips)
+        if len(calls) == 1:
+            entered.set()
+            assert resume.wait(10)
+        return real(trips)
+
+    claims.trip_echoes = paused
+    late = threading.Thread(target=test_custodian_echo.echo, args=(custodian, token))
+    late.start()
+    assert entered.wait(10)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    echo_rotated(custodian, issue, "n-2")
+    resume.set()
+    late.join(10)
+    assert not late.is_alive()
+    assert len(trip_generations(state, DEPLOY_KEY)) == 2
+    assert release_next(custodian, issue, "n-3", now=NOW + 5) == Refused("echo_breaker_open")
+    test_custodian_echo.put(state, DEPLOY_KEY, b"Bearer third-secret-value")
+    assert isinstance(release_next(custodian, issue, "n-4", now=NOW + 6), Released)
+    assert trip_generations(state, DEPLOY_KEY) == set()
