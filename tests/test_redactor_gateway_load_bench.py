@@ -666,7 +666,7 @@ class IdleStrings:
     def __init__(self, solo):
         self.solo = solo
 
-    def scan(self, result, wanted):
+    def scan(self, result, wanted, tenant):
         time.sleep(self.solo[min(self.solo, key=lambda size: abs(size - len(result)))])
         return b"", None
 

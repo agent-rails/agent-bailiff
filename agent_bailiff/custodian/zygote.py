@@ -12,19 +12,21 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import IO
 
 from agent_bailiff import scan_worker
 from agent_bailiff.custodian.scan_workers import (
     ADDRESS_SPACE_BYTES,
     EXIT_WAIT,
+    FAILURE_LOG_INTERVAL,
     MAX_READY_BYTES,
     MAX_REPLACE_DOUBLINGS,
     REPLACE_BACKOFF,
     START_DEADLINE,
     ScanWorkerFailed,
 )
+from agent_bailiff.reported_count import ReportedCount
 from agent_bailiff.scan_worker import HEAD_BYTES, LENGTH, READY
 from agent_bailiff.scan_zygote import FORK, PID
 from agent_bailiff.strict_json import parse_strict_json
@@ -33,6 +35,9 @@ assert sys.platform == "linux", "the scan zygote runs only on Linux"
 
 PR_SET_CHILD_SUBREAPER = 36
 WAIT_BUCKETS = 16
+ROTATE_FORKS = 128
+ROTATE_AGE = 60.0
+FAILURE_ROTATION_INTERVAL = 1.0
 BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_zygote; "
     "sys.exit(scan_zygote.main(sys.argv[1:]))"
@@ -137,6 +142,8 @@ class Zygote:
         self.process = process
         self.control = control
         self.generation = generation
+        self.forks = 0
+        self.started = 0.0
         self.pidfd = os.pidfd_open(process.pid)
 
     def request(self, fds: tuple[int, int]) -> int:
@@ -204,8 +211,10 @@ class Zygote:
 
 
 class ZygoteLauncher:
-    def __init__(self, command: Sequence[str]) -> None:
+    def __init__(self, command: Sequence[str], clock: Callable[[], float] = time.monotonic) -> None:
         self._command = tuple(command)
+        self._clock = clock
+        self._on_rotated: Callable[[int], None] = _unrotated
         self._fork_lock = threading.Lock()
         self._swapped = threading.Condition(self._fork_lock)
         self._children = Children()
@@ -214,6 +223,10 @@ class ZygoteLauncher:
         self._generation = 0
         self._troubles = 0
         self._building: threading.Thread | None = None
+        self._failure_pending = False
+        self._last_failure_rotation = -math.inf
+        self._failure_rotations = 0
+        self._builds_refused = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
         self._closing = threading.Event()
         self._closed = False
         self._waits = [0] * WAIT_BUCKETS
@@ -223,12 +236,13 @@ class ZygoteLauncher:
         self._sweep_max = 0.0
         self._zygote_starts = 0
 
-    def start(self, deadline: float) -> None:
+    def start(self, deadline: float, on_rotated: Callable[[int], None]) -> None:
         if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
             raise ValueError(
                 "scan zygote needs SIGCHLD at its default disposition so that only the custodian's own "
                 "waits reap scan workers"
             )
+        self._on_rotated = on_rotated
         set_subreaper()
         zygote = self._started_zygote(deadline, self._generation)
         with self._fork_lock:
@@ -256,6 +270,11 @@ class ZygoteLauncher:
             raise ScanWorkerFailed("scan worker fork outlasted the caller deadline; the worker was retired")
         return process, generation
 
+    def failed(self) -> None:
+        with self._fork_lock:
+            self._failure_pending = True
+            self._rotate_for_failure()
+
     def close(self) -> None:
         with self._fork_lock:
             self._closed = True
@@ -278,6 +297,7 @@ class ZygoteLauncher:
         with self._fork_lock:
             return {
                 "zygote_starts": self._zygote_starts,
+                "failure_rotations": self._failure_rotations,
                 "forks": self._forks,
                 "fork_lock_wait_p99_ms": _bucket_p99(self._waits),
                 "sweeps": self._sweeps,
@@ -294,6 +314,7 @@ class ZygoteLauncher:
         try:
             self._record_wait(time.monotonic() - began)
             zygote = self._current_zygote(deadline)
+            self._rotate_if_due(zygote)
             try:
                 pid = zygote.request(theirs)
                 if pid == 0:
@@ -303,6 +324,7 @@ class ZygoteLauncher:
             except ZygoteDied as error:
                 self._bury(zygote)
                 raise ScanWorkerFailed(f"scan zygote {error}; a new zygote is being started") from error
+            zygote.forks += 1
             self._forks += 1
             self._troubles = 0
             return process, zygote.generation
@@ -313,10 +335,23 @@ class ZygoteLauncher:
         while self._current is None:
             if self._closed:
                 raise ScanWorkerFailed("scan workers are closed")
-            self._request_build()
+            self._request_build(after_death=True)
             if not self._swapped.wait(max(0.0, deadline - time.monotonic())):
                 raise ScanWorkerFailed("no scan zygote was running before the deadline")
         return self._current
+
+    def _rotate_if_due(self, zygote: Zygote) -> None:
+        self._rotate_for_failure()
+        if zygote.forks >= ROTATE_FORKS or self._clock() - zygote.started >= ROTATE_AGE:
+            self._request_build()
+
+    def _rotate_for_failure(self) -> None:
+        if not self._failure_pending or self._clock() - self._last_failure_rotation < FAILURE_ROTATION_INTERVAL:
+            return
+        if self._request_build():
+            self._failure_pending = False
+            self._last_failure_rotation = self._clock()
+            self._failure_rotations += 1
 
     def _registered(self, pid: int, ours: tuple[IO[bytes], IO[bytes]]) -> ForkedProcess:
         with self._children.lock:
@@ -345,18 +380,23 @@ class ZygoteLauncher:
         self._zygote_pids.discard(zygote.process.pid)
         self._sweep()
         self._troubles += 1
-        self._request_build()
+        self._request_build(after_death=True)
 
-    def _request_build(self) -> None:
-        if self._building is not None or self._closed:
-            return
-        builder = threading.Thread(target=self._build, args=(self._troubles,), daemon=True)
+    def _request_build(self, after_death: bool = False) -> bool:
+        if self._closed:
+            return False
+        if self._building is not None:
+            return True
+        builder = threading.Thread(target=self._build, args=(self._troubles if after_death else 0,), daemon=True)
         try:
             builder.start()
         except RuntimeError as error:
-            logger.warning("scan zygote restart not started: %s", error)
-            return
+            due = self._builds_refused.add()
+            if due is not None:
+                logger.warning("%d scan zygote builds not started (%d since start), the last: %s", *due, error)
+            return False
         self._building = builder
+        return True
 
     def _build(self, troubles: int) -> None:
         try:
@@ -374,15 +414,22 @@ class ZygoteLauncher:
                     troubles += 1
                     continue
                 with self._fork_lock:
-                    if not self._closed:
+                    closed = self._closed
+                    if not closed:
                         self._generation = generation
-                        self._current = zygote
+                        old, self._current = self._current, zygote
                         self._sweep()
                         self._swapped.notify_all()
-                        return
-                zygote.close()
-                with self._fork_lock:
-                    self._zygote_pids.discard(zygote.process.pid)
+                if closed:
+                    zygote.close()
+                    self._forget(zygote.process.pid)
+                    return
+                try:
+                    self._on_rotated(generation)
+                finally:
+                    if old is not None:
+                        old.close()
+                        self._forget(old.process.pid)
                 return
         finally:
             with self._fork_lock:
@@ -424,6 +471,7 @@ class ZygoteLauncher:
             raise
         try:
             zygote.await_ready(deadline)
+            zygote.started = self._clock()
         except ZygoteDied as error:
             zygote.kill()
             self._forget(process.pid)
@@ -502,6 +550,10 @@ def _bucket_p99(buckets: list[int]) -> float:
         if seen >= needed:
             return float(2**index)
     return float(2 ** (WAIT_BUCKETS - 1))
+
+
+def _unrotated(generation: int) -> None:
+    raise AssertionError("scan zygote rotated before its launcher started")
 
 
 def _backoff(troubles: int) -> float:

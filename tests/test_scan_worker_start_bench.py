@@ -29,6 +29,7 @@ MAX_STARTS = 10_000
 MAX_BUSY_PROCESSES = 64
 MAX_CLIENTS = 64
 MAX_RESULTS = 100_000
+TENANT = "tenant-a"
 RESULT = b'{"content": [{"type": "text", "text": "deployed say twelve chars to staging"}]}'
 RESULT_STRINGS = b"content\0type\0text\0text\0deployed say twelve chars to staging"
 LABEL_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -77,7 +78,7 @@ def cpu_seconds():
 def scanned(workers, count, failures):
     try:
         for _ in range(count):
-            if workers.strings(RESULT) != RESULT_STRINGS:
+            if workers.strings(RESULT, TENANT) != RESULT_STRINGS:
                 failures.append("wrong strings")
     except Exception as error:
         failures.append(repr(error))

@@ -22,6 +22,7 @@ from agent_bailiff.custodian.scan_workers import (
     ScanWorkerFailed,
     ScanWorkers,
     SpawnLauncher,
+    TenantFailures,
     worker_command,
 )
 from agent_bailiff.scan_filter import FilterUnavailable, status_count
@@ -33,6 +34,7 @@ STUB = str(Path(__file__).with_name("scan_worker_stub.py"))
 STUCK_DEADLINE = 0.5
 UNHURRIED_START = 30.0
 SLACK = 2.5
+TENANT = "tenant-a"
 SMALL = b'{"a": "b"}'
 NEARLY_FULL = json.dumps({"text": "x" * (MAX_RESULT_BYTES - 100)}).encode()
 DIFFERENT_LIMITS = "resolved different code or parse limits than the custodian"
@@ -101,6 +103,44 @@ def stubbed(runs):
         workers.close()
 
 
+class RotatingLauncher(SpawnLauncher):
+    def __init__(self, command):
+        super().__init__(command)
+        self.generation = 0
+        self.failures = 0
+        self.on_rotated = None
+
+    def start(self, deadline, on_rotated):
+        self.on_rotated = on_rotated
+
+    def failed(self):
+        self.failures += 1
+
+    def launch(self, deadline):
+        process, _generation = super().launch(deadline)
+        return process, self.generation
+
+    def rotate(self):
+        self.generation += 1
+        self.on_rotated(self.generation)
+
+
+@pytest.fixture
+def rotating(runs):
+    opened = []
+
+    def start(*behaviours, count=1):
+        launcher = RotatingLauncher(stub_command(runs, behaviours))
+        workers = ScanWorkers(count, start_deadline=UNHURRIED_START, confined=False, launcher=launcher)
+        opened.append(workers)
+        workers.start()
+        return workers, launcher
+
+    yield start
+    for workers in opened:
+        workers.close()
+
+
 def started(runs):
     return len(os.listdir(runs))
 
@@ -153,7 +193,7 @@ def failures_of(workers, result):
 
     def scan():
         try:
-            workers.strings(result)
+            workers.strings(result, TENANT)
         except ScanWorkerFailed as error:
             failures.append(str(error))
 
@@ -184,13 +224,90 @@ def test_closing_spawned_workers_logs_their_stats(stubbed, caplog):
     assert 'scan worker stats: {"on_demand_starts": 0}' in caplog.messages
 
 
+def test_tenant_budget_window_expires():
+    failures = TenantFailures()
+    for second in (0.0, 10.0, 20.0):
+        assert not failures.over(TENANT, second)
+        failures.charge(TENANT, second)
+    assert failures.over(TENANT, 59.9)
+    assert not failures.over("tenant-b", 59.9)
+    assert not failures.over(TENANT, 60.0)
+    failures.charge(TENANT, 60.0)
+    assert not failures.over(TENANT, 60.0)
+
+
+def test_tenant_budget_prunes_ended_windows_on_each_charge():
+    failures = TenantFailures()
+    failures.charge(TENANT, 0.0)
+    failures.charge("tenant-b", 30.0)
+    failures.charge("tenant-c", 61.0)
+    assert set(failures._windows) == {"tenant-b", "tenant-c"}
+
+
+def test_tenant_over_budget_refused_without_rotation(rotating, runs):
+    workers, launcher = rotating(*["sigsys_at_scan"] * 3)
+    for _ in range(3):
+        with pytest.raises(ScanWorkerFailed, match=r"the child hit the scan filter \(unlisted syscall\)$"):
+            workers.strings(SMALL, TENANT)
+    assert launcher.failures == 3
+    assert kinds(settled(workers)) == [ScanWorker]
+    with pytest.raises(ScanWorkerFailed, match="^scan worker not used: the tenant is over its scan failure budget$"):
+        workers.strings(SMALL, TENANT)
+    assert launcher.failures == 3
+    assert started(runs) == 4
+    assert workers.strings(SMALL, "tenant-b") == b"a\0b"
+
+
+def test_unreadable_results_charge_no_tenant_and_request_no_rotation(rotating):
+    workers, launcher = rotating()
+    for _ in range(4):
+        with pytest.raises(ResultUnreadable):
+            workers.strings(b"[1]", TENANT)
+    assert launcher.failures == 0
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+
+
+def test_start_failure_charges_no_tenant(rotating):
+    workers, launcher = rotating("serve", "dies_at_probe", "dies_at_probe")
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    assert settled(workers) == [None]
+    with pytest.raises(ScanWorkerFailed):
+        workers.strings(SMALL, TENANT)
+    assert launcher.failures == 2
+    assert workers._tenant_failures._windows == {}
+
+
+def test_rotation_discards_older_idle_at_swap(rotating, runs):
+    workers, launcher = rotating(count=2)
+    assert [slot.generation for slot in settled(workers)] == [0, 0]
+    launcher.rotate()
+    assert [slot.generation for slot in settled(workers)] == [1, 1]
+    assert gone(runs, 0)
+    assert gone(runs, 1)
+
+
+def test_borrow_discards_late_older_generation(rotating, runs):
+    workers, launcher = rotating()
+    late = workers._idle.get_nowait()
+    launcher.rotate()
+    workers._idle.put(late)
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    assert gone(runs, 0)
+    assert workers._on_demand == 1
+    assert [slot.generation for slot in settled(workers)] == [1]
+
+
 def test_real_workers_return_the_strings_of_a_result(assert_no_child_is_left):
     workers = ScanWorkers(2, start_deadline=UNHURRIED_START, confined=False)
     workers.start()
     try:
-        answers = [workers.strings(b'{"a": "b"}'), workers.strings(b'{"c": ["d"]}'), workers.strings(b"{}")]
+        answers = [
+            workers.strings(b'{"a": "b"}', TENANT),
+            workers.strings(b'{"c": ["d"]}', TENANT),
+            workers.strings(b"{}", TENANT),
+        ]
         assert answers == [b"a\0b", b"c\0d", b""]
-        assert len(workers.strings(NEARLY_FULL)) == len("text") + 1 + MAX_RESULT_BYTES - 100
+        assert len(workers.strings(NEARLY_FULL, TENANT)) == len("text") + 1 + MAX_RESULT_BYTES - 100
     finally:
         workers.close()
     assert_no_child_is_left()
@@ -211,18 +328,18 @@ def test_a_deadline_that_is_not_a_finite_positive_number_is_refused(argument, se
 
 def test_a_readable_result_retires_its_worker_and_a_replacement_refills_the_slot(stubbed, runs):
     workers = stubbed()
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert gone(runs, 0)
     assert kinds(settled(workers)) == [ScanWorker]
     assert started(runs) == 2
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert gone(runs, 1)
 
 
 def test_an_unreadable_result_retires_its_worker_and_a_replacement_refills_the_slot(stubbed, runs):
     workers = stubbed()
     with pytest.raises(ResultUnreadable):
-        workers.strings(b"[1]")
+        workers.strings(b"[1]", TENANT)
     assert gone(runs, 0)
     assert kinds(settled(workers)) == [ScanWorker]
     assert started(runs) == 2
@@ -236,10 +353,10 @@ def test_a_replacement_thread_that_cannot_start_gives_its_slot_back_empty(stubbe
 
     with monkeypatch.context() as patched:
         patched.setattr(threading.Thread, "start", refuse)
-        assert workers.strings(SMALL) == b"a\0b"
+        assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert settled(workers) == [None]
     assert "the last: scan worker replacement not started: can't start new thread" in caplog.text
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert kinds(settled(workers)) == [ScanWorker]
     assert started(runs) == 3
 
@@ -252,10 +369,10 @@ def test_a_replacement_whose_child_cannot_start_gives_its_slot_back_empty(stubbe
 
     with monkeypatch.context() as patched:
         patched.setattr(subprocess, "Popen", refuse)
-        assert workers.strings(SMALL) == b"a\0b"
+        assert workers.strings(SMALL, TENANT) == b"a\0b"
         assert settled(workers) == [None]
     assert f"the last: scan worker could not be started: {os.strerror(errno.EAGAIN)}" in caplog.text
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert kinds(settled(workers)) == [ScanWorker]
     assert started(runs) == 3
 
@@ -277,11 +394,11 @@ def test_an_unexpected_error_in_a_replacement_gives_its_slot_back_empty_and_reac
     with monkeypatch.context() as patched:
         patched.setattr(ScanWorker, "await_ready", exhausted)
         patched.setattr(threading, "excepthook", hook)
-        assert workers.strings(SMALL) == b"a\0b"
+        assert workers.strings(SMALL, TENANT) == b"a\0b"
         assert settled(workers) == [None]
         assert hooked.wait(10)
     assert raised == [MemoryError]
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert kinds(settled(workers)) == [ScanWorker]
 
 
@@ -289,7 +406,7 @@ def test_closing_while_a_replacement_starts_returns_once_it_ends_without_a_warni
     stubbed, runs, caplog, assert_no_child_is_left
 ):
     workers = stubbed("serve", "hang")
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     eventually(lambda: started(runs) == 2 and notes(runs, 1))
     began = time.monotonic()
     workers.close()
@@ -314,7 +431,7 @@ def test_replacements_back_off_after_consecutive_failures_and_reset_after_a_star
 
     monkeypatch.setattr(workers, "_closing", Recording())
     for _ in range(8):
-        assert workers.strings(SMALL) == b"a\0b"
+        assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert kinds(settled(workers)) == [ScanWorker]
     assert waits == [0.125, 0.25, 0.5, 1.0, 2.0, 2.0]
     assert started(runs) == 15
@@ -323,9 +440,9 @@ def test_replacements_back_off_after_consecutive_failures_and_reset_after_a_star
 def test_closing_during_a_replacement_backoff_does_not_wait_it_out(stubbed, runs, monkeypatch, assert_no_child_is_left):
     monkeypatch.setattr(scan_workers, "REPLACE_BACKOFF", 30.0)
     workers = stubbed("serve", "exits_before_ready")
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert settled(workers) == [None]
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     began = time.monotonic()
     workers.close()
     assert time.monotonic() - began < SLACK
@@ -352,11 +469,11 @@ def test_a_worker_that_breaks_the_exchange_fails_the_scan_and_the_next_result_re
     workers = stubbed(behaviour, deadline=STUCK_DEADLINE)
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match=f"^scan worker {problem}$"):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     assert time.monotonic() - began < STUCK_DEADLINE + SLACK
     assert gone(runs, 0)
-    assert workers.strings(SMALL) == b"a\0b"
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     settled(workers)
     assert started(runs) == 4
 
@@ -365,7 +482,7 @@ def test_a_worker_that_does_not_read_fails_the_scan_at_the_deadline(stubbed, run
     workers = stubbed("idle", deadline=STUCK_DEADLINE)
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="write passed the deadline; the child was still running"):
-        workers.strings(NEARLY_FULL)
+        workers.strings(NEARLY_FULL, TENANT)
     assert STUCK_DEADLINE <= time.monotonic() - began < STUCK_DEADLINE + SLACK
     settled(workers)
     assert started(runs) == 2
@@ -375,7 +492,7 @@ def test_a_failing_worker_returns_its_refusal_at_the_deadline_without_waiting_fo
     workers = stubbed("never_replies", "hang", deadline=STUCK_DEADLINE)
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="^scan worker reply passed the deadline"):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     assert time.monotonic() - began < STUCK_DEADLINE + 0.3
 
 
@@ -402,10 +519,10 @@ def test_an_interrupt_right_after_a_worker_is_borrowed_gives_its_slot_back(stubb
     with monkeypatch.context() as patched:
         patched.setattr(ScanWorker, "reusable", interrupt)
         with pytest.raises(KeyboardInterrupt):
-            workers.strings(SMALL)
+            workers.strings(SMALL, TENANT)
     assert kinds(settled(workers)) == [ScanWorker]
     assert started(runs) == 1
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
 
 
 def test_an_interrupt_right_after_a_worker_is_taken_from_the_queue_gives_its_slot_back(stubbed, runs, monkeypatch):
@@ -425,11 +542,11 @@ def test_an_interrupt_right_after_a_worker_is_taken_from_the_queue_gives_its_slo
 
     workers._idle = Interrupting()
     with pytest.raises(KeyboardInterrupt):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     monkeypatch.setattr(time, "monotonic", clock)
     assert kinds(settled(workers)) == [ScanWorker]
     assert started(runs) == 1
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
 
 
 def test_a_result_that_waited_for_a_worker_scans_within_the_rest_of_its_deadline(stubbed, runs, monkeypatch):
@@ -449,7 +566,7 @@ def test_a_result_that_waited_for_a_worker_scans_within_the_rest_of_its_deadline
     monkeypatch.setattr(ScanWorker, "strings", hold_first)
     holder, failures = failures_of(workers, SMALL)
     assert held.wait(10)
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     holder.join(timeout=10)
     assert failures == []
     assert budgets[0] > budget - wait / 2
@@ -482,7 +599,7 @@ def test_a_worker_started_for_a_result_that_waited_starts_within_the_rest_of_its
     assert held.wait(10)
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="^scan worker ready frame passed the deadline"):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     elapsed = time.monotonic() - began
     holder.join(timeout=10)
     assert failures == ["scan worker closed its output; the child exited with status 7"]
@@ -504,17 +621,17 @@ def test_a_worker_borrowed_after_the_deadline_is_given_back_unused(stubbed, runs
 
     workers._idle = Late()
     with pytest.raises(ScanWorkerFailed, match="^no scan worker became idle before the deadline$"):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     assert kinds(settled(workers)) == [ScanWorker]
     assert started(runs) == 1
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
 
 
 def test_a_result_with_too_little_of_its_deadline_left_starts_no_worker_and_gives_the_slot_back(stubbed, runs):
     left = 0.2
     workers = stubbed("exits_mid_reply", "exits_before_ready", deadline=1.0)
     with pytest.raises(ScanWorkerFailed, match="closed its output"):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     assert settled(workers) == [None]
     idle = workers._idle
 
@@ -527,10 +644,10 @@ def test_a_result_with_too_little_of_its_deadline_left_starts_no_worker_and_give
     workers._idle = Late()
     refusal = r"^scan worker not started: \d+ ms of the deadline left, under the 300 ms a start needs$"
     with pytest.raises(ScanWorkerFailed, match=refusal):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     assert settled(workers) == [None]
     assert started(runs) == 2
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     settled(workers)
     assert started(runs) == 4
 
@@ -539,7 +656,7 @@ def test_a_worker_killed_while_idle_is_replaced_before_the_next_result(stubbed, 
     workers = stubbed()
     os.kill(pid(runs, 0), signal.SIGKILL)
     os.waitid(os.P_PID, pid(runs, 0), os.WEXITED | os.WNOWAIT)
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     settled(workers)
     assert started(runs) == 3
     assert "idle scan worker was replaced before use; the child was killed by signal 9" in caplog.text
@@ -548,7 +665,7 @@ def test_a_worker_killed_while_idle_is_replaced_before_the_next_result(stubbed, 
 def test_the_failure_warning_names_how_the_child_ended(stubbed, caplog):
     workers = stubbed("exits_mid_reply")
     with pytest.raises(ScanWorkerFailed):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     warning = "1 scan worker failures (1 since start), the last: scan worker closed its output; the child exited"
     assert warning in caplog.text
 
@@ -557,7 +674,7 @@ def test_failure_warnings_are_rate_limited(stubbed, caplog):
     workers = stubbed("exits_mid_reply", "exits_mid_reply", "exits_mid_reply")
     for _ in range(3):
         with pytest.raises(ScanWorkerFailed):
-            workers.strings(SMALL)
+            workers.strings(SMALL, TENANT)
     assert caplog.text.count("scan worker failures") == 1
 
 
@@ -651,10 +768,10 @@ def test_the_production_start_deadline_is_two_seconds_and_fails_a_silent_start(r
 def test_a_replacement_that_fails_to_start_leaves_an_empty_slot_the_next_result_fills(stubbed, runs):
     workers = stubbed("exits_mid_reply", "exits_before_ready")
     with pytest.raises(ScanWorkerFailed, match="closed its output; the child exited with status 7"):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     assert settled(workers) == [None]
     assert workers._failures._total == 2
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert kinds(settled(workers)) == [ScanWorker]
     assert started(runs) == 4
 
@@ -664,9 +781,9 @@ def test_an_unexpected_error_in_a_scan_does_not_leak_the_worker(stubbed, runs, m
     with monkeypatch.context() as patched:
         patched.setattr(ScanWorker, "strings", lambda self, result, deadline: 1 / 0)
         with pytest.raises(ZeroDivisionError):
-            workers.strings(SMALL)
+            workers.strings(SMALL, TENANT)
     assert gone(runs, 0)
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     settled(workers)
     assert started(runs) == 3
 
@@ -688,7 +805,7 @@ def test_a_result_with_every_worker_busy_fails_at_the_deadline(stubbed, runs, mo
     held.wait()
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="no scan worker became idle before the deadline"):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
     assert STUCK_DEADLINE <= time.monotonic() - began < STUCK_DEADLINE + SLACK
     release.set()
     holder.join(timeout=10)
@@ -705,7 +822,7 @@ def test_closing_during_a_scan_fails_it_and_starts_no_replacement(stubbed, runs,
     assert started(runs) == 2
     assert_no_child_is_left()
     with pytest.raises(ScanWorkerFailed, match="scan workers are closed"):
-        workers.strings(SMALL)
+        workers.strings(SMALL, TENANT)
 
 
 def test_closing_while_a_worker_is_being_started_returns_after_that_child_is_reaped(
@@ -743,10 +860,10 @@ def test_killing_and_replacing_workers_leaks_no_descriptor(stubbed, runs):
     cycles = 200
     workers = stubbed(*["exits_mid_reply"] * cycles)
     before = len(os.listdir("/dev/fd"))
-    for _ in range(cycles):
+    for cycle in range(cycles):
         with pytest.raises(ScanWorkerFailed):
-            workers.strings(SMALL)
-    assert workers.strings(SMALL) == b"a\0b"
+            workers.strings(SMALL, f"tenant-{cycle}")
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     settled(workers)
     assert len(os.listdir("/dev/fd")) == before
     assert started(runs) == cycles + 2
@@ -763,8 +880,8 @@ def test_a_result_that_needs_more_than_the_address_space_cap_fails_and_the_worke
     workers.start()
     try:
         with pytest.raises(ScanWorkerFailed, match="closed its output; the child exited with status 70"):
-            workers.strings(b'{"a":[' + b",".join([b"{}"] * 600_000) + b"]}")
-        assert workers.strings(SMALL) == b"a\0b"
+            workers.strings(b'{"a":[' + b",".join([b"{}"] * 600_000) + b"]}", TENANT)
+        assert workers.strings(SMALL, TENANT) == b"a\0b"
     finally:
         workers.close()
     assert_no_child_is_left()
@@ -783,10 +900,10 @@ def test_real_workers_locate_the_strings_of_a_result_only_when_its_strings_are_w
     workers.start()
     try:
         strings = b"a\0b\0twelve chars\0x\0say twelve chars"
-        assert workers.scan(ECHO, wanted) == (strings, ECHO_LOCATED)
-        assert workers.scan(SMALL, wanted) == (b"a\0b", None)
+        assert workers.scan(ECHO, wanted, TENANT) == (strings, ECHO_LOCATED)
+        assert workers.scan(SMALL, wanted, TENANT) == (b"a\0b", None)
         with pytest.raises(ResultUnreadable):
-            workers.scan(b"[]", wanted)
+            workers.scan(b"[]", wanted, TENANT)
     finally:
         workers.close()
     assert_no_child_is_left()
@@ -808,10 +925,10 @@ def test_a_worker_that_fails_the_locate_fails_the_scan_and_the_next_result_repla
     workers = stubbed(behaviour, deadline=STUCK_DEADLINE)
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match=f"^scan worker {problem}$"):
-        workers.scan(ECHO, wanted)
+        workers.scan(ECHO, wanted, TENANT)
     assert time.monotonic() - began < STUCK_DEADLINE + SLACK
     assert gone(runs, 0)
-    assert workers.scan(ECHO, wanted) == (b"a\0b\0twelve chars\0x\0say twelve chars", ECHO_LOCATED)
+    assert workers.scan(ECHO, wanted, TENANT) == (b"a\0b\0twelve chars\0x\0say twelve chars", ECHO_LOCATED)
     settled(workers)
     assert started(runs) == 3
 
@@ -823,9 +940,9 @@ def test_a_wanted_check_that_raises_retires_the_worker(stubbed, runs):
         raise RuntimeError("boom")
 
     with pytest.raises(RuntimeError):
-        workers.scan(ECHO, explode)
+        workers.scan(ECHO, explode, TENANT)
     assert gone(runs, 0)
-    assert workers.scan(SMALL, wanted) == (b"a\0b", None)
+    assert workers.scan(SMALL, wanted, TENANT) == (b"a\0b", None)
 
 
 ECHO_STRINGS = b"a\0b\0twelve chars\0x\0say twelve chars"
@@ -849,8 +966,8 @@ def test_a_worker_killed_by_sigsys_is_reported_as_hitting_the_scan_filter(stubbe
     with pytest.raises(
         ScanWorkerFailed, match=r"^scan worker closed its output; the child hit the scan filter \(unlisted syscall\)$"
     ):
-        workers.strings(SMALL)
-    assert workers.strings(SMALL) == b"a\0b"
+        workers.strings(SMALL, TENANT)
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
 
 
 @linux
@@ -861,8 +978,8 @@ def test_confined_real_workers_carry_one_filter_more_than_the_custodian(assert_n
         (worker,) = settled(workers)
         filters = status_count(str(worker._process.pid), "Seccomp_filters")
         assert filters == status_count("self", "Seccomp_filters") + 1
-        assert workers.scan(ECHO, wanted) == (ECHO_STRINGS, ECHO_LOCATED)
-        assert workers.strings(b"{}") == b""
+        assert workers.scan(ECHO, wanted, TENANT) == (ECHO_STRINGS, ECHO_LOCATED)
+        assert workers.strings(b"{}", TENANT) == b""
     finally:
         workers.close()
     assert_no_child_is_left()
@@ -929,7 +1046,7 @@ def test_a_confined_worker_that_makes_an_unlisted_syscall_is_reported_as_hitting
             ScanWorkerFailed,
             match=r"^scan worker closed its output; the child hit the scan filter \(unlisted syscall\)$",
         ):
-            workers.scan(ECHO, wanted)
+            workers.scan(ECHO, wanted, TENANT)
     finally:
         workers.close()
     assert_no_child_is_left()

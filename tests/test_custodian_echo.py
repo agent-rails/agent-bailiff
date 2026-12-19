@@ -289,9 +289,11 @@ class FixedStrings:
         self.answer = answer
         self.located = located
         self.results = []
+        self.tenants = []
 
-    def scan(self, result, wanted):
+    def scan(self, result, wanted, tenant):
         self.results.append(result)
+        self.tenants.append(tenant)
         if isinstance(self.answer, Exception):
             raise self.answer
         if not wanted(self.answer):
@@ -579,6 +581,7 @@ def test_a_result_without_an_echo_passes_without_the_in_process_scan(make_custod
     result = call_result("deployed")
     assert check_response(custodian, token, result, NOW + 2) == ResponseChecked(None)
     assert strings.results == [result]
+    assert strings.tenants == [TENANT]
     assert [entry.decision for entry in custodian_entries(workdir)] == ["release"]
 
 

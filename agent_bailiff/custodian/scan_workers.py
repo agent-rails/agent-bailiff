@@ -40,6 +40,8 @@ EXIT_WAIT = 0.2
 FAILURE_LOG_INTERVAL = 10.0
 REPLACE_BACKOFF = 0.125
 MAX_REPLACE_DOUBLINGS = 4
+TENANT_FAILURE_LIMIT = 3
+TENANT_FAILURE_WINDOW = 60.0
 START_PROBE = b'{"probe": ["start"]}'
 START_PROBE_STRINGS = b"probe\0start"
 FRAME_NAMES = {READY: "ready", TEXT: "text", LOCATED: "located"}
@@ -83,9 +85,11 @@ class WorkerProcess(Protocol):
 
 
 class Launcher(Protocol):
-    def start(self, deadline: float) -> None: ...
+    def start(self, deadline: float, on_rotated: Callable[[int], None]) -> None: ...
 
     def launch(self, deadline: float) -> tuple[WorkerProcess, int]: ...
+
+    def failed(self) -> None: ...
 
     def close(self) -> None: ...
 
@@ -96,7 +100,10 @@ class SpawnLauncher:
     def __init__(self, command: Sequence[str]) -> None:
         self._command = tuple(command)
 
-    def start(self, deadline: float) -> None:
+    def start(self, deadline: float, on_rotated: Callable[[int], None]) -> None:
+        return
+
+    def failed(self) -> None:
         return
 
     def close(self) -> None:
@@ -121,6 +128,25 @@ class SpawnLauncher:
         except OSError as error:
             raise ScanWorkerFailed(f"scan worker could not be started: {error.strerror}") from error
         return process, 0
+
+
+class TenantFailures:
+    def __init__(self, limit: int = TENANT_FAILURE_LIMIT, window: float = TENANT_FAILURE_WINDOW) -> None:
+        self._limit = limit
+        self._window = window
+        self._lock = threading.Lock()
+        self._windows: dict[str, tuple[float, int]] = {}
+
+    def over(self, tenant: str, now: float) -> bool:
+        with self._lock:
+            began, count = self._windows.get(tenant, (now, 0))
+            return count >= self._limit and now - began < self._window
+
+    def charge(self, tenant: str, now: float) -> None:
+        with self._lock:
+            self._windows = {name: kept for name, kept in self._windows.items() if now - kept[0] < self._window}
+            began, count = self._windows.get(tenant, (now, 0))
+            self._windows[tenant] = (began, count + 1)
 
 
 class ScanWorker:
@@ -314,22 +340,24 @@ class ScanWorkers:
         self._idle: queue.SimpleQueue[ScanWorker | None] = queue.SimpleQueue()
         self._failures = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
         self._on_demand = 0
+        self._rotated = 0
+        self._tenant_failures = TenantFailures()
 
     def start(self) -> None:
         try:
-            self._launcher.start(time.monotonic() + self._start_deadline)
+            self._launcher.start(time.monotonic() + self._start_deadline, self._discard_older)
             for _ in range(self._count):
                 self._give_back(self._started(time.monotonic() + self._start_deadline))
         except BaseException:
             self.close()
             raise
 
-    def strings(self, result: bytes) -> bytes:
-        return self.scan(result, _nothing_wanted)[0]
+    def strings(self, result: bytes, tenant: str) -> bytes:
+        return self.scan(result, _nothing_wanted, tenant)[0]
 
-    def scan(self, result: bytes, wanted: Callable[[bytes], bool]) -> tuple[bytes, bytes | None]:
+    def scan(self, result: bytes, wanted: Callable[[bytes], bool], tenant: str) -> tuple[bytes, bytes | None]:
         try:
-            return self._scanned(result, wanted)
+            return self._scanned(result, wanted, tenant)
         except ScanWorkerFailed as error:
             self._report(str(error))
             raise
@@ -360,12 +388,19 @@ class ScanWorkers:
                 stats = {"on_demand_starts": self._on_demand} | self._launcher.stats()
             logger.info("scan worker stats: %s", json.dumps(stats, sort_keys=True))
 
-    def _scanned(self, result: bytes, wanted: Callable[[bytes], bool]) -> tuple[bytes, bytes | None]:
+    def _scanned(self, result: bytes, wanted: Callable[[bytes], bool], tenant: str) -> tuple[bytes, bytes | None]:
+        if self._tenant_failures.over(tenant, time.monotonic()):
+            raise ScanWorkerFailed("scan worker not used: the tenant is over its scan failure budget")
         deadline = time.monotonic() + self._deadline
         slot = self._borrowed(deadline)
         used = False
         try:
-            if slot is not None and not slot.reusable():
+            with self._lock:
+                rotated = self._rotated
+            if slot is not None and slot.generation < rotated:
+                older, slot = slot, None
+                self._retire(older)
+            elif slot is not None and not slot.reusable():
                 stale, slot = slot, None
                 self._retire(stale)
                 self._report(f"idle scan worker was replaced before use; the child {stale.exit()}")
@@ -384,6 +419,10 @@ class ScanWorkers:
             try:
                 strings = worker.strings(result, deadline)
                 return strings, worker.locate(result, deadline) if wanted(strings) else None
+            except ScanWorkerFailed:
+                self._tenant_failures.charge(tenant, time.monotonic())
+                self._launcher.failed()
+                raise
             finally:
                 try:
                     self._retire(worker)
@@ -392,6 +431,25 @@ class ScanWorkers:
         finally:
             if not used:
                 self._give_back(slot)
+
+    def _discard_older(self, generation: int) -> None:
+        with self._lock:
+            self._rotated = max(self._rotated, generation)
+        slots = []
+        while True:
+            try:
+                slots.append(self._idle.get_nowait())
+            except queue.Empty:
+                break
+        older = [slot for slot in slots if slot is not None and slot.generation < generation]
+        for slot in slots:
+            if slot not in older:
+                self._give_back(slot)
+        for worker in older:
+            try:
+                self._retire(worker)
+            finally:
+                self._replace()
 
     def _replace(self) -> None:
         with self._lock:
@@ -489,7 +547,11 @@ class ScanWorkers:
         try:
             if closed:
                 raise ScanWorkerFailed("scan workers are closed")
-            worker.await_ready(deadline, self._filters)
+            try:
+                worker.await_ready(deadline, self._filters)
+            except ScanWorkerFailed:
+                self._launcher.failed()
+                raise
         except BaseException:
             self._retire(worker)
             raise

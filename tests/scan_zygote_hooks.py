@@ -14,6 +14,7 @@ from agent_bailiff import scan_worker, scan_zygote  # noqa: E402
 HOOKS = dict(hook.partition("=")[::2] for hook in filter(None, sys.argv[2].split(",")))
 PR_GET_DUMPABLE = 3
 LOWERED_SOFT = 64
+SLOW_READY = 0.5
 ZYGOTE = os.getpid()
 
 
@@ -36,6 +37,8 @@ def report():
         "oom_score_adj": oom,
         "modules": sorted(name for name in sys.modules if name.startswith("agent_bailiff")),
         "environ": dict(os.environ),
+        "hash": hash("abc"),
+        "libc": ctypes.cast(libc.printf, ctypes.c_void_p).value,
     }
 
 
@@ -69,6 +72,25 @@ if "thread" in HOOKS:
 
 if "opening" in HOOKS:
     scan_worker.locate_strings = lambda result: open(scan_worker.__file__, "rb").read()
+
+if "marker" in HOOKS:
+    collect_strings = scan_worker.collect_strings
+
+    def opening_on_marker(result):
+        if b"hostile" in result:
+            open(scan_worker.__file__, "rb").read()
+        return collect_strings(result)
+
+    scan_worker.collect_strings = opening_on_marker
+
+if "slow_ready" in HOOKS:
+    parse_limits = scan_zygote.parse_limits
+
+    def slow_limits():
+        time.sleep(SLOW_READY)
+        return parse_limits()
+
+    scan_zygote.parse_limits = slow_limits
 
 FIXED_REPLIES = {"pid_zero": lambda: 0, "own_pid": os.getpid, "pid_one": lambda: 1}
 fixed = [reply for name, reply in FIXED_REPLIES.items() if name in HOOKS]

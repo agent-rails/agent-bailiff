@@ -32,10 +32,16 @@ HOOKS = str(Path(__file__).with_name("scan_zygote_hooks.py"))
 PR_SET_CHILD_SUBREAPER = 36
 PR_GET_CHILD_SUBREAPER = 37
 WAIT = 10.0
+TENANT = "tenant-a"
 SMALL = b'{"a": "b"}'
 ECHO = b'{"a": "twelve chars", "b": ["x", "say twelve chars"]}'
 NEW_ZYGOTE = r"; a new zygote is being started$"
+HOSTILE = b'{"a": "hostile"}'
+SIGSYS_AT_SCAN = "scan worker closed its output; the child hit the scan filter (unlisted syscall)"
+OVER_BUDGET = "scan worker not used: the tenant is over its scan failure budget"
+SLOW_READY = 0.5
 STATS = {
+    "failure_rotations",
     "forks",
     "fork_lock_wait_p99_ms",
     "on_demand_starts",
@@ -44,6 +50,18 @@ STATS = {
     "sweeps",
     "zygote_starts",
 }
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def unrotated(generation):
+    raise AssertionError(f"rotated to generation {generation}")
 
 
 def wanted(strings):
@@ -111,10 +129,10 @@ def hooked(*hooks):
 def launchers():
     opened = []
 
-    def start(*hooks):
-        launcher = ZygoteLauncher(hooked(*hooks))
+    def start(*hooks, clock=time.monotonic):
+        launcher = ZygoteLauncher(hooked(*hooks), clock)
         opened.append(launcher)
-        launcher.start(time.monotonic() + WAIT)
+        launcher.start(time.monotonic() + WAIT, lambda generation: None)
         return launcher
 
     yield start
@@ -168,6 +186,26 @@ def zygote_pid(launcher):
     return current(launcher).process.pid
 
 
+def building(launcher):
+    with launcher._fork_lock:
+        return launcher._building
+
+
+def rotated_to(launcher, generation):
+    def done():
+        with launcher._fork_lock:
+            built = launcher._current
+            return built is not None and built.generation == generation and launcher._building is None
+
+    eventually(done)
+
+
+def report_of(process):
+    report = line_of(process)
+    assert ended(process) == 0
+    return report
+
+
 def settled(workers):
     with workers._lock:
         assert workers._replaced.wait_for(lambda: workers._replacing == 0, timeout=WAIT)
@@ -188,7 +226,7 @@ def test_start_refuses_when_sigchld_not_default(handler):
     previous = signal.signal(signal.SIGCHLD, handler)
     try:
         with pytest.raises(ValueError, match="^scan zygote needs SIGCHLD at its default disposition"):
-            ZygoteLauncher(hooked()).start(time.monotonic() + WAIT)
+            ZygoteLauncher(hooked()).start(time.monotonic() + WAIT, unrotated)
     finally:
         signal.signal(signal.SIGCHLD, previous)
 
@@ -260,7 +298,7 @@ def test_forked_worker_sigsys_reported(pools):
     with pytest.raises(
         ScanWorkerFailed, match=r"^scan worker closed its output; the child hit the scan filter \(unlisted syscall\)$"
     ):
-        workers.scan(ECHO, wanted)
+        workers.scan(ECHO, wanted, TENANT)
 
 
 def test_zygote_killed_mid_pool(pools):
@@ -272,7 +310,7 @@ def test_zygote_killed_mid_pool(pools):
     def client():
         for _ in range(30):
             try:
-                outcome = workers.strings(SMALL)
+                outcome = workers.strings(SMALL, TENANT)
             except ScanWorkerFailed as error:
                 outcome = error
             with lock:
@@ -288,7 +326,7 @@ def test_zygote_killed_mid_pool(pools):
     assert len(outcomes) == 120
     assert all(outcome == b"a\0b" or isinstance(outcome, ScanWorkerFailed) for outcome in outcomes)
     eventually(lambda: workers._launcher.stats()["zygote_starts"] == 2)
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     slots = settled(workers)
     assert len(slots) == 4
     assert all(isinstance(slot, ScanWorker) for slot in slots)
@@ -301,7 +339,7 @@ def test_slots_equal_count_after_zygote_death(pools):
     old = zygote_pid(workers._launcher)
     os.kill(old, signal.SIGKILL)
     for _ in range(4):
-        assert workers.strings(SMALL) == b"a\0b"
+        assert workers.strings(SMALL, TENANT) == b"a\0b"
     eventually(lambda: workers._launcher.stats()["zygote_starts"] == 2)
     slots = settled(workers)
     assert len(slots) == 2
@@ -505,7 +543,7 @@ def test_zygote_eof_restarts_after_backoff(launchers):
 
 def test_stats_line_at_close(pools, caplog):
     workers = pools(1)
-    assert workers.strings(SMALL) == b"a\0b"
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert len(settled(workers)) == 1
     with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
         workers.close()
@@ -523,3 +561,207 @@ def test_stats_line_at_close(pools, caplog):
 
 def test_unconfined_linux_uses_spawn_launcher():
     assert isinstance(ScanWorkers(1, confined=False)._launcher, scan_workers.SpawnLauncher)
+
+
+def test_rotation_builds_outside_fork_lock(launchers):
+    launcher = launchers("slow_ready")
+    launcher.failed()
+    began = time.monotonic()
+    for _ in range(3):
+        forked = time.monotonic()
+        process, generation = launcher.launch(time.monotonic() + WAIT)
+        assert time.monotonic() - forked < SLOW_READY / 2
+        assert generation == 0
+        assert ended(process) == 0
+    assert time.monotonic() - began < SLOW_READY
+    assert building(launcher) is not None
+    rotated_to(launcher, 1)
+    assert launcher.stats()["zygote_starts"] == 2
+    assert launcher.stats()["forks"] == 3
+
+
+def test_failure_rotation_capped_per_second(launchers):
+    clock = Clock()
+    launcher = launchers(clock=clock)
+    for _ in range(10):
+        launcher.failed()
+        clock.now += 0.09
+    rotated_to(launcher, 1)
+    assert launcher.stats()["failure_rotations"] == 1
+    assert launcher._failure_pending
+    assert ended(launched(launcher)) == 0
+    assert building(launcher) is None
+    assert launcher.stats()["failure_rotations"] == 1
+    clock.now = 1001.0
+    process, generation = launcher.launch(time.monotonic() + WAIT)
+    assert generation == 1
+    assert ended(process) == 0
+    assert launcher.stats()["failure_rotations"] == 2
+    rotated_to(launcher, 2)
+    assert launcher.stats()["zygote_starts"] == 3
+    assert not launcher._failure_pending
+
+
+def test_rotation_requests_coalesce_while_building(launchers):
+    clock = Clock()
+    launcher = launchers("slow_ready", clock=clock)
+    launcher.failed()
+    first = building(launcher)
+    assert first is not None
+    clock.now += 2.0
+    launcher.failed()
+    clock.now += zygote.ROTATE_AGE
+    process, generation = launcher.launch(time.monotonic() + WAIT)
+    assert generation == 0
+    assert ended(process) == 0
+    assert building(launcher) is first
+    assert launcher.stats()["failure_rotations"] == 2
+    rotated_to(launcher, 1)
+    assert launcher.stats()["zygote_starts"] == 2
+
+
+def test_builder_thread_start_failure_marks_pending(launchers, monkeypatch, caplog):
+    launcher = launchers()
+
+    def refuse(thread):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", refuse)
+        with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.zygote"):
+            launcher.failed()
+    assert building(launcher) is None
+    assert launcher._failure_pending
+    assert launcher.stats()["failure_rotations"] == 0
+    assert "1 scan zygote builds not started (1 since start), the last: can't start new thread" in caplog.messages
+    assert ended(launched(launcher)) == 0
+    assert launcher.stats()["failure_rotations"] == 1
+    rotated_to(launcher, 1)
+
+
+def test_rotation_after_128_forks(launchers):
+    assert zygote.ROTATE_FORKS == 128
+    launcher = launchers()
+    for _ in range(128):
+        assert ended(launched(launcher)) == 0
+    assert building(launcher) is None
+    process, generation = launcher.launch(time.monotonic() + WAIT)
+    assert generation == 0
+    assert ended(process) == 0
+    rotated_to(launcher, 1)
+    assert launcher.stats()["zygote_starts"] == 2
+    assert launcher.stats()["failure_rotations"] == 0
+
+
+def test_rotation_after_60_seconds(launchers):
+    assert zygote.ROTATE_AGE == 60.0
+    clock = Clock()
+    launcher = launchers(clock=clock)
+    clock.now += 59.9
+    assert ended(launched(launcher)) == 0
+    assert building(launcher) is None
+    clock.now += 0.1
+    process, generation = launcher.launch(time.monotonic() + WAIT)
+    assert generation == 0
+    assert ended(process) == 0
+    rotated_to(launcher, 1)
+    assert launcher.stats()["zygote_starts"] == 2
+
+
+def test_rotation_closes_the_old_zygote(launchers, no_child_left):
+    launcher = launchers()
+    old = current(launcher)
+    launcher.failed()
+    rotated_to(launcher, 1)
+    assert old.process.returncode == 0
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+
+
+def test_rotation_changes_hash_secret_and_libc_address(launchers):
+    launcher = launchers("report")
+    first = report_of(launched(launcher))
+    second = report_of(launched(launcher))
+    launcher.failed()
+    rotated_to(launcher, 1)
+    third = report_of(launched(launcher))
+    assert (first["hash"], first["libc"]) == (second["hash"], second["libc"])
+    assert first["hash"] != third["hash"]
+    assert first["libc"] != third["libc"]
+
+
+def test_sweep_runs_on_death_pid0_post_reply_error_and_rotation(launchers, monkeypatch):
+    died = launchers()
+    old = zygote_pid(died)
+    os.kill(old, signal.SIGKILL)
+    os.waitid(os.P_PID, old, os.WEXITED | os.WNOWAIT)
+    with pytest.raises(ScanWorkerFailed, match=NEW_ZYGOTE):
+        launched(died)
+    assert died.stats()["sweeps"] == 1
+    rotated_to(died, 1)
+    assert died.stats()["sweeps"] == 2
+
+    refused = launchers("pid_zero")
+    with pytest.raises(ScanWorkerFailed, match="^scan zygote could not fork a worker$"):
+        launched(refused)
+    assert refused.stats()["sweeps"] == 1
+
+    unregistered = launchers()
+    opened = os.pidfd_open
+    calls = []
+
+    def first_refused(pid, flags=0):
+        calls.append(pid)
+        if len(calls) == 1:
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return opened(pid, flags)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(zygote.os, "pidfd_open", first_refused)
+        with pytest.raises(ScanWorkerFailed, match="could not be registered"):
+            launched(unregistered)
+    assert unregistered.stats()["sweeps"] == 1
+
+    rotated = launchers()
+    rotated.failed()
+    rotated_to(rotated, 1)
+    assert rotated.stats()["sweeps"] == 1
+
+
+def test_zygote_rotation_discards_older_idle_workers(pools):
+    workers = pools(2)
+    assert [slot.generation for slot in settled(workers)] == [0, 0]
+    workers._launcher.failed()
+    rotated_to(workers._launcher, 1)
+    eventually(lambda: [slot.generation for slot in settled(workers)] == [1, 1])
+
+
+def test_hostile_mix_load(pools):
+    workers = pools(4, ZygoteLauncher(hooked("marker")))
+    tenants = ("hostile", "clean-1", "clean-2", "clean-3")
+    outcomes = {tenant: [] for tenant in tenants}
+
+    def client(tenant):
+        result = HOSTILE if tenant == "hostile" else SMALL
+        for _ in range(150):
+            try:
+                outcome = workers.strings(result, tenant)
+            except ScanWorkerFailed as error:
+                outcome = str(error)
+            outcomes[tenant].append(outcome)
+
+    clients = [threading.Thread(target=client, args=(tenant,)) for tenant in tenants]
+    for thread in clients:
+        thread.start()
+    for thread in clients:
+        thread.join()
+    assert sum(len(outcome) for outcome in outcomes.values()) == 600
+    for tenant in tenants[1:]:
+        assert set(outcomes[tenant]) == {b"a\0b"}
+    assert outcomes["hostile"][:3] == [SIGSYS_AT_SCAN] * 3
+    assert set(outcomes["hostile"][3:]) == {OVER_BUDGET}
+    assert 1 <= workers._launcher.stats()["failure_rotations"] <= 3
+    slots = settled(workers)
+    assert len(slots) == 4
+    assert all(isinstance(slot, ScanWorker) for slot in slots)
+    workers.close()
+    assert zombies() == []
