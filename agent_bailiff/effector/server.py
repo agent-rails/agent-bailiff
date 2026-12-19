@@ -265,7 +265,12 @@ def _description(call: KubernetesCall) -> str:
 
 def _annotations(call: KubernetesCall) -> dict[str, bool]:
     if call.verb == "patch":
-        return {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False}
+        return {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": not call.restarts,
+            "openWorldHint": False,
+        }
     return {"readOnlyHint": True, "openWorldHint": call.subresource == "log"}
 
 

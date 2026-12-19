@@ -42,7 +42,7 @@ The same catalog produces the gateway routes and decide's resource for each call
 
 The MCP server binds 127.0.0.1, answers `initialize`, `ping` and `tools/list` itself, refuses requests with an `Origin` header, caps bodies at 64 KiB and refuses JSON-RPC batches. `tools/call` needs exactly one `bailiff-release` header.
 
-`tools/list` gives each tool a description and MCP annotations derived from its call: get and list are `readOnlyHint`, patch is `destructiveHint` and `idempotentHint`. `read_pod_log` sets `openWorldHint`, and its description marks the log text as untrusted data. Annotations are hints a client must not rely on; the effector enforces the catalog.
+`tools/list` gives each tool a description and MCP annotations derived from its call: get and list are `readOnlyHint`, patch is `destructiveHint`, and only scale is `idempotentHint`. Scale sets an absolute replica count, so repeating it changes nothing more; each restart that lands starts a new rollout, so restart sets `idempotentHint` false. `read_pod_log` sets `openWorldHint`, and its description marks the log text as untrusted data. Annotations are hints a client must not rely on; the effector enforces the catalog.
 
 ## Kubernetes identity
 
@@ -123,7 +123,7 @@ agent-bailiff effector run --config /var/lib/bailiff-effector/config.json
 - The synthetic users' own permissions outside the catalog are not enumerated. They are reachable only through the effector's impersonation, which impersonate-on limits to catalog calls.
 - A credential issued by the cluster for a `bailiff:` user name would act with that user's grants. Issuing one needs control of the cluster CA or identity provider.
 - The op-id is passed as an impersonation extra. Whether the API server's audit events record it has not been checked.
-- The restart identity may restart any Deployment in its tenant's namespaces, as often as it is called. A stolen effector token can therefore roll every such Deployment repeatedly, as it can already scale them within the range.
+- The restart identity may restart any Deployment in its tenant's namespaces. In Enforce, the release webhook admits at most one Bailiff restart per Deployment per restart interval (W), whoever restarted it last, so a retry after `effector_outcome_unknown` cannot roll it again within W. Another principal with Deployment patch rights can reset the interval by backdating or removing `restartedAt` ([RELEASE_WEBHOOK.md](RELEASE_WEBHOOK.md#restart-interval)). After W a restart is admitted again, even while the previous rollout is still running. In Audit mode, or without the webhook, a stolen effector token can roll every such Deployment repeatedly, as it can already scale them within the range.
 - A restart is only as gentle as the Deployment's strategy. With `Recreate`, or `maxUnavailable` at least the replica count, it takes every pod down at once. Rollouts do not consult PodDisruptionBudgets.
 - The schema check guards the effector's own calls, not the cluster. After an upgrade that adds a Deployment or ObjectMeta field, the restart policy does not compare that field, so a stolen effector token can change it through the restart identity until the policy is regenerated for the new version. Admission cannot see the server version, so this is not closed in the policy.
 - A restart is refused if another field manager owns `restartedAt` together with other fields, because the policy cannot tell that handover from a change to those fields.
