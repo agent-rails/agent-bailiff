@@ -299,7 +299,7 @@ Upgrade as a deployer, in stages:
 3. Apply the ConfigMap and the Deployment together, from that one bundle. A ConfigMap applied alone makes any old pod that restarts exit on the extra key, and a Deployment applied alone makes the new pods exit on the missing key; either way the old pods keep serving and the rollout does not complete.
 4. Wait for `kubectl rollout status deployment/bailiff-release-webhook`.
 5. Run `agent-bailiff-webhook audit` against the full bundle (Audit) or the target (Enforce) until it is clean. The rule protects only once every serving pod runs the new image with the new pins. The audit checks the ConfigMap, the pod-template digest, that the rollout converged and that every serving endpoint is a pod running the generated template; it infers, and cannot observe, which value the running pods loaded.
-6. Resume through `agent-bailiff control resume`.
+6. Resume and read the resume back as in [Suspend and drain](#suspend-and-drain).
 
 ### Rollback
 
@@ -307,4 +307,32 @@ Suspend and drain as in [Suspend and drain](#suspend-and-drain), render the earl
 
 ### Suspend and drain
 
-A suspension stops new releases but does not cancel one already issued. The webhook admits a release until 10 s after its `iat` (`RELEASE_LIFETIME`), read on its own clock, which may differ from the custodian's by up to 2 s (`MAX_SKEW_SECONDS`), and an API server can still be waiting on a review for the webhook's 3 s timeout. So after suspending, read the suspension back and wait 15 s, 10 + 2 + 3, from that read-back before applying anything. The suspension is in force once `LEDGER.suspension/suspended` exists, where `LEDGER` is decide's `ledger.path`; time the 15 s from when that file is seen, not from when the suspend command was typed.
+A suspension stops new releases but does not cancel one already issued. The webhook admits a release until 10 s after its `iat` (`RELEASE_LIFETIME`), read on its own clock, which may differ from the custodian's by up to 2 s (`MAX_SKEW_SECONDS`), and an API server can still be waiting on a review for the webhook's 3 s timeout. So after suspending, read the suspension back and wait 15 s, 10 + 2 + 3, from that read-back before applying anything.
+
+The suspension pauses Bailiff's own path: decide, the custodian and the effector refuse new calls. It does not stop a holder of a live release and an effector-capable Kubernetes token from sending that release to the API server directly; the drain only waits until every release issued before the suspension has expired, at old and new webhook pods alike.
+
+`control suspend` takes one signed docket line of an entry from a writer in control's pins, such as decide's; a grant is refused as `record_not_suspendable`. Any such entry will do: the suspension joins that entry's trace and stops every call. Select it as a docket reader, passing a `--pin` for every writer in the docket, since a line from an unpinned writer fails verification. Then suspend and read back as decide's uid, which control runs as. `LEDGER` is decide's `ledger.path`:
+
+```
+set -eo pipefail
+agent-bailiff docket verify --docket DOCKET --pin DECIDE_PIN --pin CUSTODIAN_PIN --pin CONTROL_PIN --json \
+  | jq -r 'select(.writer == "DECIDE_NAME") | .token' | tail -n 1 > record
+agent-bailiff control suspend --config CONTROL --actor NAME --record record
+cat LEDGER.suspension/suspended
+```
+
+The suspension is in force when `control suspend` exits 0 with `"reason": "suspended"`, or `"already_suspended"` if one was in force already, and `cat` prints the suspension's `actor`, `at` and `trace_id`. Time the 15 s from that `cat`, not from when the command was typed, then apply.
+
+If `control suspend` exits nonzero or `cat` fails, do not roll. `set -e` stops the script at the first failure.
+
+- Exit 1, `agent-bailiff control refused: ...`: nothing was suspended. Fix the cause, such as an empty record (`record_malformed`) or one from a writer control does not pin, and run again.
+- Exit 3, `suspend was applied but its docket entry was not acknowledged`: Bailiff is suspended, but the docket holds no entry for it. Leave the suspension in place, restore the docket sink, and run the same commands again: `control suspend` exits 0 with `already_suspended` and records the entry. Start the 15 s from that read-back.
+
+Resume as decide's uid once the audit is clean:
+
+```
+agent-bailiff control resume --config CONTROL --actor NAME
+test ! -e LEDGER.suspension/suspended
+```
+
+Bailiff is resumed when `control resume` exits 0 with `"reason": "resumed"`, or `"not_suspended"` if nothing was suspended, and `test` exits 0. Exit 1 changes nothing and Bailiff stays suspended: fix the cause and run again. Exit 3 means the suspension was lifted but the docket holds no entry for it: restore the docket sink and run `control resume` again, which records `not_suspended`.

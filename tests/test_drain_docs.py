@@ -1,8 +1,10 @@
 import re
+import shlex
 from pathlib import Path
 
 import pytest
 
+from agent_bailiff import cli
 from agent_bailiff.custodian.release import RELEASE_LIFETIME
 from agent_bailiff.webhook.admission import MAX_SKEW_SECONDS
 from agent_bailiff.webhook.manifests import TIMEOUT_SECONDS
@@ -31,3 +33,27 @@ def test_the_upgrade_guide_derives_the_drain_from_the_release_constants():
     assert f"until {RELEASE_LIFETIME} s after its `iat` (`RELEASE_LIFETIME`)" in text
     assert f"up to {MAX_SKEW_SECONDS} s (`MAX_SKEW_SECONDS`)" in text
     assert f"the webhook's {TIMEOUT_SECONDS} s timeout" in text
+
+
+def drain_commands():
+    text = (ROOT / "docs/UPGRADE.md").read_text()
+    section = text[text.index("### Suspend and drain") :]
+    blocks = re.findall(r"```\n(.*?)```", section, re.DOTALL)
+    return [line for block in blocks for line in block.replace("\\\n", " ").splitlines()]
+
+
+@pytest.mark.parametrize("action", ["suspend", "resume"])
+def test_the_documented_control_command_parses(action, tmp_path, monkeypatch, capsys):
+    [command] = [line for line in drain_commands() if line.startswith(f"agent-bailiff control {action} ")]
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(shlex.split(command)[1:]) == cli.EXIT_REFUSED
+    assert "agent-bailiff control refused:" in capsys.readouterr().err
+
+
+def test_each_control_command_is_followed_by_a_read_back():
+    commands = drain_commands()
+    suspend = next(index for index, line in enumerate(commands) if line.startswith("agent-bailiff control suspend "))
+    resume = next(index for index, line in enumerate(commands) if line.startswith("agent-bailiff control resume "))
+    assert commands[0] == "set -eo pipefail"
+    assert commands[suspend + 1] == "cat LEDGER.suspension/suspended"
+    assert commands[resume + 1] == "test ! -e LEDGER.suspension/suspended"
