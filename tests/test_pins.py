@@ -198,8 +198,18 @@ def test_every_ci_job_installs_from_the_hash_lock_and_the_smoke_job_only_adds_uv
         elif INSTALLER.search(line):
             assert current is not None, line
             current.append(line.strip().removeprefix("- run:").strip())
-    assert set(jobs) == {"test", "lock-exports", "install-smoke", "quickstart-integration", "live-run-image"}
+    assert set(jobs) == {
+        "test",
+        "lock-exports",
+        "install-smoke",
+        "quickstart-integration",
+        "scan-filter",
+        "live-run-image",
+    }
     assert jobs.pop("lock-exports") == [f"- uses: {SETUP_UV} # v10.4.2"]
+    assert jobs.pop("scan-filter") == [
+        'python -m pip install --require-hashes --target "$RUNNER_TEMP/pytest" -r requirements-ci.txt'
+    ]
     assert jobs.pop("install-smoke") == [
         f"- uses: {SETUP_UV} # v10.4.2",
         "python -m pip install --require-hashes -r requirements-ci.txt",

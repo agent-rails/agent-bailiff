@@ -179,6 +179,7 @@ def test_init_writes_private_keys_and_configs_that_load(root, ledger_dir, capsys
     assert custodian.inflight_per_tenant == 512
     assert (custodian.response_socket, custodian.response_workers) == (sockets["redactor"], DEFAULT_RESPONSE_WORKERS)
     assert DEFAULT_RESPONSE_WORKERS == 4
+    assert custodian.scan_workers_unconfined is False
     assert set(docket.writers) == {"decide.example", "custodian.example", "control"}
     assert set(control.writers) == {"decide.example", "custodian.example"}
     assert control.decide_config == root / "decide" / "config.json"
@@ -438,7 +439,10 @@ def test_a_stack_built_by_init_releases_once_and_control_revokes(root, ledger_di
             costs={"version": 1, "tools": {"deploy.service": 1}},
         ),
     )
-    edit(root / "custodian" / "config.json", lambda doc: doc.update(issuers=ISSUERS))
+    edit(
+        root / "custodian" / "config.json",
+        lambda doc: doc.update(issuers=ISSUERS, scan_workers_unconfined=sys.platform != "linux"),
+    )
     for name in ("decide", "custodian"):
         edit(root / name / "routes.json", lambda doc: doc.update(ROUTES))
     edit(

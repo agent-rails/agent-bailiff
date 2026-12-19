@@ -37,7 +37,7 @@ from test_redactor_gateway_load_bench import NOISY, VICTIM
 
 from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_config
 from agent_bailiff.custodian import scan_workers as scan_workers_module
-from agent_bailiff.custodian.scan_workers import ScanWorkers
+from agent_bailiff.custodian.scan_workers import ScanWorkers, SpawnLauncher
 
 TESTS = Path(__file__).resolve().parent
 EXIT_SECONDS = 10
@@ -568,7 +568,7 @@ def test_a_scan_worker_whose_start_time_cannot_be_read_is_killed_and_reaped(monk
     monkeypatch.setattr(test_predecide_bench, "started_at", lookup)
 
     with pytest.raises(failure):
-        RecordedScanWorker(["sleep", "60"])
+        RecordedScanWorker(*SpawnLauncher(["sleep", "60"]).launch(time.monotonic() + 60))
 
     [process] = spawned
     assert process.returncode == -signal.SIGKILL
@@ -577,7 +577,7 @@ def test_a_scan_worker_whose_start_time_cannot_be_read_is_killed_and_reaped(monk
 
 def test_the_bench_records_each_scan_worker_with_the_start_time_it_had_when_spawned(monkeypatch):
     monkeypatch.setattr(scan_workers_module, "ScanWorker", RecordedScanWorker)
-    workers = ScanWorkers(2)
+    workers = ScanWorkers(2, confined=False)
     workers.start()
     try:
         records = scan_worker_records(workers)

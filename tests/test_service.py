@@ -38,6 +38,7 @@ from agent_bailiff.docket.protocol import MAX_FRAME_BYTES
 from agent_bailiff.docket.retention import Retention
 from agent_bailiff.docket.sink import build_kid_index
 from agent_bailiff.keys import generate_signing_key, key_id
+from agent_bailiff.scan_filter import status_count
 from agent_bailiff.service import run
 from agent_bailiff.service.ledger import create_writer
 from agent_bailiff.service.settings import (
@@ -205,6 +206,7 @@ class Deployment:
             "inflight_per_tenant": 16,
             "response_socket": str(self.sockets["redactor"]),
             "response_workers": 2,
+            "scan_workers_unconfined": sys.platform != "linux",
             "issuers": ISSUERS,
             "bindings": str(self.custodian / "bindings.json"),
             "kek": str(self.custodian / "kek"),
@@ -391,6 +393,9 @@ BAD_CUSTODIAN = {
     "zero_response_workers": lambda doc: doc.update(response_workers=0),
     "seventeen_response_workers": lambda doc: doc.update(response_workers=17),
     "missing_response_workers": lambda doc: doc.pop("response_workers"),
+    "string_scan_workers_unconfined": lambda doc: doc.update(scan_workers_unconfined="false"),
+    "integer_scan_workers_unconfined": lambda doc: doc.update(scan_workers_unconfined=0),
+    "missing_scan_workers_unconfined": lambda doc: doc.pop("scan_workers_unconfined"),
     "ledger_without_writer": lambda doc: doc["ledger"].pop("writer_uid"),
     "decide_keys_not_an_object": lambda doc: doc.update(decide_keys=["x"]),
 }
@@ -700,18 +705,33 @@ def test_the_custodian_passes_a_clean_result_through_its_scan_workers(stack, liv
     assert result.WhichOneof("result") == "pass", result
 
 
+ZYGOTE_PROCESSES = 1 if sys.platform == "linux" else 0
+
+
+def is_scan_process(command):
+    return "scan_worker.main" in command or "scan_zygote.main" in command
+
+
 def scan_worker_children():
     listing = subprocess.run(
         ["ps", "-A", "-ww", "-o", "ppid=,command="], capture_output=True, text=True, check=True
     ).stdout
     children = [line.split(None, 1) for line in listing.splitlines()]
-    return [command for parent, command in children if int(parent) == os.getpid() and "scan_worker.main" in command]
+    return [command for parent, command in children if int(parent) == os.getpid() and is_scan_process(command)]
+
+
+def scan_worker_pids():
+    listing = subprocess.run(
+        ["ps", "-A", "-ww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, check=True
+    )
+    rows = [line.split(None, 2) for line in listing.stdout.splitlines()]
+    return sorted(int(pid) for pid, parent, command in rows if int(parent) == os.getpid() and is_scan_process(command))
 
 
 def test_the_custodian_runs_response_workers_scan_workers_and_closing_ends_them(stack, deployment):
     before = len(scan_worker_children())
     stack.custodian.close()
-    assert before - len(scan_worker_children()) == 2
+    assert before - len(scan_worker_children()) == 2 + ZYGOTE_PROCESSES
     stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
 
 
@@ -738,6 +758,48 @@ def test_one_response_worker_is_warned_at_start(stack, deployment, caplog, worke
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
         stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
     assert ("response_workers is 1" in caplog.text) is warned
+
+
+def test_unconfined_scan_workers_are_warned_at_every_start(stack, deployment, caplog):
+    stack.custodian.close()
+    document = mutate(deployment.documents["custodian"], lambda doc: doc.update(scan_workers_unconfined=True))
+    write_owned(deployment.paths["custodian"], document)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
+        for _ in range(2):
+            stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+            stack.custodian.close()
+    assert (
+        caplog.text.count(
+            "scan_workers_unconfined is set: scan workers run without the scan filter; a parser escape in a worker "
+            "can open files, connect and signal other processes; unset it on Linux 5.9 or later"
+        )
+        == 2
+    )
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="seccomp filters install only on Linux")
+def test_a_confined_custodian_starts_filtered_scan_workers_without_a_warning(stack, deployment, caplog):
+    stack.custodian.close()
+    document = mutate(deployment.documents["custodian"], lambda doc: doc.update(scan_workers_unconfined=False))
+    write_owned(deployment.paths["custodian"], document)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
+        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    assert "scan_workers_unconfined" not in caplog.text
+    own = status_count("self", "Seccomp_filters")
+    filters = sorted(status_count(str(pid), "Seccomp_filters") for pid in scan_worker_pids())
+    assert filters == [own, own + 1, own + 1]
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="the scan filter installs on Linux")
+def test_a_confined_custodian_off_linux_is_refused_naming_the_setting(stack, deployment):
+    stack.custodian.close()
+    document = mutate(deployment.documents["custodian"], lambda doc: doc.update(scan_workers_unconfined=False))
+    write_owned(deployment.paths["custodian"], document)
+    with pytest.raises(ValueError, match="scan_workers_unconfined is not set$"):
+        run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    write_owned(deployment.paths["custodian"], deployment.documents["custodian"])
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
 
 
 def test_closing_the_custodian_removes_its_response_socket(stack, deployment):

@@ -676,7 +676,7 @@ def started_scan_workers():
     started = []
 
     def start(count):
-        workers = ScanWorkers(count)
+        workers = ScanWorkers(count, confined=False)
         started.append(workers)
         workers.start()
         return workers

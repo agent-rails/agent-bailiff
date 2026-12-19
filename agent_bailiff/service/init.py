@@ -145,6 +145,7 @@ def init_custodian(
         "inflight_per_tenant": DEFAULT_INFLIGHT_PER_TENANT,
         "response_socket": str(response_socket),
         "response_workers": DEFAULT_RESPONSE_WORKERS,
+        "scan_workers_unconfined": False,
         "issuers": {},
         "bindings": str(directory / BINDINGS),
         "kek": str(directory / "kek"),
