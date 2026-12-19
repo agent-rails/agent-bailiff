@@ -35,6 +35,7 @@ from agent_bailiff.custodian.store import (
     CredentialStoreBusy,
     CredentialUnavailable,
     TripSealInvalid,
+    header_value,
 )
 from agent_bailiff.decide.config import DeciderConfig
 from agent_bailiff.decide.decider import Decider
@@ -64,6 +65,10 @@ from agent_bailiff.service.settings import (
 logger = logging.getLogger(__name__)
 sink_euid = os.geteuid
 TRIP_UNVERIFIABLE = "echo trip cannot be verified; delete the row by hand after rotating"
+
+
+class EchoedSecret(ValueError):
+    pass
 
 
 class Closeable(Protocol):
@@ -241,6 +246,9 @@ def put_credential(
 ) -> None:
     store = CredentialStore.open(settings.credentials, LocalBackend.load(settings.kek))
     try:
+        value = header_value(secret) if isinstance(secret, bytes) else None
+        if value is not None:
+            _refuse_an_echoed_secret(settings, store, tenant, value)
         store.put(
             tenant,
             credential_id,
@@ -251,6 +259,29 @@ def put_credential(
         )
     finally:
         store.close()
+
+
+def _refuse_an_echoed_secret(settings: CustodianSettings, store: CredentialStore, tenant: str, value: str) -> None:
+    claims = ClaimsStore.open(settings.claims)
+    try:
+        trips = claims.echo_trips()
+    finally:
+        claims.close()
+    for trip in trips:
+        if trip.tenant != tenant:
+            continue
+        try:
+            echoed = store.matches_trip(*trip.store_key, value, trip.seal)
+        except (BackendError, TripSealInvalid):
+            raise EchoedSecret(
+                f"the echo trip of credential {trip.credential_id!r} for target {trip.target!r} cannot be verified; "
+                "delete the row by hand after rotating"
+            ) from None
+        if echoed:
+            raise EchoedSecret(
+                f"the secret matches credential {trip.credential_id!r} for target {trip.target!r} whose echo "
+                "breaker tripped; rotate it at the provider and store the new secret"
+            )
 
 
 def check_credentials(settings: CustodianSettings) -> CredentialCheck:

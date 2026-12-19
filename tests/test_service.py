@@ -857,6 +857,7 @@ def test_put_credential_refuses_an_empty_or_oversized_secret(deployment, stdin, 
 def put_credential(deployment, stdin, *extra):
     directory = deployment.custodian
     CredentialStore.create(directory / "credentials.db", LocalBackend.generate(directory / "kek")).close()
+    ClaimsStore.create(directory / "claims.db").close()
     original = sys.stdin
     sys.stdin = io.TextIOWrapper(io.BytesIO(stdin))
     try:
@@ -940,6 +941,7 @@ def test_put_credential_refuses_a_store_the_disk_cannot_grow_and_names_it(deploy
     directory = deployment.custodian
     path = directory / "credentials.db"
     CredentialStore.create(path, LocalBackend.generate(directory / "kek")).close()
+    ClaimsStore.create(directory / "claims.db").close()
     grown = b"Bearer grown-" + b"g" * 20000
     arguments = ["custodian", "put-credential", "--config", str(deployment.paths["custodian"])]
     process = subprocess.run(
@@ -1109,6 +1111,64 @@ def test_check_credentials_reports_same_secret_restore(deployment, capsys):
     status, problems, _ = checked_problems(deployment, capsys)
     assert status == cli.EXIT_REFUSED
     assert [found["problem"].split(" (")[0] for found in problems] == [f"echo breaker tripped at {TRIPPED_AT_UTC}"]
+
+
+def put_bound_credential(deployment, secret, credential_id, tenant=TENANT):
+    original = sys.stdin
+    sys.stdin = io.TextIOWrapper(io.BytesIO(secret + b"\n"))
+    try:
+        arguments = ["custodian", "put-credential", "--config", str(deployment.paths["custodian"])]
+        return cli.main(arguments + ["--tenant", tenant, "--credential-id", credential_id, "--target", "t"])
+    finally:
+        sys.stdin = original
+
+
+def stored_ids(deployment):
+    connection = sqlite3.connect(deployment.custodian / "credentials.db")
+    try:
+        return [row[0] for row in connection.execute("SELECT credential_id FROM credentials ORDER BY credential_id")]
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("credential_id", ["deploy-copy", "deploy-api"])
+def test_put_credential_refuses_a_secret_whose_echo_breaker_tripped(deployment, capsys, credential_id):
+    store_bound(deployment, SECRET)
+    trip_bound(deployment)
+    assert put_bound_credential(deployment, SECRET, credential_id) == cli.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (
+        "put-credential refused: the secret matches credential 'deploy-api' for target 'deploy.example' whose echo "
+        "breaker tripped; rotate it at the provider and store the new secret"
+    ) in captured.err
+    assert SECRET.decode() not in captured.err
+    assert stored_ids(deployment) == ["deploy-api"]
+
+
+def test_put_credential_stores_a_different_secret_while_a_trip_is_live(deployment, capsys):
+    store_bound(deployment, SECRET)
+    trip_bound(deployment)
+    assert put_bound_credential(deployment, b"Bearer a-different-secret", "deploy-copy") == 0
+    assert put_bound_credential(deployment, SECRET, "deploy-copy", tenant="tenant-b") == 0
+    assert capsys.readouterr().out == "stored\nstored\n"
+    assert stored_ids(deployment) == ["deploy-api", "deploy-copy", "deploy-copy"]
+
+
+def test_put_credential_refuses_when_a_trip_seal_cannot_be_verified(deployment, capsys):
+    store_bound(deployment, SECRET)
+    store = open_bound_store(deployment)
+    try:
+        seal = store.seal_trip(*BOUND_KEY, SECRET.decode())
+    finally:
+        store.close()
+    trip_bound(deployment, seal=replace(seal, wrapped_key=bytes(len(seal.wrapped_key))))
+    assert put_bound_credential(deployment, b"Bearer a-different-secret", "deploy-copy") == cli.EXIT_REFUSED
+    assert (
+        "the echo trip of credential 'deploy-api' for target 'deploy.example' cannot be verified"
+        in capsys.readouterr().err
+    )
+    assert stored_ids(deployment) == ["deploy-api"]
 
 
 def test_check_credentials_ignores_a_trip_whose_secret_was_replaced(deployment, capsys):
