@@ -20,9 +20,9 @@ MAX_SKEW_SECONDS = 2
 RESTART_FUTURE_TOLERANCE = RELEASE_LIFETIME + MAX_SKEW_SECONDS
 RESTART_INTERVAL_BOUNDS = (RESTART_FUTURE_TOLERANCE, 86400)
 RFC3339 = re.compile(
-    r"[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
-    r"T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,6})?"
-    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+    r"([0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+    r"T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])(?:\.([0-9]{1,9}))?"
+    r"(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 TOO_RECENT = "restart_too_recent"
 ANNOTATION_INVALID = "restart_annotation_invalid"
@@ -91,10 +91,12 @@ def _extra(user: Mapping[str, Any], name: str) -> str:
 
 
 def _restarted_at(value: object) -> datetime:
-    if not isinstance(value, str) or RFC3339.fullmatch(value) is None:
+    match = RFC3339.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
         raise MalformedReview(ANNOTATION_INVALID)
+    seconds, fraction, offset = match.groups()
     try:
-        return datetime.fromisoformat(value)
+        return datetime.fromisoformat(seconds + ("." + fraction[:6] if fraction else "") + offset)
     except ValueError:
         raise MalformedReview(ANNOTATION_INVALID) from None
 

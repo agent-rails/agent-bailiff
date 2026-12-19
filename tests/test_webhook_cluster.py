@@ -548,6 +548,18 @@ def test_an_unreadable_restarted_at_refuses_restarts_until_it_is_corrected(clust
     assert _restart(cluster, name) == 200
 
 
+def test_an_old_restarted_at_with_nanoseconds_is_read_and_ten_digits_are_refused(cluster, target):
+    nanoseconds, ten_digits = target(), target()
+    _set_restarted_at(cluster, nanoseconds, "2020-01-01T00:00:00.123456789Z")
+    before = _live(cluster, nanoseconds)["metadata"]["generation"]
+    assert _restart(cluster, nanoseconds) == 200
+    assert _live(cluster, nanoseconds)["metadata"]["generation"] == before + 1
+    _set_restarted_at(cluster, ten_digits, "2020-01-01T00:00:00.1234567890Z")
+    before = _live(cluster, ten_digits)["metadata"]["generation"]
+    assert _restart(cluster, ten_digits) == 403
+    assert _live(cluster, ten_digits)["metadata"]["generation"] == before
+
+
 def test_a_restart_after_the_window_rolls_over_a_rollout_still_in_progress(cluster, target):
     name = target(minReadySeconds=30)
     assert _restart(cluster, name) == 200
