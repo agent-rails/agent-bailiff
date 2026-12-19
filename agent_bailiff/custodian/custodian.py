@@ -834,9 +834,8 @@ class Custodian:
                 if not trips:
                     return
                 self._refuse_an_open_breaker(key, value, generation, trips)
-                cleared = self._claims.clear_echo_trips(*key, (trip.generation for trip in trips))
-                if cleared:
-                    self._record_echo_reset(key, entry)
+                self._record_echo_reset(key, entry)
+                self._claims.clear_echo_trips(*key, (trip.generation for trip in trips))
         except ClaimsUnavailable:
             raise _Refusal("claims_unavailable") from None
 
@@ -861,11 +860,7 @@ class Custodian:
 
     def _record_echo_reset(self, key: StoreKey, entry: Entry) -> None:
         logger.warning("echo breaker reset for tenant %r credential %r target %r: a different secret is stored", *key)
-        reset = replace(entry, entry_id=uuid.uuid4().hex, decision="reset", reason="echo_breaker_reset")
-        try:
-            self._docket.append(reset)
-        except Exception:
-            logger.exception("echo breaker reset entry for op %s was not acknowledged", entry.op_id)
+        self._record(replace(entry, entry_id=uuid.uuid4().hex, decision="reset", reason="echo_breaker_reset"))
 
     def _record_refusal(self, clearance: Clearance, entry: Entry, reason: str, started: int) -> None:
         key = (clearance.tenant, clearance.task, clearance.op_id, reason)

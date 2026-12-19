@@ -558,3 +558,25 @@ def test_an_unsealed_trip_is_dropped_once_a_different_secret_is_stored(make_cust
     result = release_next(custodian, issue, "n-2")
     assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
     assert custodian._unsealed == {}
+
+
+def test_a_reset_the_docket_did_not_take_keeps_the_trip_and_refuses(make_custodian, issue, state, workdir, monkeypatch):
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    real = custodian._docket.append
+    refused = []
+
+    def append(entry):
+        if entry.reason == "echo_breaker_reset" and not refused:
+            refused.append(entry)
+            raise OSError("docket disk full")
+        return real(entry)
+
+    monkeypatch.setattr(custodian._docket, "append", append)
+    assert release_next(custodian, issue, "n-2") == Refused("docket_unavailable")
+    assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
+    assert "echo_breaker_reset" not in custodian_reasons(workdir)
+    result = release_next(custodian, issue, "n-3", now=NOW + 5)
+    assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
+    assert test_custodian_echo.tripped(state) == {}
+    assert custodian_reasons(workdir)[-2:] == ["echo_breaker_reset", "ok"]
