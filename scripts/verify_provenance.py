@@ -87,6 +87,8 @@ ASSIGNMENT = re.compile(r"([A-Z_]+)=([^$\s\"'`()]+)")
 VARIABLE = re.compile(r"\$(?:\{([A-Z_]+)\}|([A-Z_]+))")
 SUM_LINE = re.compile(r"([0-9a-f]{64})  (\S+)")
 SAME_CHECKOUT = "pr mode must run the checker and its signer policy from a checkout other than --root"
+DOCKER_HUB = "docker.io"
+DOCKER_HUB_HOSTS = (DOCKER_HUB, "index.docker.io", "registry-1.docker.io")
 IMAGE_FIELDS = ("issuer", "identity")
 BLOB_FIELDS = ("issuer", "identity", "signature")
 
@@ -161,6 +163,23 @@ def unsigned_entries(table: object, source: str) -> list[tuple[str, str]]:
     return keys
 
 
+def canonical_image(name: str) -> str:
+    first, _, rest = name.partition("/")
+    registry = bool(rest) and ("." in first or ":" in first or first.lower() == "localhost")
+    host, path = (first.lower(), rest) if registry else (DOCKER_HUB, name)
+    if host not in DOCKER_HUB_HOSTS:
+        return f"{host}/{path}"
+    return f"{DOCKER_HUB}/{path if '/' in path else f'library/{path}'}"
+
+
+def spelling_errors(policy: Policy, source: str) -> list[str]:
+    return [
+        f"{source}: image {name}: write it as {canonical_image(name)}"
+        for kind, name in policy
+        if kind == "image" and canonical_image(name) != name
+    ]
+
+
 def parse_policy(text: str, source: str) -> Policy:
     if "@sha256:" in text:
         raise CheckError(f"{source}: must not hold an @sha256: digest, which the pin scan would read as an image pin")
@@ -185,6 +204,9 @@ def parse_policy(text: str, source: str) -> Policy:
         if key in policy:
             raise CheckError(f"{source}: {key[0]} {key[1]}: is both signed and unsigned")
         policy[key] = Unsigned()
+    spellings = spelling_errors(policy, source)
+    if spellings:
+        raise CheckError(spellings[0])
     return policy
 
 
@@ -194,7 +216,7 @@ def base_policy() -> Policy:
 
 def key(item: Item) -> tuple[str, str]:
     pin = item.pin if isinstance(item, Download) else item
-    return pin.kind, pin.name
+    return pin.kind, canonical_image(pin.name) if pin.kind == "image" else pin.name
 
 
 def order(item: Item) -> tuple[str, str, str]:
@@ -493,10 +515,10 @@ def head_policy(root: Path, deadline: float) -> Policy:
 
 
 def items_at(root: Path, revision: str, deadline: float) -> tuple[Found, list[str]]:
-    pins, _ = pins_at(root, revision, deadline)
+    pins, pin_errors = pins_at(root, revision, deadline)
     found: Found = Counter({(path, item): count for (path, item), count in pins.items() if item.kind == "image"})
     downloads, errors = downloads_at(root, revision, deadline)
-    return found + downloads, errors
+    return found + downloads, pin_errors + errors
 
 
 def cosign(*args: str, deadline: float) -> tuple[int, str]:

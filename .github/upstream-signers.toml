@@ -27,11 +27,11 @@ signature = "bundle"
 
 [unsigned]
 image = [
-    "python",
-    "node",
-    "gitea/gitea",
+    "docker.io/library/python",
+    "docker.io/library/node",
+    "docker.io/gitea/gitea",
     "docker.gitea.com/gitea-mcp-server",
-    "jaegertracing/jaeger",
+    "docker.io/jaegertracing/jaeger",
     "docker.io/library/busybox",
 ]
 blob = ["github.com/agentgateway/agentgateway/releases/download"]

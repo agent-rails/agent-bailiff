@@ -27,6 +27,8 @@ ARBITRARY = "5d41402abc4b2a76b9719d911017c592ae2b6fd5f6e7c0b5a1f3e9d8c7b6a594"
 ACTIONS = "https://token.actions.githubusercontent.com"
 GOOGLE = "https://accounts.google.com"
 GATEWAY = "ghcr.io/agentgateway/agentgateway"
+PYTHON_IMAGE = "docker.io/library/python"
+JAEGER = '"docker.io/jaegertracing/jaeger"'
 GATEWAY_IDENTITY = "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/{tag}"
 REPOSITORY_IMAGES = {
     "python",
@@ -93,11 +95,11 @@ def test_the_repository_policy_loads():
         *(
             ("image", name)
             for name in (
-                "python",
-                "node",
-                "gitea/gitea",
+                "docker.io/library/python",
+                "docker.io/library/node",
+                "docker.io/gitea/gitea",
                 "docker.gitea.com/gitea-mcp-server",
-                "jaegertracing/jaeger",
+                "docker.io/jaegertracing/jaeger",
                 "docker.io/library/busybox",
             )
         ),
@@ -111,11 +113,11 @@ SIGNED_BLOB = f'[blob."dl.k8s.io/release"]\nissuer = "{GOOGLE}"\nidentity = "kre
 
 
 def test_a_policy_with_signed_and_unsigned_entries_parses():
-    text = SIGNED_IMAGE + SIGNED_BLOB + '[unsigned]\nimage = ["python"]\nnpm = ["left-pad"]\n'
+    text = SIGNED_IMAGE + SIGNED_BLOB + '[unsigned]\nimage = ["docker.io/library/python"]\nnpm = ["left-pad"]\n'
     assert verify_provenance.parse_policy(text, "test.toml") == {
         ("image", GATEWAY): Signed(ACTIONS, GATEWAY_IDENTITY, None),
         ("blob", "dl.k8s.io/release"): Signed(GOOGLE, "krel-staging@x", "sig-cert"),
-        ("image", "python"): Unsigned(),
+        ("image", PYTHON_IMAGE): Unsigned(),
         ("npm", "left-pad"): Unsigned(),
     }
 
@@ -152,6 +154,46 @@ def test_a_policy_is_refused_with_a_reason_that_names_its_source(text, reason):
     assert reason in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    ("written", "canonical"),
+    [
+        ("python", PYTHON_IMAGE),
+        ("docker.io/python", PYTHON_IMAGE),
+        ("index.docker.io/library/python", PYTHON_IMAGE),
+        ("registry-1.docker.io/python", PYTHON_IMAGE),
+        ("Docker.IO/library/python", PYTHON_IMAGE),
+        ("gitea/gitea", "docker.io/gitea/gitea"),
+        ("ghcr.IO/agentgateway/agentgateway", GATEWAY),
+        ("localhost/tool", "localhost/tool"),
+        ("registry.k8s.io/pause", "registry.k8s.io/pause"),
+    ],
+)
+def test_an_image_name_is_looked_up_under_one_spelling(written, canonical):
+    assert verify_provenance.key(Pin("image", written, "1", NODE)) == ("image", canonical)
+
+
+@pytest.mark.parametrize(
+    ("written", "canonical"),
+    [
+        ("python", PYTHON_IMAGE),
+        ("index.docker.io/library/python", PYTHON_IMAGE),
+        ("docker.io/python", PYTHON_IMAGE),
+        ("ghcr.IO/agentgateway/agentgateway", GATEWAY),
+    ],
+)
+@pytest.mark.parametrize(
+    "template",
+    [
+        f'[image."{{name}}"]\nissuer = "{ACTIONS}"\nidentity = "{GATEWAY_IDENTITY}"\n',
+        '[unsigned]\nimage = ["{name}"]\n',
+    ],
+)
+def test_a_policy_image_name_not_in_its_one_spelling_is_refused(written, canonical, template):
+    with pytest.raises(CheckError) as caught:
+        verify_provenance.parse_policy(template.replace("{name}", written), "test.toml")
+    assert str(caught.value) == f"test.toml: image {written}: write it as {canonical}"
+
+
 def test_every_image_pinned_in_the_repository_has_a_policy_entry():
     found = Counter({entry: count for entry, count in verify_pins.pins_at(ROOT, "HEAD", later())[0].items()})
     images = Counter({(path, pin): count for (path, pin), count in found.items() if pin.kind == "image"})
@@ -164,7 +206,7 @@ def test_an_item_without_an_entry_is_named_once_with_its_first_path():
     found = Counter(
         {("b/compose.yaml", pin): 1, ("a/Dockerfile", pin): 2, ("a/Dockerfile", Pin("image", "python", "3", NODE)): 1}
     )
-    policy = {("image", "python"): Unsigned()}
+    policy = {("image", PYTHON_IMAGE): Unsigned()}
     assert verify_provenance.coverage_errors(found, policy) == [
         f"a/Dockerfile: {pin}: no entry in .github/upstream-signers.toml"
     ]
@@ -177,7 +219,7 @@ def test_the_checker_passes_the_python_image_scan_that_covers_it():
 
 PAUSE = '[image."registry.k8s.io/pause"]\nissuer = "https://accounts.google.com"\nidentity = "krel-trust@k8s"\n'
 BUSYBOX = '"docker.io/library/busybox"'
-UNSIGNED = f'[unsigned]\nimage = ["python", {BUSYBOX}]\n'
+UNSIGNED = f'[unsigned]\nimage = ["{PYTHON_IMAGE}", {BUSYBOX}]\n'
 POLICY_TEXT = SIGNED_IMAGE + PAUSE + UNSIGNED
 GATEWAY_PIN = f"{GATEWAY}:v1.8.1@sha256:{NODE}"
 GATEWAY_V181 = GATEWAY_IDENTITY.replace("{tag}", "v1.8.1")
@@ -377,10 +419,10 @@ def test_a_renamed_signer_identity_in_head_is_checked_against_both_identities(re
 
 
 def test_an_unsigned_upstream_that_head_marks_signed_is_checked_against_the_head_identity(repository, cosign):
-    signed_python = f'[image."python"]\nissuer = "{ACTIONS}"\nidentity = "python@x"\n'
+    signed_python = f'[image."{PYTHON_IMAGE}"]\nissuer = "{ACTIONS}"\nidentity = "python@x"\n'
     commit(
         repository,
-        {verify_provenance.POLICY: SIGNED_IMAGE + PAUSE + signed_python + UNSIGNED.replace('"python", ', "")},
+        {verify_provenance.POLICY: SIGNED_IMAGE + PAUSE + signed_python + UNSIGNED.replace(f'"{PYTHON_IMAGE}", ', "")},
     )
     assert pull_request(repository) == []
     assert cosign.argv() == [verify_argv("python@x", ACTIONS, f"python@sha256:{NODE}")]
@@ -398,6 +440,34 @@ def test_a_signed_image_marked_unsigned_in_head_fails_without_a_probe(repository
     assert pull_request(repository) == [
         f"{GATEWAY}:v1.8.1@sha256:{ARBITRARY}: a signed upstream cannot become unsigned in a pull request; owner bypass"
     ]
+    assert cosign.calls() == []
+
+
+def test_a_signed_image_marked_unsigned_under_another_spelling_in_head_fails(repository, cosign):
+    alias = "ghcr.IO/agentgateway/agentgateway"
+    cosign.install({ARBITRARY: 10})
+    commit(
+        repository,
+        {
+            verify_provenance.POLICY: POLICY_TEXT.replace(BUSYBOX, f'{BUSYBOX}, "{alias}"'),
+            "other.yaml": f"services:\n  gateway:\n    image: {alias}:v1.8.1@sha256:{ARBITRARY}\n",
+        },
+    )
+    assert pull_request(repository) == [f"HEAD:{verify_provenance.POLICY}: image {alias}: write it as {GATEWAY}"]
+    assert cosign.calls() == []
+
+
+def test_a_signed_image_pinned_under_another_spelling_is_checked_as_signed(repository, cosign):
+    alias = "ghcr.IO/agentgateway/agentgateway"
+    commit(repository, {"other.yaml": f"services:\n  gateway:\n    image: {alias}:v1.8.1@sha256:{NODE}\n"})
+    assert pull_request(repository) == []
+    assert cosign.argv() == [verify_argv(GATEWAY_V181, ACTIONS, f"{alias}@sha256:{NODE}")]
+
+
+def test_a_head_pin_the_scan_cannot_read_fails(repository, cosign):
+    commit(repository, {"other.yaml": f"services:\n  gateway:\n    image: GHCR.io/x/y:1@sha256:{ARBITRARY}\n"})
+    problems = pull_request(repository)
+    assert any("cannot check a digest without a name:tag" in problem for problem in problems), problems
     assert cosign.calls() == []
 
 
@@ -458,7 +528,7 @@ def test_a_new_image_whose_unsigned_entry_is_only_in_head_is_probed(repository, 
     commit(
         repository,
         {
-            verify_provenance.POLICY: POLICY_TEXT.replace(BUSYBOX, f'{BUSYBOX}, "jaegertracing/jaeger"'),
+            verify_provenance.POLICY: POLICY_TEXT.replace(BUSYBOX, f"{BUSYBOX}, {JAEGER}"),
             "jaeger.yaml": f"services:\n  jaeger:\n    image: jaegertracing/jaeger:2.23.0@sha256:{ARBITRARY}\n",
         },
     )
@@ -482,13 +552,13 @@ def test_a_new_signed_upstream_only_in_head_needs_a_policy_first_pull_request(re
 
 
 def test_a_head_policy_that_drops_the_entry_of_an_untouched_pin_fails(repository, cosign):
-    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace('"python", ', "")})
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(f'"{PYTHON_IMAGE}", ', "")})
     assert pull_request(repository) == [f"python:3.13.18-slim@sha256:{NODE}: no entry in the head signer policy"]
     assert cosign.calls() == []
 
 
 def test_a_policy_first_pull_request_passes_without_cosign(repository, cosign):
-    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(BUSYBOX, f'{BUSYBOX}, "jaegertracing/jaeger"')})
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(BUSYBOX, f"{BUSYBOX}, {JAEGER}")})
     assert pull_request(repository) == []
     assert cosign.calls() == []
 
@@ -1319,7 +1389,7 @@ def test_rotation_probes_every_image_when_there_are_few(count):
 def test_weekly_probes_only_this_weeks_slice(repository, cosign, trusted):
     cosign.install({"regexp": 10})
     names = [f"library/image{number:02}" for number in range(7)]
-    policy = POLICY_TEXT.replace(BUSYBOX, ", ".join([BUSYBOX, *(f'"{name}"' for name in names)]))
+    policy = POLICY_TEXT.replace(BUSYBOX, ", ".join([BUSYBOX, *(f'"docker.io/{name}"' for name in names)]))
     files = {f"images/{name}.Dockerfile": f"FROM {name}:1.0@sha256:{NODE}\n" for name in names}
     commit(repository, {"Dockerfile": None, verify_provenance.POLICY: policy, **files})
     trusted.write_text(policy)
