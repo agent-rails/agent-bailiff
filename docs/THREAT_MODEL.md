@@ -267,7 +267,7 @@ These are known and accepted for the current release:
   - An agent that can make an upstream echo can trip every credential of its own tenant holding that secret and so force a provider rotation. It cannot trip another tenant's credentials.
   - Storing a different secret clears the trip. That proves the stored value changed, not that the provider revoked the old secret.
   - Results already in flight when it trips are redacted, not refused, and a release that passed the trip check before the trip was written proceeds.
-  - If the claims database cannot be written at the trip, every credential release is refused as `claims_unavailable` until it can; a restart before then loses the trip.
+  - If the claims database cannot be written at the trip, every credential release is refused as `claims_unavailable` until it can. If the trip cannot be sealed, that credential's releases are refused as `echo_breaker_open` until it can. A restart before either write loses the trip and releases the credential again until its next echo; this is an accepted risk, tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
   - Replacing the key encryption key, or a corrupted trip row, leaves a trip that cannot be verified and keeps refusing until an operator deletes the row by hand, which the docket does not record.
   - Downgrading to a release without the breaker turns it off; tripped credentials are released again.
 - **Response admission is one budget for all tenants, and a shed result has no docket entry.** The redactor admits at most 16 results at once and scans `response_workers` of them at a time (default 4, at most 16).

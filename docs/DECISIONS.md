@@ -737,7 +737,7 @@ Matching is exact because a provider compares a secret byte for byte. Normalizin
 - Reflections the redactor never sees: JSON-RPC error text and event-stream side messages (D28), and forms D20 does not match.
 - Results already in flight when the breaker trips. They are redacted, not refused.
 - A release that passed the trip check before the trip row was written proceeds.
-- A trip held in memory and lost by a restart before any release writes it. The ERROR log says `held pending`.
+- A trip held in memory, because the claims database could not be written (the ERROR log says `held pending`) or the trip could not be sealed (`was not written`), is lost by a restart before a release writes it, and the credential is released again until its next echo. This is an accepted risk; a durable marker is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
 - A crash before the echoed credential's trip commits records no trip and no echo alert. A crash after it and before the alerts leaves trips the docket does not show; the batches not yet written are tripped only by a later echo of the secret.
 - A scan that fails part way keeps the trips of the batches written before it. The custodian logs that the rows were not checked, and a later echo of the secret scans them again.
 - One trip alert per echo for a key while the claims database cannot be written.

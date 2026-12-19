@@ -98,7 +98,7 @@ Storing the same secret again does not clear the trip: the custodian logs `re-st
 
 A trip listed as `echo trip cannot be verified; delete the row by hand after rotating` follows a key encryption key replacement or a damaged row. Rotate the secret, stop the custodian, delete that row from the `echo_trips` table of the claims database as the custodian's uid, start the custodian, and record the deletion in your change record; the docket does not.
 
-If the claims database cannot be written when a credential trips, the custodian logs `held pending` and refuses every credential release as `claims_unavailable` until the write succeeds. Restore the database's space or permissions before restarting the custodian: a restart first loses the trip.
+If the claims database cannot be written when a credential trips, the custodian logs `held pending` and refuses every credential release as `claims_unavailable` until the write succeeds. Restore the database's space or permissions before restarting the custodian: a restart first loses the trip. If the trip cannot be sealed, the log says `was not written` and that credential's releases are refused as `echo_breaker_open` until it is; restore the key encryption key backend before restarting, for the same reason.
 
 ```mermaid
 flowchart TD
