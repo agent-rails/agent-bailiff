@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 from collections import Counter
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -1016,6 +1017,24 @@ def test_a_redirect_with_signed_query_text_stays_out_of_every_error(kubectl, cos
     printed = capsys.readouterr()
     assert printed.err.startswith(f"{KUBECTL} sha256:{KUBECTL_SHA}: downloaded sha256 ")
     assert not [part for part in ("jwt", "secret", "objects.example") if part in printed.out + printed.err]
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (urllib.error.HTTPError(KUBECTL + ".sig", 404, "Not Found", {}, None), "HTTPError: HTTP Error 404: Not Found"),
+        (urllib.error.URLError("no route"), "URLError: <urlopen error no route>"),
+    ],
+)
+def test_a_signature_file_that_cannot_be_downloaded_names_its_url(kubectl, cosign, served, error, reason):
+    def missing():
+        raise error
+
+    served.routes[KUBECTL + ".sig"] = missing
+    commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
+    assert pull_request(kubectl) == [f"{KUBECTL}.sig: cannot download: {reason}"]
+    assert cosign.calls() == []
+    assert list(served.temporary.iterdir()) == []
 
 
 def test_a_signed_download_marked_unsigned_in_head_fails_without_a_download(kubectl, cosign, served):

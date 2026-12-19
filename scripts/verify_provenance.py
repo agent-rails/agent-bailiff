@@ -16,6 +16,7 @@ from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -478,7 +479,11 @@ def unsigned_probe_errors(pin: Pin, deadline: float) -> list[str]:
 def fetch(url: str, path: Path, cap: int, deadline: float) -> str:
     digest = hashlib.sha256()
     total = 0
-    with urlopen(url, timeout=call_timeout(deadline)) as response, path.open("wb") as output:
+    try:
+        opened = urlopen(url, timeout=call_timeout(deadline))
+    except URLError as error:
+        raise CheckError(f"{url}: cannot download: {type(error).__name__}: {error}") from error
+    with opened as response, path.open("wb") as output:
         if urlsplit(response.url).scheme != "https":
             raise CheckError(f"{url}: was redirected away from https")
         length = response.headers.get("Content-Length")
