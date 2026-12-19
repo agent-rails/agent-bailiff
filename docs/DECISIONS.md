@@ -671,9 +671,10 @@ The first call result in which the redactor finds an echo of a released credenti
 
 On an echo the custodian:
 
-1. Seals a trip for each credential it trips (see Seal format below) and writes them all to the `echo_trips` table of its claims database in one transaction.
-2. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry whose `parent_entry` is that echo alert.
-3. Logs an ERROR naming the tenant, credential id and target of each tripped credential.
+1. Seals a trip for the echoed credential (see Seal format below) and writes it to the `echo_trips` table of its claims database in its own transaction.
+2. Reads the tenant's other stored credentials in batches of 1,000 rows, ordered by credential id and target. It seals a trip for each one that holds the same secret and writes each batch's trips in one transaction.
+3. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry for every credential the echo tripped, whose `parent_entry` is that echo alert.
+4. Logs one ERROR naming the tenant, the credential id and target of the first 10 tripped credentials, and the count of the rest.
 
 If the claims database cannot be written, the trips are held in memory. Every credential release then first writes them, and while it cannot, the custodian refuses every credential release as `claims_unavailable`.
 
@@ -734,7 +735,8 @@ A per-trip key wrapped by the existing backend adds no long-lived key.
 - Results already in flight when the breaker trips. They are redacted, not refused.
 - A release that passed the trip check before the trip row was written proceeds.
 - A trip held in memory and lost by a restart before any release writes it. The ERROR log says `held pending`.
-- A crash before the trip transaction commits records no trip and no echo alert. A crash after it and before the alerts leaves trips the docket does not show.
+- A crash before the echoed credential's trip commits records no trip and no echo alert. A crash after it and before the alerts leaves trips the docket does not show; the batches not yet written are tripped only by a later echo of the secret.
+- A scan that fails part way keeps the trips of the batches written before it. The custodian logs that the rows were not checked, and a later echo of the secret scans them again.
 - One trip alert per echo for a key while the claims database cannot be written.
 - A credential stored again between the check before the commit and the commit keeps a trip at a stale generation; its next release clears it by MAC compare and records a reset.
 - The same secret stored under another tenant.
@@ -744,7 +746,7 @@ A per-trip key wrapped by the existing backend adds no long-lived key.
 
 Trip rows and held trips are bounded by the stored credentials, each row at most 128 bytes of MACs and one wrapped key. A release adds one indexed lookup in the claims database: 6.7 µs p50 and 10.1 µs p99 on a 10,000-row table, against 357 and 744 µs for the claim insert (macOS, 2026-12-16). The MAC work runs only when the generation differs, once per store.
 
-The tenant scan costs about 100 to 140 ms per 10,000 stored credentials, holding the GIL: 99 to 120 ms on macOS (2026-12-16, load average 11 to 29), and a median of 127 to 139 ms, 121 to 160 ms over 21 runs, on Linux (2026-12-19, aarch64 OrbStack VM, Python 3.13.18, SQLite 3.46.1, VM load average 7, host load average 46 to 56). At 100,000 credentials in one tenant it would take about 1.3 s per stored generation and stall other tenants' scans for that time. If a measurement at the largest real tenant exceeds 250 ms, move the scan for other credentials to its own thread after the own trip commits. No tenant near 10,000 credentials is known.
+The tenant scan costs about 100 to 140 ms per 10,000 stored credentials, holding the GIL: 99 to 120 ms on macOS (2026-12-16, load average 11 to 29), and a median of 127 to 139 ms, 121 to 160 ms over 21 runs, on Linux (2026-12-19, aarch64 OrbStack VM, Python 3.13.18, SQLite 3.46.1, VM load average 7, host load average 46 to 56). At 100,000 credentials in one tenant the batched scan takes 1.07 to 1.11 s over 101 batches, a 10.5 ms median and at most 25 ms per batch (macOS, Apple M1 Max, Python 3.13.15, 2026-12-19). Batches bound the store read lock and each claims transaction to one batch, not the total: the scan still runs on the response path that found the echo, holds the GIL for that time and stalls other tenants' scans. Moving it to a background worker after the own trip commits is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344). No tenant near 10,000 credentials is known.
 
 Each new call for a tripped credential writes one refuse entry, as any refused release does; the client stops on `release_refused` and does not retry it.
 

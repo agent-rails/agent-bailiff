@@ -39,6 +39,7 @@ from agent_bailiff.custodian.store import (
     CredentialStore,
     CredentialStoreBusy,
     CredentialUnavailable,
+    TripSeal,
     TripSealInvalid,
     header_value,
 )
@@ -75,6 +76,7 @@ RESPONSE_REASONS = frozenset(
 MAX_RECORDED_REFUSALS = 65536
 UNMATCHED_RECORD_LIMIT = 4
 UNMATCHED_LOG_INTERVAL_NS = 10_000_000_000
+TRIP_LOG_IDS = 10
 REFUSAL_ENTRY = "docket entry for custodian refusal (tenant %r, task %r, op %r, reason %s)"
 
 logger = logging.getLogger(__name__)
@@ -346,19 +348,14 @@ class Custodian:
         return clearance
 
     def _trip_echo_breaker(self, release: InflightRelease, alert_id: str, now: int) -> None:
-        tripped: tuple[StoreKey, ...] = ()
         credential = release.credential
-        op_id = release.entry.op_id
-        if credential is not None:
-            tripped = self._trip_own_echo(credential, release.header_value, alert_id, now, op_id)
-            try:
-                sibling_trips = self._sibling_echo_trips(release, credential, alert_id, now)
-                tripped += self._write_echo_trips(sibling_trips, op_id)
-            except Exception:
-                logger.exception("same-secret trips for op %s failed with an internal error", op_id)
+        if credential is None:
+            self._alert_echo(release, alert_id, now)
+            return
+        tripped = self._trip_own_echo(credential, release.header_value, alert_id, now, release.entry.op_id)
+        tripped += self._trip_same_secret_rows(release, credential, alert_id, now)
         self._alert_echo(release, alert_id, now)
-        for key in tripped:
-            self._alert_echo_trip(release, key, alert_id, now)
+        self._alert_echo_trips(release, tripped, alert_id, now)
 
     def _trip_own_echo(
         self, credential: CredentialKey, released: str, alert_id: str, now: int, op_id: str | None
@@ -456,16 +453,24 @@ class Custodian:
         seal = self._store.seal_trip(tenant, credential_id, target, value)
         return (EchoTrip(tenant, credential_id, target, generation, seal, now, alert_id),)
 
-    def _sibling_echo_trips(
+    def _trip_same_secret_rows(
         self, release: InflightRelease, credential: CredentialKey, alert_id: str, now: int
-    ) -> tuple[EchoTrip, ...]:
+    ) -> tuple[StoreKey, ...]:
         guard = (*credential.store_key, credential.generation)
         if not self._mark_echo_scanned(guard):
             return ()
+        tripped: tuple[StoreKey, ...] = ()
+        after: tuple[str, str] | None = None
         try:
-            found = self._store.same_secret_trips(credential.tenant, release.header_value, credential.store_key)
+            while True:
+                found, after = self._store.same_secret_trips(
+                    credential.tenant, release.header_value, credential.store_key, after
+                )
+                trips = self._unchanged_echo_trips(credential.tenant, found, alert_id, now)
+                tripped += self._write_echo_trips(trips, release.entry.op_id)
+                if after is None:
+                    return tripped
         except (CredentialUnavailable, BackendError):
-            self._forget_echo_scanned(guard)
             logger.error(
                 "same-secret rows of tenant %r were not checked after the echo of credential %r for target %r; a "
                 "later echo checks them",
@@ -474,15 +479,20 @@ class Custodian:
                 credential.target,
                 exc_info=True,
             )
-            return ()
+        except Exception:
+            logger.exception("same-secret trips for op %s failed with an internal error", release.entry.op_id)
+        self._forget_echo_scanned(guard)
+        return tripped
+
+    def _unchanged_echo_trips(
+        self, tenant: str, found: tuple[tuple[StoreKey, bytes, TripSeal], ...], alert_id: str, now: int
+    ) -> tuple[EchoTrip, ...]:
         if not found:
             return ()
         try:
             generations = self._store.generations(key for key, _, _ in found)
         except CredentialUnavailable:
-            logger.warning(
-                "same-secret rows of tenant %r were not read again before they were tripped", credential.tenant
-            )
+            logger.warning("same-secret rows of tenant %r were not read again before they were tripped", tenant)
             generations = {key: generation for key, generation, _ in found}
         trips = []
         for key, generation, seal in found:
@@ -511,14 +521,19 @@ class Custodian:
         with self._echo_lock:
             self._echo_scanned.pop(guard, None)
 
-    def _alert_echo_trip(self, release: InflightRelease, key: StoreKey, alert_id: str, now: int) -> None:
-        tenant, credential_id, target = key
+    def _alert_echo_trips(
+        self, release: InflightRelease, tripped: tuple[StoreKey, ...], alert_id: str, now: int
+    ) -> None:
+        if not tripped:
+            return
+        listed = ", ".join(f"credential {key[1]!r} for target {key[2]!r}" for key in tripped[:TRIP_LOG_IDS])
+        unlisted = len(tripped) - TRIP_LOG_IDS
         logger.error(
-            "echo breaker tripped for credential %r for target %r of tenant %r after an echo in op %s",
-            credential_id,
-            target,
-            tenant,
+            "echo breaker of tenant %r tripped after an echo in op %s for %s%s",
+            tripped[0][0],
             release.entry.op_id,
+            listed,
+            f" and {unlisted} more" if unlisted > 0 else "",
         )
         alert = replace(
             release.entry,

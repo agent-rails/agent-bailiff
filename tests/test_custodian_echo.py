@@ -30,6 +30,7 @@ import agent_bailiff
 from agent_bailiff.client.client import REFUSAL_REASONS
 from agent_bailiff.custodian import ClaimsStore, CredentialStore, CustodianConfig, LocalBackend, credential_context
 from agent_bailiff.custodian import custodian as custodian_module
+from agent_bailiff.custodian import store as store_module
 from agent_bailiff.custodian.config import (
     DEFAULT_INFLIGHT_MAX,
     DEFAULT_INFLIGHT_MAX_BYTES,
@@ -1015,12 +1016,12 @@ class CountingScans:
         self.calls = 0
         self.failures = failures
 
-    def __call__(self, tenant, value, skip):
+    def __call__(self, tenant, value, skip, after=None):
         self.calls += 1
         if self.failures:
             self.failures -= 1
             raise CredentialStoreBusy("credential store is busy; retry")
-        return CredentialStore.same_secret_trips(self.store, tenant, value, skip)
+        return CredentialStore.same_secret_trips(self.store, tenant, value, skip, after)
 
 
 def test_an_echo_trips_the_released_credential_under_the_echo_alert(make_custodian, issue, state, workdir, caplog):
@@ -1034,15 +1035,16 @@ def test_an_echo_trips_the_released_credential_under_the_echo_alert(make_custodi
     assert (trip.tripped_at, trip.alert_entry) == (NOW + 2, alert.entry_id)
     assert trip_alert.parent_entry == alert.entry_id
     assert (
-        f"echo breaker tripped for credential 'deploy-api' for target 'deploy.example' of tenant {TENANT!r} "
-        f"after an echo in op {result.op_id}"
+        f"echo breaker of tenant {TENANT!r} tripped after an echo in op {result.op_id} for credential 'deploy-api' "
+        "for target 'deploy.example'"
     ) in custodian_messages(caplog)
     assert "deploy-secret" not in caplog.text
 
 
-def test_the_trip_commits_before_the_echo_alert_and_the_echo_alert_before_the_trip_alert(
-    make_custodian, issue, open_docket
+def test_the_own_trip_and_the_same_secret_rows_commit_apart_before_the_alerts(
+    make_custodian, issue, open_docket, state
 ):
+    put(state, SIBLING_KEY, DEPLOY_SECRET)
     events = []
     inner = open_docket("custodian", "custodian-1", test_custodian.CUSTODIAN_KEY)
 
@@ -1062,7 +1064,37 @@ def test_the_trip_commits_before_the_echo_alert_and_the_echo_alert_before_the_tr
 
     claims.trip_echoes = recorded_trip
     echo(custodian, token)
-    assert events == ["ok", "committed", "credential_echo", "echo_breaker_tripped"]
+    assert events == ["ok", "committed", "committed", "credential_echo", "echo_breaker_tripped"]
+
+
+def test_an_echo_trips_same_secret_rows_in_bounded_batches_under_one_trip_alert(
+    make_custodian, issue, state, workdir, monkeypatch, caplog
+):
+    copies = [(TENANT, f"copy-{index}", "copy.example") for index in range(5)]
+    for key in copies:
+        put(state, key, DEPLOY_SECRET)
+    monkeypatch.setattr(store_module, "SCAN_BATCH", 2)
+    monkeypatch.setattr(custodian_module, "TRIP_LOG_IDS", 3)
+    custodian, token, result = released(make_custodian, issue)
+    claims = custodian._claims
+    real = claims.trip_echoes
+    batches = []
+
+    def recorded(trips):
+        batches.append([trip.credential_id for trip in trips])
+        return real(trips)
+
+    claims.trip_echoes = recorded
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        echo(custodian, token)
+    assert batches == [["deploy-api"], ["copy-0"], ["copy-1", "copy-2"], ["copy-3", "copy-4"]]
+    assert sorted(tripped(state)) == sorted([DEPLOY_KEY, *copies])
+    assert echo_reasons(workdir) == ["ok", "credential_echo", "echo_breaker_tripped"]
+    assert (
+        f"echo breaker of tenant {TENANT!r} tripped after an echo in op {result.op_id} for credential 'deploy-api' "
+        "for target 'deploy.example', credential 'copy-0' for target 'copy.example', credential 'copy-1' for "
+        "target 'copy.example' and 3 more"
+    ) in custodian_messages(caplog)
 
 
 def test_a_clean_result_trips_nothing(make_custodian, issue, state, workdir):

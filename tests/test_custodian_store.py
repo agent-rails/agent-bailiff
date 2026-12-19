@@ -1106,7 +1106,8 @@ def test_same_secret_trips_finds_the_tenant_rows_holding_the_secret(state, store
     connection.execute("UPDATE credentials SET exception = 'broader' WHERE credential_id = 'broken-api'")
     connection.commit()
     connection.close()
-    [(key, generation, seal)] = store.same_secret_trips("tenant-a", VALUE, skip=BINDING)
+    [(key, generation, seal)], after = store.same_secret_trips("tenant-a", VALUE, skip=BINDING)
+    assert after is None
     assert key == sibling
     assert generation == store.get(*sibling).generation
     assert store.matches_trip(*sibling, "Bearer " + TOKEN, seal)
@@ -1121,7 +1122,23 @@ def test_same_secret_trips_skips_a_malformed_row(state, store):
     connection.execute("UPDATE credentials SET nonce = 'not-bytes' WHERE credential_id = 'other-api'")
     connection.commit()
     connection.close()
-    assert store.same_secret_trips("tenant-a", VALUE, skip=BINDING) == ()
+    assert store.same_secret_trips("tenant-a", VALUE, skip=BINDING) == ((), None)
+
+
+def test_same_secret_trips_reads_one_bounded_batch_after_a_cursor(store, monkeypatch):
+    monkeypatch.setattr(credential_store, "SCAN_BATCH", 2)
+    store.put(*BINDING, SECRET)
+    for index in range(4):
+        store.put("tenant-a", f"copy-{index}", "copy.example", SECRET)
+    store.put("tenant-a", "unrelated-api", "deploy.example", b"Bearer unrelated-secret")
+    pages = []
+    after = None
+    while True:
+        found, after = store.same_secret_trips("tenant-a", VALUE, BINDING, after)
+        pages.append([key[1] for key, _, _ in found])
+        if after is None:
+            break
+    assert pages == [["copy-0", "copy-1"], ["copy-2", "copy-3"], [], []]
 
 
 def test_same_secret_trips_decrypts_outside_the_store_lock(state, store, backend):
@@ -1137,7 +1154,7 @@ def test_same_secret_trips_decrypts_outside_the_store_lock(state, store, backend
 
     reader = CredentialStore.open(state / "credentials.db", UnwrapSpy(backend, probe))
     try:
-        assert len(reader.same_secret_trips("tenant-a", VALUE, skip=BINDING)) == 1
+        assert len(reader.same_secret_trips("tenant-a", VALUE, skip=BINDING)[0]) == 1
     finally:
         reader.close()
     assert free and all(free)

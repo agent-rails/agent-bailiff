@@ -32,6 +32,7 @@ NONCE_BYTES = 12
 STORE_LABEL = "credential store"
 STORE_BUSY = "credential store is busy; retry"
 READ_WAIT_SECONDS = 1
+SCAN_BATCH = 1000
 UNREDACTABLE = "unredactable"
 BROADER = "broader"
 EXCEPTIONS = frozenset({UNREDACTABLE, BROADER})
@@ -304,18 +305,20 @@ class CredentialStore:
         return any(hmac.compare_digest(stored, mac) for stored in _mac_blocks(seal.macs) for mac in current)
 
     def same_secret_trips(
-        self, tenant: str, value: str, skip: tuple[str, str, str]
-    ) -> tuple[tuple[tuple[str, str, str], bytes, TripSeal], ...]:
+        self, tenant: str, value: str, skip: tuple[str, str, str], after: tuple[str, str] | None = None
+    ) -> tuple[tuple[tuple[tuple[str, str, str], bytes, TripSeal], ...], tuple[str, str] | None]:
+        cursor = "" if after is None else "AND (credential_id, target) > (?, ?) "
         try:
             with self._read_lock():
                 self._pinned.check()
                 rows = self._connection.execute(
                     "SELECT credential_id, target, wrapped_dek, nonce, ciphertext, exception FROM credentials "
-                    "WHERE tenant = ? ORDER BY credential_id, target",
-                    (tenant,),
+                    f"WHERE tenant = ? {cursor}ORDER BY credential_id, target LIMIT ?",
+                    (tenant, *(after or ()), SCAN_BATCH),
                 ).fetchall()
         except (sqlite3.Error, OwnedFileError) as exc:
             raise _read_refusal(exc) from None
+        last = (rows[-1][0], rows[-1][1]) if len(rows) == SCAN_BATCH else None
         trips = []
         for credential_id, target, wrapped, nonce, ciphertext, exception in rows:
             key = (tenant, credential_id, target)
@@ -329,7 +332,7 @@ class CredentialStore:
             if stored_value is None or not forms_intersect(stored_value, value):
                 continue
             trips.append((key, stored.generation, self.seal_trip(tenant, credential_id, target, stored_value)))
-        return tuple(trips)
+        return tuple(trips), last
 
     def _read_one(self, tenant: str, credential_id: str, target: str) -> StoredCredential | None:
         try:

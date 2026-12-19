@@ -83,7 +83,7 @@ The first echo of a credential trips its echo breaker, and those of every other 
 
 What the operator sees:
 
-- An ERROR log line `echo breaker tripped for credential '<id>' for target '<target>' of tenant '<tenant>' after an echo in op <op>` for each tripped credential.
+- One ERROR log line `echo breaker of tenant '<tenant>' tripped after an echo in op <op> for credential '<id>' for target '<target>'`, listing up to 10 tripped credentials and then `and <n> more`.
 - In the docket, `alert/credential_echo`, then `alert/echo_breaker_tripped` with the echo alert as `parent_entry`, then `refuse/echo_breaker_open` for each later operation on a tripped credential.
 - `custodian check-credentials` lists each tripped credential with `echo breaker tripped at <time> (entry <id>); rotate at the provider, then store the new secret` and exits 1.
 
