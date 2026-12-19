@@ -43,7 +43,7 @@ Contents:
 | D27 | [Response admission: claim, then size, then slot](#d27-response-admission-claim-then-size-then-slot) |
 | D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
 | D29 | [Scan call results in worker processes](#d29-scan-call-results-in-worker-processes) |
-| D30 | [Refuse a repeat restart in the release webhook](#d30-refuse-a-repeat-restart-in-the-release-webhook) |
+| D32 | [Refuse a repeat restart in the release webhook](#d32-refuse-a-repeat-restart-in-the-release-webhook) |
 
 ## Credits
 
@@ -661,7 +661,7 @@ More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2
 
 A sandbox or separate uid for the workers is available in the deployment targets (#260).
 
-## D30. Refuse a repeat restart in the release webhook
+## D32. Refuse a repeat restart in the release webhook
 
 Decided 2026-12-16 (#292).
 
