@@ -371,11 +371,12 @@ def test_release_publishes_only_from_the_pypi_environment_after_building_within_
     assert RELEASE.read_text() == RELEASE_YML
 
 
-def test_the_install_smoke_resolves_runtime_and_build_deps_within_the_ci_lock():
-    command = test_install_smoke.install_command("HEAD")
-    assert command[command.index("--constraints") + 1] == str(test_install_smoke.LOCK)
-    assert command[command.index("--build-constraints") + 1] == str(test_install_smoke.LOCK)
-    assert "--no-python-downloads" in command
+def test_the_install_smoke_resolves_runtime_and_build_deps_within_the_ci_lock(tmp_path):
+    build = test_install_smoke.build_command(tmp_path / "source", tmp_path / "dist")
+    dependencies = test_install_smoke.dependencies_command(tmp_path / "python")
+    assert build[build.index("--build-constraints") + 1] == str(test_install_smoke.LOCK)
+    assert dependencies[dependencies.index("-r") + 1] == str(test_install_smoke.LOCK)
+    assert "--no-python-downloads" in build
     assert test_install_smoke.LOCK == ROOT / "requirements-ci.txt"
 
 
