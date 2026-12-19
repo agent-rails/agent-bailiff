@@ -1554,6 +1554,19 @@ def test_rotation_probes_a_weekly_slice_that_wraps(week, numbers):
     assert verify_provenance.rotation(list(reversed(pins)), week) == [pins[number] for number in numbers]
 
 
+@pytest.mark.parametrize(("names", "start"), [(12, 0), (12, 3), (11, 7), (6, 2), (25, 1)])
+def test_rotation_probes_every_name_within_its_weeks_however_many_digests_each_has(names, start):
+    pins = unsigned_pins(names)
+    pins += [Pin("image", pins[0].name, f"2.{number}", f"{number:064x}") for number in range(9)]
+    pins += [Pin("image", "docker.io/" + pins[1].name, "1.0", f"{number + 100:064x}") for number in range(9)]
+    weeks = -(-names // verify_provenance.PROBES_PER_WEEK)
+    probed = [verify_provenance.rotation(pins, week) for week in range(start, start + weeks)]
+    canonical = [{verify_provenance.canonical_image(pin.name) for pin in week} for week in probed]
+    assert set().union(*canonical) == {verify_provenance.canonical_image(pin.name) for pin in pins}
+    assert all(len(week) == verify_provenance.PROBES_PER_WEEK for week in canonical)
+    assert {pin for week in probed for pin in week} == set(pins)
+
+
 @pytest.mark.parametrize("count", [1, 5])
 def test_rotation_probes_every_image_when_there_are_few(count):
     pins = unsigned_pins(count)

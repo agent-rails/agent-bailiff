@@ -749,11 +749,14 @@ def pull_request_mode_errors(root: Path, base: str, found: Found, policy: Policy
 
 
 def rotation(images: list[Pin], epoch_week: int) -> list[Pin]:
-    items = sorted(set(images), key=lambda pin: (pin.name, pin.tag, pin.digest))
-    if len(items) <= PROBES_PER_WEEK:
-        return items
-    start = (epoch_week * PROBES_PER_WEEK) % len(items)
-    return [items[(start + offset) % len(items)] for offset in range(PROBES_PER_WEEK)]
+    by_name: dict[str, set[Pin]] = {}
+    for pin in images:
+        by_name.setdefault(key(pin)[1], set()).add(pin)
+    names = sorted(by_name)
+    if len(names) > PROBES_PER_WEEK:
+        start = (epoch_week * PROBES_PER_WEEK) % len(names)
+        names = [names[(start + offset) % len(names)] for offset in range(PROBES_PER_WEEK)]
+    return [pin for name in names for pin in sorted(by_name[name], key=lambda pin: (pin.name, pin.tag, pin.digest))]
 
 
 def now_signed(pin: Pin, deadline: float) -> list[str]:
