@@ -20,6 +20,7 @@ from agent_bailiff.custodian.scan_workers import (
     START_DEADLINE,
     ScanWorker,
     ScanWorkers,
+    SpawnLauncher,
 )
 from agent_bailiff.custodian.scan_workers import worker_command as production_command
 
@@ -60,7 +61,7 @@ def percentile(values, rank):
 
 def timed_start(command):
     began = time.monotonic()
-    worker = ScanWorker(command)
+    worker = ScanWorker(*SpawnLauncher(command).launch(began + UNBOUNDED))
     try:
         worker.await_ready(began + UNBOUNDED, None)
         return (time.monotonic() - began) * 1000

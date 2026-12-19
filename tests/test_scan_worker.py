@@ -67,6 +67,7 @@ ADDRESS_SPACE_BYTES = 256 * 1024 * 1024
 DEADLINE = 5.0
 CONFINED = "confined"
 UNCONFINED = "unconfined"
+SERVED_PID = 4242
 linux = pytest.mark.skipif(sys.platform != "linux", reason="seccomp filters install only on Linux")
 
 
@@ -89,7 +90,7 @@ def replies(stream):
 
 def served(requests):
     out = io.BytesIO()
-    code = serve(io.BytesIO(requests), out, DEADLINE)
+    code = serve(io.BytesIO(requests), out, DEADLINE, SERVED_PID)
     return code, replies(out)
 
 
@@ -160,7 +161,7 @@ def test_a_cut_or_oversize_frame_is_refused(raw):
         read_frame(io.BytesIO(raw), 4)
 
 
-def test_serving_starts_with_the_parse_limits():
+def test_serving_starts_with_the_parse_limits_and_the_pid():
     code, (ready, *rest) = served(b"")
     assert (code, rest) == (0, [])
     assert ready[0] == READY
@@ -168,6 +169,7 @@ def test_serving_starts_with_the_parse_limits():
         "module": scan_worker.__file__,
         "int_max_str_digits": sys.get_int_max_str_digits(),
         "recursion_limit": sys.getrecursionlimit(),
+        "pid": SERVED_PID,
     }
 
 

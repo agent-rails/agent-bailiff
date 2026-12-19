@@ -121,8 +121,8 @@ def parse_limits() -> dict[str, Any]:
     }
 
 
-def serve(requests: BinaryIO, replies: BinaryIO, deadline: float) -> int:
-    write_frame(replies, READY, json.dumps(parse_limits()).encode("utf-8"))
+def serve(requests: BinaryIO, replies: BinaryIO, deadline: float, pid: int) -> int:
+    write_frame(replies, READY, json.dumps(parse_limits() | {"pid": pid}).encode("utf-8"))
     while True:
         try:
             request = read_frame(requests, MAX_RESULT_BYTES)
@@ -140,23 +140,28 @@ def serve(requests: BinaryIO, replies: BinaryIO, deadline: float) -> int:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def main(argv: Sequence[str]) -> int:
-    sys.excepthook = _exit_uncaught
-    address_space_bytes, deadline, confine = int(argv[0]), float(argv[1]), CONFINEMENT[argv[2]]
+def limit_process(address_space_bytes: int) -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if sys.platform == "linux":
         resource.setrlimit(resource.RLIMIT_AS, (address_space_bytes, address_space_bytes))
         with open(OOM_SCORE_ADJ, "w", encoding="ascii") as score:
             score.write(OOM_SCORE_FIRST_TO_DIE)
     turn_off_dumping()
+    for encoding in JSON_ENCODINGS:
+        "{}".encode(encoding).decode(encoding)
+
+
+def main(argv: Sequence[str]) -> int:
+    sys.excepthook = _exit_uncaught
+    address_space_bytes, deadline, confine = int(argv[0]), float(argv[1]), CONFINEMENT[argv[2]]
+    limit_process(address_space_bytes)
+    pid = os.getpid()
     if confine:
-        for encoding in JSON_ENCODINGS:
-            "{}".encode(encoding).decode(encoding)
         try:
             install_filter()
         except FilterUnavailable:
             return 1
-    return serve(sys.stdin.buffer, sys.stdout.buffer, deadline)
+    return serve(sys.stdin.buffer, sys.stdout.buffer, deadline, pid)
 
 
 def _exit_uncaught(kind: type[BaseException], error: BaseException, traceback: TracebackType | None) -> NoReturn:

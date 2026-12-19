@@ -277,8 +277,8 @@ def terminate_child(signum, frame):
 
 
 class RecordedScanWorker(ScanWorker):
-    def __init__(self, command):
-        super().__init__(command)
+    def __init__(self, process, generation):
+        super().__init__(process, generation)
         try:
             self.started = started_at(self._process.pid)
             if not self.started:

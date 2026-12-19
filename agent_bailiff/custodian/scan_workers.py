@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from typing import IO, Protocol
 
 from agent_bailiff import scan_worker
 from agent_bailiff.reported_count import ReportedCount
@@ -63,11 +64,31 @@ def worker_command(deadline: float, confine: bool, address_space_bytes: int = AD
     return (sys.executable, "-I", "-c", BOOTSTRAP, package_root, str(address_space_bytes), str(deadline), confinement)
 
 
-class ScanWorker:
+class WorkerProcess(Protocol):
+    @property
+    def pid(self) -> int: ...
+
+    @property
+    def stdin(self) -> IO[bytes] | None: ...
+
+    @property
+    def stdout(self) -> IO[bytes] | None: ...
+
+    def poll(self) -> int | None: ...
+
+    def wait(self, timeout: float | None = None) -> int: ...
+
+    def kill(self) -> None: ...
+
+
+class SpawnLauncher:
     def __init__(self, command: Sequence[str]) -> None:
+        self._command = tuple(command)
+
+    def launch(self, deadline: float) -> tuple[WorkerProcess, int]:
         try:
-            self._process = subprocess.Popen(
-                command,
+            process = subprocess.Popen(
+                self._command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -79,6 +100,13 @@ class ScanWorker:
             )
         except OSError as error:
             raise ScanWorkerFailed(f"scan worker could not be started: {error.strerror}") from error
+        return process, 0
+
+
+class ScanWorker:
+    def __init__(self, process: WorkerProcess, generation: int) -> None:
+        self._process = process
+        self.generation = generation
         try:
             assert self._process.stdin is not None and self._process.stdout is not None
             self._requests = self._process.stdin
@@ -107,6 +135,9 @@ class ScanWorker:
             limits = parse_strict_json(body)
         except ValueError as error:
             raise self._failure("sent an unreadable ready frame") from error
+        reported = limits.pop("pid", None) if isinstance(limits, dict) else None
+        if type(reported) is not int or reported != self._process.pid:
+            raise self._failure("reported a pid other than its own")
         if limits != scan_worker.parse_limits():
             raise self._failure("resolved different code or parse limits than the custodian")
         if filters is not None:
@@ -236,10 +267,10 @@ class ScanWorkers:
         self,
         count: int,
         deadline: float = SCAN_DEADLINE,
-        command: Sequence[str] | None = None,
         start_deadline: float = START_DEADLINE,
         *,
         confined: bool,
+        launcher: SpawnLauncher | None = None,
     ) -> None:
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError("count must be an integer of at least 1")
@@ -250,7 +281,7 @@ class ScanWorkers:
         self._count = count
         self._deadline = deadline
         self._start_deadline = start_deadline
-        self._command = worker_command(deadline, confine=confined) if command is None else tuple(command)
+        self._launcher = SpawnLauncher(worker_command(deadline, confine=confined)) if launcher is None else launcher
         self._lock = threading.Lock()
         self._started_all = threading.Condition(self._lock)
         self._starting = 0
@@ -417,7 +448,7 @@ class ScanWorkers:
             self._starting += 1
         worker = None
         try:
-            worker = ScanWorker(self._command)
+            worker = ScanWorker(*self._launcher.launch(deadline))
         finally:
             with self._lock:
                 self._starting -= 1

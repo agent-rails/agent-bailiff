@@ -20,6 +20,7 @@ from agent_bailiff.custodian.scan_workers import (
     ScanWorker,
     ScanWorkerFailed,
     ScanWorkers,
+    SpawnLauncher,
     worker_command,
 )
 from agent_bailiff.scan_filter import FilterUnavailable, status_count
@@ -38,6 +39,10 @@ DIFFERENT_LIMITS = "resolved different code or parse limits than the custodian"
 
 def stub_command(runs, behaviours):
     return (sys.executable, "-I", STUB, PACKAGE_ROOT, str(runs), *behaviours)
+
+
+def spawned(command):
+    return ScanWorker(*SpawnLauncher(command).launch(time.monotonic() + UNHURRIED_START))
 
 
 def child_pids():
@@ -80,7 +85,11 @@ def stubbed(runs):
 
     def start(*behaviours, count=1, deadline=5.0):
         workers = ScanWorkers(
-            count, deadline, stub_command(runs, behaviours), start_deadline=UNHURRIED_START, confined=False
+            count,
+            deadline,
+            start_deadline=UNHURRIED_START,
+            confined=False,
+            launcher=SpawnLauncher(stub_command(runs, behaviours)),
         )
         opened.append(workers)
         workers.start()
@@ -363,7 +372,7 @@ def test_a_setup_error_after_the_child_starts_leaves_no_child_or_descriptor(runs
 
     monkeypatch.setattr(os, "set_blocking", refuse)
     with pytest.raises(OSError, match="setup refused"):
-        ScanWorker(stub_command(runs, ()))
+        spawned(stub_command(runs, ()))
     monkeypatch.undo()
     assert len(os.listdir("/dev/fd")) == before
     assert_no_child_is_left()
@@ -538,9 +547,22 @@ def test_failure_warnings_are_rate_limited(stubbed, caplog):
 
 
 def test_a_command_that_cannot_run_fails_the_start(assert_no_child_is_left):
-    workers = ScanWorkers(2, command=("/nonexistent/python",), confined=False)
+    workers = ScanWorkers(2, launcher=SpawnLauncher(("/nonexistent/python",)), confined=False)
     with pytest.raises(ScanWorkerFailed, match="could not be started: No such file or directory"):
         workers.start()
+    assert_no_child_is_left()
+
+
+@pytest.mark.parametrize("behaviour", ["other_pid", "no_pid"])
+def test_ready_frame_wrong_pid_refused(runs, behaviour, assert_no_child_is_left):
+    workers = ScanWorkers(
+        1, start_deadline=UNHURRIED_START, confined=False, launcher=SpawnLauncher(stub_command(runs, (behaviour,)))
+    )
+    with pytest.raises(
+        ScanWorkerFailed, match="^scan worker reported a pid other than its own; the child was still running$"
+    ):
+        workers.start()
+    assert started(runs) == 1
     assert_no_child_is_left()
 
 
@@ -562,7 +584,10 @@ def test_a_worker_that_does_not_report_ready_fails_the_start_and_leaves_no_child
     runs, behaviour, problem, assert_no_child_is_left
 ):
     workers = ScanWorkers(
-        3, command=stub_command(runs, ("idle", behaviour)), start_deadline=UNHURRIED_START, confined=False
+        3,
+        launcher=SpawnLauncher(stub_command(runs, ("idle", behaviour))),
+        start_deadline=UNHURRIED_START,
+        confined=False,
     )
     with pytest.raises(ScanWorkerFailed, match=problem):
         workers.start()
@@ -577,7 +602,7 @@ def test_a_worker_that_does_not_report_ready_fails_the_start_and_leaves_no_child
 def test_a_worker_silent_at_start_fails_the_start_at_its_deadline_and_names_the_step(
     runs, behaviour, step, assert_no_child_is_left
 ):
-    worker = ScanWorker(stub_command(runs, (behaviour,)))
+    worker = spawned(stub_command(runs, (behaviour,)))
     try:
         with pytest.raises(ScanWorkerFailed, match=f"^scan worker {step} passed the deadline; the child was still"):
             worker.await_ready(time.monotonic() + STUCK_DEADLINE, None)
@@ -587,7 +612,9 @@ def test_a_worker_silent_at_start_fails_the_start_at_its_deadline_and_names_the_
 
 
 def test_starting_the_workers_fails_at_the_start_deadline(runs, assert_no_child_is_left):
-    workers = ScanWorkers(1, command=stub_command(runs, ("hang",)), start_deadline=STUCK_DEADLINE, confined=False)
+    workers = ScanWorkers(
+        1, launcher=SpawnLauncher(stub_command(runs, ("hang",))), start_deadline=STUCK_DEADLINE, confined=False
+    )
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="^scan worker ready frame passed the deadline"):
         workers.start()
@@ -596,7 +623,7 @@ def test_starting_the_workers_fails_at_the_start_deadline(runs, assert_no_child_
 
 
 def test_the_production_start_deadline_is_two_seconds_and_fails_a_silent_start(runs, assert_no_child_is_left):
-    workers = ScanWorkers(1, command=stub_command(runs, ("hang",)), confined=False)
+    workers = ScanWorkers(1, launcher=SpawnLauncher(stub_command(runs, ("hang",))), confined=False)
     began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="^scan worker ready frame passed the deadline"):
         workers.start()
@@ -669,14 +696,14 @@ def test_closing_during_a_scan_fails_it_and_starts_no_replacement(stubbed, runs,
 def test_closing_while_a_worker_is_being_started_returns_after_that_child_is_reaped(
     runs, monkeypatch, assert_no_child_is_left
 ):
-    workers = ScanWorkers(1, 5.0, stub_command(runs, ()), confined=False)
+    workers = ScanWorkers(1, 5.0, confined=False, launcher=SpawnLauncher(stub_command(runs, ())))
     spawned = threading.Event()
     release = threading.Event()
     children = []
     spawn = ScanWorker.__init__
 
-    def held(worker, command):
-        spawn(worker, command)
+    def held(worker, process, generation):
+        spawn(worker, process, generation)
         children.append(worker)
         spawned.set()
         release.wait(10)
@@ -714,7 +741,7 @@ def test_killing_and_replacing_workers_leaks_no_descriptor(stubbed, runs):
 def test_a_result_that_needs_more_than_the_address_space_cap_fails_and_the_worker_is_replaced(assert_no_child_is_left):
     workers = ScanWorkers(
         1,
-        command=worker_command(5.0, confine=False, address_space_bytes=40 * 1024 * 1024),
+        launcher=SpawnLauncher(worker_command(5.0, confine=False, address_space_bytes=40 * 1024 * 1024)),
         start_deadline=UNHURRIED_START,
         confined=False,
     )
@@ -829,7 +856,9 @@ def test_confined_real_workers_carry_one_filter_more_than_the_custodian(assert_n
 @linux
 def test_a_confined_pool_refuses_an_unfiltered_worker(assert_no_child_is_left):
     own = status_count("self", "Seccomp_filters")
-    workers = ScanWorkers(1, command=worker_command(5.0, confine=False), start_deadline=UNHURRIED_START, confined=True)
+    workers = ScanWorkers(
+        1, launcher=SpawnLauncher(worker_command(5.0, confine=False)), start_deadline=UNHURRIED_START, confined=True
+    )
     with pytest.raises(
         ScanWorkerFailed,
         match=f"^scan worker is not filtered: {own} seccomp filters, not {own + 1}; the child was still running$",
@@ -878,7 +907,7 @@ def test_a_confined_worker_that_makes_an_unlisted_syscall_is_reported_as_hitting
 ):
     command = worker_command(5.0, confine=True)
     opening = (*command[:3], OPENING_BOOTSTRAP, *command[4:])
-    workers = ScanWorkers(1, command=opening, start_deadline=UNHURRIED_START, confined=True)
+    workers = ScanWorkers(1, launcher=SpawnLauncher(opening), start_deadline=UNHURRIED_START, confined=True)
     workers.start()
     try:
         with pytest.raises(

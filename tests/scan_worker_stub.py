@@ -20,36 +20,40 @@ def note(text):
         record.write(text + "\n")
 
 
+def limits(**changed):
+    return json.dumps(scan_worker.parse_limits() | {"pid": os.getpid()} | changed).encode()
+
+
 def ready(**changed):
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits() | changed).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits(**changed))
     if not changed:
         _kind, probe = scan_worker.read_frame(sys.stdin.buffer, scan_worker.MAX_RESULT_BYTES)
         scan_worker.write_frame(OUT, scan_worker.TEXT, scan_worker.collect_strings(probe))
 
 
 def dies_at_probe():
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits())
     frame()
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
 
 
 def wrong_probe_answer():
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits())
     frame()
     scan_worker.write_frame(OUT, scan_worker.TEXT, b"other")
     hang()
 
 
 def unreadable_probe():
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits())
     frame()
     scan_worker.write_frame(OUT, scan_worker.UNREADABLE, b"")
     hang()
 
 
 def silent_at_probe():
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits())
     frame()
     hang()
 
@@ -183,6 +187,16 @@ def other_recursion_limit():
     hang()
 
 
+def other_pid():
+    ready(pid=os.getppid())
+    hang()
+
+
+def no_pid():
+    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    hang()
+
+
 def unreadable_ready():
     reply(b"R" + scan_worker.LENGTH.pack(1) + b"x")
     hang()
@@ -199,7 +213,7 @@ def late_ready():
 
 
 def serve():
-    sys.exit(scan_worker.serve(sys.stdin.buffer, OUT, 5))
+    sys.exit(scan_worker.serve(sys.stdin.buffer, OUT, 5, os.getpid()))
 
 
 BEHAVIOURS = {
@@ -224,6 +238,8 @@ BEHAVIOURS = {
         other_module,
         other_digit_limit,
         other_recursion_limit,
+        other_pid,
+        no_pid,
         unreadable_ready,
         text_at_start,
         late_ready,
