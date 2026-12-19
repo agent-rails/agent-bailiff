@@ -152,7 +152,7 @@ def limit_process(address_space_bytes: int) -> None:
 
 
 def main(argv: Sequence[str]) -> int:
-    sys.excepthook = _exit_uncaught
+    sys.excepthook = exit_uncaught
     address_space_bytes, deadline, confine = int(argv[0]), float(argv[1]), CONFINEMENT[argv[2]]
     limit_process(address_space_bytes)
     pid = os.getpid()
@@ -164,5 +164,5 @@ def main(argv: Sequence[str]) -> int:
     return serve(sys.stdin.buffer, sys.stdout.buffer, deadline, pid)
 
 
-def _exit_uncaught(kind: type[BaseException], error: BaseException, traceback: TracebackType | None) -> NoReturn:
+def exit_uncaught(kind: type[BaseException], error: BaseException, traceback: TracebackType | None) -> NoReturn:
     os._exit(UNCAUGHT_EXIT)
