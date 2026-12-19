@@ -686,6 +686,7 @@ The agent cannot confirm a landing from the 403. An expired release, RBAC drift,
 - Proving that a restart landed or finished. W bounds the retries of one release, not rollout completion: a restart after W is admitted while the previous rollout still runs. Set W above the target's normal rollout time.
 - Resolving the first operation's `outcome_unknown` in the ledger. The refusal is evidence, but decide has no trusted path to learn it.
 - Limiting scale, or how often a tenant restarts in general (rate limits cover that).
+- Holding the interval against other Deployment writers. It is stored in the Deployment's own `restartedAt`, so a principal with Deployment patch rights can backdate or remove it and the next Bailiff restart is admitted. That principal can already restart the Deployment directly; the interval bounds the agent, not other writers.
 
 ### Rejected
 

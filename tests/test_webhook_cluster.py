@@ -560,6 +560,27 @@ def test_an_old_restarted_at_with_nanoseconds_is_read_and_ten_digits_are_refused
     assert _live(cluster, ten_digits)["metadata"]["generation"] == before
 
 
+def test_another_writer_with_patch_rights_can_reset_the_interval(cluster, target):
+    name = target()
+    assert _restart(cluster, name) == 200
+    assert _restart(cluster, name) == 403
+    _reopen(cluster, name)
+    assert _restart(cluster, name) == 200
+    kubectl(
+        "-n",
+        cluster["names"]["stg"],
+        "patch",
+        "deployment",
+        name,
+        "--type=json",
+        "-p",
+        json.dumps(
+            [{"op": "remove", "path": "/spec/template/metadata/annotations/kubectl.kubernetes.io~1restartedAt"}]
+        ),
+    )
+    assert _restart(cluster, name) == 200
+
+
 def test_a_restart_after_the_window_rolls_over_a_rollout_still_in_progress(cluster, target):
     name = target(minReadySeconds=30)
     assert _restart(cluster, name) == 200
