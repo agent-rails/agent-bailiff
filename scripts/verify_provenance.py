@@ -12,6 +12,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -34,13 +35,14 @@ ROOT = Path(__file__).resolve().parent.parent
 POLICY = ".github/upstream-signers.toml"
 KINDS = ("image", "blob", "npm")
 SCHEMES = ("sig-cert", "bundle")
-MODES = ("pr", "all")
+MODES = ("pr", "weekly", "all")
 NO_SIGNATURES_EXIT = 10
 COSIGN_ENVIRONMENT = ("PATH", "HOME")
 MAX_DOWNLOAD_BYTES = 3 * 147_143_814
 CHUNK = 1_048_576
 IMAGE_WORKERS = 3
 DOWNLOAD_WORKERS = 2
+PROBES_PER_WEEK = 5
 SIGNATURE_FILES = {
     "sig-cert": ((".sig", "signature"), (".cert", "certificate")),
     "bundle": ((".sigstore.json", "bundle"),),
@@ -587,13 +589,36 @@ def pull_request_mode_errors(root: Path, base: str, found: Found, policy: Policy
     return run_checks(jobs) + dropped_errors(base_found, found, policy)
 
 
+def rotation(images: list[Pin], epoch_week: int) -> list[Pin]:
+    items = sorted(set(images), key=lambda pin: (pin.name, pin.tag, pin.digest))
+    if len(items) <= PROBES_PER_WEEK:
+        return items
+    start = (epoch_week * PROBES_PER_WEEK) % len(items)
+    return [items[(start + offset) % len(items)] for offset in range(PROBES_PER_WEEK)]
+
+
+def now_signed(pin: Pin, deadline: float) -> list[str]:
+    code, stderr = probe(pin, deadline)
+    if code == NO_SIGNATURES_EXIT:
+        return []
+    if code == 0:
+        return [f"{pin}: upstream now signs this image; record its signer in {POLICY}"]
+    return [f"{pin}: cannot tell whether upstream signs this image: {exit_text(code, stderr)}"]
+
+
+def now_signed_errors(found: Found, policy: Policy, deadline: float, epoch_week: int) -> list[str]:
+    unsigned = [item for _, item in found if isinstance(item, Pin) and isinstance(policy.get(key(item)), Unsigned)]
+    jobs: list[Job] = [("image", partial(now_signed, pin, deadline)) for pin in rotation(unsigned, epoch_week)]
+    return run_checks(jobs)
+
+
 def all_mode_errors(found: Found, policy: Policy, deadline: float) -> list[str]:
     signed = sorted({item for _, item in found if isinstance(policy.get(key(item)), Signed)}, key=order)
     jobs: list[Job] = [(key(item)[0], partial(check, item, policy[key(item)], deadline)) for item in signed]
     return coverage_errors(found, policy) + run_checks(jobs)
 
 
-def verify(root: Path, mode: str, base: str | None) -> list[str]:
+def verify(root: Path, mode: str, base: str | None, epoch_week: int) -> list[str]:
     deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
     try:
         found, errors = items_at(root, "HEAD", deadline)
@@ -602,6 +627,8 @@ def verify(root: Path, mode: str, base: str | None) -> list[str]:
         policy = base_policy()
         if mode == "pr" and base is not None:
             return errors + pull_request_mode_errors(root, base, found, policy, deadline)
+        if mode == "weekly":
+            return errors + coverage_errors(found, policy) + now_signed_errors(found, policy, deadline, epoch_week)
         return errors + all_mode_errors(found, policy, deadline)
     except CheckError as error:
         return [str(error)]
@@ -619,7 +646,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (args.mode == "pr") != (args.base is not None):
         parser.error("--base is required with --mode pr and refused otherwise")
-    problems = verify(args.root, args.mode, args.base)
+    epoch_week = (datetime.now(UTC).date() - date(1970, 1, 1)).days // 7
+    problems = verify(args.root, args.mode, args.base, epoch_week)
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0
