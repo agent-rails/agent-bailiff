@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -1139,6 +1140,19 @@ def test_same_secret_trips_reads_one_bounded_batch_after_a_cursor(store, monkeyp
         if after is None:
             break
     assert pages == [["copy-0", "copy-1"], ["copy-2", "copy-3"], [], []]
+
+
+def test_same_secret_trips_and_trip_seals_match_exact_bytes_without_unicode_normalization(store):
+    composed = "deploy-user:pässword-secret-value"
+    decomposed = unicodedata.normalize("NFD", composed)
+    store.put(*BINDING, basic_value(composed.encode()).encode())
+    store.put("tenant-a", "composed-api", "deploy.example", basic_value(composed.encode()).encode())
+    store.put("tenant-a", "decomposed-api", "deploy.example", basic_value(decomposed.encode()).encode())
+    found, _ = store.same_secret_trips("tenant-a", basic_value(composed.encode()), BINDING)
+    assert [key[1] for key, _, _ in found] == ["composed-api"]
+    seal = store.seal_trip(*BINDING, basic_value(composed.encode()))
+    assert store.matches_trip(*BINDING, basic_value(composed.encode()), seal)
+    assert not store.matches_trip(*BINDING, basic_value(decomposed.encode()), seal)
 
 
 def test_same_secret_trips_decrypts_outside_the_store_lock(state, store, backend):

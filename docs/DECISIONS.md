@@ -705,6 +705,7 @@ Seal version 1. Each trip has its own random 32-byte key.
 - `macs` is the distinct MACs, sorted bytewise and concatenated: 1 to 4 blocks of 32 bytes.
 - The trip key is wrapped by the key encryption key backend under the canonical JSON context `{purpose: "echo-trip", seal_version, macs_sha256, tenant, credential_id, target}`, where `macs_sha256` is the hex SHA-256 of `macs`. It cannot equal a credential's context, which has no `purpose`.
 - A trip matches when any stored MAC equals any MAC of the current value's forms, compared in constant time.
+- Forms are compared as their exact UTF-8 bytes, in the same-secret scan and in the MACs: no Unicode normalization, case folding or trimming. A stored header value is printable ASCII (D22), so only a Basic token's decoded user and password can hold other characters.
 - A seal with another version, a malformed `macs`, or a changed `macs`, version or identifier fails the unwrap or the version check and cannot be verified, so the trip stays. A row whose columns have the wrong types is read as a claims database fault: the release is refused as `claims_unavailable`.
 
 An `echo_trips` row holds the generation, seal version, wrapped key, `macs`, the trip time and the trip alert's entry id. It holds no plaintext and no unkeyed hash, so a copy of the claims database without the key encryption key gives no offline guessing oracle.
@@ -720,6 +721,8 @@ The key is the stored credential, the asset that was reflected. Keying by bindin
 Only a different secret clears a trip. Storing the same secret again changes the generation but not the secret, so the clear compares MACs. The reset goes through the store because the trip lives in the custodian's trust domain: control runs as decide's uid and cannot write the claims database, and a reset file decide can write would let decide lift a custodian control (D2). A separate reset command cannot write a docket entry while the custodian runs (one writer per process, [DOCKET.md](DOCKET.md#one-client-per-writer)), so the running custodian records the reset at the release that clears it.
 
 A per-trip key wrapped by the existing backend adds no long-lived key.
+
+Matching is exact because a provider compares a secret byte for byte. Normalizing would treat secrets the provider tells apart as one: storing a new secret that normalizes to the echoed one would not clear the trip, and another credential holding a different secret would be tripped. A reflection in another normal form is a redaction miss (D20), not a breaker input.
 
 ### Limits
 
