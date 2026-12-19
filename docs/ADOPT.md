@@ -80,7 +80,7 @@ The agent user must still be able to search every one of those directories, or t
 - The upstream: one Streamable HTTP MCP server that takes one static credential in one request header.
   - It is served at an `https://` URL; a server you add to the stack must serve TLS itself, with its CA as `ca_file`, since the gateway reaches no upstream over plain http.
   - stdio and SSE servers, OAuth token refresh and more than one upstream are not supported.
-  - Do not bind a credential to an upstream that returns it in results. The first such result refuses every later release of that secret in the tenant until a different secret is stored (D30 in [DECISIONS.md](DECISIONS.md)).
+  - Do not bind a credential to an upstream that returns it in results. The first such result refuses every later release of that secret in the tenant until a different secret is stored (D31 in [DECISIONS.md](DECISIONS.md)).
 
 ## 1. Install
 

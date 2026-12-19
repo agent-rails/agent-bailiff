@@ -79,7 +79,7 @@ flowchart TD
 
 ### Echo breaker
 
-The first echo of a credential trips its echo breaker, and those of every other stored credential of the tenant that holds the same secret (D30 in [DECISIONS.md](DECISIONS.md)). The custodian then refuses their releases before the upstream acts. The agent sees `release_refused`.
+The first echo of a credential trips its echo breaker, and those of every other stored credential of the tenant that holds the same secret (D31 in [DECISIONS.md](DECISIONS.md)). The custodian then refuses their releases before the upstream acts. The agent sees `release_refused`.
 
 What the operator sees:
 

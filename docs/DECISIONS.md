@@ -43,7 +43,7 @@ Contents:
 | D27 | [Response admission: claim, then size, then slot](#d27-response-admission-claim-then-size-then-slot) |
 | D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
 | D29 | [Scan call results in worker processes](#d29-scan-call-results-in-worker-processes) |
-| D30 | [Refuse releases of a credential an upstream reflected](#d30-refuse-releases-of-a-credential-an-upstream-reflected) |
+| D31 | [Refuse releases of a credential an upstream reflected](#d31-refuse-releases-of-a-credential-an-upstream-reflected) |
 
 ## Credits
 
@@ -300,7 +300,7 @@ A result with no matching entry, a size over 2 MiB, unreadable JSON or a redacte
 
 check-config requires the processor order decide, custodian, redactor, refusal guard, and `requestTimeout`, `backendRequestTimeout` and any `responseIdleTimeout` of at most 120 s.
 
-Since D30 the first echo also trips the credential's echo breaker, and the custodian refuses its later releases until a different secret is stored.
+Since D31 the first echo also trips the credential's echo breaker, and the custodian refuses its later releases until a different secret is stored.
 
 ### Why
 
@@ -646,14 +646,14 @@ What a lying worker can do: given a truthful first reply, a lying table can only
 
 In the two-tenant bench with the credential echoed in every noisy result (macOS, 2026-12-09, 4 workers, through the relay, 6 runs per arm, 3 of them interleaved), the victim's release p99 was 123 to 746 ms after against 723 to 1,540 ms before, and lower after in each interleaved pair; the noisy tenant completed 83 to 419 results per run after against 30 to 159 before. The noisy scan p50 did not move consistently (176 to 1,219 ms after, 384 to 1,300 ms before). The host load average was 13 to 123, so these runs are not comparable with the tables above, and no arm met the bar.
 
-At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted (#150). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load. Since D30 an echoing credential costs one burst: the results already in flight plus one scan of its tenant's stored credentials per stored generation (about 100 ms per 10,000 rows, measured on macOS 2026-12-16 under load), after which its releases are refused before the upstream acts.
+At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted (#150). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load. Since D31 an echoing credential costs one burst: the results already in flight plus one scan of its tenant's stored credentials per stored generation (about 100 ms per 10,000 rows, measured on macOS 2026-12-16 under load), after which its releases are refused before the upstream acts.
 
 The splice does work for each string it replaces, so a result where every string holds an echo costs more than one echo among many strings. On a 2 MiB array of 74,898 strings (macOS, 2026-12-09, host load average 12 to 13, best of 7, 3 runs each), the splice took 194 to 196 ms with an echo in every string against 93 ms for the earlier rewrite, and 36 ms with one echo against 67 to 68 ms. Profiling showed most of the first spent searching each echoed string again for every form after the count had found it. The splice now searches the joined strings once and marks each string from those matches, which brought it to 150 to 151 ms with an echo in every string, still slower than the earlier rewrite's 94 ms, and 57 ms with one echo, against 71 ms, after the scan for the opening quote. Its heap peak with an echo in every string rose from 36 to 40 MiB. No bound or cutoff is set for the number of echoed strings; that is the owner's decision. These figures are from macOS only; Docker was not answering on the host, so there is no Linux measurement.
 
 ### Not goals
 
 - Fairness between tenants (#150).
-- Load from results without an echo, and sizing `response_workers` for it (#272). D30 bounds only the work an echoing credential causes.
+- Load from results without an echo, and sizing `response_workers` for it (#272). D31 bounds only the work an echoing credential causes.
 
 ### Rejected
 
@@ -663,7 +663,7 @@ More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2
 
 A sandbox or separate uid for the workers is available in the deployment targets (#260).
 
-## D30. Refuse releases of a credential an upstream reflected
+## D31. Refuse releases of a credential an upstream reflected
 
 ### Decision
 

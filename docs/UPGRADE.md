@@ -286,7 +286,7 @@ The custodian starts each worker from the installed package. If the package is r
 
 ## Echo breaker
 
-The custodian now refuses releases of a credential after one of its results echoed it (D30 in [DECISIONS.md](DECISIONS.md)). It is always on, with no config key. The agent sees `release_refused`; the docket entry carries the new reason `echo_breaker_open`.
+The custodian now refuses releases of a credential after one of its results echoed it (D31 in [DECISIONS.md](DECISIONS.md)). It is always on, with no config key. The agent sees `release_refused`; the docket entry carries the new reason `echo_breaker_open`.
 
 - The first start after upgrading writes the `echo_trips` table into the claims database. A claims database the custodian cannot write stops it at start with an error that names the file; make it writable first.
 - Before upgrading, search the docket for `credential_echo` alerts. Each credential named there trips on its next echo. Move an upstream that echoes its credential by design off bailiff credentials first ([ADOPT.md](ADOPT.md#requirements)).
