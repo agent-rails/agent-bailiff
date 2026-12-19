@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -77,7 +78,11 @@ WORKFLOW_SHA256 = re.compile(r"\s+([A-Z][A-Z0-9_]*)_SHA256: ([0-9a-f]{64})")
 HEX = re.compile(r"[0-9a-fA-F]{64}")
 CHECKSUM_TOOL = re.compile(r"sha256sum|shasum")
 URL = re.compile(r"https://[^\s\"']+")
-CURL = re.compile(r"\bcurl\b")
+FETCH = re.compile(r"\b(?:curl|wget|aria2c|Invoke-WebRequest|iwr)\b")
+CURL_FLAGS = ("--fail", "--silent", "--show-error", "--location", "--tlsv1.2")
+CURL_SHORT_FLAGS = re.compile(r"-[fsSL]*(o?)")
+UNREADABLE_FETCH = "cannot read this fetch; write one curl [-fsSL] -o <file> <https URL> command on its own line"
+FETCH_WINDOW = 2
 ASSIGNMENT = re.compile(r"([A-Z_]+)=([^$\s\"'`()]+)")
 VARIABLE = re.compile(r"\$(?:\{([A-Z_]+)\}|([A-Z_]+))")
 SUM_LINE = re.compile(r"([0-9a-f]{64})  (\S+)")
@@ -265,19 +270,77 @@ def workflow_pairs(path: str, lines: list[str], errors: list[str]) -> tuple[dict
     return versions, sums
 
 
+def curl_fetch(line: str) -> tuple[str, str] | None:
+    try:
+        words = shlex.split(line)
+    except ValueError:
+        return None
+    if len(words) < 2 or words[0] != "curl" or not words[-1].startswith("https://"):
+        return None
+    targets: list[str] = []
+    flags = iter(words[1:-1])
+    for word in flags:
+        short = CURL_SHORT_FLAGS.fullmatch(word)
+        if word == "--proto" and next(flags, None) == "=https":
+            continue
+        if word in ("-o", "--output") or (short and short[1]):
+            targets.append(next(flags, "-"))
+            continue
+        if word not in CURL_FLAGS and short is None:
+            return None
+    if len(targets) != 1 or targets[0].startswith("-"):
+        return None
+    return targets[0], words[-1]
+
+
+def checked(lines: list[str], index: int, target: str, digest: str) -> bool:
+    following = lines[index + 1 : index + 1 + FETCH_WINDOW]
+    tool = next((offset for offset, line in enumerate(following) if CHECKSUM_TOOL.search(line)), None)
+    if tool is None:
+        return False
+    word = re.compile(rf"(?<![\w$/.-]){re.escape(target)}(?![\w/.-])")
+    return any(word.search(line) and digest in line for line in following[: tool + 1])
+
+
+def workflow_fetches(path: str, lines: list[str], sums: dict[str, str], errors: list[str]) -> dict[str, set[str]]:
+    variables = {f"${{{name}_VERSION}}": name for name in sums}
+    urls: dict[str, set[str]] = {}
+    for index, line in enumerate(lines):
+        if not FETCH.search(line):
+            errors += [
+                f"{path}: an https URL outside a fetch uses {variable}: {url}"
+                for url in URL.findall(line)
+                for variable in variables
+                if variable in url
+            ]
+            continue
+        fetch = curl_fetch(line)
+        if fetch is None:
+            errors.append(f"{path}: {UNREADABLE_FETCH}: {line.strip()}")
+            continue
+        target, url = fetch
+        names = sorted({name for variable, name in variables.items() if variable in url})
+        if len(names) != 1:
+            errors.append(f"{path}: fetch uses no paired _VERSION, or more than one: {url}")
+            continue
+        if not checked(lines, index, target, f"{names[0]}_SHA256"):
+            errors.append(f"{path}: {names[0]}: the fetched file {target} is not checked against {names[0]}_SHA256")
+        urls.setdefault(names[0], set()).add(url)
+    return urls
+
+
 def workflow_downloads(path: str, text: str) -> Sites:
     lines = text.splitlines()
     errors: list[str] = []
     versions, sums = workflow_pairs(path, lines, errors)
+    fetched = workflow_fetches(path, lines, sums, errors) if sums else {}
     downloads: set[Download] = set()
     for name, digest in sorted(sums.items()):
         if name not in versions:
             errors.append(f"{path}: {name}_SHA256 has no {name}_VERSION")
             continue
         variable = f"${{{name}_VERSION}}"
-        urls = {
-            url.replace(variable, versions[name]) for line in lines if variable in line for url in URL.findall(line)
-        }
+        urls = {url.replace(variable, versions[name]) for url in fetched.get(name, set())}
         if len(urls) != 1:
             reason = "download URLs differ" if urls else f"no download URL uses {variable}"
             errors.append(f"{path}: {name}_VERSION: {reason}")
@@ -301,10 +364,19 @@ def substitute(text: str, variables: dict[str, str]) -> str:
 def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
     lines = text.splitlines()
     variables = {match[1]: match[2] for line in lines if (match := ASSIGNMENT.fullmatch(line))}
-    urls = [url for line in lines if CURL.search(line) for url in URL.findall(line)]
-    if len(urls) != 1:
-        return set(), [f"{path}: needs exactly one https URL on a curl line"]
-    url = substitute(urls[0], variables)
+    fetches = [index for index, line in enumerate(lines) if FETCH.search(line)]
+    if len(fetches) != 1:
+        return set(), [f"{path}: needs exactly one fetch command"]
+    fetch = curl_fetch(lines[fetches[0]])
+    if fetch is None:
+        return set(), [f"{path}: {UNREADABLE_FETCH}: {lines[fetches[0]].strip()}"]
+    target, written = fetch
+    strays = [url for url in URL.findall(text) if url != written and url.strip("\"'") != written]
+    if strays:
+        return set(), [f"{path}: an https URL outside the fetch command: {strays[0]}"]
+    if not checked(lines, fetches[0], target, ""):
+        return set(), [f"{path}: the fetched file {target} is not checked by the next checksum line"]
+    url = substitute(written, variables)
     try:
         name, tag = upstream(url.partition("$")[0])
     except ValueError:
