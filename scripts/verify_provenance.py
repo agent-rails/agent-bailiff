@@ -66,6 +66,7 @@ CURL = re.compile(r"\bcurl\b")
 ASSIGNMENT = re.compile(r"([A-Z_]+)=([^$\s\"'`()]+)")
 VARIABLE = re.compile(r"\$(?:\{([A-Z_]+)\}|([A-Z_]+))")
 SUM_LINE = re.compile(r"([0-9a-f]{64})  (\S+)")
+SAME_CHECKOUT = "pr mode must run the checker and its signer policy from a checkout other than --root"
 IMAGE_FIELDS = ("issuer", "identity")
 BLOB_FIELDS = ("issuer", "identity", "signature")
 
@@ -623,7 +624,14 @@ def all_mode_errors(found: Found, policy: Policy, deadline: float) -> list[str]:
     return coverage_errors(found, policy) + run_checks(jobs)
 
 
+def same_checkout(root: Path) -> bool:
+    checker, target = ROOT.resolve(), root.resolve()
+    return checker.is_relative_to(target) or target.is_relative_to(checker)
+
+
 def verify(root: Path, mode: str, base: str | None, epoch_week: int) -> list[str]:
+    if mode == "pr" and same_checkout(root):
+        return [SAME_CHECKOUT]
     deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
     try:
         found, errors = items_at(root, "HEAD", deadline)

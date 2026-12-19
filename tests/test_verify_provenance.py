@@ -401,6 +401,24 @@ def test_a_signed_image_marked_unsigned_in_head_fails_without_a_probe(repository
     assert cosign.calls() == []
 
 
+@pytest.mark.parametrize("inside", ["", "tools"])
+def test_pr_mode_refuses_a_checker_run_from_the_pull_request_checkout(repository, cosign, monkeypatch, inside):
+    cosign.install({ARBITRARY: 10})
+    commit(
+        repository,
+        {
+            verify_provenance.POLICY: PAUSE + UNSIGNED.replace(BUSYBOX, f'{BUSYBOX}, "{GATEWAY}"'),
+            "compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n",
+        },
+    )
+    (repository / "tools").mkdir(exist_ok=True)
+    monkeypatch.setattr(verify_provenance, "ROOT", repository / inside)
+    assert pull_request(repository) == [
+        "pr mode must run the checker and its signer policy from a checkout other than --root"
+    ]
+    assert cosign.calls() == []
+
+
 @pytest.mark.parametrize(
     ("code", "problems"),
     [
