@@ -39,6 +39,8 @@ PR_SET_CHILD_SUBREAPER = 36
 WAIT_SAMPLES = 8192
 ROTATE_FORKS = 128
 ROTATE_AGE = 60.0
+FORK_LIMIT = 256
+AGE_LIMIT = 120.0
 FAILURE_ROTATION_INTERVAL = 1.0
 STABLE_FORKS = 8
 BOOTSTRAP = (
@@ -248,6 +250,7 @@ class ZygoteLauncher:
         self._closed = False
         self._waits: deque[float] = deque(maxlen=WAIT_SAMPLES)
         self._forks = 0
+        self._refused_past_limit = 0
         self._sweeps = 0
         self._strays = 0
         self._sweep_max = 0.0
@@ -316,6 +319,7 @@ class ZygoteLauncher:
                 "zygote_starts": self._zygote_starts,
                 "failure_rotations": self._failure_rotations,
                 "forks": self._forks,
+                "forks_refused_past_limit": self._refused_past_limit,
                 "fork_lock_wait_p99_ms": _p99_ms(self._waits),
                 "fork_lock_wait_samples": len(self._waits),
                 "sweeps": self._sweeps,
@@ -333,6 +337,11 @@ class ZygoteLauncher:
             self._record_wait(time.monotonic() - began)
             zygote = self._current_zygote(deadline)
             self._rotate_if_due(zygote)
+            if zygote.forks >= FORK_LIMIT or self._clock() - zygote.started >= AGE_LIMIT:
+                self._refused_past_limit += 1
+                raise ScanOverloaded(
+                    f"scan zygote passed {FORK_LIMIT} forks or {AGE_LIMIT:.0f} s before its replacement was ready"
+                )
             try:
                 if zygote.owed is not None:
                     self._retire_late(zygote, deadline)

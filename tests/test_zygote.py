@@ -47,6 +47,7 @@ LATE_REPLY = (
 STATS = {
     "failure_rotations",
     "forks",
+    "forks_refused_past_limit",
     "fork_lock_wait_p99_ms",
     "fork_lock_wait_samples",
     "on_demand_starts",
@@ -524,6 +525,25 @@ def test_fork_lock_wait_p99_is_exact_over_the_last_samples():
     stats = launcher.stats()
     assert stats["fork_lock_wait_samples"] == zygote.WAIT_SAMPLES
     assert stats["fork_lock_wait_p99_ms"] == 8111.0
+
+
+@pytest.mark.parametrize("past", ["forks", "age"])
+def test_old_zygote_refuses_forks_past_its_hard_limit_until_the_new_one_is_ready(launchers, past):
+    clock = Clock()
+    launcher = launchers("slow_ready", clock=clock)
+    if past == "forks":
+        current(launcher).forks = 256
+    else:
+        clock.now += 120.0
+    with pytest.raises(
+        ScanWorkerFailed, match="^scan zygote passed 256 forks or 120 s before its replacement was ready$"
+    ):
+        launched(launcher)
+    assert building(launcher) is not None
+    assert launcher.stats()["forks_refused_past_limit"] == 1
+    rotated_to(launcher, 1)
+    assert ended(launched(launcher)) == 0
+    assert launcher.stats()["forks_refused_past_limit"] == 1
 
 
 def test_fork_lock_wait_timeout_keeps_zygote(launchers):
