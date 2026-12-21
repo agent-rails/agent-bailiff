@@ -669,34 +669,40 @@ A sandbox or separate uid for the workers is available in the deployment targets
 
 The first call result in which the redactor finds an echo of a released credential (D20) trips that credential's echo breaker. The breaker is keyed by the stored credential, `(tenant, credential_id, target)`, and each trip row also by the generation it tripped, so a trip of an older generation that commits late never replaces a newer one. The same echo also trips every other stored credential of the tenant that holds the same secret: one with a form (D20) equal to a form of the echoed value, under any scheme or Basic user. Credentials of other tenants are never tripped.
 
+The echo also burns the secret for the tenant. The custodian writes an echoed-secret record, sealed like a trip but with no credential key, to the `echoed_secrets` table of its claims database. Every later credential release of the tenant whose stored secret shares a form with a record is refused as `echoed_secret_retired`, under any credential id or target, and `put-credential` refuses that secret for the tenant. A record is never cleared: no reset, release or command removes it. Rotating the secret at the provider and storing the new one is the remedy.
+
 On an echo the custodian:
 
-1. Seals a trip for the echoed credential (see Seal format below) and writes it to the `echo_trips` table of its claims database in its own transaction.
-2. Reads the tenant's other stored credentials in batches of 1,000 rows, ordered by credential id and target. It seals a trip for each one that holds the same secret and writes each batch's trips in one transaction.
+1. Holds the echoed value in memory for the tenant (see below), then seals a trip for the echoed credential and, unless a record of the tenant already covers every form of the value, an echoed-secret record (see Seal format below). It writes both to the claims database in one transaction, and drops the hold when that transaction commits.
+2. Only after that commit, reads the tenant's other stored credentials in batches of 1,000 rows, ordered by credential id and target. It seals a trip for each one that holds the same secret and writes each batch's trips in one transaction.
 3. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry for the echo, however many credentials it tripped, whose `parent_entry` is that echo alert.
 4. Logs one ERROR for the echo, naming the tenant, the credential id and target of at most 10 tripped credentials, and the count of the rest.
 
-If the claims database cannot be written, the trips are held in memory. Every credential release then first writes them, and while it cannot, the custodian refuses every credential release as `claims_unavailable`.
+The hold is keyed by the tenant and the echoed value, not by the stored row, and the custodian takes it before it seals anything. While it is held, every credential release of the tenant whose stored secret shares a form with the held value is refused as `echo_breaker_open`, whatever row holds it. A hold drops only when its trip and record commit. Storing a different secret under the row, and then the echoed one again, does not drop it.
 
-If the echoed credential's trip cannot be sealed or written for another reason, such as a failing key encryption key backend, the custodian holds the released value in memory, logs `was not written`, and refuses that credential's releases as `echo_breaker_open` until a release seals and writes the trip. Storing a different secret drops the held trip.
+If the claims database cannot be written, the trips and the record are held pending in memory, and the hold stays. Every credential release then first writes them, and while it cannot, the custodian refuses every credential release as `claims_unavailable`. The pending set holds at most 4,096 trips and records across tenants. A tenant whose trip or record does not fit is refused as `claims_unavailable` until the pending set is written, logged once.
 
-At each credential release the custodian looks up the credential's trips after it decrypts the credential and before it checks suspension, reserves or claims:
+If the trip or the record cannot be sealed or written for another reason, such as a failing key encryption key backend, the custodian logs `was not written` and keeps the hold. Each later credential release of the tenant tries to seal and write it again. A tenant holds at most 256 values. An echo past them that also fails to commit has no hold, so the custodian refuses every credential release of that tenant as `claims_unavailable` until it restarts, logged once.
+
+At each credential release the custodian checks, after it decrypts the credential and before it checks suspension, reserves or claims:
 
 | Stored credential | Result |
 |---|---|
-| Not tripped | Released as before. |
+| Its secret shares a form with a held echo of the tenant | Refused as `echo_breaker_open`. |
 | A trip of the stored row's generation | Refused as `echo_breaker_open`, recorded once per operation. |
 | Stored again with the secret of any trip | That trip moves to the new row, the custodian logs `re-stored the echoed secret` once, and the release is refused as `echo_breaker_open`. |
-| Stored again with a secret no trip matches | The release records one `reset/echo_breaker_reset` entry, then clears every trip of the credential in one transaction, and proceeds. If the docket does not acknowledge the entry, the trips stay and the release is refused as `docket_unavailable`. |
-| Any trip seal cannot be verified | Refused as `echo_breaker_open`, logged as `cannot be verified`. |
+| Its secret matches an echoed-secret record of the tenant | Refused as `echoed_secret_retired`, recorded once per operation, logged with `holds a secret an upstream echoed`. |
+| Stored again with a secret no trip and no record matches | The release records one `reset/echo_breaker_reset` entry, then clears every trip of the credential in one transaction, and proceeds. If the docket does not acknowledge the entry, the trips stay and the release is refused as `docket_unavailable`. If the entry is acknowledged but the trips cannot be cleared, the release is refused as `claims_unavailable`, and later releases do not record the reset again until the set of trip generations changes. |
+| Not tripped, and no record matches | Released as before. |
+| Any trip or record seal cannot be verified | Refused as `echo_breaker_open`, logged as `cannot be verified`. |
 
-The agent sees the generic `release_refused`, as for every refusal at release. A stored row's generation is its AES-GCM nonce, which changes on every `put-credential`, including one of the same secret; it is only the fast path, and the MAC compare decides every clear.
+The agent sees the generic `release_refused`, as for every refusal at release. A stored row's generation is its AES-GCM nonce, which changes on every `put-credential`, including one of the same secret; it is only the fast path, and the MAC compare decides every clear. Each stored credential checks each record once per generation in each process, and then only the records added since.
 
-`put-credential` reads the claims database and refuses a secret that matches a trip of the same tenant, with `put-credential refused: the secret matches credential ... whose echo breaker tripped`. While a trip of the tenant cannot be verified it refuses every secret of that tenant, since it cannot tell whether the secret is the echoed one. A same-secret row stored by other means keeps its trip, as in the table.
+`put-credential` reads the claims database and refuses a secret that matches a trip or an echoed-secret record of the same tenant, with `put-credential refused: the secret matches credential ... whose echo breaker tripped` or `put-credential refused: the secret was echoed by an upstream (entry ...) and is retired`. While a trip or record of the tenant cannot be verified it refuses every secret of that tenant, since it cannot tell whether the secret is the echoed one. After it stores the secret it checks again. If the secret now matches, or the check fails, it deletes the row it wrote, unless another `put-credential` has replaced it, logs that nothing is stored for the credential, and exits with the refusal. A same-secret row stored by other means keeps its trip, as in the table, and its record refuses it.
 
 A late echo, of a secret the store has since replaced with a different one, does not trip that credential; it logs a WARNING and still trips the tenant's other credentials that hold the echoed secret. Each process scans a tenant for the same secret at most once per stored credential and generation; the record of scans holds at most `inflight_max` entries.
 
-`custodian check-credentials` (D22) lists every trip that still refuses, a trip that cannot be verified, and a trip of a deleted credential, and exits 1 if there is any. A trip whose stored secret has changed is not listed, since its next release clears it. The command is the source of truth for trips: a trip alert's parent can be missing when the echo alert was not written.
+`custodian check-credentials` (D22) lists every trip that still refuses, a trip that cannot be verified, and a trip of a deleted credential, and exits 1 if there is any. A trip whose stored secret has changed is not listed, since its next release clears it. The command is the source of truth for trips: a trip alert's parent can be missing when the echo alert was not written. It does not read the echoed-secret records, so it does not list a credential whose stored secret only a record refuses.
 
 The breaker is always on, with no config key. Effector releases (D13) carry no credential and are not covered.
 
@@ -714,6 +720,8 @@ Seal version 1. Each trip has its own random 32-byte key.
 
 An `echo_trips` row holds the generation, seal version, wrapped key, `macs`, the trip time and the trip alert's entry id. It holds no plaintext and no unkeyed hash, so a copy of the claims database without the key encryption key gives no offline guessing oracle.
 
+An echoed-secret record uses the same seal with its own random key, wrapped under the context `{purpose: "echoed-secret", seal_version, macs_sha256, tenant}`, which names no credential and cannot equal a trip's or a credential's context. An `echoed_secrets` row holds the tenant, seal version, wrapped key, `macs`, the echo time and the echo alert's entry id, and the same no-oracle property holds. A release or `put-credential` matches a record when any MAC of the value's forms equals a stored MAC. An echo adds no record when a record of the tenant already holds a MAC for every form of the value, so the records of a tenant are at most the distinct echoed secrets; a record that cannot be verified does not count, and the echo adds one.
+
 ### Why
 
 An echo shows that this upstream has a reflection primitive for this credential. Redaction (D20) is best-effort, so the custodian stops supplying the secret rather than relying on catching every later reflection. The release is the one point before the upstream acts, so refusing there also saves the upstream call and the scan of its result.
@@ -722,7 +730,11 @@ The breaker latches on the first echo. A circuit breaker with a failure count an
 
 The key is the stored credential, the asset that was reflected. Keying by binding would leave the credential releasable through another tool. Keying by target would let an agent that can make the upstream echo deny every tenant's credential for that target.
 
-Only a different secret clears a trip. Storing the same secret again changes the generation but not the secret, so the clear compares MACs. The reset goes through the store because the trip lives in the custodian's trust domain: control runs as decide's uid and cannot write the claims database, and a reset file decide can write would let decide lift a custodian control (D2). A separate reset command cannot write a docket entry while the custodian runs (one writer per process, [DOCKET.md](DOCKET.md#one-client-per-writer)), so the running custodian records the reset at the release that clears it.
+Only a different secret clears a trip. Storing the same secret again changes the generation but not the secret, so the clear compares MACs.
+
+A trip alone would retire the row, not the secret: once a different secret reset the row, the echoed one could be stored again under it, or under a new credential id, and be released. The echoed-secret record carries no row key, so no reset reaches it. It has no retirement command because a retired secret is one the upstream has already seen; only rotation at the provider makes it safe, and rotation yields a new secret the record does not match.
+
+The hold is keyed by value for the same reason, and taken before sealing so that a release racing a slow or failing seal meets it. A hold that dropped when the row changed would let the echoed secret, stored again after another one, be released before its record existed. The reset goes through the store because the trip lives in the custodian's trust domain: control runs as decide's uid and cannot write the claims database, and a reset file decide can write would let decide lift a custodian control (D2). A separate reset command cannot write a docket entry while the custodian runs (one writer per process, [DOCKET.md](DOCKET.md#one-client-per-writer)), so the running custodian records the reset at the release that clears it.
 
 A per-trip key wrapped by the existing backend adds no long-lived key.
 
@@ -734,32 +746,49 @@ Matching is exact because a provider compares a secret byte for byte. Normalizin
 - An upstream that echoes its credential by design cannot be bound ([ADOPT.md](ADOPT.md#limits)). There is no opt-out.
 - The MAC compare proves that the stored value changed, not that the provider revoked the old secret. Revoke it at the provider.
 - The first reflection is not prevented: the credential has already reached the upstream, its logs and anything before the gateway. The breaker is automated containment that acts before anyone observes the echo and only stops repeats. NIST AI RMF 1.0's MANAGE function assumes a human response to an observed risk; this decision does not map the breaker there.
-- Replacing the key encryption key does not wrap the trip keys again. Every trip then cannot be verified and keeps refusing, and storing a new secret does not clear it, since a trip that cannot be verified must not clear or a same-secret store would too. Recovery is deleting the row by hand, which the docket does not record ([UPGRADE.md](UPGRADE.md#echo-breaker)).
+- Replacing the key encryption key does not wrap the trip keys again. Every trip then cannot be verified and keeps refusing, and storing a new secret does not clear it, since a trip that cannot be verified must not clear or a same-secret store would too. Every echoed-secret record of the tenant then cannot be verified either, and every credential release of that tenant is refused as `echo_breaker_open`. Recovery is deleting the rows by hand, which the docket does not record ([UPGRADE.md](UPGRADE.md#echo-breaker)).
+- A burned secret stays refused for its tenant for the life of the claims database. A secret the provider never rotated, such as a fixed API key, cannot be bound again in that tenant.
 
 ### Not goals
 
 - Reflections the redactor never sees: JSON-RPC error text and event-stream side messages (D28), and forms D20 does not match.
 - Results already in flight when the breaker trips. They are redacted, not refused.
 - A release that passed the trip check before the trip row was written proceeds.
-- A trip held in memory, because the claims database could not be written (the ERROR log says `held pending`) or the trip could not be sealed (`was not written`), is lost by a restart before a release writes it, and the credential is released again until its next echo. This is an accepted risk; a durable marker is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+- A hold, and a trip or record held pending, because the claims database could not be written (the ERROR log says `held pending`) or the trip or record could not be sealed (`was not written`), is lost by a restart before a release writes it, and the secret is released again until its next echo. This is an accepted risk; a durable marker is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+- `put-credential` runs in its own process and cannot see the custodian's holds. Only while the custodian's key encryption key backend or claims database write is failing, so that the record is not written, it can accept the held secret under any credential of the tenant. The running custodian still refuses its releases by the hold; a restart before the record commits loses the hold, and the stored secret is released ([#344](https://github.com/agent-rails/agent-bailiff/issues/344)).
+- A tenant blocked past its 256 holds stays refused until the custodian restarts, even after the backend recovers, and the restart loses its holds as above.
+- The sibling scan runs only after the echoed credential's trip and record commit. When that commit fails, the other credentials holding the secret are refused by the hold and then by the record, but get no trip: neither the trip alert nor `check-credentials` names them.
+- A held echo that a later release writes gets no new alert; the echo's alerts were written at the echo. A new echo of the same secret that races that write can find its trip already written and then writes its `credential_echo` alert but no trip alert of its own.
 - A crash before the echoed credential's trip commits records no trip and no echo alert. A crash after it and before the alerts leaves trips the docket does not show; the batches not yet written are tripped only by a later echo of the secret.
 - A scan that fails part way keeps the trips of the batches written before it. The custodian logs that the rows were not checked, and a later echo of the secret scans them again.
-- One trip alert per echo for a key while the claims database cannot be written.
+- While the echoed credential's trip cannot be written, each further echo of it writes another trip alert.
 - A credential stored again between the check before the commit and the commit keeps a trip at a stale generation; its next release clears it by MAC compare and records a reset.
 - The same secret stored under another tenant.
 - More than one custodian: trips are per claims database (D24).
 
 ### At 10 times the load
 
-Trip rows and held trips are bounded by the stored credentials, each row at most 128 bytes of MACs and one wrapped key. A release adds one indexed lookup in the claims database: 6.7 µs p50 and 10.1 µs p99 on a 10,000-row table, against 357 and 744 µs for the claim insert (macOS, 2026-12-16). The MAC work runs only when the generation differs, once per store.
+Every echo state is bounded, each row or entry at most 128 bytes of MACs and one wrapped key:
+
+- Echoed-secret records: at most the distinct secrets ever echoed in the tenant, since an echo whose forms a record already covers adds none.
+- Trip rows: at most 4 generations per stored credential. Writing a fifth deletes the oldest by insertion order; the record keeps refusing the secret they held.
+- Trips and records held pending for the claims database: at most 4,096 across tenants; past that the tenant is refused, not held.
+- Holds: at most 256 values per tenant; past that the tenant is refused until a restart.
+- The per-process records of checked secrets, breaker locks and pending resets: one entry per stored credential.
+
+The trip check and reset lock one stored credential, and the echo's own commit locks one tenant, so one tenant's echo does not hold another tenant's release on a lock.
+
+A release adds one indexed lookup in the claims database: 6.7 µs p50 and 10.1 µs p99 on a 10,000-row table, against 357 and 744 µs for the claim insert (macOS, 2026-12-16). The trip MAC work runs only when the generation differs, once per store. A stored credential unwraps each echoed-secret record of its tenant once per generation in each process, then reads only the records added since.
 
 The tenant scan costs about 100 to 140 ms per 10,000 stored credentials, holding the GIL: 99 to 120 ms on macOS (2026-12-16, load average 11 to 29), and a median of 127 to 139 ms, 121 to 160 ms over 21 runs, on Linux (2026-12-19, aarch64 OrbStack VM, Python 3.13.18, SQLite 3.46.1, VM load average 7, host load average 46 to 56). At 100,000 credentials in one tenant the batched scan takes 1.07 to 1.11 s over 101 batches, a 10.5 ms median and at most 25 ms per batch (macOS, Apple M1 Max, Python 3.13.15, 2026-12-19). Batches bound the store read lock and each claims transaction to one batch, not the total: the scan still runs on the response path that found the echo, holds the GIL for that time and stalls other tenants' scans. Moving it to a background worker after the own trip commits is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344). No tenant near 10,000 credentials is known.
+
+When every credential of the tenant holds the echoed secret, the echo writes one trip per credential. From the echo to the alerts that took 509 ms for 10,000 credentials and 6.2 s for 100,000, writing 10,001 and 100,001 trips. Another tenant's credential release took 3.6 ms at p50 when idle. During the 10,000-credential echo it took 27 ms at p50 and 46 ms at p99. During the 100,000-credential echo it took 30 ms at p50, 150 ms at p99 and at most 296 ms. Before the per-credential locks and the batched generation lookup, the same runs took 634 ms and 15.2 s, with the other tenant at 33 ms and 103 ms p50. These runs used macOS on an Apple M1 Max, Python 3.13.15 and SQLite 3.53.1 at load average 12 to 23 (2026-12-21). The echoing call's result waits for the whole echo; extrapolating linearly, not measured, about 160,000 credentials holding one secret would reach the gateway's 10 s processor timeout.
 
 Each new call for a tripped credential writes one refuse entry, as any refused release does; the client stops on `release_refused` and does not retry it.
 
 ### Rejected
 
-A failure count and window, as code constants or config keys (more reflections per credential; every existing custodian config would need the new keys); a timed or half-open reset (the probe resends the credential); refusing results instead of releases (the upstream has already acted, and the credential keeps going to it); a reset through control or a new reset command (see Why); a distinct reason for the agent (confirms a reflection probe to a hijacked agent); a long-lived MAC key, a key derived from the key encryption key, or an unkeyed hash (a new long-lived secret, or an offline guessing oracle).
+A failure count and window, as code constants or config keys (more reflections per credential; every existing custodian config would need the new keys); a timed or half-open reset (the probe resends the credential); refusing results instead of releases (the upstream has already acted, and the credential keeps going to it); a reset through control or a new reset command (see Why); a distinct reason for the agent (confirms a reflection probe to a hijacked agent); a command that retires or restores an echoed secret (it would make a secret the upstream has seen releasable again; rotation is the remedy); clearing the echoed-secret record with the trip (the echoed secret could be stored again after a reset); a long-lived MAC key, a key derived from the key encryption key, or an unkeyed hash (a new long-lived secret, or an offline guessing oracle).
 
 ## Deferred
 

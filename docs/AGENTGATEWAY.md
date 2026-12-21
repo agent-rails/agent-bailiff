@@ -81,34 +81,42 @@ flowchart TD
 
 The first echo of a credential trips its echo breaker, and those of every other stored credential of the tenant that holds the same secret (D31 in [DECISIONS.md](DECISIONS.md)). The custodian then refuses their releases before the upstream acts. The agent sees `release_refused`.
 
+The echo also burns the secret for the tenant: an echoed-secret record in the claims database refuses that secret under any credential of the tenant, as `echoed_secret_retired`, for good. No reset or command clears it; rotate the secret at the provider and store the new one.
+
 What the operator sees:
 
 - One ERROR log line `echo breaker of tenant '<tenant>' tripped after an echo in op <op> for credential '<id>' for target '<target>'`, listing up to 10 tripped credentials and then `and <n> more`.
-- In the docket, `alert/credential_echo`, then `alert/echo_breaker_tripped` with the echo alert as `parent_entry`, then `refuse/echo_breaker_open` for each later operation on a tripped credential.
-- `custodian check-credentials` lists each tripped credential with `echo breaker tripped at <time> (entry <id>); rotate at the provider, then store the new secret` and exits 1.
+- In the docket, `alert/credential_echo`, then one `alert/echo_breaker_tripped` for the echo with the echo alert as `parent_entry`, then `refuse/echo_breaker_open` for each later operation on a tripped credential, and `refuse/echoed_secret_retired` for each later operation on any other credential of the tenant that holds the secret.
+- `custodian check-credentials` lists each tripped credential with `echo breaker tripped at <time> (entry <id>); rotate at the provider, then store the new secret` and exits 1. It does not list a credential that only the echoed-secret record refuses; the custodian logs `holds a secret an upstream echoed` at its release.
 
 To recover:
 
 1. Find the upstream call that echoed the credential, from the operation in the echo alert, and stop binding that upstream to a credential if it echoes by design ([ADOPT.md](ADOPT.md#limits)).
 2. Rotate the secret at the provider and revoke the old one there. Storing a new secret proves only that the stored value changed.
-3. Store the new secret with `custodian put-credential` for each credential `check-credentials` lists.
+3. Store the new secret with `custodian put-credential` for each credential `check-credentials` lists, and for each credential the custodian logs as holding a secret an upstream echoed.
 4. Run `check-credentials` again. A credential stored with a different secret is no longer listed; the next release clears its trip and records `reset/echo_breaker_reset`.
 
-`put-credential` refuses the echoed secret. A row stored again with the same secret by other means does not clear the trip: the custodian logs `re-stored the echoed secret` and keeps refusing. If the release that would clear a trip cannot write `reset/echo_breaker_reset`, it is refused as `docket_unavailable` and the trip stays.
+`put-credential` refuses the echoed secret, under any credential of the tenant, with `the secret was echoed by an upstream (entry <id>) and is retired`. If the secret is echoed while `put-credential` stores it, it deletes the row it wrote and exits with the refusal, and nothing is stored for that credential. A row stored again with the same secret by other means does not clear the trip: the custodian logs `re-stored the echoed secret` and keeps refusing. If the release that would clear a trip cannot write `reset/echo_breaker_reset`, it is refused as `docket_unavailable` and the trip stays. If it writes the reset but cannot clear the trips, it is refused as `claims_unavailable` and later releases do not write the reset again.
 
-A trip listed as `echo trip cannot be verified; delete the row by hand after rotating` follows a key encryption key replacement or a damaged row. `put-credential` refuses every secret of that tenant until the row is gone. Rotate the secret, stop the custodian, delete that row from the `echo_trips` table of the claims database as the custodian's uid, start the custodian, and record the deletion in your change record; the docket does not.
+A trip listed as `echo trip cannot be verified; delete the row by hand after rotating` follows a key encryption key replacement or a damaged row. `put-credential` refuses every secret of that tenant until the row is gone. The log line `echoed-secret record <n> of tenant '<tenant>' cannot be verified` means the same for a record, and every credential release of that tenant is refused. Rotate the secret, stop the custodian, delete that row from the `echo_trips` or `echoed_secrets` table of the claims database as the custodian's uid, start the custodian, and record the deletion in your change record; the docket does not.
 
-If the claims database cannot be written when a credential trips, the custodian logs `held pending` and refuses every credential release as `claims_unavailable` until the write succeeds. Restore the database's space or permissions before restarting the custodian: a restart first loses the trip. If the trip cannot be sealed, the log says `was not written` and that credential's releases are refused as `echo_breaker_open` until it is; restore the key encryption key backend before restarting, for the same reason.
+If the claims database cannot be written when a credential trips, the custodian logs `held pending` and refuses every credential release as `claims_unavailable` until the write succeeds. Restore the database's space or permissions before restarting the custodian: a restart first loses the trip and the record. If the trip or record cannot be sealed, the log says `was not written`, and every release of that secret in the tenant is refused as `echo_breaker_open` until it is; restore the key encryption key backend before restarting, for the same reason. Do not run `put-credential` for that tenant until the trip is written: it cannot see the custodian's in-memory hold, so it can accept the echoed secret, which the custodian then releases after a restart. If the custodian logs `unsealed echoes held`, that tenant's releases are refused as `claims_unavailable` until the custodian restarts; restore the backend first.
 
 ```mermaid
 flowchart TD
-    A[credential release, after decrypt] --> B{trip for this credential}
-    B -->|none| R[suspension check, claim, release]
-    B -->|same stored row| X[refuse echo_breaker_open]
+    A[credential release, after decrypt] --> H{secret held after an unwritten echo}
+    H -->|yes| X[refuse echo_breaker_open]
+    H -->|no| B{trip for this credential}
+    B -->|none| S{secret matches an echoed-secret record}
+    S -->|no| R[suspension check, claim, release]
+    S -->|yes| Z[refuse echoed_secret_retired]
+    B -->|same stored row| X
     B -->|stored again| C{seal verifies}
     C -->|no| X
     C -->|same secret| X
-    C -->|different secret| D[record reset]
+    C -->|different secret| T{secret matches an echoed-secret record}
+    T -->|yes| Z
+    T -->|no| D[record reset]
     D -->|docket acknowledged| E[clear trips]
     D -->|not acknowledged| Y[refuse docket_unavailable]
     E --> R

@@ -428,7 +428,7 @@ $ docker compose --profile "*" down --volumes --remove-orphans
   - A form under 12 characters, such as a short Basic password, or a form with a NUL character, such as a Basic password with one (`put-credential` refuses either unless stored with `--accept-unredactable`), an echo split across strings or transformed, JSON-RPC error text and event-stream side messages are not redacted.
   - The proxy never shows the model error text or side messages, but any client that reaches the gateway port directly, the agent user included, can read them.
   - Prefer short-lived, target-bound credentials.
-- The first echo of a credential trips its echo breaker: the custodian refuses every later release of that secret in the tenant until a different secret is stored, with no setting to turn it off. An upstream that echoes its credential by design cannot be bound. To recover, see [AGENTGATEWAY.md](AGENTGATEWAY.md#echo-breaker).
+- The first echo of a credential trips its echo breaker: the custodian refuses every later release of that secret in the tenant, under any credential, for good, with no setting to turn it off. Rotate the secret at the provider and store the new one. An upstream that echoes its credential by design cannot be bound. To recover, see [AGENTGATEWAY.md](AGENTGATEWAY.md#echo-breaker).
 
 ## Upgrading to echo redaction
 
