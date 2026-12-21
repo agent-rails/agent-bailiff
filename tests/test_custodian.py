@@ -270,7 +270,7 @@ def make_decider(open_docket, sink, writer):
 
 
 class InProcessStrings:
-    def scan(self, result, wanted):
+    def scan(self, result, wanted, tenant):
         try:
             strings = collect_strings(result)
         except Unreadable as error:

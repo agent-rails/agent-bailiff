@@ -2,7 +2,7 @@
 
 This log records design decisions for agent-bailiff. Each entry records what was decided and why. Later entries supersede earlier ones where they differ.
 
-Each entry is headed `D<n>. <title>` and has a Decision section and a Why section. Some entries add sections: Limits, Rejected, Bundled zstd, Memory bound, At 10 times the load, Not goals, or Revisit when.
+Each entry is headed `D<n>. <title>` and has a Decision section and a Why section. An amendment is headed `D<n>, amendment: <topic>`, follows its entry and changes it where they differ. Some entries add sections: Limits, Rejected, Bundled zstd, Memory bound, Inherited state, Start cost, At 10 times the load, Not goals, or Revisit when.
 
 Contents:
 
@@ -42,6 +42,9 @@ Contents:
 | D26 | [A bounded wait on the credential store](#d26-a-bounded-wait-on-the-credential-store) |
 | D27 | [Response admission: claim, then size, then slot](#d27-response-admission-claim-then-size-then-slot) |
 | D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
+| D29 | [Scan call results in worker processes](#d29-scan-call-results-in-worker-processes) |
+| D30 | [One result per scan worker, under a seccomp allowlist](#d30-one-result-per-scan-worker-under-a-seccomp-allowlist) |
+| D30, amendment: zygote | [Scan workers forked from a zygote](#d30-amendment-zygote) |
 
 ## Credits
 
@@ -600,7 +603,7 @@ Client certificates on the agent listener today (the agent holds the key); a cus
 
 The custodian no longer parses a call result in its own interpreter unless an echo is in one of its keys. `response_workers` (default 4, at most 16) exec'd worker processes strict-parse each result and return its keys and strings joined by NUL; the custodian searches those bytes for the released credential's forms (D20). Only on a match does it ask the same worker to locate the result's strings of at least 12 characters, check that table and replace the strings that hold an echo in the upstream's bytes (see Locate on an echo below). The forms never leave the custodian. A worker failure refuses the result as `response_internal_error` by the deadline; the failed worker is killed and the next result to take its slot starts a new one, so the failing call does not hold an admission slot for a restart. In the custodian each result has one 5 s deadline that covers the wait for a worker, any replacement start, the scan and any locate request; a result with less than 300 ms left starts no replacement and is refused. The deadline is soft: the child's spawn and the kill and reap of a failed child are not timed, measured at most 18 ms late on one host. Workers start with an empty environment, `cwd` `/`, no inherited descriptors, a 5 s deadline per result, and on Linux a 256 MiB address-space cap and `oom_score_adj` 1000; each scans a probe result before it takes one. [AGENTGATEWAY.md](AGENTGATEWAY.md#scan-worker-processes) has the operating details, upgrade and rollback.
 
-Workers share the custodian's trust domain: same uid, so a parser exploit can open the key file and the credential store, and every worker sees every tenant's results. The process boundary stops accidental inheritance only. A separate uid or sandbox is a later decision (#260); until it exists, keeping the forms out of the worker and checking its locate table guard against a faulty worker, not a compromised one, which can read the credential store directly.
+Workers share the custodian's trust domain: same uid, so a parser exploit can open the key file and the credential store, and every worker sees every tenant's results. The process boundary stops accidental inheritance only. Keeping the forms out of the worker and checking its locate table guard against a faulty worker, not a compromised one, which can read the credential store directly. D30 supersedes this paragraph on Linux: each worker serves one result under a seccomp allowlist.
 
 ### Why
 
@@ -657,7 +660,151 @@ More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2
 
 ### Revisit when
 
-A sandbox or separate uid for the workers is available in the deployment targets (#260).
+Each result pays for a worker start (D30). On Linux with the filter on, workers are now forked from a zygote (D30, amendment: zygote), which was built when the quickstart load run shed calls at 32 clients with started workers. Start more than one zygote, each forking for a share of the workers, when the fork-lock wait p99 in the custodian's `scan worker stats` line passes 50 ms, or the sustained result rate passes half of the measured rate of one zygote (D30, amendment: zygote). The zygote must never hold a key, a credential or a result: every worker inherits its memory.
+
+## D30. One result per scan worker, under a seccomp allowlist
+
+### Decision
+
+Each scan worker (D29) serves one result and is then killed, whether the result was readable or not. The custodian starts its replacement on a background thread under the 2 s start deadline; after consecutive failed replacement starts it waits 0.125 s, doubling to at most 2 s, before the next. A replacement that fails leaves its slot empty, and the next result to take that slot starts a worker within its own deadline, as before.
+
+On Linux each worker installs a seccomp filter (`agent_bailiff/scan_filter.py`) after its resource limits and before its ready frame, so before it reads any result. The filter allows 16 system calls, `read`, `write`, `close`, `mmap`, `munmap`, `brk`, `mremap`, `madvise`, `exit`, `exit_group`, `rt_sigreturn`, `rt_sigprocmask`, `rt_sigaction`, `futex`, `setitimer` and `clock_gettime`, with a table for aarch64 and one for x86_64. Any other call, a call through another architecture's ABI, and an x32 call on x86_64 kill the process (`SECCOMP_RET_KILL_PROCESS`). The worker sets `PR_SET_NO_NEW_PRIVS` and installs the filter with `prctl`, which needs no capability, so it installs under the quickstart's `cap_drop: ALL` and `no-new-privileges`.
+
+Before it installs the filter the worker:
+- refuses to install unless `/proc/self/status` shows `Threads: 1`, since the filter covers only the calling thread;
+- encodes and decodes through the 8 codecs `json.detect_encoding` can pick, since a codec imported later would open a file and be killed;
+- replaces `sys.excepthook` with an exit with status 70, since printing a traceback reads source files.
+
+A worker that cannot install the filter exits before its ready frame, which fails its start.
+
+After the ready frame the custodian reads the worker's `Seccomp_filters` from `/proc/<pid>/status` and refuses the worker unless it is one more than the custodian's own count, which it reads when it builds the pool. A count it cannot read, its own or the worker's, fails the start closed. The field exists from Linux 5.9 (proc_pid_status(5)), so a confined custodian needs Linux 5.9 or later. A worker killed by SIGSYS is reported as "hit the scan filter (unlisted syscall)", and its result is refused as `response_internal_error`.
+
+The custodian config key `scan_workers_unconfined` is required, and `init` writes `false`. Set to `true`, workers start without the filter and the count is not checked, and the custodian logs a warning at every start. Off Linux the custodian refuses to start unless it is `true`.
+
+The quickstart and live-run images compile every module under `/usr/local/lib/python3.13` and `/app` to bytecode at build time (`compileall`, `--invalidation-mode unchecked-hash`); see Start cost.
+
+### Why
+
+D29's workers ran as the custodian's uid and served result after result, for every tenant. A parser exploit in one could read the key file and the credential store, stay to see every later result of every tenant, and use its replies on one tenant's results as a channel to another. The filter removes file, network, process and signal access; one result per worker removes the foothold and the channel. A worker now holds only the result it was given and its pipes to the custodian.
+
+The first design for #260 was a sidecar container with its own uid, reached over a Unix socket. It was dropped: the quickstart's `cap_drop: ALL` and `no-new-privileges` leave a second container as the only way to a second uid, which covers compose only and needs a socket protocol with peer checks at both ends. The filter needs no privilege, no second container and no socket, and applies wherever the custodian runs on Linux 5.9 or later. A filter on worker threads in the custodian was not possible: a seccomp filter applies to a thread and its children, and the custodian's own threads must keep their system calls.
+
+The custodian checks the filter count rather than trusting the ready frame, so a worker started from a package that lacks the filter is refused. Under Docker's default profile every process already has one filter, so a check for `Seccomp: 2` alone would pass an unfiltered worker; one more than the custodian's own count does not.
+
+`SECCOMP_RET_KILL_PROCESS` was chosen over returning `EPERM`: a parser that sees an error from an unlisted call could carry on in a state nobody tested, and a Python or base image upgrade that adds a system call would fail quietly. A kill fails the start probe, and the scan-filter CI job runs the filtered tests in the built quickstart image on native amd64 and arm64 runners, so such an upgrade fails CI first.
+
+### Start cost
+
+A single-use worker costs a start per result. The first CI run with single-use workers, run 49793862496, failed the quickstart load run in both jobs, while the same diagnostic workflow on main passed (run 49793869570, 37.3 and 50.4 calls a second at 32 clients). The images set `PYTHONDONTWRITEBYTECODE=1` on a read-only root and shipped 267 compiled modules, so each worker compiled its imports again: the worker module's import took 76 to 106 ms and a start 88 to 132 ms of CPU p50 across both runs, and 126 to 189 ms p50 under load. The failing jobs had 395 and 408 calls end as `OutcomeUnknown` (393 and 408 shed at the 16 admission slots, 2 abandoned), the host 95.7 and 98.4% busy at 32 clients, and no worker failure.
+
+Compiling at build time cut the worker module's import to 13.2 and 14.2 ms and a start's CPU p50 to 18.2 and 24.5 ms on the CI runners (run 49803275180). On an arm64 OrbStack host (kernel 7.2.12, 10 CPUs, host load average 8 to 10, 2026-12-17) the import, read-only root, five runs each, took 80 to 110 ms in main's quickstart image and 13.3 to 14.7 ms in this one. The cost is image size, measured on the same host:
+
+| Image | Before | After | Compiled modules |
+|---|---|---|---|
+| quickstart | 308,547,912 B | 329,415,071 B (+6.8%) | 267 to 1,009 |
+| live-run | 1,277,224,637 B | 1,298,041,335 B (+1.6%) | 1,877 to 2,513 |
+
+The margin is thin, and the load run is not reliably green. With precompiled single-use workers it passed in 4 of 6 jobs: commits dcfb87f, 8bef35a and 4b4e262 (filter on, run 49862563903: 52.3 calls a second at 16 clients and 39.0 at 32, every call a result) and one job of run 49803275180 (filter not yet on: 63.3 at 16, 47.6 at 32). It failed in the other job of run 49803275180 (42.3 at 16, 32.1 at 32) and in run 49868790952 at commit 5f231f2 (27.2 at 32), each time with 1 of 640 calls at 32 clients ending as `OutcomeUnknown`; in the second the custodian logged it as shed at the 16-check limit. The load run was kept and the zygote built (D30, amendment: zygote).
+
+The scan-filter job measures a confined pool of 4 single-use workers, 4 client threads scanning small results back to back, in the quickstart image on 4-CPU GitHub runners (run 49868790952, 2026-12-16; `tests/test_scan_worker_start_bench.py`):
+
+| Runner | Results per second | CPU per result | Cores busy | Unconfined start, wall p50 and p99 |
+|---|---|---|---|---|
+| amd64 | 118.9 | 32.7 ms | 3.89 | 21.9 and 22.7 ms |
+| arm64 | 147.1 | 26.8 ms | 3.94 | 24.6 and 25.3 ms |
+
+CPU per result counts the bench process and every reaped worker, and includes the start, the probe, the scan and the exit. With all 4 cores busy, the rate is the cores divided by the CPU per result: start cost, not the scan, bounds single-use throughput. The same bench on the OrbStack host above, three runs, gave 175.9 to 186.5 results a second at 20.0 to 21.9 ms of CPU each. Workers forked from a zygote, and the zygote's own start of 30.8 to 36.3 ms of CPU, which runs outside the fork lock, are measured in D30, amendment: zygote.
+
+### At 10 times the load
+
+At 16 clients the load run reached 52.3 calls a second with the filter on, which at 26.8 to 32.7 ms of CPU per result is 1.4 to 1.7 cores of worker starts. At 10 times that rate the starts alone need 14 to 17 cores; the custodian host saturates first, and the 16 admission slots then shed results after the upstream acted. The fix is the zygote (D30, amendment: zygote), not more workers or slots, which add CPU demand on a host already saturated.
+
+### Not goals
+
+- Proof of the filter's rules. The count shows that the worker added one filter after the custodian's, not which calls it allows.
+- Argument checks. Within the 16 calls a worker can map executable memory and write to the descriptors it holds, its pipes to the custodian.
+- A worker that lies about its own result. A compromised worker can still hide an echo in the result it was given or call it readable when it is not JSON (D29).
+- A loud signal for a worker that keeps failing to start. Replacement failures are logged at most once every 10 seconds and refuse results as `response_internal_error`; the quickstart healthcheck checks only the custodian's socket, so the service stays healthy. Custodian start fails closed, since every worker started at service start must pass.
+- Linux before 5.9, macOS and amd64 emulation. They need `scan_workers_unconfined`, and their workers keep D29's trust domain, one result each. Under amd64 emulation on an arm64 OrbStack host (kernel 7.2.12, 2026-12-17) `PR_SET_SECCOMP` fails with `EINVAL`, so a confined custodian does not start there.
+- GKE Container-Optimized OS and containerd's default seccomp profile. Not tested.
+
+### Rejected
+
+A sidecar with its own uid (see Why); returning `EPERM` for unlisted calls (see Why); synchronizing the filter to other threads with `SECCOMP_FILTER_FLAG_TSYNC` (the worker requires one thread instead); one tenant per worker (keeps the channel between one tenant's results); more workers or a higher admission limit for the start cost (the host was already saturated); relaxing the load test.
+
+## D30, amendment: zygote
+
+### Decision
+
+On Linux with the filter on (D30), the custodian starts one zygote, a clean Python process that forks the single-use scan workers, instead of starting each worker from a new interpreter. `scan_workers_unconfined` and every platform other than Linux keep the started workers of D30, with no zygote. There is no fallback from the zygote to started workers: a zygote that does not start stops the custodian's start, and while no zygote runs results are refused as `response_internal_error`.
+
+- The zygote is started like a worker (`python -I`, empty environment, `cwd` `/`) with stdin, stdout and stderr on `/dev/null` and one end of a `SOCK_SEQPACKET` socket pair as its only other descriptor. It imports `scan_worker`, `scan_filter` and `core_dumps` and no custodian module, applies the worker limits (D29, D30) and the 8 codecs, checks `Threads: 1` and sends a ready frame with its limits, which the custodian compares as for a worker. It installs no filter.
+- For each worker the custodian makes two pipes and sends the zygote the byte `F` with the worker's two ends (`SCM_RIGHTS`). Anything else, a truncated message, or ends that are not pipes, makes the zygote exit 70. The zygote never reads or writes the pipes and closes its copies before it replies. It checks `Threads: 1` again, forks an intermediate that closes the control socket and forks the worker, writes the worker's pid back, and exits; the zygote reaps the intermediate and replies with the pid, or 0 when a fork failed.
+- The custodian sets `PR_SET_CHILD_SUBREAPER`, so the worker becomes its child. The worker moves the pipes to 0 and 1, closes every descriptor from 3 to the hard `RLIMIT_NOFILE`, installs the filter and sends its ready frame, which now carries its pid. The custodian refuses a pid that is not its own unreaped child (`waitid` with `WNOWAIT`), a pid it already tracks, and a ready frame with another pid; it then checks the limits, the filter count and the probe as in D30. It waits for, signals and reaps a forked worker only through a pidfd (Linux 5.3; `P_PIDFD` 5.4; D30 already needs 5.9). The result's bytes are written only after the ready frame, after the fork.
+- One fork lock serializes requests to the zygote. The caller's deadline bounds both the wait for the lock and the wait for the reply, so every caller returns by its deadline. The zygote has a fixed 2 s (`START_DEADLINE`) to reply once `F` is sent. A caller whose deadline comes first gets a refusal and the zygote is kept; the next fork first takes the late reply within its own deadline and sweeps, which kills the late worker. The zygote is killed and replaced only on end of file, a readable zygote pidfd, a short or bad reply or the fixed timeout. A builder thread starts the next zygote after 0.125 s, doubling to at most 2 s while starts fail or zygotes die; the doubling resets only after 8 forks in a row succeed, so a zygote killed after every fork still backs off to 2 s.
+- Rotation. 128 forks and 60 s are rotation triggers, not limits: whichever comes first, checked before each fork, asks for a new zygote, and the fork that finds it still uses the current one. The limits are 256 forks and 120 s: past either, the old zygote's forks are refused as overload until the new one is swapped in, counted as `forks_refused_past_limit`. A payload failure (a death, the filter, bad framing, a reply over its cap, a failed probe) asks for a rotation, at most one a second; later requests wait and are merged. A failure seen against the generation being swapped in asks again once that build ends, and a failure rotation is counted only when a build starts. One builder thread starts the new zygote outside the fork lock while forks continue on the old one, then swaps it in under the lock. Idle workers forked from an older zygote are killed at the swap, and a replacement forked before the swap is killed when it is borrowed. The old zygote gets end of file and is killed if it has not exited within 0.2 s.
+- Overload. A deadline passed while waiting for the tenant's slot, an idle worker, the fork lock, the fork reply, a worker's ready frame or a worker's reply is overload, not a payload failure: the scan is refused as before, the refusal is counted in the stats line as `overloaded_scans`, and it charges no tenant and asks for no rotation.
+- Tenant budget. A payload failure after the result was written to the worker counts against the release's tenant. Before a result reaches a worker, its tenant must hold one of 3 slots, under one lock: each failure in the last 60 s holds a slot until it is 60 s old, and each scan in flight holds one until it ends. A tenant whose 3 slots are all failures has its results refused as `response_internal_error`, and those refusals ask for no rotation; a tenant whose free slots are held by scans in flight waits for one until its deadline. So no tenant has more than 3 such failures in any 60 s, and one tenant runs at most 3 scans at once. A start or probe failure counts against no tenant. The table holds at most 3 failure times for each tenant that failed in the last 60 s, and tenant ids come from verified clearances.
+- One reaper. Only the custodian reaps its children, and only by pid or pidfd. The launcher refuses to start unless `SIGCHLD` is at its default. A test over `agent_bailiff/` refuses `os.wait`, `os.wait3`, `os.wait4`, `waitpid` with a pid of 0 or less, `waitid` with `P_ALL` or `P_PGID` and any `SIGCHLD` handler, and allows process creation only in `custodian/scan_workers.py`, `custodian/zygote.py` and `scan_zygote.py`. The sweep below kills any other child of the custodian, so no other code may start one: the test also refuses `subprocess`, `multiprocessing` and `pty` reached through another module's attribute, a re-export or a dynamic import. It reads `agent_bailiff/` only, not the dependencies.
+- Sweep. Under the fork lock the custodian lists its children by the parent pid in `/proc/<pid>/stat` and kills and reaps, through a pidfd, each one that is not a tracked worker or a current, starting or closing zygote. It sweeps after a zygote death, a reply of 0, an error after a pid reply and each rotation. That removes an intermediate or worker left by a zygote that died mid-fork, a worker whose reply came after its caller's deadline, and any orphan the subreaper adopted. A pass that reaped a stray is followed by another, at most 3 passes: killing a stray intermediate hands its worker to the custodian after the pass listed the children, and without the next pass that worker stayed until the following sweep. The sweep stays under the fork lock: a worker is the custodian's child before its pid is registered, and only the lock keeps a sweep from seeing it in that gap and killing it.
+- At close the custodian logs one `scan worker stats` line: on-demand starts, overloaded scans, zygote starts, failure rotations, forks, forks refused past the limit, the exact fork-lock wait p99 of the last 8192 forks with its sample count, sweeps, strays reaped and the longest sweep.
+
+### Inherited state
+
+A worker forked from the zygote holds what the zygote holds, measured in the quickstart image on an arm64 OrbStack host (2026-12-16 and 2026-12-17):
+
+- Memory: the zygote's heap, copy on write: the standard library, the scan modules, the codecs and the parse limits. No `agent_bailiff.custodian` module, no key, credential or result, and `random` not imported. Resident memory: zygote 12.6 MB, a forked worker 10.8 MB, a started worker 11.8 MB.
+- Descriptors: only 0, 1 and 2, with 2 on `/dev/null`. The control socket never reaches a worker. The one shared mapping is `gconv-modules.cache`, read-only.
+- Limits: `RLIMIT_AS`, `RLIMIT_CORE` 0, `oom_score_adj` 1000 and `PR_SET_DUMPABLE` 0 (the custodian gets `PermissionError` on the zygote's and a worker's `/proc/<pid>/maps`). The environment is `{'LC_CTYPE': 'C.UTF-8'}`, as for a started worker.
+- Address layout, the `str` hash secret and the stack canary (`__stack_chk_guard`, aarch64) are the same in every worker of one zygote and differ between zygotes and between started workers. A test in the image checks that `hash("abc")` and the address of libc's `printf` match between siblings and change across a rotation.
+- Random numbers come from `getrandom` per call; `random`, if imported, reseeds after fork. CPython's at-fork hooks reset the threading and logging locks, and the zygote has one thread.
+
+### Why
+
+D30's start cost bounded single-use throughput: with all 4 cores busy, the rate was the cores divided by the CPU per result. The quickstart load run then shed 1 of 640 calls at 32 clients in 2 of 7 branch jobs after precompiling, against 30 of 30 green on main, and relaxing the load run was rejected. A started worker's floor is the interpreter: `python -I -c pass` took 7.7 to 7.9 ms of CPU and `-I -S` 5.4 to 5.7 ms on the arm64 host, so trimming imports could not reach a fork.
+
+The zygote keeps every D30 property: one result per worker, the same filter installed by each worker before its ready frame, `Threads: 1`, the filter count of one more than the custodian's, and `scan_workers_unconfined` as before. The zygote is not filtered: it needs `fork`, `recvmsg`, `dup2` and `waitid`, so a third allowlist on two architectures, and its filter would make a worker's count two more than the custodian's. It never parses a result; its only input is the custodian's end of the socket pair, and a worker holds no descriptor to it and cannot call `socket`, `kill` or `ptrace`. Reaching the zygote needs the custodian's socket, so the custodian already taken.
+
+Unconfined workers keep the started path because an unfiltered worker shares the zygote's uid and could signal it. That also covers amd64 emulation, where filters cannot be installed and pidfd calls were reported to fail with `ENOSYS`.
+
+A caller's deadline ends its wait for the reply but never kills the zygote. An architecture review of an earlier draft, which killed the zygote when a caller's deadline passed, found that under CPU saturation, with a fork-lock wait p99 near 300 ms, it would kill healthy zygotes, and each kill could leave a zombie until `pids_limit`. A later draft let the lock holder wait the full 2 s for the reply whatever its deadline: with the zygote stopped, a caller with a 0.5 s deadline returned after 2.0 s. A test stops the zygote and checks that 4 callers with 0.5 s deadlines each return within 0.6 s. The sweep replaced a `waitid(P_ALL, WNOWAIT)` peek, which both reviews measured returning the same pid on every call; it missed live strays and never ran after a reply of 0, and in the review's probe no fork succeeded from the 35th killed intermediate under `--pids-limit 24`. A test in the image now kills 50 intermediates under that limit and then forks.
+
+### Start cost
+
+The scan-filter job's bench runs started and forked workers in interleaved rounds with the same flags (`tests/test_scan_worker_start_bench.py`); CPU counts the bench process and every reaped worker, intermediate and zygote, read after the pool closes and reaps the zygote. The job fails when the forked arm's CPU per result is above 0.3 of the started arm's.
+
+On 4-CPU GitHub runners, run 50551438002 (2026-12-19), 4 workers, 4 client threads, three rounds of 400 small results per arm, medians:
+
+| Runner | Arm | Results per second | CPU per result | Cores busy |
+|---|---|---|---|---|
+| amd64 | started | 145.0 | 27.62 ms | 4.01 |
+| amd64 | forked | 817.0 | 3.08 ms | 2.51 |
+| arm64 | started | 139.0 | 28.25 ms | 3.93 |
+| arm64 | forked | 453.3 | 5.51 ms | 2.49 |
+
+The forked arm's CPU per result was 0.112 of the started arm's on amd64 and 0.195 on arm64.
+
+On the arm64 OrbStack host, 4 CPUs for the container, three rounds each (2026-12-19, load average 4): started workers 209.5 results a second at 18.75 ms of CPU each and 3.94 cores busy; forked workers 763.9 results a second at 3.18 ms and 2.47 cores, a ratio of 0.17. The forked arm leaves cores idle: one zygote forks one worker at a time.
+
+In the quickstart load run of the same CI run, on amd64, every call returned a result: 51.2 calls a second at 16 clients and 37.1 at 32. The custodian container's cgroup v2 `cpu.stat` counted 16.8 and 17.0 ms of CPU per call at those levels, every process in the container included, from the direct baseline through the trace export. Its stats line at close: 1,093 forks, 9 zygote starts, no failure rotation, 2 on-demand starts, 9 sweeps, no stray, longest sweep 2.59 ms, and a fork-lock wait p99 of 64 ms. That figure is the upper bound of a power-of-two bucket, so the p99 lay between 32 and 64 ms, around the 50 ms trigger in D29's Revisit when; the buckets could not tell which side, so they were replaced by the exact p99 of the last 8192 waits with its sample count.
+
+A zygote start took 30.8 to 36.3 ms of CPU on the arm64 host. It runs outside the fork lock. At 128 forks per zygote that adds 0.24 to 0.28 ms of CPU per result. Failure rotations at one a second cost at most 3.6% of one core under any mix of failures, against about 1.1 cores for a rotation on every failure at 30 results a second.
+
+### At 10 times the load
+
+At 10 times 37.3 calls a second (D30), 373 results a second, forked workers need 1.1 to 2.1 cores at the CI runners' 3.08 to 5.51 ms of CPU per result, where started workers needed 10 to 12.2. What breaks first is the single zygote, which forks one worker at a time: with 4 workers it reached 453.3 results a second on the arm64 runner and 817.0 on amd64, with cores left idle, so 373 is near the arm64 ceiling of about 453 a second. Past that ceiling callers wait on the fork lock until their deadlines; those refusals are counted as `overloaded_scans` and charge no tenant and ask for no rotation, so overload neither locks tenants out nor churns zygotes. The fix is sharding: more than one zygote, each with its own fork lock and control socket forking for a fixed share of the workers, its own rotation and backoff, and one sweep that knows every zygote's workers. It is not built, since one zygote meets the measured load; the trigger is in D29's Revisit when. Admission stays at 16 checks with the same shed path.
+
+### Not goals
+
+- A measured pids budget. Estimated from reviewed figures, not under load: 19 idle threads, up to 32 gRPC threads, one replacement thread per worker and the builder, 56 at 4 workers; processes: the workers, the zygote, a starting and a closing zygote, one intermediate and one unregistered worker, 9; about 65 of the quickstart's 128. Each stray goes at the next sweep.
+- The sweep's cost on a host or the live-run. `/proc` lists every pid the custodian can see, so outside a container the sweep reads every host process under the fork lock, at each rotation. The stats line records the longest sweep.
+- amd64 emulation. pidfd calls were reported to fail with `ENOSYS` there; it runs unconfined (D30), so it uses started workers.
+- Native amd64 outside CI, GKE Container-Optimized OS and containerd's default seccomp profile. Not tested.
+- The tenant budget (3 a minute) and the failure-rotation cap (one a second) were chosen, not measured. A tenant whose results really do break the parser is refused for up to 60 s. A result that keeps its worker busy past the deadline is overload, so it charges no tenant and asks for no rotation: a tenant can hold a worker for a full deadline on each scan, at most 3 at once, without being refused. One tenant runs at most 3 scans at once, so a deployment with one tenant uses 3 of the 4 workers; its other results wait for a slot within their deadline.
+
+### Rejected
+
+A pool of started workers kept ahead or more replacement threads (same CPU per result, and started workers already held 3.9 of 4 cores); trimming imports or `-S` (5.4 to 7.9 ms floor); `multiprocessing` forkserver (pickling across the boundary, a `__main__` preload, a filesystem listener socket and a resource tracker, and the forkserver reaps, so the custodian loses the exit status); a `clone` with `CLONE_PARENT` through ctypes (skips CPython's at-fork hooks); one fork, with the zygote reaping and reporting the status (another protocol, and orphans still reach the custodian at rotation); a filtered zygote (see Why); forking the custodian (D29); one worker reused per tenant (keeps the channel between one tenant's results, D30); a `waitid(P_ALL, WNOWAIT)` peek to find strays (see Why); fewer clients or a higher shed limit in the load run.
 
 ## Deferred
 

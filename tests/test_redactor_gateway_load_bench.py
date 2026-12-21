@@ -666,7 +666,7 @@ class IdleStrings:
     def __init__(self, solo):
         self.solo = solo
 
-    def scan(self, result, wanted):
+    def scan(self, result, wanted, tenant):
         time.sleep(self.solo[min(self.solo, key=lambda size: abs(size - len(result)))])
         return b"", None
 
@@ -676,7 +676,7 @@ def started_scan_workers():
     started = []
 
     def start(count):
-        workers = ScanWorkers(count)
+        workers = ScanWorkers(count, confined=False)
         started.append(workers)
         workers.start()
         return workers

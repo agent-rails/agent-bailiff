@@ -170,7 +170,12 @@ def start_custodian(settings: CustodianSettings) -> RunningCustodian:
                 "response_workers is 1: one large call result holds every other result until its scan ends; "
                 "raise response_workers in the custodian config"
             )
-        scan_workers = ScanWorkers(settings.response_workers)
+        if settings.scan_workers_unconfined:
+            logger.warning(
+                "scan_workers_unconfined is set: scan workers run without the scan filter; a parser escape in a "
+                "worker can open files, connect and signal other processes; unset it on Linux 5.9 or later"
+            )
+        scan_workers = ScanWorkers(settings.response_workers, confined=not settings.scan_workers_unconfined)
         scan_workers.start()
         opened.append(scan_workers)
         custodian = Custodian(

@@ -1,5 +1,6 @@
 import json
 import os
+import resource
 import signal
 import sys
 import time
@@ -12,6 +13,8 @@ RUNS = sys.argv[2]
 RUN = len(os.listdir(RUNS))
 RECORD = os.path.join(RUNS, str(RUN))
 OUT = sys.stdout.buffer
+ALL_BUSY = 8
+ALL_BUSY_WAIT = 2.0
 
 
 def note(text):
@@ -19,36 +22,40 @@ def note(text):
         record.write(text + "\n")
 
 
+def limits(**changed):
+    return json.dumps(scan_worker.parse_limits() | {"pid": os.getpid()} | changed).encode()
+
+
 def ready(**changed):
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits() | changed).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits(**changed))
     if not changed:
         _kind, probe = scan_worker.read_frame(sys.stdin.buffer, scan_worker.MAX_RESULT_BYTES)
         scan_worker.write_frame(OUT, scan_worker.TEXT, scan_worker.collect_strings(probe))
 
 
 def dies_at_probe():
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits())
     frame()
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
 
 
 def wrong_probe_answer():
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits())
     frame()
     scan_worker.write_frame(OUT, scan_worker.TEXT, b"other")
     hang()
 
 
 def unreadable_probe():
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits())
     frame()
     scan_worker.write_frame(OUT, scan_worker.UNREADABLE, b"")
     hang()
 
 
 def silent_at_probe():
-    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    scan_worker.write_frame(OUT, scan_worker.READY, limits())
     frame()
     hang()
 
@@ -121,6 +128,31 @@ def exits_mid_reply():
     sys.exit(7)
 
 
+def sigsys_at_scan():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    ready()
+    frame()
+    os.kill(os.getpid(), signal.SIGSYS)
+
+
+def busy_runs():
+    count = 0
+    for name in os.listdir(RUNS):
+        with open(os.path.join(RUNS, name), encoding="ascii") as record:
+            count += "busy" in record.read().split()
+    return count
+
+
+def sigsys_when_all_busy():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    ready()
+    frame()
+    limit = time.monotonic() + ALL_BUSY_WAIT
+    while busy_runs() < ALL_BUSY and time.monotonic() < limit:
+        time.sleep(0.01)
+    os.kill(os.getpid(), signal.SIGSYS)
+
+
 def scanned():
     ready()
     _kind, result = frame()
@@ -175,6 +207,16 @@ def other_recursion_limit():
     hang()
 
 
+def other_pid():
+    ready(pid=os.getppid())
+    hang()
+
+
+def no_pid():
+    scan_worker.write_frame(OUT, scan_worker.READY, json.dumps(scan_worker.parse_limits()).encode())
+    hang()
+
+
 def unreadable_ready():
     reply(b"R" + scan_worker.LENGTH.pack(1) + b"x")
     hang()
@@ -191,7 +233,7 @@ def late_ready():
 
 
 def serve():
-    sys.exit(scan_worker.serve(sys.stdin.buffer, OUT, 5))
+    sys.exit(scan_worker.serve(sys.stdin.buffer, OUT, 5, os.getpid()))
 
 
 BEHAVIOURS = {
@@ -206,6 +248,8 @@ BEHAVIOURS = {
         oversize_text,
         unreadable_with_a_body,
         exits_mid_reply,
+        sigsys_at_scan,
+        sigsys_when_all_busy,
         exits_at_locate,
         oversize_located,
         unreadable_at_locate,
@@ -215,6 +259,8 @@ BEHAVIOURS = {
         other_module,
         other_digit_limit,
         other_recursion_limit,
+        other_pid,
+        no_pid,
         unreadable_ready,
         text_at_start,
         late_ready,
@@ -222,6 +268,7 @@ BEHAVIOURS = {
         wrong_probe_answer,
         unreadable_probe,
         silent_at_probe,
+        serve,
     )
 }
 

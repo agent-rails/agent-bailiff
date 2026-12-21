@@ -153,7 +153,7 @@ class _UnacknowledgedRelease(_Refusal):
 
 
 class ResultStrings(Protocol):
-    def scan(self, result: bytes, wanted: Callable[[bytes], bool]) -> tuple[bytes, bytes | None]: ...
+    def scan(self, result: bytes, wanted: Callable[[bytes], bool], tenant: str) -> tuple[bytes, bytes | None]: ...
 
 
 class Custodian:
@@ -248,7 +248,7 @@ class Custodian:
             return self._refuse_response(release, "response_oversize", now)
         echoes = needles(release.header_value)
         try:
-            strings, located = self._result_strings.scan(result, lambda found: has_echo(found, echoes))
+            strings, located = self._result_strings.scan(result, lambda found: has_echo(found, echoes), release.tenant)
         except ResultUnreadable:
             logger.warning("call result for op %s is not a readable JSON object", op_id)
             return self._refuse_response(release, "response_unreadable", now)
