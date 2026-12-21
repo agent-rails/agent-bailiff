@@ -673,8 +673,8 @@ On an echo the custodian:
 
 1. Seals a trip for the echoed credential (see Seal format below) and writes it to the `echo_trips` table of its claims database in its own transaction.
 2. Reads the tenant's other stored credentials in batches of 1,000 rows, ordered by credential id and target. It seals a trip for each one that holds the same secret and writes each batch's trips in one transaction.
-3. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry for every credential the echo tripped, whose `parent_entry` is that echo alert.
-4. Logs one ERROR naming the tenant, the credential id and target of the first 10 tripped credentials, and the count of the rest.
+3. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry for the echo, however many credentials it tripped, whose `parent_entry` is that echo alert.
+4. Logs one ERROR for the echo, naming the tenant, the credential id and target of at most 10 tripped credentials, and the count of the rest.
 
 If the claims database cannot be written, the trips are held in memory. Every credential release then first writes them, and while it cannot, the custodian refuses every credential release as `claims_unavailable`.
 
