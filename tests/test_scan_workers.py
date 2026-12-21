@@ -235,7 +235,7 @@ def test_closing_spawned_workers_logs_their_stats(stubbed, caplog):
     workers = stubbed()
     with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
         workers.close()
-    assert 'scan worker stats: {"on_demand_starts": 0}' in caplog.messages
+    assert 'scan worker stats: {"on_demand_starts": 0, "overloaded_scans": 0}' in caplog.messages
 
 
 def failed_at(failures, clock, tenant, second):
@@ -335,6 +335,25 @@ def test_tenant_over_budget_refused_without_rotation(rotating, runs):
     assert launcher.failures == 3
     assert started(runs) == 4
     assert workers.strings(SMALL, "tenant-b") == b"a\0b"
+
+
+def test_a_deadline_overrun_charges_no_tenant_and_requests_no_rotation(runs):
+    launcher = RotatingLauncher(stub_command(runs, ["never_replies"] * 5))
+    workers = ScanWorkers(1, STUCK_DEADLINE, UNHURRIED_START, confined=False, launcher=launcher)
+    workers.start()
+    try:
+        for _ in range(4):
+            began = time.monotonic()
+            with pytest.raises(
+                ScanWorkerFailed, match="^scan worker reply passed the deadline; the child was still running$"
+            ):
+                workers.strings(SMALL, TENANT)
+            assert time.monotonic() - began < STUCK_DEADLINE + SLACK
+        assert launcher.failures == 0
+        assert workers._tenant_failures._failures == {}
+        assert workers._overloaded == 4
+    finally:
+        workers.close()
 
 
 def test_unreadable_results_charge_no_tenant_and_request_no_rotation(rotating):

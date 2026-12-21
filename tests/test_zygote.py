@@ -49,6 +49,7 @@ STATS = {
     "forks",
     "fork_lock_wait_p99_ms",
     "on_demand_starts",
+    "overloaded_scans",
     "strays_reaped",
     "sweep_max_ms",
     "sweeps",

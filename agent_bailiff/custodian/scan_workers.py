@@ -66,6 +66,10 @@ class PayloadFailed(ScanWorkerFailed):
     pass
 
 
+class ScanOverloaded(ScanWorkerFailed):
+    pass
+
+
 def worker_command(deadline: float, confine: bool, address_space_bytes: int = ADDRESS_SPACE_BYTES) -> tuple[str, ...]:
     package_root = os.path.dirname(os.path.dirname(scan_worker.__file__))
     confinement = "confined" if confine else "unconfined"
@@ -162,7 +166,7 @@ class TenantFailures:
                     self._in_flight[tenant] = in_flight + 1
                     return
                 if now >= deadline:
-                    raise ScanWorkerFailed(
+                    raise ScanOverloaded(
                         "scan worker not used: the tenant's scans in flight held the rest of its failure budget "
                         "until the deadline"
                     )
@@ -341,7 +345,7 @@ class ScanWorker:
     def _wait(self, poller: select.poll, deadline: float, step: str) -> None:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not poller.poll(math.ceil(remaining * 1000)):
-            raise self._failure(f"{step} passed the deadline")
+            raise ScanOverloaded(str(self._failure(f"{step} passed the deadline")))
 
     def _failure(self, problem: str, exiting: bool = False) -> ScanWorkerFailed:
         if exiting:
@@ -384,6 +388,7 @@ class ScanWorkers:
         self._idle: queue.SimpleQueue[ScanWorker | None] = queue.SimpleQueue()
         self._failures = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
         self._on_demand = 0
+        self._overloaded = 0
         self._rotated = 0
         self._tenant_failures = TenantFailures()
 
@@ -403,6 +408,9 @@ class ScanWorkers:
         try:
             return self._scanned(result, wanted, tenant)
         except ScanWorkerFailed as error:
+            if isinstance(error, ScanOverloaded):
+                with self._lock:
+                    self._overloaded += 1
             self._report(str(error))
             raise
 
@@ -429,7 +437,11 @@ class ScanWorkers:
             self._launcher.close()
         finally:
             with self._lock:
-                stats = {"on_demand_starts": self._on_demand} | self._launcher.stats()
+                stats: dict[str, int | float] = {
+                    "on_demand_starts": self._on_demand,
+                    "overloaded_scans": self._overloaded,
+                }
+                stats |= self._launcher.stats()
             logger.info("scan worker stats: %s", json.dumps(stats, sort_keys=True))
 
     def _scanned(self, result: bytes, wanted: Callable[[bytes], bool], tenant: str) -> tuple[bytes, bytes | None]:
@@ -460,7 +472,7 @@ class ScanWorkers:
             if slot is None:
                 left = deadline - time.monotonic()
                 if left < MIN_START_BUDGET:
-                    raise ScanWorkerFailed(
+                    raise ScanOverloaded(
                         f"scan worker not started: {max(0.0, left) * 1000:.0f} ms of the deadline left, "
                         f"under the {MIN_START_BUDGET * 1000:.0f} ms a start needs"
                     )
@@ -472,6 +484,8 @@ class ScanWorkers:
             try:
                 strings = worker.strings(result, deadline)
                 return strings, worker.locate(result, deadline) if wanted(strings) else None
+            except ScanOverloaded:
+                raise
             except ScanWorkerFailed as error:
                 self._launcher.failed(worker.generation)
                 raise PayloadFailed(str(error)) from error
@@ -571,7 +585,7 @@ class ScanWorkers:
         try:
             slot = self._idle.get(timeout=max(0.0, deadline - time.monotonic()))
         except queue.Empty:
-            raise ScanWorkerFailed("no scan worker became idle before the deadline") from None
+            raise ScanOverloaded("no scan worker became idle before the deadline") from None
         try:
             if time.monotonic() < deadline:
                 return slot
@@ -579,7 +593,7 @@ class ScanWorkers:
             self._give_back(slot)
             raise
         self._give_back(slot)
-        raise ScanWorkerFailed("no scan worker became idle before the deadline")
+        raise ScanOverloaded("no scan worker became idle before the deadline")
 
     def _started(self, deadline: float) -> ScanWorker:
         with self._lock:
@@ -601,6 +615,8 @@ class ScanWorkers:
                 raise ScanWorkerFailed("scan workers are closed")
             try:
                 worker.await_ready(deadline, self._filters)
+            except ScanOverloaded:
+                raise
             except ScanWorkerFailed:
                 self._launcher.failed(worker.generation)
                 raise

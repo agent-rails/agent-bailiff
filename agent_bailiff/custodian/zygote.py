@@ -24,6 +24,7 @@ from agent_bailiff.custodian.scan_workers import (
     MAX_REPLACE_DOUBLINGS,
     REPLACE_BACKOFF,
     START_DEADLINE,
+    ScanOverloaded,
     ScanWorkerFailed,
 )
 from agent_bailiff.reported_count import ReportedCount
@@ -277,7 +278,7 @@ class ZygoteLauncher:
             process.wait()
             for stream in ours:
                 stream.close()
-            raise ScanWorkerFailed("scan worker fork outlasted the caller deadline; the worker was retired")
+            raise ScanOverloaded("scan worker fork outlasted the caller deadline; the worker was retired")
         return process, generation
 
     def failed(self, generation: int) -> None:
@@ -320,7 +321,7 @@ class ZygoteLauncher:
     ) -> tuple[ForkedProcess, int]:
         began = time.monotonic()
         if not self._fork_lock.acquire(timeout=max(0.0, deadline - began)):
-            raise ScanWorkerFailed("scan worker fork lock wait passed the deadline")
+            raise ScanOverloaded("scan worker fork lock wait passed the deadline")
         try:
             self._record_wait(time.monotonic() - began)
             zygote = self._current_zygote(deadline)
@@ -331,7 +332,7 @@ class ZygoteLauncher:
                 zygote.request(theirs)
                 pid = zygote.reply(deadline)
                 if pid is None:
-                    raise ScanWorkerFailed(
+                    raise ScanOverloaded(
                         "scan zygote sent no fork reply before the caller deadline; "
                         "the worker will be retired when the reply comes"
                     )
@@ -352,7 +353,7 @@ class ZygoteLauncher:
     def _retire_late(self, zygote: Zygote, deadline: float) -> None:
         late = zygote.reply(deadline)
         if late is None:
-            raise ScanWorkerFailed("scan zygote still owed an earlier fork reply at the caller deadline")
+            raise ScanOverloaded("scan zygote still owed an earlier fork reply at the caller deadline")
         if late:
             zygote.forks += 1
             self._forks += 1
@@ -364,7 +365,7 @@ class ZygoteLauncher:
                 raise ScanWorkerFailed("scan workers are closed")
             self._request_build(after_death=True)
             if not self._swapped.wait(max(0.0, deadline - time.monotonic())):
-                raise ScanWorkerFailed("no scan zygote was running before the deadline")
+                raise ScanOverloaded("no scan zygote was running before the deadline")
         return self._current
 
     def _rotate_if_due(self, zygote: Zygote) -> None:
