@@ -58,33 +58,65 @@ SIGNATURE_FILES = {
     "bundle": ((".sigstore.json", "bundle"),),
 }
 VERSION_SEGMENT = re.compile(r"v?\d+(?:\.\d+)+")
-OTHER_HASH_PATTERN = "sha384sum|sha512sum|b2sum|openssl dgst|--hash="
-MARKER_PATTERN = f'sha256sum|shasum|--checksum=|"integrity":|{OTHER_HASH_PATTERN}'
+SPACE = "[ \t]"
+
+
+def caseless(word: str) -> str:
+    return "".join(
+        f"[{letter.lower()}{letter.upper()}]" if letter.isalpha() else f"{SPACE}+" if letter == " " else letter
+        for letter in word
+    )
+
+
+SHA256_MARKERS = [caseless(word) for word in ("sha256sum", "shasum", "--checksum=")]
+INTEGRITY = f"{caseless('"integrity"')}{SPACE}*:"
+OTHER_HASH_PATTERN = "|".join(
+    [
+        *(caseless(tool) for tool in ("sha1sum", "sha224sum", "sha384sum", "sha512sum", "md5sum", "b2sum")),
+        f"(^|[^A-Za-z0-9_-]){caseless('cksum')}",
+        f"{caseless('openssl ')}({caseless('dgst')}|{caseless('sha')}[0-9]*|{caseless('md5')})",
+        f"{caseless('--hash')}[ \t=]",
+        f'{caseless("hash")}{SPACE}*={SPACE}*"{caseless("sha")}',
+        f"{caseless('"hashes"')}{SPACE}*:",
+        f'{caseless("checksum")}{SPACE}*={SPACE}*"',
+        f"{caseless('integrity')}[ \t:]+{caseless('sha')}",
+        "sha(1|256|384|512)-[A-Za-z0-9+/]{20}",
+        "h1:[A-Za-z0-9+/]{43}=",
+    ]
+)
+HASHLIB = caseless("hashlib")
+MARKER_PATTERN = "|".join([*SHA256_MARKERS, INTEGRITY, OTHER_HASH_PATTERN])
 MARKER = re.compile(MARKER_PATTERN)
-OTHER_HASH = re.compile(OTHER_HASH_PATTERN)
-WORKFLOW_MARKERS = r"_SHA256|[0-9a-fA-F]{64}"
+OTHER_HASH = re.compile(f"{OTHER_HASH_PATTERN}|{HASHLIB}")
+WORKFLOW_MARKERS = f"{caseless('_sha256')}|[0-9a-fA-F]{{64}}"
 WORKFLOWS = ".github/workflows/"
-PIP_HASH_LOCKS = (
+LOCKFILES = (
     "deploy/kubernetes/webhook-requirements.txt",
     "examples/quickstart/trace-requirements.txt",
     "requirements-aw030.txt",
     "requirements-ci.txt",
+    "uv.lock",
+)
+VENDORED_FILE_CHECKS = ("adapters/agentgateway/scripts/generate_proto.sh",)
+FIXTURES = (
+    "tests/test_pins.py",
+    "tests/test_proto_vendored.py",
+    "tests/test_verify_provenance.py",
 )
 SCAN_PATHS = (
     ".",
-    ":(exclude)tests",
     ":(exclude)*.md",
     ":(exclude)scripts/verify_provenance.py",
-    *(f":(exclude,literal){path}" for path in PIP_HASH_LOCKS),
+    *(f":(exclude,literal){path}" for path in (*LOCKFILES, *VENDORED_FILE_CHECKS, *FIXTURES)),
 )
-SUMS_PATHS = ("*.sha256", ":(exclude)tests")
+SUMS_PATHS = ("*.sha256",)
 CHECKSUM_ADD = re.compile(r"ADD --checksum=sha256:([0-9a-f]{64})(?: --chmod=[0-7]{3,4})? (https://\S+) \S+")
 UNREADABLE_DOWNLOAD = "cannot check a checksum-pinned download written this way"
 UNREADABLE_HASH = "cannot read a download pinned with this hash form"
 WORKFLOW_VERSION = re.compile(r"\s+([A-Z][A-Z0-9_]*)_VERSION: (\S+)")
 WORKFLOW_SHA256 = re.compile(r"\s+([A-Z][A-Z0-9_]*)_SHA256: ([0-9a-f]{64})")
 HEX = re.compile(r"[0-9a-fA-F]{64}")
-CHECKSUM_TOOL = re.compile(r"sha256sum|shasum")
+CHECKSUM_TOOL = re.compile(r"sha256sum|shasum", re.IGNORECASE)
 URL = re.compile(r"https://[^\s\"']+")
 FETCH = re.compile(r"\b(?:curl|wget|aria2c|Invoke-WebRequest|iwr)\b")
 CURL_FLAGS = ("--fail", "--silent", "--show-error", "--location", "--tlsv1.2")
@@ -318,7 +350,7 @@ def workflow_pairs(path: str, lines: list[str], errors: list[str]) -> tuple[dict
             errors.append(f"{path}: {version[1]}_VERSION is set twice")
         if version:
             versions[version[1]] = version[2]
-        if "_SHA256:" not in line:
+        if "_sha256:" not in line.lower():
             continue
         digest = WORKFLOW_SHA256.fullmatch(line)
         if digest is None:
@@ -755,7 +787,8 @@ def show(root: Path, revision: str, path: str, deadline: float) -> str:
 
 
 def site_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
-    other = [f"{path}: {UNREADABLE_HASH}: {line.strip()}" for line in text.splitlines() if OTHER_HASH.search(line)]
+    lines = [] if PurePosixPath(path).name == "package-lock.json" else text.splitlines()
+    other = [f"{path}: {UNREADABLE_HASH}: {line.strip()}" for line in lines if OTHER_HASH.search(line)]
     downloads, errors = known_site_downloads(path, text, sums, claimed)
     return downloads, other + errors
 
@@ -775,6 +808,7 @@ def known_site_downloads(path: str, text: str, sums: dict[str, list[str]], claim
 
 def downloads_at(root: Path, revision: str, deadline: float) -> tuple[Found, list[str]]:
     marked = {path for path, _ in grep(root, revision, MARKER_PATTERN, *SCAN_PATHS, deadline=deadline)}
+    marked |= {path for path, _ in grep(root, revision, HASHLIB, *SCAN_PATHS, ":(exclude)*.py", deadline=deadline)}
     marked |= {path for path, _ in grep(root, revision, WORKFLOW_MARKERS, WORKFLOWS, deadline=deadline)}
     sums: dict[str, list[str]] = {}
     for path, line in grep(root, revision, "^", *SUMS_PATHS, deadline=deadline):

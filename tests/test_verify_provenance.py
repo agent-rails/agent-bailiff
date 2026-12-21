@@ -29,6 +29,7 @@ from verify_provenance import CheckError, Signed, Unsigned  # noqa: E402
 
 NODE = "0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"
 ARBITRARY = "5d41402abc4b2a76b9719d911017c592ae2b6fd5f6e7c0b5a1f3e9d8c7b6a594"
+SRI_BODY = "tvSh6bLvEbd97APD31AnojOrRC3AmcRj5R8sF8QIQitu3x2ucOb1kKmTkGDw41kjva+CGJfpkt+wYouk6yv56Q=="
 ACTIONS = "https://token.actions.githubusercontent.com"
 GOOGLE = "https://accounts.google.com"
 GATEWAY = "ghcr.io/agentgateway/agentgateway"
@@ -822,6 +823,12 @@ def test_an_image_digest_in_a_workflow_is_not_a_download_checksum():
         ),
         (WORKFLOW + f"          echo {ARBITRARY}\n", f"w.yml: {ARBITRARY} is not a paired _SHA256 value"),
         (WORKFLOW.replace(f"TRIVY_SHA256: {TRIVY_SHA}", "TRIVY_SHA256: abc"), "w.yml: cannot read a _SHA256 line:"),
+        (WORKFLOW.replace("TRIVY_SHA256:", "trivy_sha256:"), "w.yml: cannot read a _SHA256 line:"),
+        (WORKFLOW.replace("TRIVY_SHA256:", "TRIVY_Sha256:"), "w.yml: cannot read a _SHA256 line:"),
+        (
+            "jobs:\n  a:\n    steps:\n      - run: SHA256SUM --check sums\n",
+            "w.yml: has sha256sum or shasum but no _VERSION and _SHA256 pair",
+        ),
         (WORKFLOW.replace("https://", "ftp://"), "w.yml: TRIVY_VERSION: no download URL uses ${TRIVY_VERSION}"),
         (
             "jobs:\n  a:\n    steps:\n      - run: sha256sum --check sums\n",
@@ -1317,13 +1324,38 @@ def test_the_marker_pattern_runs_under_git_grep_and_finds_every_site_form(tmp_pa
             ".github/workflows/w.yml": "run: sha256sum -c sums\n",
             "fetch.sh": "shasum -a 256 -c -\n",
             "package-lock.json": '{"integrity": "sha512-x"}\n',
+            "upper.sh": "SHA256SUM -c -\n",
+            "mixed.sh": "Sha256Sum -c -\n",
+            "Containerfile": f"ADD --CHECKSUM=sha256:{NODE} {KUBECTL} /k\n",
+            "spaced.json": '{"Integrity"  : "x"}\n',
+            "yarn.lock": f"  integrity sha512-{SRI_BODY}\n",
+            "go.sum": f"example.com/x v1.0.0 h1:{'A' * 43}=\n",
+            "Cargo.lock": 'checksum = "abc"\n',
+            "poetry.lock": f'{{file = "x.whl", hash = "sha256:{NODE}"}}\n',
+            "Pipfile.lock": '"hashes": [\n',
+            "tools.sh": "openssl \t dgst -sha256 x\n",
         },
     )
     lines = verify_pins.grep(repo, "HEAD", verify_provenance.MARKER_PATTERN, ".", deadline=later())
-    assert {path for path, _ in lines} == {"Dockerfile", ".github/workflows/w.yml", "fetch.sh", "package-lock.json"}
+    assert {path for path, _ in lines} == {
+        "Dockerfile",
+        ".github/workflows/w.yml",
+        "fetch.sh",
+        "package-lock.json",
+        "upper.sh",
+        "mixed.sh",
+        "Containerfile",
+        "spaced.json",
+        "yarn.lock",
+        "go.sum",
+        "Cargo.lock",
+        "poetry.lock",
+        "Pipfile.lock",
+        "tools.sh",
+    }
 
 
-def test_a_checksum_marker_outside_a_known_site_is_an_error_and_known_non_sites_are_skipped(tmp_path):
+def test_a_checksum_marker_outside_a_known_site_is_an_error_and_only_listed_paths_are_skipped(tmp_path):
     repo = tmp_path / "scope"
     repo.mkdir()
     git(repo, "init", "--quiet")
@@ -1335,30 +1367,54 @@ def test_a_checksum_marker_outside_a_known_site_is_an_error_and_known_non_sites_
             "README.md": "run sha256sum -c\n",
             "scripts/verify_provenance.py": "MARKER = 'sha256sum'\n",
             "tests/test_x.py": "sha256sum\n",
+            "tests/new_fixture.yaml": "sha256sum\n",
+            **dict.fromkeys(verify_provenance.FIXTURES, "sha256sum\n"),
+            **dict.fromkeys(verify_provenance.VENDORED_FILE_CHECKS, "python3 -c 'import hashlib'\n"),
             "orphan.sha256": f"{NODE}  thing\n",
         },
     )
     found, errors = verify_provenance.downloads_at(repo, "HEAD", later())
     assert found == Counter()
     assert errors == [
+        "tests/new_fixture.yaml: has a checksum marker this check cannot read",
+        "tests/test_x.py: has a checksum marker this check cannot read",
         "tool.py: has a checksum marker this check cannot read",
         "orphan.sha256: no shell site claims this checksum file",
     ]
 
 
 OTHER_HASH = "cannot read a download pinned with this hash form"
-PIP_HASH_LOCKS = (
-    "deploy/kubernetes/webhook-requirements.txt",
-    "examples/quickstart/trace-requirements.txt",
-    "requirements-aw030.txt",
-    "requirements-ci.txt",
-)
 OTHER_HASH_FORMS = [
     f"echo '{NODE}  x' | sha512sum -c",
     f"echo '{NODE}  x' | sha384sum -c",
     "b2sum -c x.b2",
     "openssl dgst -sha256 x",
     f"pip download --hash=sha256:{NODE} x",
+    "sha1sum -c x.sha1",
+    "md5sum -c x.md5",
+    "sha224sum -c x.sha224",
+    "cksum x",
+    "openssl sha256 x",
+    "openssl  dgst -sha256 x",
+    "openssl\tdgst -sha256 x",
+    f"pip install --hash sha256:{NODE} x",
+    'python3 -c \'import hashlib; print(hashlib.sha256(open("x", "rb").read()).hexdigest())\'',
+    "SHA1SUM -c x.sha1",
+    "Md5Sum -c x.md5",
+    "OPENSSL DGST -sha256 x",
+    "PYTHON3 -c 'import HashLib'",
+]
+OTHER_LOCK_FORMS = [
+    ("yarn.lock", f"  integrity sha512-{SRI_BODY}\n"),
+    ("pnpm-lock.yaml", f"    resolution: {{integrity: sha512-{SRI_BODY}}}\n"),
+    ("yarn.lock", "  integrity sha512-abc\n"),
+    ("pnpm-lock.yaml", "    integrity: sha512-abc\n"),
+    ("bun.lock", "    Integrity:  SHA512-abc\n"),
+    ("go.sum", f"example.com/x v1.0.0 h1:{'A' * 43}=\n"),
+    ("Cargo.lock", 'checksum = "abc"\n'),
+    ("poetry.lock", f'{{file = "x.whl", hash = "sha256:{NODE}"}}\n'),
+    ("Pipfile.lock", '"hashes": [\n'),
+    ("uv.lock.bak", f'{{ url = "https://x/x.whl", hash = "sha256:{NODE}" }}\n'),
 ]
 
 
@@ -1391,15 +1447,45 @@ def test_an_uppercase_digest_in_a_workflow_is_an_unpaired_value(tmp_path):
     assert errors == [f"{path}: {ARBITRARY.upper()} is not a paired _SHA256 value"]
 
 
-def test_only_the_listed_pip_hash_locks_are_out_of_scope(tmp_path):
-    lock = f"requests==2.32.5 \\\n    --hash=sha256:{NODE}\n"
-    assert scope_repository(tmp_path, dict.fromkeys(PIP_HASH_LOCKS, lock)) == (Counter(), [])
+def test_only_the_listed_lockfiles_are_out_of_scope(tmp_path):
+    pip = f"requests==2.32.5 \\\n    --hash=sha256:{NODE}\n"
+    uv = f'wheels = [{{ url = "https://x/x.whl", hash = "sha256:{NODE}" }}]\n'
+    files = {path: uv if path.endswith(".lock") else pip for path in verify_provenance.LOCKFILES}
+    assert "uv.lock" in files
+    assert scope_repository(tmp_path, files) == (Counter(), [])
 
 
 @pytest.mark.parametrize("path", ["requirements-dev.txt", "deploy/requirements-ci.txt", "requirements-ci.txt.bak"])
 def test_a_pip_hash_lock_at_any_other_path_is_an_error(tmp_path, path):
     _, errors = scope_repository(tmp_path, {path: f"x==1 --hash=sha256:{NODE}\n"})
     assert f"{path}: {OTHER_HASH}: x==1 --hash=sha256:{NODE}" in errors, errors
+
+
+@pytest.mark.parametrize(("name", "text"), OTHER_LOCK_FORMS)
+@pytest.mark.parametrize("directory", ["", "tools/"])
+def test_a_lockfile_integrity_form_at_any_path_is_an_error(tmp_path, name, text, directory):
+    path = directory + name
+    _, errors = scope_repository(tmp_path, {path: text})
+    assert f"{path}: {OTHER_HASH}: {text.strip()}" in errors, errors
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("fetch.sh", "python3 -c 'import hashlib'\n"),
+        ("Dockerfile", "FROM scratch\nRUN python3 -c 'import hashlib'\n"),
+        (".github/workflows/w.yml", "jobs:\n  a:\n    steps:\n      - run: python3 -c 'import hashlib'\n"),
+        ("tests/fetch.sh", "python3 -c 'import HASHLIB'\n"),
+    ],
+)
+def test_a_hashlib_check_outside_python_source_is_an_error(tmp_path, path, text):
+    _, errors = scope_repository(tmp_path, {path: text})
+    line = text.splitlines()[-1].strip().removeprefix("- run: ")
+    assert any(error.startswith(f"{path}: {OTHER_HASH}: ") and line in error for error in errors), errors
+
+
+def test_hashlib_in_python_source_without_a_checksum_tool_is_not_a_site(tmp_path):
+    assert scope_repository(tmp_path, {"agent_bailiff/digest.py": "import hashlib\n"}) == (Counter(), [])
 
 
 def test_every_download_pinned_in_the_repository_is_found_with_a_policy_entry():
