@@ -449,7 +449,12 @@ def test_the_restart_reasons_keep_their_own_code(code):
             "restart_annotation_invalid",
             "bailiff_restart_annotation_invalid",
             "bailiff_restart_annotation_would_be_invalid",
-            ("managedFields", "another writer, correct it", "released twice, so issue a new operation"),
+            (
+                "managedFields",
+                "another writer, correct it",
+                "possibly released twice; check custodian release records and restore history",
+                "then issue a new operation",
+            ),
         ),
     ],
 )
