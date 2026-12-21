@@ -211,6 +211,69 @@ def test_an_image_name_is_looked_up_under_one_spelling(written, canonical):
     assert verify_provenance.key(Pin("image", written, "1", NODE)) == ("image", canonical)
 
 
+BAD_IMAGE_NAMES = [
+    "ghcr.io./x/y",
+    "ghcr.io:443/x/y",
+    "localhost:5000/x",
+    "ghcr.io/X/Y",
+    "ghcr.io/x/Y",
+    "docker.io/Library/python",
+    "Python",
+    "LOCALHOST/x",
+    "xn--ghcr-.io/x",
+    "-ghcr.io/x",
+    "ghcr..io/x",
+    "ghcr.io/x//y",
+    "ghcr.io/x/y.",
+    "user@ghcr.io/x",
+]
+
+
+@pytest.mark.parametrize("name", BAD_IMAGE_NAMES)
+def test_an_image_name_with_a_port_trailing_dot_or_uppercase_path_is_refused(name):
+    with pytest.raises(CheckError) as caught:
+        verify_provenance.canonical_image(name)
+    assert str(caught.value) == f"image {name}: {verify_provenance.BAD_IMAGE_NAME}"
+
+
+@pytest.mark.parametrize("name", BAD_IMAGE_NAMES)
+def test_a_policy_image_name_that_cannot_be_read_is_refused(name):
+    with pytest.raises(CheckError) as caught:
+        verify_provenance.parse_policy(f'[unsigned]\nimage = ["{name}"]\n', "test.toml")
+    assert str(caught.value) == f"test.toml: image {name}: {verify_provenance.BAD_IMAGE_NAME}"
+
+
+def items_repository(tmp_path, files):
+    repo = tmp_path / "items"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    commit(repo, files)
+    return verify_provenance.items_at(repo, "HEAD", later())
+
+
+@pytest.mark.parametrize("name", ["ghcr.io./x/y", "ghcr.io/X/y", "ghcr.io/x/y.", "docker.io/Library/python"])
+def test_a_pinned_image_whose_name_cannot_be_read_is_an_error(tmp_path, name):
+    found, errors = items_repository(tmp_path, {"Dockerfile": f"FROM {name}:1@sha256:{NODE}\n"})
+    assert found == Counter()
+    assert errors == [f"Dockerfile: {name}:1@sha256:{NODE}: {verify_provenance.BAD_IMAGE_NAME}"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"FROM python:3@sha256:{NODE.upper()}",
+        f"FROM python:3@sha256:{NODE[:-1]}A",
+        f"FROM python:3@SHA256:{NODE}",
+        f"FROM python:3@Sha256:{NODE}",
+        f"FROM python:3@sha256:{NODE} AS a\nFROM busybox:1@sha256:{NODE.upper()}",
+    ],
+)
+def test_an_image_digest_not_in_lowercase_is_an_error(tmp_path, line):
+    _, errors = items_repository(tmp_path, {"Dockerfile": f"{line}\n"})
+    bad = line.splitlines()[-1]
+    assert errors == [f"Dockerfile: an image digest must be written @sha256: with lowercase hex: {bad}"], errors
+
+
 @pytest.mark.parametrize(
     ("written", "canonical"),
     [

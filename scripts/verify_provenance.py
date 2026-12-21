@@ -26,6 +26,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from verify_pins import (
     DIGEST,
+    IMAGE_PATHS,
     LOOKUP_DEADLINE_SECONDS,
     MAX_BLOB_BYTES,
     Pin,
@@ -152,6 +153,13 @@ SUM_LINE = re.compile(r"([0-9a-f]{64})  ((?!\.\.?$)[A-Za-z0-9._+-]+)")
 SAME_CHECKOUT = "pr mode must run the checker and its signer policy from a checkout other than --root"
 DOCKER_HUB = "docker.io"
 DOCKER_HUB_HOSTS = (DOCKER_HUB, "index.docker.io", "registry-1.docker.io")
+DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+HOST_NAME = rf"{DNS_LABEL}(?:\.{DNS_LABEL})+"
+IMAGE_PATH_PART = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+IMAGE_NAME = re.compile(rf"(?:(?:{HOST_NAME}|localhost)/)?{IMAGE_PATH_PART}(?:/{IMAGE_PATH_PART})*")
+BAD_IMAGE_NAME = "cannot read this image name; write a lowercase path under a host with no port and no trailing dot"
+ANY_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}", re.IGNORECASE)
+ANY_DIGEST_PATTERN = "@[sS][hH][aA]256:[0-9a-fA-F]{64}"
 ISSUERS = ("https://token.actions.githubusercontent.com", "https://accounts.google.com")
 WORKFLOW_IDENTITY = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@refs/tags/\{tag\}"
@@ -234,8 +242,10 @@ def unsigned_entries(table: object, source: str) -> list[tuple[str, str]]:
 
 
 def canonical_image(name: str) -> str:
+    if not IMAGE_NAME.fullmatch(name):
+        raise CheckError(f"image {name}: {BAD_IMAGE_NAME}")
     first, _, rest = name.partition("/")
-    registry = bool(rest) and ("." in first or ":" in first or first.lower() == "localhost")
+    registry = bool(rest) and ("." in first or first == "localhost")
     host, path = (first.lower(), rest) if registry else (DOCKER_HUB, name)
     if host not in DOCKER_HUB_HOSTS:
         return f"{host}/{path}"
@@ -243,10 +253,12 @@ def canonical_image(name: str) -> str:
 
 
 def spelling_errors(policy: Policy, source: str) -> list[str]:
-    return [
+    images = [name for kind, name in policy if kind == "image"]
+    unreadable = [f"{source}: image {name}: {BAD_IMAGE_NAME}" for name in images if not IMAGE_NAME.fullmatch(name)]
+    return unreadable or [
         f"{source}: image {name}: write it as {canonical_image(name)}"
-        for kind, name in policy
-        if kind == "image" and canonical_image(name) != name
+        for name in images
+        if canonical_image(name) != name
     ]
 
 
@@ -839,11 +851,21 @@ def head_policy(root: Path, deadline: float) -> Policy:
     return parse_policy(result.stdout, f"HEAD:{POLICY}")
 
 
+def digest_case_errors(root: Path, revision: str, deadline: float) -> list[str]:
+    return [
+        f"{path}: an image digest must be written @sha256: with lowercase hex: {line.strip()}"
+        for path, line in grep(root, revision, ANY_DIGEST_PATTERN, *IMAGE_PATHS, deadline=deadline)
+        if len(ANY_DIGEST.findall(line)) != len(DIGEST.findall(line))
+    ]
+
+
 def items_at(root: Path, revision: str, deadline: float) -> tuple[Found, list[str]]:
     pins, pin_errors = pins_at(root, revision, deadline)
-    found: Found = Counter({(path, item): count for (path, item), count in pins.items() if item.kind == "image"})
+    images = {(path, item): count for (path, item), count in pins.items() if item.kind == "image"}
+    found: Found = Counter({entry: count for entry, count in images.items() if IMAGE_NAME.fullmatch(entry[1].name)})
+    names = sorted({f"{path}: {item}: {BAD_IMAGE_NAME}" for path, item in images if (path, item) not in found})
     downloads, errors = downloads_at(root, revision, deadline)
-    return found + downloads, pin_errors + errors
+    return found + downloads, pin_errors + names + digest_case_errors(root, revision, deadline) + errors
 
 
 def cosign(*args: str, deadline: float) -> tuple[int, str]:
