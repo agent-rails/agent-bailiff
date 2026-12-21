@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -89,11 +90,26 @@ FETCH = re.compile(r"\b(?:curl|wget|aria2c|Invoke-WebRequest|iwr)\b")
 CURL_FLAGS = ("--fail", "--silent", "--show-error", "--location", "--tlsv1.2")
 CURL_SHORT_FLAGS = re.compile(r"-[fsSL]*(o?)")
 UNREADABLE_FETCH = "cannot read this fetch; write one curl [-fsSL] -o <file> <https URL> command on its own line"
-FETCH_WINDOW = 2
-ASSIGNMENT = re.compile(r"([A-Z_]+)=([^$\s\"'`()]+)")
+CHECK_FORM = 'echo "${X_SHA256}  <file>" | sha256sum -c -'
+SUMS_TOOL = r"(?:sha256sum|shasum -a 256) -c -"
+CHECK_TARGET = r"[^\s\"]+"
+WRITERS = re.compile(
+    r"(?<![\w./$-])(?:cp|mv|install|ln|tee|dd|rsync|scp|gh|curl|wget|aria2c|python[0-9.]*|perl|ruby|node|git|docker"
+    r"|tar|unzip|sed|truncate|patch|touch|eval|exec|source|sh|bash|xargs)(?![\w./-])"
+)
+QUIET = re.compile(r" (?:2?>/dev/null|2>&1|>&2)(?= |$)")
+BACKGROUND = re.compile(r"(?<![&>|])&(?![&>])")
+FUNCTION = re.compile(r"\w\s*\(\)|(?<![\w-])(?:function|alias)\s")
+ERREXIT = re.compile(r"set -[a-z]*e[a-z]*(?: -o pipefail)?")
+RUN_BLOCK = re.compile(r"(\s*(?:- )?)run: \|[-+]?")
+WORKFLOW_ESCAPES = re.compile(r"\b(?:shell|continue-on-error):|GITHUB_ENV|GITHUB_PATH|BASH_ENV")
+DIGEST_BINDING = re.compile(
+    r"""([A-Za-z_]\w*)=\$\(grep "  \$([A-Za-z_]\w*)\\\$" "\$([A-Za-z_]\w*)" \| cut -d' ' -f1\)"""
+)
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 SHELL_VALUE = r"(?:[^\s\"'`()$;\\]|\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*)+"
 SHELL_ASSIGNMENT = re.compile(rf"([A-Za-z_]\w*)=({SHELL_VALUE})")
+PINS_BINDING = re.compile(rf"""([A-Za-z_]\w*)=\$\(cd "\$\(dirname "\$0"\)/([\w./-]+)" && pwd\)/({SHELL_VALUE})""")
 CASE_ARM = re.compile(rf"\s*[^\s()]+\) ([A-Za-z_]\w*)=({SHELL_VALUE}) ;;")
 ARM_PATTERN = re.compile(r"\s*[^\s()]+\)")
 ARM_EXIT = re.compile(r"exit [1-9][0-9]*")
@@ -337,17 +353,79 @@ def curl_fetch(line: str) -> tuple[str, str] | None:
     return targets[0], words[-1]
 
 
-def checked(lines: list[str], index: int, target: str, digest: str) -> bool:
-    following = lines[index + 1 : index + 1 + FETCH_WINDOW]
-    tool = next((offset for offset, line in enumerate(following) if CHECKSUM_TOOL.search(line)), None)
-    if tool is None:
+def check_pattern(digest: str, target: str) -> str:
+    return rf'echo "(?:\$\{{{digest}\}}|\${digest})  {target}" \| {SUMS_TOOL}'
+
+
+def allowed_write(line: str, target: str) -> bool:
+    if any(character in line for character in ";&|`") or "$(" in line:
         return False
-    word = re.compile(rf"(?<![\w$/.-]){re.escape(target)}(?![\w/.-])")
-    return any(word.search(line) and digest in line for line in following[: tool + 1])
+    try:
+        words = shlex.split(line)
+    except ValueError:
+        return False
+    if any(word.startswith("-") for word in words[2:] if word != "-C"):
+        return False
+    if len(words) == 3 and words[:2] == ["mv", target]:
+        return True
+    return len(words) >= 6 and words[0] == "tar" and words[1] in ("-xf", "-xzf") and words[2:4] == [target, "-C"]
+
+
+def scope_errors(scope: list[str], target: str) -> list[str]:
+    errors = []
+    trap = rf"""trap 'rm -f "{re.escape(target)}"' EXIT"""
+    for line in scope:
+        stripped = line.strip()
+        first = stripped.split()[0] if stripped else ""
+        if stripped.startswith("#"):
+            continue
+        if "<<" in stripped:
+            errors.append(f"has a here-document: {stripped}")
+        if FUNCTION.search(stripped):
+            errors.append(f"defines a function or alias: {stripped}")
+        if BACKGROUND.search(stripped):
+            errors.append(f"runs a command in the background: {stripped}")
+        if first == "set" and not ERREXIT.fullmatch(stripped):
+            errors.append(f"changes shell options other than with set -e: {stripped}")
+        if first == "trap" and not re.fullmatch(trap, stripped):
+            errors.append(f"has a trap other than trap 'rm -f \"{target}\"' EXIT: {stripped}")
+    return errors
+
+
+def guard_errors(scope: list[str], fetch: int, target: str, check: str, digest: str) -> list[str]:
+    following = [index for index in range(fetch + 1, len(scope)) if scope[index].strip()]
+    if not following or not re.fullmatch(check, scope[following[0]].strip()):
+        return [f"the fetched file {target} is not checked against {digest} on the next line, written as {CHECK_FORM}"]
+    errors = ["has a comment on the fetch line"] if "#" in scope[fetch] else []
+    errors += scope_errors(scope, target)
+    for line in scope[following[0] + 1 :]:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if ">" in QUIET.sub("", stripped):
+            errors.append(f"writes with a redirect after the checksum check: {stripped}")
+        elif WRITERS.search(stripped) and not allowed_write(stripped, target):
+            errors.append(f"can write files after the checksum check: {stripped}")
+    return errors
+
+
+def run_blocks(lines: list[str]) -> list[int | None]:
+    owners: list[int | None] = []
+    start: int | None = None
+    column = 0
+    for index, line in enumerate(lines):
+        if start is not None and line.strip() and len(line) - len(line.lstrip()) <= column:
+            start = None
+        owners.append(start)
+        block = RUN_BLOCK.fullmatch(line)
+        if block:
+            start, column = index, len(block[1])
+    return owners
 
 
 def workflow_fetches(path: str, lines: list[str], sums: dict[str, str], errors: list[str]) -> dict[str, set[str]]:
     variables = {f"${{{name}_VERSION}}": name for name in sums}
+    owners = run_blocks(lines)
     urls: dict[str, set[str]] = {}
     for index, line in enumerate(lines):
         if not FETCH.search(line):
@@ -367,10 +445,31 @@ def workflow_fetches(path: str, lines: list[str], sums: dict[str, str], errors: 
         if len(names) != 1:
             errors.append(f"{path}: fetch uses no paired _VERSION, or more than one: {url}")
             continue
-        if not checked(lines, index, target, f"{names[0]}_SHA256"):
-            errors.append(f"{path}: {names[0]}: the fetched file {target} is not checked against {names[0]}_SHA256")
+        if owners[index] is None:
+            errors.append(f"{path}: {names[0]}: a fetch must be inside a run: | block")
+            continue
+        step = [number for number, owner in enumerate(owners) if owner == owners[index]]
+        digest = f"{names[0]}_SHA256"
+        check = check_pattern(digest, re.escape(target))
+        scope = [lines[number] for number in step]
+        errors += [
+            f"{path}: {names[0]}: {error}" for error in guard_errors(scope, step.index(index), target, check, digest)
+        ]
         urls.setdefault(names[0], set()).add(url)
     return urls
+
+
+def digest_use_errors(path: str, text: str, sums: dict[str, str]) -> list[str]:
+    errors = [f"{path}: {match[0]} can change how a checked download runs" for match in WORKFLOW_ESCAPES.finditer(text)]
+    for name in sorted(sums):
+        digest = f"{name}_SHA256"
+        uses = len(re.findall(rf"(?<!\w){digest}(?!\w)", text))
+        checks = sum(
+            bool(re.fullmatch(check_pattern(digest, CHECK_TARGET), line.strip())) for line in text.splitlines()
+        )
+        if uses != 1 + checks:
+            errors.append(f"{path}: {digest} is used outside its definition and {CHECK_FORM} lines")
+    return errors
 
 
 def workflow_downloads(path: str, text: str) -> Sites:
@@ -378,6 +477,7 @@ def workflow_downloads(path: str, text: str) -> Sites:
     errors: list[str] = []
     versions, sums = workflow_pairs(path, lines, errors)
     fetched = workflow_fetches(path, lines, sums, errors) if sums else {}
+    errors += digest_use_errors(path, text, sums) if sums else []
     downloads: set[Download] = set()
     for name, digest in sorted(sums.items()):
         if name not in versions:
@@ -399,10 +499,6 @@ def workflow_downloads(path: str, text: str) -> Sites:
     if not sums and CHECKSUM_TOOL.search(text):
         errors.append(f"{path}: has sha256sum or shasum but no _VERSION and _SHA256 pair")
     return downloads, errors
-
-
-def substitute(text: str, variables: dict[str, str]) -> str:
-    return VARIABLE.sub(lambda match: variables.get(match[1] or match[2], match[0]), text)
 
 
 def block_depths(lines: list[str]) -> list[int] | None:
@@ -428,6 +524,7 @@ class ShellScript:
     lines: list[str]
     depths: list[int]
     fetch: int
+    subject: str
 
     def assignments(self, name: str) -> list[tuple[int, str, bool]]:
         found = []
@@ -460,7 +557,7 @@ class ShellScript:
         return True
 
     def values(self, name: str) -> list[str]:
-        unreadable = ValueError(f"${name} in the fetch URL is unset, or set in a way this check cannot read")
+        unreadable = ValueError(f"${name} in {self.subject} is unset, or set in a way this check cannot read")
         found = self.assignments(name)
         mentions = sum(len(re.findall(rf"(?<![\w${{]){re.escape(name)}(?!\w)", line)) for line in self.lines)
         if not found or mentions != len(found) or any(index > self.fetch for index, _, _ in found):
@@ -524,9 +621,50 @@ def shell_download(path: str, url: str, entries: dict[str, tuple[str, str]], err
     return {Download(Pin("blob", name, tag, entries[entry][0]), url)}
 
 
+def bound_once(script: ShellScript, pattern: re.Pattern[str], before: int) -> re.Match[str] | None:
+    bindings = [(index, match) for index, line in enumerate(script.lines) if (match := pattern.fullmatch(line.strip()))]
+    if len(bindings) != 1 or script.depths[bindings[0][0]] != 0 or bindings[0][0] > before:
+        return None
+    return bindings[0][1]
+
+
+def mentions(text: str, name: str) -> int:
+    return len(re.findall(rf"(?<!\w){re.escape(name)}(?!\w)", text))
+
+
+def shell_sums(path: str, script: ShellScript, written: str) -> tuple[str, str]:
+    binding = bound_once(script, DIGEST_BINDING, script.fetch)
+    if binding is None:
+        raise ValueError(
+            """needs one top-level SUM=$(grep "  $NAME\\$" "$PINS" | cut -d' ' -f1) line before the fetch"""
+        )
+    digest, name, pins = binding.groups()
+    if not (written.endswith(f"/${name}") or written.endswith(f"/${{{name}}}")):
+        raise ValueError(f"the fetch URL must end in ${name}, the file its digest line looks up")
+    if mentions("\n".join(script.lines), pins) != 2:
+        raise ValueError(f"${pins} is used outside its definition and the digest line")
+    location = bound_once(script, PINS_BINDING, script.fetch)
+    if location is None or location[1] != pins:
+        raise ValueError(
+            f'needs one top-level {pins}=$(cd "$(dirname "$0")/<dir>" && pwd)/<file> line before the fetch'
+        )
+    files = ShellScript(script.lines, script.depths, script.fetch, f"${pins}").expand(location[3])
+    if len(files) != 1:
+        raise ValueError(f"${pins} must name one checksum file")
+    return digest, posixpath.normpath(posixpath.join(posixpath.dirname(path), location[2], files.pop()))
+
+
+def check_line_errors(lines: list[str], digest: str) -> list[str]:
+    form = rf"(?:if )?{check_pattern(digest, CHECK_TARGET)}(?: >/dev/null(?: 2>&1)?)?(?:; then)?"
+    checks = [line.strip() for line in lines if CHECKSUM_TOOL.search(line)]
+    errors = [f"cannot read this checksum line: {line}" for line in checks if not re.fullmatch(form, line)]
+    if mentions("\n".join(lines), digest) != 1 + len(checks):
+        errors.append(f"${digest} is used outside its definition and checksum lines")
+    return errors
+
+
 def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: set[str]) -> Sites:
     lines = text.splitlines()
-    variables = {match[1]: match[2] for line in lines if (match := ASSIGNMENT.fullmatch(line))}
     fetches = [index for index, line in enumerate(lines) if FETCH.search(line)]
     if len(fetches) != 1:
         return set(), [f"{path}: needs exactly one fetch command"]
@@ -537,24 +675,30 @@ def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: s
     strays = [url for url in URL.findall(text) if url != written and url.strip("\"'") != written]
     if strays:
         return set(), [f"{path}: an https URL outside the fetch command: {strays[0]}"]
-    if not checked(lines, fetches[0], target, ""):
-        return set(), [f"{path}: the fetched file {target} is not checked by the next checksum line"]
     depths = block_depths(lines)
     if depths is None:
         return set(), [f"{path}: cannot read its if, case and loop nesting"]
     if depths[fetches[0]] != 0:
         return set(), [f"{path}: the fetch must not be inside an if, case, loop or function"]
+    script = ShellScript(lines, depths, fetches[0], "the fetch URL")
     try:
-        urls = ShellScript(lines, depths, fetches[0]).expand(written)
+        urls = script.expand(written)
+        digest, owned = shell_sums(path, script, written)
     except ValueError as error:
         return set(), [f"{path}: {error}"]
-    resolved = substitute(text, variables)
-    owned = sorted(sums_path for sums_path in sums if PurePosixPath(sums_path).name in resolved)
-    if not owned:
-        return set(), [f"{path}: claims no *.sha256 file"]
-    claimed.update(owned)
+    check = check_pattern(digest, re.escape(target)) + "(?: >/dev/null)?"
+    guards = guard_errors(lines, fetches[0], target, check, f"${digest}") + check_line_errors(lines, digest)
+    if not any(
+        ERREXIT.fullmatch(line.strip()) and depths[index] == 0 for index, line in enumerate(lines[: fetches[0]])
+    ):
+        guards.append("needs a top-level set -e before the fetch")
+    if guards:
+        return set(), [f"{path}: {error}" for error in guards]
+    if owned not in sums:
+        return set(), [f"{path}: claims no *.sha256 file: it names {owned}"]
+    claimed.add(owned)
     errors: list[str] = []
-    entries = sums_entries(owned, sums, errors)
+    entries = sums_entries([owned], sums, errors)
     downloads: set[Download] = set()
     for url in sorted(urls):
         downloads |= shell_download(path, url, entries, errors)

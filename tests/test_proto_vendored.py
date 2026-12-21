@@ -489,8 +489,7 @@ DB_JOB = (
           archive="$RUNNER_TEMP/trivy.tar.gz"
           curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/"""
     r"""v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          printf '%s  %s\n' "$TRIVY_SHA256" "$archive" > "$RUNNER_TEMP/trivy.sha256"
-          sha256sum --check --strict "$RUNNER_TEMP/trivy.sha256"
+          echo "${TRIVY_SHA256}  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
       - name: Download the vulnerability database
         if: steps.cache.outputs.cache-hit != 'true'
@@ -540,8 +539,7 @@ SCAN_JOB = (
           archive="$RUNNER_TEMP/trivy.tar.gz"
           curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/"""
     r"""v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          printf '%s  %s\n' "$TRIVY_SHA256" "$archive" > "$RUNNER_TEMP/trivy.sha256"
-          sha256sum --check --strict "$RUNNER_TEMP/trivy.sha256"
+          echo "${TRIVY_SHA256}  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -643,7 +641,7 @@ MUTATIONS = {
         (DB_LAST_LINE, '\\g<0>      - run: cp "$RUNNER_TEMP/old.db" "$RUNNER_TEMP/trivy-cache/db/trivy.db"\n')
     ],
     "db_install_unchecked": [
-        (r'^          sha256sum --check --strict "\$RUNNER_TEMP/trivy\.sha256"\n(?=.*\n      - name: Download)', "")
+        (r'^          echo "\$\{TRIVY_SHA256\}  \$archive" \| sha256sum -c -\n(?=.*\n      - name: Download)', "")
     ],
     "scan_job_if": [(SCAN_NEEDS, "\\g<0>    if: false\n")],
     "scan_job_defaults_shell": [(SCAN_NEEDS, "\\g<0>    defaults:\n      run:\n        shell: bash {0}\n")],
