@@ -86,3 +86,10 @@ def test_the_documented_selection_reads_a_docket_with_grants(docket, pin_files, 
     assert result.returncode == 0, result.stderr
     expected = [record.token for record in docket.records if record.writer == "decide"][-1]
     assert (tmp_path / "record").read_text() == expected + "\n"
+
+
+def test_the_upgrade_guide_does_not_call_the_drain_a_completion_of_admitted_writes():
+    text = (ROOT / "docs/UPGRADE.md").read_text()
+    assert "every release issued before the suspension fails webhook verification at any pod" in text
+    assert "The 15 s does not mean that Kubernetes writes already admitted have finished" in text
+    assert "confirm that no Bailiff write is still in flight" in text

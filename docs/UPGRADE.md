@@ -307,7 +307,7 @@ Suspend and drain as in [Suspend and drain](#suspend-and-drain), render the earl
 
 ### Suspend and drain
 
-A suspension stops new releases but does not cancel one already issued. The webhook admits a release until 10 s after its `iat` (`RELEASE_LIFETIME`), read on its own clock, which may differ from the custodian's by up to 2 s (`MAX_SKEW_SECONDS`), and an API server can still be waiting on a review for the webhook's 3 s timeout. So after suspending, read the suspension back and wait 15 s, 10 + 2 + 3, from that read-back before applying anything.
+A suspension stops new releases but does not cancel one already issued. The webhook admits a release until 10 s after its `iat` (`RELEASE_LIFETIME`), read on its own clock, which may differ from the custodian's by up to 2 s (`MAX_SKEW_SECONDS`), and an API server can still be waiting on a review for the webhook's 3 s timeout. So after suspending, read the suspension back and wait 15 s, 10 + 2 + 3, from that read-back. From then on every release issued before the suspension fails webhook verification at any pod, old or new. The 15 s does not mean that Kubernetes writes already admitted have finished: the API server can still be completing one after its review, and the effector bounds each socket operation of a call at 10 s, not the call as a whole. So before applying anything, confirm that no Bailiff write is still in flight: the Kubernetes API audit log shows a `ResponseComplete` stage for every request from a Bailiff synthetic user, and each Deployment those requests touched shows the state they wrote (`kubectl rollout status`).
 
 The suspension pauses Bailiff's own path: decide, the custodian and the effector refuse new calls. It does not stop a holder of a live release and an effector-capable Kubernetes token from sending that release to the API server directly; the drain only waits until every release issued before the suspension has expired, at old and new webhook pods alike.
 
@@ -322,7 +322,7 @@ agent-bailiff control suspend --config CONTROL --actor NAME --record record
 cat LEDGER.suspension/suspended
 ```
 
-The suspension is in force when `control suspend` exits 0 with `"reason": "suspended"`, or `"already_suspended"` if one was in force already, and `cat` prints the suspension's `actor`, `at` and `trace_id`. Time the 15 s from that `cat`, not from when the command was typed, then apply.
+The suspension is in force when `control suspend` exits 0 with `"reason": "suspended"`, or `"already_suspended"` if one was in force already, and `cat` prints the suspension's `actor`, `at` and `trace_id`. Time the 15 s from that `cat`, not from when the command was typed, then confirm no Bailiff write is in flight, then apply.
 
 If `control suspend` exits nonzero or `cat` fails, do not roll. `set -e` stops the script at the first failure.
 
