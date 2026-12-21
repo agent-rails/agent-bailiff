@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from typing import IO
 
@@ -35,7 +36,7 @@ from agent_bailiff.strict_json import parse_strict_json
 assert sys.platform == "linux", "the scan zygote runs only on Linux"
 
 PR_SET_CHILD_SUBREAPER = 36
-WAIT_BUCKETS = 16
+WAIT_SAMPLES = 8192
 ROTATE_FORKS = 128
 ROTATE_AGE = 60.0
 FAILURE_ROTATION_INTERVAL = 1.0
@@ -245,7 +246,7 @@ class ZygoteLauncher:
         self._builds_refused = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
         self._closing = threading.Event()
         self._closed = False
-        self._waits = [0] * WAIT_BUCKETS
+        self._waits: deque[float] = deque(maxlen=WAIT_SAMPLES)
         self._forks = 0
         self._sweeps = 0
         self._strays = 0
@@ -315,7 +316,8 @@ class ZygoteLauncher:
                 "zygote_starts": self._zygote_starts,
                 "failure_rotations": self._failure_rotations,
                 "forks": self._forks,
-                "fork_lock_wait_p99_ms": _bucket_p99(self._waits),
+                "fork_lock_wait_p99_ms": _p99_ms(self._waits),
+                "fork_lock_wait_samples": len(self._waits),
                 "sweeps": self._sweeps,
                 "strays_reaped": self._strays,
                 "sweep_max_ms": round(self._sweep_max * 1000, 3),
@@ -555,9 +557,7 @@ class ZygoteLauncher:
             os.close(pidfd)
 
     def _record_wait(self, seconds: float) -> None:
-        milliseconds = seconds * 1000
-        bucket = 0 if milliseconds < 1 else min(WAIT_BUCKETS - 1, math.floor(math.log2(milliseconds)) + 1)
-        self._waits[bucket] += 1
+        self._waits.append(seconds)
 
 
 def _worker_pipes() -> tuple[tuple[int, int], tuple[IO[bytes], IO[bytes]]]:
@@ -577,17 +577,11 @@ def _worker_pipes() -> tuple[tuple[int, int], tuple[IO[bytes], IO[bytes]]]:
     )
 
 
-def _bucket_p99(buckets: list[int]) -> float:
-    total = sum(buckets)
-    if not total:
+def _p99_ms(waits: deque[float]) -> float:
+    if not waits:
         return 0.0
-    needed = math.ceil(total * 0.99)
-    seen = 0
-    for index, count in enumerate(buckets):
-        seen += count
-        if seen >= needed:
-            return float(2**index)
-    return float(2 ** (WAIT_BUCKETS - 1))
+    ranked = sorted(waits)
+    return round(ranked[math.ceil(len(ranked) * 0.99) - 1] * 1000, 3)
 
 
 def _unrotated(generation: int) -> None:

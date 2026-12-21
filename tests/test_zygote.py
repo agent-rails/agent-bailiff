@@ -48,6 +48,7 @@ STATS = {
     "failure_rotations",
     "forks",
     "fork_lock_wait_p99_ms",
+    "fork_lock_wait_samples",
     "on_demand_starts",
     "overloaded_scans",
     "strays_reaped",
@@ -504,6 +505,25 @@ def test_stopped_zygote_returns_each_caller_by_its_deadline(launchers, no_child_
     assert stats["forks"] == 2
     assert stats["strays_reaped"] == 1
     assert child_pids() - no_child_left == {kept.process.pid}
+
+
+@pytest.mark.parametrize(("wait", "above"), [(0.049, False), (0.051, True)], ids=["49ms", "51ms"])
+def test_fork_lock_wait_p99_tells_the_sides_of_50_ms(wait, above):
+    launcher = ZygoteLauncher(hooked())
+    for _ in range(100):
+        launcher._record_wait(wait)
+    stats = launcher.stats()
+    assert (stats["fork_lock_wait_p99_ms"] > 50) is above
+    assert stats["fork_lock_wait_samples"] == 100
+
+
+def test_fork_lock_wait_p99_is_exact_over_the_last_samples():
+    launcher = ZygoteLauncher(hooked())
+    for wait in [1.0] * 100 + [0.001 * (index + 1) for index in range(zygote.WAIT_SAMPLES)]:
+        launcher._record_wait(wait)
+    stats = launcher.stats()
+    assert stats["fork_lock_wait_samples"] == zygote.WAIT_SAMPLES
+    assert stats["fork_lock_wait_p99_ms"] == 8111.0
 
 
 def test_fork_lock_wait_timeout_keeps_zygote(launchers):
