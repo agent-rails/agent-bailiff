@@ -164,7 +164,10 @@ class Zygote:
                 return None
             raise ZygoteDied(f"sent no fork reply within {START_DEADLINE * 1000:.0f} ms")
         self.owed = None
-        reply = self.control.recv(PID.size + 1)
+        try:
+            reply = self.control.recv(PID.size + 1)
+        except OSError as error:
+            raise ZygoteDied(f"reset its control socket: {error.strerror}") from error
         if not reply:
             raise ZygoteDied("closed its control socket")
         if len(reply) != PID.size:

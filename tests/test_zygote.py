@@ -548,6 +548,22 @@ def test_zygote_pidfd_readable_is_death():
         theirs.close()
 
 
+def test_zygote_that_exits_without_reading_the_request_is_death():
+    control, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    process = subprocess.Popen([sys.executable, "-I", "-c", ""], stdin=subprocess.DEVNULL)
+    dead = Zygote(process, control, 0)
+    request_read, request_write = os.pipe()
+    try:
+        dead.request((request_read, request_write))
+        theirs.close()
+        with pytest.raises(ZygoteDied, match="^reset its control socket: Connection reset by peer$"):
+            dead.reply(time.monotonic() + WAIT)
+    finally:
+        os.close(request_read)
+        os.close(request_write)
+        dead.reap()
+
+
 def test_fork_failed_reply_keeps_zygote(launchers):
     launcher = launchers("pid_zero")
     kept = current(launcher)
