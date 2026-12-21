@@ -38,6 +38,17 @@ TENANT = "tenant-a"
 SMALL = b'{"a": "b"}'
 NEARLY_FULL = json.dumps({"text": "x" * (MAX_RESULT_BYTES - 100)}).encode()
 DIFFERENT_LIMITS = "resolved different code or parse limits than the custodian"
+OVER_BUDGET = "scan worker not used: the tenant is over its scan failure budget"
+IN_FLIGHT = "scan worker not used: the tenant's scans in flight held the rest of its failure budget until the deadline"
+SIGSYS_AT_SCAN = "scan worker closed its output; the child hit the scan filter (unlisted syscall)"
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
 
 
 def stub_command(runs, behaviours):
@@ -224,24 +235,89 @@ def test_closing_spawned_workers_logs_their_stats(stubbed, caplog):
     assert 'scan worker stats: {"on_demand_starts": 0}' in caplog.messages
 
 
-def test_tenant_budget_window_expires():
-    failures = TenantFailures()
+def failed_at(failures, clock, tenant, second):
+    clock.now = second
+    failures.admit(tenant, second)
+    failures.settle(tenant, failed=True)
+
+
+def test_tenant_budget_window_rolls():
+    clock = Clock()
+    failures = TenantFailures(clock=clock)
     for second in (0.0, 10.0, 20.0):
-        assert not failures.over(TENANT, second)
-        failures.charge(TENANT, second)
-    assert failures.over(TENANT, 59.9)
-    assert not failures.over("tenant-b", 59.9)
-    assert not failures.over(TENANT, 60.0)
-    failures.charge(TENANT, 60.0)
-    assert not failures.over(TENANT, 60.0)
+        failed_at(failures, clock, TENANT, second)
+    clock.now = 59.9
+    with pytest.raises(ScanWorkerFailed, match=f"^{OVER_BUDGET}$"):
+        failures.admit(TENANT, 59.9)
+    failures.admit("tenant-b", 59.9)
+    failures.settle("tenant-b", failed=False)
+    clock.now = 60.0
+    failures.admit(TENANT, 60.0)
+    with pytest.raises(ScanWorkerFailed, match=f"^{IN_FLIGHT}$"):
+        failures.admit(TENANT, 60.0)
+    failures.settle(TENANT, failed=False)
+    assert failures._in_flight == {}
 
 
-def test_tenant_budget_prunes_ended_windows_on_each_charge():
+def test_tenant_failures_stay_within_the_budget_across_a_window_edge():
+    clock = Clock()
+    failures = TenantFailures(clock=clock)
+    accepted = []
+    for second in (0.0, 58.0, 59.0, 60.0, 61.0, 62.0):
+        try:
+            failed_at(failures, clock, TENANT, second)
+        except ScanWorkerFailed:
+            continue
+        accepted.append(second)
+    assert accepted == [0.0, 58.0, 59.0, 60.0]
+    assert max(sum(began <= second < began + 60.0 for second in accepted) for began in accepted) == 3
+
+
+def test_tenant_scans_in_flight_hold_the_rest_of_the_budget_until_they_settle():
     failures = TenantFailures()
-    failures.charge(TENANT, 0.0)
-    failures.charge("tenant-b", 30.0)
-    failures.charge("tenant-c", 61.0)
-    assert set(failures._windows) == {"tenant-b", "tenant-c"}
+    for _ in range(3):
+        failures.admit(TENANT, time.monotonic() + 1.0)
+    with pytest.raises(ScanWorkerFailed, match=f"^{IN_FLIGHT}$"):
+        failures.admit(TENANT, time.monotonic() + 0.1)
+    failures.admit("tenant-b", time.monotonic())
+    settler = threading.Timer(0.1, failures.settle, args=(TENANT, False))
+    settler.start()
+    began = time.monotonic()
+    failures.admit(TENANT, time.monotonic() + 5.0)
+    settler.join()
+    assert 0.05 < time.monotonic() - began < 1.0
+    assert failures._in_flight == {TENANT: 3, "tenant-b": 1}
+
+
+def test_tenant_budget_prunes_ended_failures_on_each_failure():
+    clock = Clock()
+    failures = TenantFailures(clock=clock)
+    failed_at(failures, clock, TENANT, 0.0)
+    failed_at(failures, clock, "tenant-b", 30.0)
+    failed_at(failures, clock, "tenant-c", 61.0)
+    assert set(failures._failures) == {"tenant-b", "tenant-c"}
+    assert failures._in_flight == {}
+
+
+def test_concurrent_scans_of_one_tenant_fail_at_most_its_budget(rotating):
+    workers, launcher = rotating(*["sigsys_when_all_busy"] * 8, count=8)
+    together = threading.Barrier(8)
+    outcomes = []
+
+    def scan():
+        together.wait()
+        try:
+            outcomes.append(workers.strings(SMALL, TENANT))
+        except ScanWorkerFailed as error:
+            outcomes.append(str(error))
+
+    clients = [threading.Thread(target=scan) for _ in range(8)]
+    for client in clients:
+        client.start()
+    for client in clients:
+        client.join()
+    assert sorted(outcomes) == sorted([SIGSYS_AT_SCAN] * 3 + [OVER_BUDGET] * 5)
+    assert launcher.failures == 3
 
 
 def test_tenant_over_budget_refused_without_rotation(rotating, runs):
@@ -274,7 +350,8 @@ def test_start_failure_charges_no_tenant(rotating):
     with pytest.raises(ScanWorkerFailed):
         workers.strings(SMALL, TENANT)
     assert launcher.failures == 2
-    assert workers._tenant_failures._windows == {}
+    assert workers._tenant_failures._failures == {}
+    assert workers._tenant_failures._in_flight == {}
 
 
 def test_rotation_discards_older_idle_at_swap(rotating, runs):

@@ -13,6 +13,8 @@ RUNS = sys.argv[2]
 RUN = len(os.listdir(RUNS))
 RECORD = os.path.join(RUNS, str(RUN))
 OUT = sys.stdout.buffer
+ALL_BUSY = 8
+ALL_BUSY_WAIT = 2.0
 
 
 def note(text):
@@ -133,6 +135,24 @@ def sigsys_at_scan():
     os.kill(os.getpid(), signal.SIGSYS)
 
 
+def busy_runs():
+    count = 0
+    for name in os.listdir(RUNS):
+        with open(os.path.join(RUNS, name), encoding="ascii") as record:
+            count += "busy" in record.read().split()
+    return count
+
+
+def sigsys_when_all_busy():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    ready()
+    frame()
+    limit = time.monotonic() + ALL_BUSY_WAIT
+    while busy_runs() < ALL_BUSY and time.monotonic() < limit:
+        time.sleep(0.01)
+    os.kill(os.getpid(), signal.SIGSYS)
+
+
 def scanned():
     ready()
     _kind, result = frame()
@@ -229,6 +249,7 @@ BEHAVIOURS = {
         unreadable_with_a_body,
         exits_mid_reply,
         sigsys_at_scan,
+        sigsys_when_all_busy,
         exits_at_locate,
         oversize_located,
         unreadable_at_locate,

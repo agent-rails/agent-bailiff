@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from typing import IO, Protocol
 
@@ -58,6 +59,10 @@ class ResultUnreadable(Exception):
 
 
 class ScanWorkerFailed(Exception):
+    pass
+
+
+class PayloadFailed(ScanWorkerFailed):
     pass
 
 
@@ -131,22 +136,61 @@ class SpawnLauncher:
 
 
 class TenantFailures:
-    def __init__(self, limit: int = TENANT_FAILURE_LIMIT, window: float = TENANT_FAILURE_WINDOW) -> None:
+    def __init__(
+        self,
+        limit: int = TENANT_FAILURE_LIMIT,
+        window: float = TENANT_FAILURE_WINDOW,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._limit = limit
         self._window = window
+        self._clock = clock
         self._lock = threading.Lock()
-        self._windows: dict[str, tuple[float, int]] = {}
+        self._settled = threading.Condition(self._lock)
+        self._failures: dict[str, deque[float]] = {}
+        self._in_flight: dict[str, int] = {}
 
-    def over(self, tenant: str, now: float) -> bool:
+    def admit(self, tenant: str, deadline: float) -> None:
         with self._lock:
-            began, count = self._windows.get(tenant, (now, 0))
-            return count >= self._limit and now - began < self._window
+            while True:
+                now = self._clock()
+                failed = self._recent(tenant, now)
+                if failed >= self._limit:
+                    raise ScanWorkerFailed("scan worker not used: the tenant is over its scan failure budget")
+                in_flight = self._in_flight.get(tenant, 0)
+                if failed + in_flight < self._limit:
+                    self._in_flight[tenant] = in_flight + 1
+                    return
+                if now >= deadline:
+                    raise ScanWorkerFailed(
+                        "scan worker not used: the tenant's scans in flight held the rest of its failure budget "
+                        "until the deadline"
+                    )
+                expiry = self._failures[tenant][0] + self._window if failed else deadline
+                self._settled.wait(min(deadline, expiry) - now)
 
-    def charge(self, tenant: str, now: float) -> None:
+    def settle(self, tenant: str, failed: bool) -> None:
         with self._lock:
-            self._windows = {name: kept for name, kept in self._windows.items() if now - kept[0] < self._window}
-            began, count = self._windows.get(tenant, (now, 0))
-            self._windows[tenant] = (began, count + 1)
+            in_flight = self._in_flight.pop(tenant) - 1
+            if in_flight:
+                self._in_flight[tenant] = in_flight
+            if failed:
+                now = self._clock()
+                self._failures = {
+                    name: times for name, times in self._failures.items() if now - times[-1] < self._window
+                }
+                self._failures.setdefault(tenant, deque(maxlen=self._limit)).append(now)
+            self._settled.notify_all()
+
+    def _recent(self, tenant: str, now: float) -> int:
+        times = self._failures.get(tenant)
+        if times is None:
+            return 0
+        while times and now - times[0] >= self._window:
+            times.popleft()
+        if not times:
+            del self._failures[tenant]
+        return len(times)
 
 
 class ScanWorker:
@@ -389,9 +433,18 @@ class ScanWorkers:
             logger.info("scan worker stats: %s", json.dumps(stats, sort_keys=True))
 
     def _scanned(self, result: bytes, wanted: Callable[[bytes], bool], tenant: str) -> tuple[bytes, bytes | None]:
-        if self._tenant_failures.over(tenant, time.monotonic()):
-            raise ScanWorkerFailed("scan worker not used: the tenant is over its scan failure budget")
         deadline = time.monotonic() + self._deadline
+        self._tenant_failures.admit(tenant, deadline)
+        failed = False
+        try:
+            return self._admitted(result, wanted, deadline)
+        except ScanWorkerFailed as error:
+            failed = isinstance(error, PayloadFailed)
+            raise
+        finally:
+            self._tenant_failures.settle(tenant, failed)
+
+    def _admitted(self, result: bytes, wanted: Callable[[bytes], bool], deadline: float) -> tuple[bytes, bytes | None]:
         slot = self._borrowed(deadline)
         used = False
         try:
@@ -419,10 +472,9 @@ class ScanWorkers:
             try:
                 strings = worker.strings(result, deadline)
                 return strings, worker.locate(result, deadline) if wanted(strings) else None
-            except ScanWorkerFailed:
-                self._tenant_failures.charge(tenant, time.monotonic())
+            except ScanWorkerFailed as error:
                 self._launcher.failed()
-                raise
+                raise PayloadFailed(str(error)) from error
             finally:
                 try:
                     self._retire(worker)
