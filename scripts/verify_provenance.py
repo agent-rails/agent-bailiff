@@ -155,6 +155,10 @@ DOCKER_HUB = "docker.io"
 DOCKER_HUB_HOSTS = (DOCKER_HUB, "index.docker.io", "registry-1.docker.io")
 DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
 HOST_NAME = rf"{DNS_LABEL}(?:\.{DNS_LABEL})+"
+HOST_NAME_PATTERN = re.compile(HOST_NAME)
+URL_SEGMENT = re.compile(r"[A-Za-z0-9._+-]+")
+URL_TEXT = re.compile(r"[!-~]+")
+BAD_SEGMENT = "has an empty or dot segment, or a character other than A-Z a-z 0-9 . _ + -"
 IMAGE_PATH_PART = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 IMAGE_NAME = re.compile(rf"(?:(?:{HOST_NAME}|localhost)/)?{IMAGE_PATH_PART}(?:/{IMAGE_PATH_PART})*")
 BAD_IMAGE_NAME = "cannot read this image name; write a lowercase path under a host with no port and no trailing dot"
@@ -317,12 +321,16 @@ def coverage_errors(found: Found, policy: Policy) -> list[str]:
 
 
 def upstream(url: str) -> tuple[str, str]:
+    if not URL_TEXT.fullmatch(url):
+        raise ValueError(BAD_SEGMENT)
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.query or parts.fragment or parts.netloc != parts.hostname:
         raise ValueError("must be an https URL with no port, user, query or fragment")
+    if not HOST_NAME_PATTERN.fullmatch(parts.netloc):
+        raise ValueError("must name its host as dot-separated DNS labels with no trailing dot")
     segments = parts.path.split("/")[1:]
-    if any(segment in ("", ".", "..") or "%" in segment for segment in segments):
-        raise ValueError("has an empty, dot or percent-encoded segment")
+    if any(segment in (".", "..") or not URL_SEGMENT.fullmatch(segment) for segment in segments):
+        raise ValueError(BAD_SEGMENT)
     for index, segment in enumerate(segments):
         if VERSION_SEGMENT.fullmatch(segment):
             return "/".join([parts.netloc, *segments[:index]]), segment

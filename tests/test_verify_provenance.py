@@ -780,18 +780,50 @@ TRAVERSAL = f"https://{GATEWAY_RELEASES}/v1.8.1/../../../../attacker/evil/releas
         f"https://{GATEWAY_RELEASES}/v1.8.1/./agentgateway",
         f"https://{GATEWAY_RELEASES}/v1.8.1//agentgateway",
         f"https://{GATEWAY_RELEASES}/v1.8.1/",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/..\\..\\x",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/．．/x",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/..;/x",
+        f"https://{GATEWAY_RELEASES}\\..\\..\\evil/v1.8.1/x",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/a b",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/a:b",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/a~b",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/a$b",
+        f"https://{GATEWAY_RELEASES}/v1.8.1/a\tb",
     ],
 )
 def test_a_url_with_a_dot_empty_or_encoded_segment_after_its_version_is_refused(url):
-    with pytest.raises(ValueError, match="empty, dot or percent-encoded segment"):
+    with pytest.raises(ValueError) as raised:
         verify_provenance.upstream(url)
+    assert str(raised.value) == verify_provenance.BAD_SEGMENT
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com./a/b/releases/download/v1.0/x",
+        "https://dl.k8s.io./release/v1.37.3/kubectl",
+        "https://localhost/release/v1.37.3/kubectl",
+        "https://-dl.k8s.io/release/v1.37.3/kubectl",
+        "https://dl..k8s.io/release/v1.37.3/kubectl",
+        "https://dl_k8s.io/release/v1.37.3/kubectl",
+    ],
+)
+def test_a_url_whose_host_is_not_dot_separated_dns_labels_is_refused(url):
+    with pytest.raises(ValueError) as raised:
+        verify_provenance.upstream(url)
+    assert str(raised.value) == "must name its host as dot-separated DNS labels with no trailing dot"
+
+
+def test_a_url_segment_may_use_letters_digits_and_dot_underscore_plus_and_dash():
+    url = "https://example.com/r/v1.0/tool_1.0+build-2.tar.gz"
+    assert verify_provenance.upstream(url) == ("example.com/r", "v1.0")
 
 
 def test_a_checksum_pinned_add_of_a_traversal_url_is_an_error():
     line = f"ADD --checksum=sha256:{NODE} {TRAVERSAL} /bin/x"
     assert verify_provenance.dockerfile_downloads("Dockerfile", f"FROM x\n{line}\n") == (
         set(),
-        [f"Dockerfile: {TRAVERSAL}: has an empty, dot or percent-encoded segment"],
+        [f"Dockerfile: {TRAVERSAL}: {verify_provenance.BAD_SEGMENT}"],
     )
 
 
@@ -1240,7 +1272,7 @@ def test_a_gateway_fetch_url_that_climbs_after_an_expanded_name_is_an_error():
 def test_a_gateway_fetch_url_that_climbs_and_ends_in_the_name_is_an_error():
     downloads, errors = climbing_gateway(SHELL_TRAVERSAL.replace("agentgateway-linux-amd64", "$NAME"))
     assert downloads == set()
-    climbing = [error for error in errors if error.endswith("has an empty, dot or percent-encoded segment")]
+    climbing = [error for error in errors if error.endswith(verify_provenance.BAD_SEGMENT)]
     assert len(climbing) == 9, errors
     assert all("/../" in error for error in climbing)
 
@@ -1713,7 +1745,7 @@ def test_a_signed_download_with_a_traversal_url_is_never_fetched(kubectl, cosign
     served.route(climbing, b"evil")
     commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.replace(KUBECTL, climbing).format(digest=KUBECTL_SHA)})
     assert pull_request(kubectl) == [
-        f"tools/Dockerfile: {climbing}: has an empty, dot or percent-encoded segment",
+        f"tools/Dockerfile: {climbing}: {verify_provenance.BAD_SEGMENT}",
         "blob dl.k8s.io/release: signed pin no longer found at head; a signed pin cannot be removed or hidden in a"
         " pull request; owner bypass",
     ]
