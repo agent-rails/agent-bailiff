@@ -1,8 +1,11 @@
 import re
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from test_docket_report import docket, grant_pin_file, granted, pin_files, workdir  # noqa: F401
 
 from agent_bailiff import cli
 from agent_bailiff.custodian.release import RELEASE_LIFETIME
@@ -63,3 +66,23 @@ def test_the_upgrade_guide_does_not_bound_the_mixed_version_overlap():
     text = (ROOT / "docs/UPGRADE.md").read_text()
     assert "The overlap lasts until the rollout completes; neither the interval nor any other Bailiff setting" in text
     assert "that is one observation, not a bound" in text
+
+
+def test_the_documented_selection_reads_a_docket_with_grants(docket, pin_files, grant_pin_file, tmp_path):  # noqa: F811
+    granted(docket)
+    [selection] = [line for line in drain_commands() if line.startswith("agent-bailiff docket verify ")]
+    places = {
+        "DOCKET": docket.path,
+        "DECIDE_PIN": pin_files["decide"],
+        "CUSTODIAN_PIN": pin_files["custodian"],
+        "CONTROL_PIN": pin_files["control"],
+        "ISSUER_PIN": grant_pin_file,
+        "DECIDE_NAME": "decide",
+    }
+    for placeholder, value in places.items():
+        selection = re.sub(rf"\b{placeholder}\b", str(value), selection)
+    script = f'agent-bailiff() {{ "{sys.executable}" -m agent_bailiff.cli "$@"; }}\nset -o pipefail\n{selection}\n'
+    result = subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    expected = [record.token for record in docket.records if record.writer == "decide"][-1]
+    assert (tmp_path / "record").read_text() == expected + "\n"

@@ -311,11 +311,12 @@ A suspension stops new releases but does not cancel one already issued. The webh
 
 The suspension pauses Bailiff's own path: decide, the custodian and the effector refuse new calls. It does not stop a holder of a live release and an effector-capable Kubernetes token from sending that release to the API server directly; the drain only waits until every release issued before the suspension has expired, at old and new webhook pods alike.
 
-`control suspend` takes one signed docket line of an entry from a writer in control's pins, such as decide's; a grant is refused as `record_not_suspendable`. Any such entry will do: the suspension joins that entry's trace and stops every call. Select it as a docket reader, passing a `--pin` for every writer in the docket, since a line from an unpinned writer fails verification. Then suspend and read back as decide's uid, which control runs as. `LEDGER` is decide's `ledger.path`:
+`control suspend` takes one signed docket line of an entry from a writer in control's pins, such as decide's; a grant is refused as `record_not_suspendable`. Any such entry will do: the suspension joins that entry's trace and stops every call. Select it as a docket reader, pinning every writer in the docket, since a line from an unpinned writer fails verification. Entry writers, such as decide, the custodian and control, take `--pin`; grant writers, such as an issuer's docket writer, take `--grant-pin`, one per grant writer. A grant writer passed as `--pin` fails with `wrong_record_type`, and one left out with `unknown_kid`. Then suspend and read back as decide's uid, which control runs as. `LEDGER` is decide's `ledger.path`:
 
 ```
 set -eo pipefail
-agent-bailiff docket verify --docket DOCKET --pin DECIDE_PIN --pin CUSTODIAN_PIN --pin CONTROL_PIN --json \
+agent-bailiff docket verify --docket DOCKET --pin DECIDE_PIN --pin CUSTODIAN_PIN --pin CONTROL_PIN \
+  --grant-pin ISSUER_PIN --json \
   | jq -r 'select(.writer == "DECIDE_NAME") | .token' | tail -n 1 > record
 agent-bailiff control suspend --config CONTROL --actor NAME --record record
 cat LEDGER.suspension/suspended
