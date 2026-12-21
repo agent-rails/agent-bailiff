@@ -1173,19 +1173,24 @@ def test_repeat_echoes_of_one_generation_scan_the_tenant_once(make_custodian, is
     assert scans.calls == 4
 
 
-def test_a_store_busy_during_the_scan_is_retried_on_the_next_echo(make_custodian, issue, state, caplog):
+def test_a_store_busy_during_the_scan_is_retried_on_the_next_echo(make_custodian, issue, state, workdir, caplog):
     put(state, SIBLING_KEY, DEPLOY_SECRET)
-    custodian, token, _ = released(make_custodian, issue)
-    held = custodian.claim_response(token, 0, NOW + 2)
+    root = make_root()
+    first_request, first_token = issue(root, nonce="n-1")
+    second_request, second_token = issue(root, nonce="n-2")
+    custodian = make_custodian(monotonic_ns=Clock())
+    assert isinstance(custodian.release(first_token, first_request, NOW + 1), Released)
+    assert isinstance(custodian.release(second_token, second_request, NOW + 1), Released)
     scans = CountingScans(custodian._store, failures=1)
     custodian._store.same_secret_trips = scans
     with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
-        custodian._trip_echo_breaker(held, "alert-1", NOW + 2)
+        echo(custodian, first_token)
     assert f"same-secret rows of tenant {TENANT!r} were not checked" in caplog.text
     assert list(tripped(state)) == [DEPLOY_KEY]
-    custodian._trip_echo_breaker(held, "alert-2", NOW + 2)
+    echo(custodian, second_token)
     assert scans.calls == 2
-    assert SIBLING_KEY in tripped(state)
+    assert sorted(tripped(state)) == sorted([DEPLOY_KEY, SIBLING_KEY])
+    assert echo_reasons(workdir).count("credential_echo") == 2
 
 
 def test_a_sibling_rotated_before_the_commit_is_not_tripped(make_custodian, issue, state, caplog):
