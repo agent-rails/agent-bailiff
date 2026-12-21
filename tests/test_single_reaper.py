@@ -9,6 +9,7 @@ WILDCARD_WAITS = {"wait", "wait3", "wait4"}
 WIDE_ID_TYPES = {"P_ALL", "P_PGID"}
 CHILD_SIGNALS = {"SIGCHLD", "SIGCLD"}
 PROCESS_IMPORTS = {"subprocess", "multiprocessing", "pty", "concurrent.futures.process"}
+DYNAMIC_IMPORTS = {"__import__", "import_module"}
 PROCESS_CALLS = {
     "fork",
     "forkpty",
@@ -77,6 +78,18 @@ def wait_violations(tree):
 
 def process_violations(tree):
     for node in ast.walk(tree):
+        if isinstance(node, ast.alias) and node.name.split(".")[0] in PROCESS_IMPORTS:
+            yield node.lineno, f"imports {node.name}"
+        if isinstance(node, ast.Attribute) and node.attr in PROCESS_IMPORTS:
+            yield node.lineno, f"reaches {node.attr}"
+        if (
+            isinstance(node, ast.Call)
+            and name_of(node.func) in DYNAMIC_IMPORTS
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and str(node.args[0].value).split(".")[0] in PROCESS_IMPORTS
+        ):
+            yield node.lineno, f"imports {node.args[0].value}"
         for module in imported_modules(node):
             if module in PROCESS_IMPORTS or module.split(".")[0] in PROCESS_IMPORTS:
                 yield node.lineno, f"imports {module}"
@@ -168,6 +181,10 @@ def test_a_wildcard_wait_anywhere_is_found(snippet):
         "import asyncio\nasyncio.create_subprocess_exec('true')",
         "import asyncio\nasyncio.create_subprocess_shell('true')",
         "loop.subprocess_exec(factory, 'true')",
+        "from agent_bailiff.custodian.scan_workers import subprocess\nsubprocess.run(['true'])",
+        "from agent_bailiff.custodian import scan_workers\nscan_workers.subprocess.run(['true'])",
+        "import importlib\nimportlib.import_module('subprocess').run(['true'])",
+        "__import__('multiprocessing').Process().start()",
     ],
 )
 def test_process_creation_outside_the_process_modules_is_found(snippet):
