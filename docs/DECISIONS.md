@@ -792,7 +792,7 @@ A zygote start took 30.8 to 36.3 ms of CPU on the arm64 host. It runs outside th
 
 ### At 10 times the load
 
-At 10 times 37.3 calls a second (D30), 373 results a second, forked workers need 1.1 to 2.1 cores at the CI runners' 3.08 to 5.51 ms of CPU per result, where started workers needed 10 to 12.2. What breaks first is the single zygote, which forks one worker at a time: with 4 workers it reached 453.3 results a second on the arm64 runner and 817.0 on amd64, with cores left idle, so 373 is near the arm64 ceiling. The fix, when measured, is more than one zygote, each forking for a share of the workers; the trigger is in D29's Revisit when. Admission stays at 16 checks with the same shed path.
+At 10 times 37.3 calls a second (D30), 373 results a second, forked workers need 1.1 to 2.1 cores at the CI runners' 3.08 to 5.51 ms of CPU per result, where started workers needed 10 to 12.2. What breaks first is the single zygote, which forks one worker at a time: with 4 workers it reached 453.3 results a second on the arm64 runner and 817.0 on amd64, with cores left idle, so 373 is near the arm64 ceiling of about 453 a second. Past that ceiling callers wait on the fork lock until their deadlines; those refusals are counted as `overloaded_scans` and charge no tenant and ask for no rotation, so overload neither locks tenants out nor churns zygotes. The fix is sharding: more than one zygote, each with its own fork lock and control socket forking for a fixed share of the workers, its own rotation and backoff, and one sweep that knows every zygote's workers. It is not built, since one zygote meets the measured load; the trigger is in D29's Revisit when. Admission stays at 16 checks with the same shed path.
 
 ### Not goals
 
