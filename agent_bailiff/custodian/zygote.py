@@ -33,7 +33,8 @@ from agent_bailiff.scan_worker import HEAD_BYTES, LENGTH, READY
 from agent_bailiff.scan_zygote import FORK, PID
 from agent_bailiff.strict_json import parse_strict_json
 
-assert sys.platform == "linux", "the scan zygote runs only on Linux"
+if sys.platform != "linux":
+    raise ImportError("the scan zygote runs only on Linux")
 
 PR_SET_CHILD_SUBREAPER = 36
 WAIT_SAMPLES = 8192

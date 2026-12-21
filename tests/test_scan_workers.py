@@ -389,6 +389,27 @@ def test_a_failure_names_the_generation_of_its_worker(rotating):
     assert launcher.failed_generations == [1, 1, 2]
 
 
+def test_the_zygote_module_refuses_to_load_off_linux_even_with_asserts_off():
+    package_root = os.path.dirname(os.path.dirname(os.path.dirname(scan_workers.__file__)))
+    loaded = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-O",
+            "-c",
+            f"import sys; sys.path.insert(0, {package_root!r}); "
+            "import agent_bailiff.custodian.scan_workers, agent_bailiff.reported_count, agent_bailiff.scan_zygote, "
+            "agent_bailiff.strict_json, array, ctypes, socket; "
+            "sys.platform = 'darwin'; import agent_bailiff.custodian.zygote",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert loaded.returncode == 1
+    assert loaded.stderr.strip().endswith("ImportError: the scan zygote runs only on Linux")
+
+
 def test_rotation_discards_older_idle_at_swap(rotating, runs):
     workers, launcher = rotating(count=2)
     assert [slot.generation for slot in settled(workers)] == [0, 0]
