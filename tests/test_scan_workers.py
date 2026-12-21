@@ -3,6 +3,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -119,13 +120,15 @@ class RotatingLauncher(SpawnLauncher):
         super().__init__(command)
         self.generation = 0
         self.failures = 0
+        self.failed_generations = []
         self.on_rotated = None
 
     def start(self, deadline, on_rotated):
         self.on_rotated = on_rotated
 
-    def failed(self):
+    def failed(self, generation):
         self.failures += 1
+        self.failed_generations.append(generation)
 
     def launch(self, deadline):
         process, _generation = super().launch(deadline)
@@ -352,6 +355,19 @@ def test_start_failure_charges_no_tenant(rotating):
     assert launcher.failures == 2
     assert workers._tenant_failures._failures == {}
     assert workers._tenant_failures._in_flight == {}
+
+
+def test_a_failure_names_the_generation_of_its_worker(rotating):
+    workers, launcher = rotating("serve", "sigsys_at_scan", "dies_at_probe", "dies_at_probe")
+    launcher.rotate()
+    assert [slot.generation for slot in settled(workers)] == [1]
+    with pytest.raises(ScanWorkerFailed, match=f"^{re.escape(SIGSYS_AT_SCAN)}$"):
+        workers.strings(SMALL, TENANT)
+    assert settled(workers) == [None]
+    launcher.generation = 2
+    with pytest.raises(ScanWorkerFailed):
+        workers.strings(SMALL, "tenant-b")
+    assert launcher.failed_generations == [1, 1, 2]
 
 
 def test_rotation_discards_older_idle_at_swap(rotating, runs):

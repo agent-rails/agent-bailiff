@@ -565,7 +565,7 @@ def test_unconfined_linux_uses_spawn_launcher():
 
 def test_rotation_builds_outside_fork_lock(launchers):
     launcher = launchers("slow_ready")
-    launcher.failed()
+    launcher.failed(0)
     began = time.monotonic()
     for _ in range(3):
         forked = time.monotonic()
@@ -584,11 +584,12 @@ def test_failure_rotation_capped_per_second(launchers):
     clock = Clock()
     launcher = launchers(clock=clock)
     for _ in range(10):
-        launcher.failed()
+        launcher.failed(0)
         clock.now += 0.09
     rotated_to(launcher, 1)
     assert launcher.stats()["failure_rotations"] == 1
-    assert launcher._failure_pending
+    launcher.failed(1)
+    assert building(launcher) is None
     assert ended(launched(launcher)) == 0
     assert building(launcher) is None
     assert launcher.stats()["failure_rotations"] == 1
@@ -599,25 +600,43 @@ def test_failure_rotation_capped_per_second(launchers):
     assert launcher.stats()["failure_rotations"] == 2
     rotated_to(launcher, 2)
     assert launcher.stats()["zygote_starts"] == 3
-    assert not launcher._failure_pending
+    assert launcher._failed_generation < launcher._generation
+
+
+def test_failure_in_the_swap_window_rotates_again(launchers):
+    clock = Clock()
+    launcher = launchers(clock=clock)
+
+    def failed_at_swap(generation):
+        if generation == 1:
+            clock.now += 2.0
+            launcher.failed(1)
+
+    launcher._on_rotated = failed_at_swap
+    launcher.failed(0)
+    rotated_to(launcher, 2)
+    stats = launcher.stats()
+    assert stats["failure_rotations"] == 2
+    assert stats["zygote_starts"] == stats["failure_rotations"] + 1
 
 
 def test_rotation_requests_coalesce_while_building(launchers):
     clock = Clock()
     launcher = launchers("slow_ready", clock=clock)
-    launcher.failed()
+    launcher.failed(0)
     first = building(launcher)
     assert first is not None
     clock.now += 2.0
-    launcher.failed()
+    launcher.failed(0)
     clock.now += zygote.ROTATE_AGE
     process, generation = launcher.launch(time.monotonic() + WAIT)
     assert generation == 0
     assert ended(process) == 0
     assert building(launcher) is first
-    assert launcher.stats()["failure_rotations"] == 2
+    assert launcher.stats()["failure_rotations"] == 1
     rotated_to(launcher, 1)
     assert launcher.stats()["zygote_starts"] == 2
+    assert launcher.stats()["failure_rotations"] == 1
 
 
 def test_builder_thread_start_failure_marks_pending(launchers, monkeypatch, caplog):
@@ -629,9 +648,9 @@ def test_builder_thread_start_failure_marks_pending(launchers, monkeypatch, capl
     with monkeypatch.context() as patched:
         patched.setattr(threading.Thread, "start", refuse)
         with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.zygote"):
-            launcher.failed()
+            launcher.failed(0)
     assert building(launcher) is None
-    assert launcher._failure_pending
+    assert launcher._failed_generation == 0
     assert launcher.stats()["failure_rotations"] == 0
     assert "1 scan zygote builds not started (1 since start), the last: can't start new thread" in caplog.messages
     assert ended(launched(launcher)) == 0
@@ -671,7 +690,7 @@ def test_rotation_after_60_seconds(launchers):
 def test_rotation_closes_the_old_zygote(launchers, no_child_left):
     launcher = launchers()
     old = current(launcher)
-    launcher.failed()
+    launcher.failed(0)
     rotated_to(launcher, 1)
     assert old.process.returncode == 0
     assert child_pids() - no_child_left == {zygote_pid(launcher)}
@@ -681,7 +700,7 @@ def test_rotation_changes_hash_secret_and_libc_address(launchers):
     launcher = launchers("report")
     first = report_of(launched(launcher))
     second = report_of(launched(launcher))
-    launcher.failed()
+    launcher.failed(0)
     rotated_to(launcher, 1)
     third = report_of(launched(launcher))
     assert (first["hash"], first["libc"]) == (second["hash"], second["libc"])
@@ -722,7 +741,7 @@ def test_sweep_runs_on_death_pid0_post_reply_error_and_rotation(launchers, monke
     assert unregistered.stats()["sweeps"] == 1
 
     rotated = launchers()
-    rotated.failed()
+    rotated.failed(0)
     rotated_to(rotated, 1)
     assert rotated.stats()["sweeps"] == 1
 
@@ -730,7 +749,7 @@ def test_sweep_runs_on_death_pid0_post_reply_error_and_rotation(launchers, monke
 def test_zygote_rotation_discards_older_idle_workers(pools):
     workers = pools(2)
     assert [slot.generation for slot in settled(workers)] == [0, 0]
-    workers._launcher.failed()
+    workers._launcher.failed(0)
     rotated_to(workers._launcher, 1)
     eventually(lambda: [slot.generation for slot in settled(workers)] == [1, 1])
 

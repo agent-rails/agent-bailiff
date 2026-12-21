@@ -223,7 +223,7 @@ class ZygoteLauncher:
         self._generation = 0
         self._troubles = 0
         self._building: threading.Thread | None = None
-        self._failure_pending = False
+        self._failed_generation = -1
         self._last_failure_rotation = -math.inf
         self._failure_rotations = 0
         self._builds_refused = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
@@ -270,9 +270,9 @@ class ZygoteLauncher:
             raise ScanWorkerFailed("scan worker fork outlasted the caller deadline; the worker was retired")
         return process, generation
 
-    def failed(self) -> None:
+    def failed(self, generation: int) -> None:
         with self._fork_lock:
-            self._failure_pending = True
+            self._failed_generation = max(self._failed_generation, generation)
             self._rotate_for_failure()
 
     def close(self) -> None:
@@ -346,10 +346,11 @@ class ZygoteLauncher:
             self._request_build()
 
     def _rotate_for_failure(self) -> None:
-        if not self._failure_pending or self._clock() - self._last_failure_rotation < FAILURE_ROTATION_INTERVAL:
+        if self._failed_generation < self._generation or self._building is not None:
+            return
+        if self._clock() - self._last_failure_rotation < FAILURE_ROTATION_INTERVAL:
             return
         if self._request_build():
-            self._failure_pending = False
             self._last_failure_rotation = self._clock()
             self._failure_rotations += 1
 
@@ -434,6 +435,7 @@ class ZygoteLauncher:
         finally:
             with self._fork_lock:
                 self._building = None
+                self._rotate_for_failure()
 
     def _started_zygote(self, deadline: float, generation: int) -> Zygote:
         control, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)

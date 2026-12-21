@@ -94,7 +94,7 @@ class Launcher(Protocol):
 
     def launch(self, deadline: float) -> tuple[WorkerProcess, int]: ...
 
-    def failed(self) -> None: ...
+    def failed(self, generation: int) -> None: ...
 
     def close(self) -> None: ...
 
@@ -108,7 +108,7 @@ class SpawnLauncher:
     def start(self, deadline: float, on_rotated: Callable[[int], None]) -> None:
         return
 
-    def failed(self) -> None:
+    def failed(self, generation: int) -> None:
         return
 
     def close(self) -> None:
@@ -473,7 +473,7 @@ class ScanWorkers:
                 strings = worker.strings(result, deadline)
                 return strings, worker.locate(result, deadline) if wanted(strings) else None
             except ScanWorkerFailed as error:
-                self._launcher.failed()
+                self._launcher.failed(worker.generation)
                 raise PayloadFailed(str(error)) from error
             finally:
                 try:
@@ -602,7 +602,7 @@ class ScanWorkers:
             try:
                 worker.await_ready(deadline, self._filters)
             except ScanWorkerFailed:
-                self._launcher.failed()
+                self._launcher.failed(worker.generation)
                 raise
         except BaseException:
             self._retire(worker)
