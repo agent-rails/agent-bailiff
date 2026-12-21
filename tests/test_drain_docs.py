@@ -60,11 +60,14 @@ def test_the_upgrade_guide_derives_the_drain_from_the_release_constants():
     assert f"the webhook's {TIMEOUT_SECONDS} s timeout" in text
 
 
-def drain_commands():
+def drain_blocks():
     text = (ROOT / "docs/UPGRADE.md").read_text()
     section = text[text.index("### Suspend and drain") :]
-    blocks = re.findall(r"```\n(.*?)```", section, re.DOTALL)
-    return [line for block in blocks for line in block.replace("\\\n", " ").splitlines()]
+    return re.findall(r"```\n(.*?)```", section, re.DOTALL)
+
+
+def drain_commands():
+    return [line.strip() for block in drain_blocks() for line in block.replace("\\\n", " ").splitlines()]
 
 
 @pytest.mark.parametrize("action", ["suspend", "resume"])
@@ -79,8 +82,9 @@ def test_each_control_command_is_followed_by_a_read_back():
     commands = drain_commands()
     suspend = next(index for index, line in enumerate(commands) if line.startswith("agent-bailiff control suspend "))
     resume = next(index for index, line in enumerate(commands) if line.startswith("agent-bailiff control resume "))
-    assert commands[0] == "set -eo pipefail"
-    assert commands[suspend + 1] == "cat LEDGER.suspension/suspended"
+    assert commands[:2] == ["(", "set -eo pipefail"]
+    assert commands[suspend - 1] == "test -s record"
+    assert commands[suspend + 1 : suspend + 4] == ["cat LEDGER.suspension/suspended", "sleep 15", ")"]
     assert commands[resume + 1] == "test ! -e LEDGER.suspension/suspended"
 
 
@@ -124,3 +128,35 @@ def test_the_upgrade_guide_gives_each_control_exit_code_its_effect():
     assert section.count(uncertain) == 2
     assert "the docket holds no entry" not in section
     assert ": nothing was suspended." not in section
+
+
+STUBS = """
+agent-bailiff() {
+  echo "$*" >> calls
+  if [ "$1" = docket ]; then printf '%s\\n' "$DOCKET_JSON"; fi
+  if [ "$2" = suspend ]; then mkdir -p LEDGER.suspension && echo '{"actor": "NAME"}' > LEDGER.suspension/suspended; fi
+}
+sleep() { echo "sleep $*" >> calls; }
+"""
+
+
+def run_suspend_block(tmp_path, docket_json):
+    [block, _] = drain_blocks()
+    script = f"{STUBS}\n{block}echo exit=$?\necho shell-survived\n"
+    env = {"PATH": "/usr/bin:/bin", "DOCKET_JSON": docket_json}
+    result = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
+    calls = (tmp_path / "calls").read_text().splitlines()
+    return result, [call.split(" ")[:2] for call in calls]
+
+
+def test_the_suspend_block_sleeps_the_drain_after_the_read_back(tmp_path):
+    result, calls = run_suspend_block(tmp_path, '{"writer": "DECIDE_NAME", "token": "line"}')
+    assert result.stdout.endswith("exit=0\nshell-survived\n"), result
+    assert calls == [["docket", "verify"], ["control", "suspend"], ["sleep", "15"]]
+    assert (tmp_path / "record").read_text() == "line\n"
+
+
+def test_the_suspend_block_stops_before_suspending_on_an_empty_record_and_keeps_the_shell(tmp_path):
+    result, calls = run_suspend_block(tmp_path, '{"writer": "CUSTODIAN_NAME", "token": "line"}')
+    assert result.stdout.endswith("exit=1\nshell-survived\n"), result
+    assert calls == [["docket", "verify"]]

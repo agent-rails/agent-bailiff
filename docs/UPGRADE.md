@@ -314,20 +314,24 @@ The suspension pauses Bailiff's own path: decide, the custodian and the effector
 `control suspend` takes one signed docket line of an entry from a writer in control's pins, such as decide's; a grant is refused as `record_not_suspendable`. Any such entry will do: the suspension joins that entry's trace and stops every call. Select it as a docket reader, pinning every writer in the docket, since a line from an unpinned writer fails verification. Entry writers, such as decide, the custodian and control, take `--pin`; grant writers, such as an issuer's docket writer, take `--grant-pin`, one per grant writer. A grant writer passed as `--pin` fails with `wrong_record_type`, and one left out with `unknown_kid`. Then suspend and read back as decide's uid, which control runs as. `LEDGER` is decide's `ledger.path`:
 
 ```
-set -eo pipefail
-agent-bailiff docket verify --docket DOCKET --pin DECIDE_PIN --pin CUSTODIAN_PIN --pin CONTROL_PIN \
-  --grant-pin ISSUER_PIN --json \
-  | jq -r 'select(.writer == "DECIDE_NAME") | .token' | tail -n 1 > record
-agent-bailiff control suspend --config CONTROL --actor NAME --record record
-cat LEDGER.suspension/suspended
+(
+  set -eo pipefail
+  agent-bailiff docket verify --docket DOCKET --pin DECIDE_PIN --pin CUSTODIAN_PIN --pin CONTROL_PIN \
+    --grant-pin ISSUER_PIN --json \
+    | jq -r 'select(.writer == "DECIDE_NAME") | .token' | tail -n 1 > record
+  test -s record
+  agent-bailiff control suspend --config CONTROL --actor NAME --record record
+  cat LEDGER.suspension/suspended
+  sleep 15
+)
 ```
 
-The suspension is in force when `control suspend` exits 0 with `"reason": "suspended"`, or `"already_suspended"` if one was in force already, and `cat` prints the suspension's `actor`, `at` and `trace_id`. Time the 15 s from that `cat`, not from when the command was typed, then confirm no Bailiff write is in flight, then apply.
+The suspension is in force when `control suspend` exits 0 with `"reason": "suspended"`, or `"already_suspended"` if one was in force already, and `cat` prints the suspension's `actor`, `at` and `trace_id`. The block's `sleep 15` times the 15 s from that `cat`, not from when the command was typed. When the block exits 0, confirm no Bailiff write is in flight, then apply.
 
-If `control suspend` exits nonzero or `cat` fails, do not roll. `set -e` stops the script at the first failure.
+If the block exits nonzero, do not roll. The block runs in a subshell, so `set -e` stops it at the first failed command and exits with that command's status without closing an interactive shell. `test -s record` fails when the selection found no entry from decide, before `control suspend` runs.
 
-- Exit 1, `agent-bailiff control refused: ...`: this command changed nothing; read the state back, since a suspension from an earlier run may still be in force. Fix the cause, such as an empty record (`record_malformed`) or one from a writer control does not pin, and run again.
-- Exit 3, `suspend was applied but its docket entry was not acknowledged`: state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome. Bailiff is suspended, and the docket may or may not hold an entry for it. Leave the suspension in place, restore the docket sink, and run the same commands again: `control suspend` exits 0 with `already_suspended` and records that outcome. Start the 15 s from that read-back.
+- Exit 1, `agent-bailiff control refused: ...`: this command changed nothing; read the state back, since a suspension from an earlier run may still be in force. Fix the cause, such as a malformed record (`record_malformed`) or one from a writer control does not pin, and run again.
+- Exit 3, `suspend was applied but its docket entry was not acknowledged`: state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome. Bailiff is suspended, and the docket may or may not hold an entry for it. Leave the suspension in place, restore the docket sink, and run the same commands again: `control suspend` exits 0 with `already_suspended` and records that outcome. The rerun's `sleep 15` starts from that read-back.
 
 Resume as decide's uid once the audit is clean:
 
