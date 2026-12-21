@@ -49,7 +49,7 @@ DOWNLOAD_CAPS = {
     "github.com/sigstore/cosign/releases/download": 300_000_000,
 }
 CHUNK = 1_048_576
-REDIRECT_HOSTS = ("release-assets.githubusercontent.com",)
+REDIRECT_HOSTS = {"github.com": ("release-assets.githubusercontent.com",)}
 IMAGE_WORKERS = 3
 DOWNLOAD_WORKERS = 2
 PROBES_PER_WEEK = 5
@@ -921,8 +921,11 @@ def redirect_error(url: str, hop: str) -> str | None:
     parts = urlsplit(hop)
     if parts.scheme != "https":
         return f"{url}: was redirected away from https"
-    if parts.hostname not in {urlsplit(url).hostname, *REDIRECT_HOSTS}:
+    origin = urlsplit(url).hostname or ""
+    if parts.hostname not in {origin, *REDIRECT_HOSTS.get(origin, ())}:
         return f"{url}: was redirected to {parts.hostname}, which is not an allowed download host"
+    if parts.netloc.lower() != parts.hostname:
+        return f"{url}: was redirected to a host written with a port or user name"
     return None
 
 

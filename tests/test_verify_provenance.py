@@ -1771,13 +1771,13 @@ def test_a_download_redirected_to_http_fails_without_printing_the_redirect(kubec
 
 
 def test_a_redirect_with_signed_query_text_stays_out_of_every_error(kubectl, cosign, served, capsys):
-    final = "https://release-assets.githubusercontent.com/kubectl?jwt=token&sig=secret&se=1"
+    final = "https://dl.k8s.io/assets/kubectl?jwt=token&sig=secret&se=1"
     served.route(KUBECTL, b"other bytes", final=final)
     commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
     assert verify_provenance.main(["--root", str(kubectl), "--mode", "pr", "--base", "HEAD^1"]) == 1
     printed = capsys.readouterr()
     assert printed.err.startswith(f"{KUBECTL} sha256:{KUBECTL_SHA}: downloaded sha256 ")
-    assert not [part for part in ("jwt", "secret", "release-assets") if part in printed.out + printed.err]
+    assert not [part for part in ("jwt", "secret", "assets") if part in printed.out + printed.err]
 
 
 def test_a_download_that_ends_on_a_host_off_the_allow_list_fails_without_printing_the_redirect(
@@ -1838,6 +1838,8 @@ def redirect():
             "https://localhost:{port}/target?sig=secret",
             "was redirected to localhost, which is not an allowed download host",
         ),
+        ("https://127.0.0.1:{port}/target?sig=secret", "was redirected to a host written with a port or user name"),
+        ("https://user@127.0.0.1/target?sig=secret", "was redirected to a host written with a port or user name"),
     ],
 )
 def test_a_redirect_hop_off_https_or_the_allow_list_is_never_requested(
@@ -1856,12 +1858,43 @@ def test_a_redirect_hop_off_https_or_the_allow_list_is_never_requested(
     assert not (tmp_path / "artifact").exists()
 
 
-def test_a_redirect_hop_to_the_release_asset_host_is_followed():
-    handler = verify_provenance.AllowedRedirects(KUBECTL)
-    request = urllib.request.Request(KUBECTL)
-    hop = "https://release-assets.githubusercontent.com/asset?sig=x"
-    followed = handler.redirect_request(request, io.BytesIO(), 302, "Found", email.message.Message(), hop)
-    assert followed.full_url == hop
+GITHUB_RELEASE = "https://github.com/a/b/releases/download/v1.0/x"
+RELEASE_ASSET = "https://release-assets.githubusercontent.com/asset?sig=x"
+
+
+def test_a_redirect_hop_from_github_to_the_release_asset_host_is_followed():
+    handler = verify_provenance.AllowedRedirects(GITHUB_RELEASE)
+    request = urllib.request.Request(GITHUB_RELEASE)
+    followed = handler.redirect_request(request, io.BytesIO(), 302, "Found", email.message.Message(), RELEASE_ASSET)
+    assert followed.full_url == RELEASE_ASSET
+
+
+@pytest.mark.parametrize(
+    ("url", "hop", "reason"),
+    [
+        (GITHUB_RELEASE, "https://github.com:8443/x", "was redirected to a host written with a port or user name"),
+        (GITHUB_RELEASE, "https://github.com:443/x", "was redirected to a host written with a port or user name"),
+        (GITHUB_RELEASE, "https://github.com:/x", "was redirected to a host written with a port or user name"),
+        (GITHUB_RELEASE, "https://user@github.com/x", "was redirected to a host written with a port or user name"),
+        (GITHUB_RELEASE, "https://u:p@github.com/x", "was redirected to a host written with a port or user name"),
+        (
+            GITHUB_RELEASE,
+            "https://user@release-assets.githubusercontent.com/x",
+            "was redirected to a host written with a port or user name",
+        ),
+        (GITHUB_RELEASE, "https://github.com.evil/x", "was redirected to github.com.evil, which is not an allowed"),
+        (GITHUB_RELEASE, "https://github.com./x", "was redirected to github.com., which is not an allowed"),
+        (KUBECTL, RELEASE_ASSET, "was redirected to release-assets.githubusercontent.com, which is not an allowed"),
+        (KUBECTL, "https://cdn.dl.k8s.io/x", "was redirected to cdn.dl.k8s.io, which is not an allowed"),
+    ],
+)
+def test_a_redirect_hop_with_a_port_user_name_or_other_host_is_an_error(url, hop, reason):
+    assert verify_provenance.redirect_error(url, hop).startswith(f"{url}: {reason}")
+
+
+@pytest.mark.parametrize("hop", ["https://github.com/a/b/x", "https://GITHUB.COM/a/b/x", RELEASE_ASSET])
+def test_a_redirect_hop_on_the_same_host_or_the_github_asset_host_is_allowed(hop):
+    assert verify_provenance.redirect_error(GITHUB_RELEASE, hop) is None
 
 
 @pytest.mark.parametrize(
