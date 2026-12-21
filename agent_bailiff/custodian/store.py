@@ -55,6 +55,7 @@ TRIP_MAC_BYTES = 32
 MAX_TRIP_MACS = 4
 TRIP_MAC_TAG = b"agent-bailiff/echo-trip-mac/v1\x00"
 TRIP_PURPOSE = "echo-trip"
+SECRET_PURPOSE = "echoed-secret"
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +148,26 @@ def trip_context(tenant: str, credential_id: str, target: str, version: int, mac
     }
     context: bytes = canonicalize(fields)
     return context
+
+
+def secret_context(tenant: str, version: int, macs_sha256: bytes) -> bytes:
+    if not isinstance(tenant, str) or not tenant:
+        raise ValueError("tenant must be a non-empty str")
+    fields = {
+        "purpose": SECRET_PURPOSE,
+        "seal_version": version,
+        "macs_sha256": macs_sha256.hex(),
+        "tenant": tenant,
+    }
+    context: bytes = canonicalize(fields)
+    return context
+
+
+def _check_seal(seal: TripSeal) -> None:
+    if seal.version != SEAL_VERSION:
+        raise TripSealInvalid(f"seal version {seal.version!r} is not known")
+    if len(seal.macs) % TRIP_MAC_BYTES or not 1 <= len(seal.macs) // TRIP_MAC_BYTES <= MAX_TRIP_MACS:
+        raise TripSealInvalid("seal does not hold 1 to 4 MACs")
 
 
 def _trip_macs(key: bytes, value: str) -> bytes:
@@ -295,14 +316,32 @@ class CredentialStore:
         return TripSeal(SEAL_VERSION, self._backend.wrap(key, context), macs)
 
     def matches_trip(self, tenant: str, credential_id: str, target: str, value: str, seal: TripSeal) -> bool:
-        if seal.version != SEAL_VERSION:
-            raise TripSealInvalid(f"echo trip seal version {seal.version!r} is not known")
-        if len(seal.macs) % TRIP_MAC_BYTES or not 1 <= len(seal.macs) // TRIP_MAC_BYTES <= MAX_TRIP_MACS:
-            raise TripSealInvalid("echo trip seal does not hold 1 to 4 MACs")
+        _check_seal(seal)
         context = trip_context(tenant, credential_id, target, seal.version, hashlib.sha256(seal.macs).digest())
+        stored, current = self._macs_of(seal, context, value)
+        return any(hmac.compare_digest(mac, other) for mac in stored for other in current)
+
+    def seal_secret(self, tenant: str, value: str) -> TripSeal:
+        key = os.urandom(TRIP_KEY_BYTES)
+        macs = _trip_macs(key, value)
+        context = secret_context(tenant, SEAL_VERSION, hashlib.sha256(macs).digest())
+        return TripSeal(SEAL_VERSION, self._backend.wrap(key, context), macs)
+
+    def matches_secret(self, tenant: str, value: str, seal: TripSeal) -> bool:
+        stored, current = self._secret_macs(tenant, value, seal)
+        return any(hmac.compare_digest(mac, other) for mac in stored for other in current)
+
+    def covers_secret(self, tenant: str, value: str, seal: TripSeal) -> bool:
+        stored, current = self._secret_macs(tenant, value, seal)
+        return all(any(hmac.compare_digest(mac, other) for mac in stored) for other in current)
+
+    def _secret_macs(self, tenant: str, value: str, seal: TripSeal) -> tuple[list[bytes], list[bytes]]:
+        _check_seal(seal)
+        return self._macs_of(seal, secret_context(tenant, seal.version, hashlib.sha256(seal.macs).digest()), value)
+
+    def _macs_of(self, seal: TripSeal, context: bytes, value: str) -> tuple[list[bytes], list[bytes]]:
         key = self._backend.unwrap(seal.wrapped_key, context)
-        current = _mac_blocks(_trip_macs(key, value))
-        return any(hmac.compare_digest(stored, mac) for stored in _mac_blocks(seal.macs) for mac in current)
+        return _mac_blocks(seal.macs), _mac_blocks(_trip_macs(key, value))
 
     def same_secret_trips(
         self, tenant: str, value: str, skip: tuple[str, str, str], after: tuple[str, str] | None = None

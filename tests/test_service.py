@@ -29,7 +29,7 @@ from agent_bailiff import cli
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.control.suspension import create_suspension_directory, suspension_directory
 from agent_bailiff.custodian import ClaimsStore, CredentialStore, CredentialUnavailable, LocalBackend
-from agent_bailiff.custodian.claims import EchoTrip
+from agent_bailiff.custodian.claims import EchoedSecretRecord, EchoTrip
 from agent_bailiff.custodian.echo import MARKER
 from agent_bailiff.custodian.files import OwnedFileError
 from agent_bailiff.docket import DocketClient, Grant, decode_record, encode_record
@@ -1143,6 +1143,59 @@ def test_put_credential_refuses_a_secret_whose_echo_breaker_tripped(deployment, 
         "breaker tripped; rotate it at the provider and store the new secret"
     ) in captured.err
     assert SECRET.decode() not in captured.err
+    assert stored_ids(deployment) == ["deploy-api"]
+
+
+def burn_bound_secret(deployment, secret=SECRET, tenant=TENANT):
+    store = open_bound_store(deployment)
+    try:
+        seal = store.seal_secret(tenant, secret.decode())
+    finally:
+        store.close()
+    claims = ClaimsStore.open(deployment.custodian / "claims.db")
+    try:
+        claims.trip_echoes((), EchoedSecretRecord(tenant, seal, TRIPPED_AT, "alert-1"))
+    finally:
+        claims.close()
+    return seal
+
+
+@pytest.mark.parametrize("credential_id", ["deploy-copy", "deploy-api"])
+def test_put_credential_refuses_a_secret_echoed_before_its_breaker_was_reset(deployment, capsys, credential_id):
+    store_bound(deployment, SECRET)
+    burn_bound_secret(deployment)
+    store_again(deployment, b"Bearer replaced-secret")
+    assert put_bound_credential(deployment, SECRET, credential_id) == cli.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (
+        "put-credential refused: the secret was echoed by an upstream (entry alert-1) and is retired; rotate it at "
+        "the provider and store a new secret"
+    ) in captured.err
+    assert SECRET.decode() not in captured.err
+    assert stored_ids(deployment) == ["deploy-api"]
+
+
+def test_put_credential_stores_a_secret_echoed_only_in_another_tenant(deployment, capsys):
+    store_bound(deployment, SECRET)
+    burn_bound_secret(deployment, tenant="tenant-b")
+    assert put_bound_credential(deployment, SECRET, "deploy-copy") == 0
+    assert put_bound_credential(deployment, b"Bearer a-different-secret", "deploy-copy", tenant="tenant-b") == 0
+    assert capsys.readouterr().out == "stored\nstored\n"
+
+
+def test_put_credential_refuses_when_an_echoed_secret_record_cannot_be_verified(deployment, capsys):
+    store_bound(deployment, SECRET)
+    seal = burn_bound_secret(deployment)
+    connection = sqlite3.connect(deployment.custodian / "claims.db")
+    connection.execute("UPDATE echoed_secrets SET wrapped_key = ?", (bytes(len(seal.wrapped_key)),))
+    connection.commit()
+    connection.close()
+    assert put_bound_credential(deployment, b"Bearer a-different-secret", "deploy-copy") == cli.EXIT_REFUSED
+    assert (
+        f"echoed-secret record 1 of tenant {TENANT!r} cannot be verified; delete the row by hand after rotating"
+        in capsys.readouterr().err
+    )
     assert stored_ids(deployment) == ["deploy-api"]
 
 

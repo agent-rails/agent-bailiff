@@ -22,7 +22,7 @@ from agent_bailiff.custodian import (
     files,
 )
 from agent_bailiff.custodian.bindings import EffectorBinding
-from agent_bailiff.custodian.claims import EchoTrip
+from agent_bailiff.custodian.claims import ECHO_TRIPS, EchoedSecretRecord, EchoTrip
 from agent_bailiff.custodian.files import create_owned
 from agent_bailiff.custodian.store import TripSeal
 
@@ -349,6 +349,20 @@ def trip(key=KEY, generation=b"g" * 12, alert_entry="alert-1", seal=None):
     return EchoTrip(*key, generation, seal or TripSeal(1, b"k" * 60, b"m" * 32), NOW, alert_entry)
 
 
+def echoed(tenant="tenant-a", wrapped_key=b"k" * 60, alert_entry="alert-1", seal=None):
+    return EchoedSecretRecord(tenant, seal or TripSeal(1, wrapped_key, b"m" * 32), NOW, alert_entry)
+
+
+def stored_secrets(path):
+    connection = sqlite3.connect(path)
+    try:
+        return connection.execute(
+            "SELECT id, tenant, wrapped_key, alert_entry FROM echoed_secrets ORDER BY id"
+        ).fetchall()
+    finally:
+        connection.close()
+
+
 def stored_trips(path):
     connection = sqlite3.connect(path)
     try:
@@ -424,22 +438,42 @@ WRITE_FAULTS = pytest.mark.parametrize(
 )
 
 
-def test_create_has_echo_trips(state, claims):
-    assert table_names(state / "claims.db") == ["claims", "denies", "echo_trips"]
+def test_create_has_echo_trips_and_echoed_secrets(state, claims):
+    assert table_names(state / "claims.db") == ["claims", "denies", "echo_trips", "echoed_secrets"]
 
 
-def test_open_adds_echo_trips_to_a_pre_259_database_and_keeps_claims_and_denies(state):
+def test_open_adds_the_echo_tables_to_a_pre_259_database_and_keeps_claims_and_denies(state):
     pre_259_database(state / "claims.db")
     claims = ClaimsStore.open(state / "claims.db")
     try:
         assert claims.claim("op-1", "tenant-a", "task-2", NOW) == "already_issued"
         assert claims.is_denied("tenant-a", "task-1")
         assert claims.echo_trips_of(*KEY) == ()
-        assert claims.trip_echoes((trip(),)) == (True,)
+        assert claims.trip_echoes((trip(),), echoed()) == (True,)
+        assert claims.echoed_secrets("tenant-a") == (dataclasses.replace(echoed(), id=1),)
     finally:
         claims.close()
-    assert table_names(state / "claims.db") == ["claims", "denies", "echo_trips"]
+    assert table_names(state / "claims.db") == ["claims", "denies", "echo_trips", "echoed_secrets"]
     ClaimsStore.open(state / "claims.db").close()
+
+
+def test_open_adds_echoed_secrets_to_a_database_that_has_echo_trips(state):
+    path = state / "claims.db"
+    pre_259_database(path)
+    connection = sqlite3.connect(path)
+    connection.execute(ECHO_TRIPS)
+    connection.commit()
+    connection.close()
+    ClaimsStore.open(path).close()
+    assert table_names(path) == ["claims", "denies", "echo_trips", "echoed_secrets"]
+    connection = sqlite3.connect(path)
+    try:
+        indexes = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", ("echoed_secrets",)
+        )
+        assert "echoed_secrets_by_tenant" in [row[0] for row in indexes]
+    finally:
+        connection.close()
 
 
 def test_open_on_a_read_only_pre_259_database_names_the_claims_database(state):
@@ -487,6 +521,7 @@ def test_concurrent_opens_create_echo_trips_once(state):
         for future in [pool.submit(open_claims) for _ in range(8)]:
             future.result()
     assert table_names(path).count("echo_trips") == 1
+    assert table_names(path).count("echoed_secrets") == 1
 
 
 def test_a_trip_batch_is_one_transaction(state, claims):
@@ -496,6 +531,77 @@ def test_a_trip_batch_is_one_transaction(state, claims):
     assert claims.trip_echoes(batch) == (True, True, True)
     assert [statement.split(" ")[0] for statement in statements] == ["BEGIN", "INSERT", "INSERT", "INSERT", "COMMIT"]
     assert claims.echo_trips() == tuple(sorted(batch, key=lambda item: item.store_key))
+
+
+def test_an_echoed_secret_commits_in_the_transaction_of_its_trips(state, claims):
+    statements = []
+    claims._connection.set_trace_callback(statements.append)
+    assert claims.trip_echoes((trip(), trip(SIBLING)), echoed()) == (True, True)
+    assert [statement.split(" ")[0] for statement in statements] == ["BEGIN", "INSERT", "INSERT", "INSERT", "COMMIT"]
+    assert stored_secrets(state / "claims.db") == [(1, "tenant-a", b"k" * 60, "alert-1")]
+
+
+def test_an_echoed_secret_written_again_with_another_batch_is_stored_once(state, claims):
+    claims.trip_echoes((trip(),), echoed())
+    claims.trip_echoes((trip(SIBLING),), echoed())
+    claims.trip_echoes((), echoed())
+    assert stored_secrets(state / "claims.db") == [(1, "tenant-a", b"k" * 60, "alert-1")]
+
+
+def test_echoed_secrets_are_read_per_tenant_after_an_id(state, claims):
+    claims.trip_echoes((), echoed())
+    claims.trip_echoes((), echoed("tenant-b", b"b" * 60))
+    claims.trip_echoes((), echoed(wrapped_key=b"c" * 60, alert_entry="alert-2"))
+    assert [record.id for record in claims.echoed_secrets("tenant-a")] == [1, 3]
+    assert claims.echoed_secrets("tenant-a", 1) == (
+        dataclasses.replace(echoed(wrapped_key=b"c" * 60, alert_entry="alert-2"), id=3),
+    )
+    assert claims.echoed_secrets("tenant-a", 3) == ()
+    assert [record.id for record in claims.echoed_secrets("tenant-b")] == [2]
+    assert claims.echoed_secrets("tenant-c") == ()
+
+
+@WRITE_FAULTS
+def test_a_failed_batch_holds_its_echoed_secret_pending_until_flushed(state, claims, code, name):
+    real = failing(claims, code, name)
+    with pytest.raises(ClaimsUnavailable):
+        claims.trip_echoes((trip(),), echoed())
+    assert stored_secrets(state / "claims.db") == []
+    claims._connection = real
+    claims.flush_pending()
+    assert stored_secrets(state / "claims.db") == [(1, "tenant-a", b"k" * 60, "alert-1")]
+    assert stored_trips(state / "claims.db") == [(*KEY, b"g" * 12, "alert-1")]
+
+
+def test_the_claims_file_holds_no_form_of_an_echoed_secret(state, claims, credentials):
+    claims.trip_echoes((), echoed(seal=credentials.seal_secret("tenant-a", SECRET_VALUE)))
+    content = (state / "claims.db").read_bytes()
+    assert b"correct-horse" not in content
+    for form in secret_forms():
+        assert form not in content
+
+
+@pytest.mark.parametrize(
+    ("column", "value"), [("seal_version", "x"), ("wrapped_key", "text"), ("alert_entry", b"7"), ("echoed_at", "x")]
+)
+def test_a_malformed_echoed_secret_row_is_refused(state, claims, column, value):
+    claims.trip_echoes((), echoed())
+    connection = sqlite3.connect(state / "claims.db")
+    connection.execute(f"UPDATE echoed_secrets SET {column} = ?", (value,))
+    connection.commit()
+    connection.close()
+    with pytest.raises(ClaimsUnavailable, match="malformed echoed-secret record"):
+        claims.echoed_secrets("tenant-a")
+
+
+@pytest.mark.parametrize(
+    "seal", [TripSeal(0, b"k", b"m"), TripSeal(1, b"", b"m"), TripSeal(1, b"k", b"m" * 1025)], ids=repr
+)
+def test_the_echoed_secrets_table_refuses_an_out_of_range_seal_and_its_trips(state, claims, seal):
+    with pytest.raises(ClaimsUnavailable):
+        claims.trip_echoes((trip(),), echoed(seal=seal))
+    assert stored_secrets(state / "claims.db") == []
+    assert stored_trips(state / "claims.db") == []
 
 
 def test_a_trip_of_the_same_generation_keeps_the_first_alert_entry(state, claims):

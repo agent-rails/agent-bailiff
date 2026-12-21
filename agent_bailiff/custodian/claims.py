@@ -32,6 +32,18 @@ CREATE TABLE echo_trips (
     PRIMARY KEY (tenant, credential_id, target, generation)
 )
 """
+ECHOED_SECRETS = """
+CREATE TABLE echoed_secrets (
+    id INTEGER PRIMARY KEY,
+    tenant TEXT NOT NULL,
+    seal_version INTEGER NOT NULL CHECK (seal_version > 0),
+    wrapped_key BLOB NOT NULL UNIQUE CHECK (length(wrapped_key) BETWEEN 1 AND 1024),
+    macs BLOB NOT NULL CHECK (length(macs) BETWEEN 1 AND 1024),
+    echoed_at INTEGER NOT NULL,
+    alert_entry TEXT NOT NULL
+)
+"""
+ECHOED_SECRETS_INDEX = "CREATE INDEX echoed_secrets_by_tenant ON echoed_secrets (tenant, id)"
 SCHEMA = f"""
 CREATE TABLE claims (op_id TEXT PRIMARY KEY, claimed_at INTEGER NOT NULL);
 CREATE TABLE denies (
@@ -41,6 +53,8 @@ CREATE TABLE denies (
     PRIMARY KEY (tenant, task)
 );
 {ECHO_TRIPS};
+{ECHOED_SECRETS};
+{ECHOED_SECRETS_INDEX};
 """
 TRIP_COLUMNS = "generation, seal_version, wrapped_key, macs, tripped_at, alert_entry"
 UPSERT_TRIP = (
@@ -48,6 +62,11 @@ UPSERT_TRIP = (
     "ON CONFLICT (tenant, credential_id, target, generation) DO NOTHING"
 )
 TRIP_WHERE = "WHERE tenant = ? AND credential_id = ? AND target = ?"
+SECRET_COLUMNS = "id, tenant, seal_version, wrapped_key, macs, echoed_at, alert_entry"
+INSERT_SECRET = (
+    "INSERT INTO echoed_secrets (tenant, seal_version, wrapped_key, macs, echoed_at, alert_entry) "
+    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (wrapped_key) DO NOTHING"
+)
 
 
 ClaimResult = Literal["claimed", "already_issued", "task_denied"]
@@ -78,12 +97,22 @@ class EchoTrip:
         return self.store_key, self.generation
 
 
+@dataclass(frozen=True)
+class EchoedSecretRecord:
+    tenant: str
+    seal: TripSeal
+    echoed_at: int
+    alert_entry: str
+    id: int = 0
+
+
 class ClaimsStore:
     def __init__(self, connection: sqlite3.Connection, pinned: PinnedFile) -> None:
         self._connection = connection
         self._pinned = pinned
         self._latched: set[tuple[str, str]] = set()
         self._pending: dict[TripKey, EchoTrip] = {}
+        self._pending_secrets: dict[bytes, EchoedSecretRecord] = {}
         self._lock = threading.Lock()
 
     @classmethod
@@ -94,7 +123,7 @@ class ClaimsStore:
     def open(cls, path: Path) -> ClaimsStore:
         connection, pinned = connect_owned(path, CLAIMS_LABEL, None)
         try:
-            _create_echo_trips(connection)
+            _create_echo_tables(connection)
         except sqlite3.Error as exc:
             connection.close()
             raise_database_error(f"cannot open the {CLAIMS_LABEL} at {path}", exc)
@@ -150,29 +179,47 @@ class ClaimsStore:
             raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
         return row is not None
 
-    def trip_echoes(self, trips: tuple[EchoTrip, ...]) -> tuple[bool, ...]:
+    def trip_echoes(self, trips: tuple[EchoTrip, ...], secret: EchoedSecretRecord | None = None) -> tuple[bool, ...]:
+        secrets = () if secret is None else (secret,)
         with self._lock:
             try:
                 self._pinned.check()
-                flags = self._write_trips(trips)
+                flags = self._write_trips(trips, secrets)
             except (sqlite3.Error, OwnedFileError):
                 for trip in trips:
                     self._pending.setdefault(trip.trip_key, trip)
+                for record in secrets:
+                    self._pending_secrets.setdefault(record.seal.wrapped_key, record)
                 raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
             for trip in trips:
                 self._pending.pop(trip.trip_key, None)
+            for record in secrets:
+                self._pending_secrets.pop(record.seal.wrapped_key, None)
             return flags
 
     def flush_pending(self) -> None:
         with self._lock:
-            if not self._pending:
+            if not self._pending and not self._pending_secrets:
                 return
             try:
                 self._pinned.check()
-                self._write_trips(tuple(self._pending.values()))
+                self._write_trips(tuple(self._pending.values()), tuple(self._pending_secrets.values()))
             except (sqlite3.Error, OwnedFileError):
                 raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
             self._pending.clear()
+            self._pending_secrets.clear()
+
+    def echoed_secrets(self, tenant: str, after: int = 0) -> tuple[EchoedSecretRecord, ...]:
+        try:
+            with self._lock:
+                self._pinned.check()
+                rows = self._connection.execute(
+                    f"SELECT {SECRET_COLUMNS} FROM echoed_secrets WHERE tenant = ? AND id > ? ORDER BY id",
+                    (tenant, after),
+                ).fetchall()
+        except (sqlite3.Error, OwnedFileError):
+            raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
+        return tuple(map(_secret_from_row, rows))
 
     def echo_trips_of(self, tenant: str, credential_id: str, target: str) -> tuple[EchoTrip, ...]:
         key = (tenant, credential_id, target)
@@ -240,8 +287,10 @@ class ClaimsStore:
         with self._lock:
             self._connection.close()
 
-    def _write_trips(self, trips: Iterable[EchoTrip]) -> tuple[bool, ...]:
+    def _write_trips(self, trips: Iterable[EchoTrip], secrets: Iterable[EchoedSecretRecord] = ()) -> tuple[bool, ...]:
         def write() -> tuple[bool, ...]:
+            for record in secrets:
+                self._connection.execute(INSERT_SECRET, _secret_row(record))
             return tuple(self._connection.execute(UPSERT_TRIP, _trip_row(trip)).rowcount == 1 for trip in trips)
 
         return _in_transaction(self._connection, write)
@@ -267,20 +316,43 @@ def _merged(rows: Iterable[tuple[object, ...]], pending: dict[TripKey, EchoTrip]
     return tuple(trips[key] for key in sorted(trips))
 
 
-def _create_echo_trips(connection: sqlite3.Connection) -> None:
-    if _has_echo_trips(connection):
+def _create_echo_tables(connection: sqlite3.Connection) -> None:
+    if _has_table(connection, "echo_trips") and _has_table(connection, "echoed_secrets"):
         return
 
     def create() -> None:
-        if not _has_echo_trips(connection):
+        if not _has_table(connection, "echo_trips"):
             connection.execute(ECHO_TRIPS)
+        if not _has_table(connection, "echoed_secrets"):
+            connection.execute(ECHOED_SECRETS)
+            connection.execute(ECHOED_SECRETS_INDEX)
 
     _in_transaction(connection, create)
 
 
-def _has_echo_trips(connection: sqlite3.Connection) -> bool:
-    found = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'echo_trips'").fetchone()
+def _has_table(connection: sqlite3.Connection, name: str) -> bool:
+    found = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
     return found is not None
+
+
+def _secret_row(record: EchoedSecretRecord) -> tuple[object, ...]:
+    seal = record.seal
+    return record.tenant, seal.version, seal.wrapped_key, seal.macs, record.echoed_at, record.alert_entry
+
+
+def _secret_from_row(row: tuple[object, ...]) -> EchoedSecretRecord:
+    record_id, tenant, version, wrapped_key, macs, echoed_at, alert_entry = row
+    if not (
+        isinstance(record_id, int)
+        and isinstance(tenant, str)
+        and isinstance(version, int)
+        and isinstance(wrapped_key, bytes)
+        and isinstance(macs, bytes)
+        and isinstance(echoed_at, int)
+        and isinstance(alert_entry, str)
+    ):
+        raise ClaimsUnavailable("claims database holds a malformed echoed-secret record")
+    return EchoedSecretRecord(tenant, TripSeal(version, wrapped_key, macs), echoed_at, alert_entry, record_id)
 
 
 def _trip_row(trip: EchoTrip) -> tuple[object, ...]:

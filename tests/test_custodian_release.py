@@ -477,7 +477,7 @@ def test_a_late_trip_of_an_older_generation_keeps_the_newer_generation_tripped(m
     assert "echo_breaker_reset" not in custodian_reasons(workdir)
 
 
-def test_an_echo_committed_after_a_rotation_and_a_newer_echo_keeps_the_newer_trip(make_custodian, issue, state):
+def test_an_echo_after_a_rotation_waits_for_an_older_echo_and_both_trips_are_kept(make_custodian, issue, state):
     custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
     claims = custodian._claims
     real = claims.trip_echoes
@@ -485,23 +485,33 @@ def test_an_echo_committed_after_a_rotation_and_a_newer_echo_keeps_the_newer_tri
     resume = threading.Event()
     calls = []
 
-    def paused(trips):
+    def paused(trips, secret=None):
         calls.append(trips)
         if len(calls) == 1:
             entered.set()
             assert resume.wait(10)
-        return real(trips)
+        return real(trips, secret)
 
     claims.trip_echoes = paused
     late = threading.Thread(target=test_custodian_echo.echo, args=(custodian, token))
     late.start()
     assert entered.wait(10)
     test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
-    echo_rotated(custodian, issue, "n-2")
+    request, rotated_token = issue(nonce="n-2")
+    result = custodian.release(rotated_token, request, NOW + 3)
+    assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
+    rotated_echo = test_custodian_echo.call_result(f"got {ROTATED_SECRET.decode()}")
+    newer = threading.Thread(
+        target=test_custodian_echo.check_response, args=(custodian, rotated_token, rotated_echo, NOW + 4)
+    )
+    newer.start()
     resume.set()
-    late.join(10)
-    assert not late.is_alive()
+    for thread in (late, newer):
+        thread.join(10)
+        assert not thread.is_alive()
+    assert len(calls) == 2
     assert len(trip_generations(state, DEPLOY_KEY)) == 2
+    assert len(test_custodian_echo.echoed_secrets(state)) == 2
     assert release_next(custodian, issue, "n-3", now=NOW + 5) == Refused("echo_breaker_open")
     test_custodian_echo.put(state, DEPLOY_KEY, b"Bearer third-secret-value")
     assert isinstance(release_next(custodian, issue, "n-4", now=NOW + 6), Released)
@@ -550,14 +560,66 @@ def test_an_echo_whose_trip_cannot_be_sealed_keeps_refusing(make_custodian, issu
     assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
 
 
-def test_an_unsealed_trip_is_dropped_once_a_different_secret_is_stored(make_custodian, issue, state, monkeypatch):
+def test_an_unsealed_echo_refuses_until_its_secret_is_burned_then_only_that_secret(
+    make_custodian, issue, state, monkeypatch
+):
     custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
-    failing_wraps(monkeypatch, custodian, 100)
+    wraps = failing_wraps(monkeypatch, custodian, 100)
     test_custodian_echo.echo(custodian, token)
     test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
-    result = release_next(custodian, issue, "n-2")
+    assert release_next(custodian, issue, "n-2") == Refused("echo_breaker_open")
+    wraps.failures = 0
+    result = release_next(custodian, issue, "n-3", now=NOW + 5)
     assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
     assert custodian._unsealed == {}
+    assert len(test_custodian_echo.echoed_secrets(state)) == 1
+    test_custodian_echo.put(state, DEPLOY_KEY, DEPLOY_SECRET)
+    assert release_next(custodian, issue, "n-4", now=NOW + 6) == Refused("echoed_secret_retired")
+
+
+def test_a_secret_echoed_before_a_reset_stays_refused_when_it_is_stored_again(
+    make_custodian, issue, state, workdir, caplog
+):
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    assert isinstance(release_next(custodian, issue, "n-2"), Released)
+    assert test_custodian_echo.tripped(state) == {}
+    test_custodian_echo.put(state, DEPLOY_KEY, DEPLOY_SECRET)
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        assert release_next(custodian, issue, "n-3", now=NOW + 5) == Refused("echoed_secret_retired")
+        assert release_next(custodian, issue, "n-4", now=NOW + 6) == Refused("echoed_secret_retired")
+    assert (
+        f"tenant {TENANT!r} credential 'deploy-api' target 'deploy.example' holds a secret an upstream echoed; "
+        "rotate it at the provider and store a new secret"
+    ) in test_custodian_echo.custodian_messages(caplog)
+    assert custodian_reasons(workdir).count("echoed_secret_retired") == 2
+    assert release_next(make_custodian(), issue, "n-5", now=NOW + 7) == Refused("echoed_secret_retired")
+
+
+def test_an_echoed_secret_stored_again_under_another_scheme_is_refused(make_custodian, issue, state):
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    assert isinstance(release_next(custodian, issue, "n-2"), Released)
+    test_custodian_echo.put(state, DEPLOY_KEY, b"Token deploy-secret")
+    assert release_next(custodian, issue, "n-3", now=NOW + 5) == Refused("echoed_secret_retired")
+
+
+def test_an_echoed_secret_record_that_cannot_be_verified_refuses_the_tenant(
+    make_custodian, issue, state, workdir, caplog
+):
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    assert isinstance(release_next(custodian, issue, "n-2"), Released)
+    connection = sqlite3.connect(state / "claims.db")
+    connection.execute("UPDATE echoed_secrets SET wrapped_key = ?", (b"x" * 60,))
+    connection.commit()
+    connection.close()
+    fresh = make_custodian()
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        assert release_next(fresh, issue, "n-3", now=NOW + 5) == Refused("echo_breaker_open")
+    assert (
+        f"echoed-secret record 1 of tenant {TENANT!r} cannot be verified; the tenant's releases are refused"
+    ) in test_custodian_echo.custodian_messages(caplog)
 
 
 def test_a_reset_the_docket_did_not_take_keeps_the_trip_and_refuses(make_custodian, issue, state, workdir, monkeypatch):

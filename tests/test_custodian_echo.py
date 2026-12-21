@@ -977,6 +977,14 @@ def tripped(state):
         claims.close()
 
 
+def echoed_secrets(state, tenant=TENANT):
+    claims = ClaimsStore.open(state / "claims.db")
+    try:
+        return claims.echoed_secrets(tenant)
+    finally:
+        claims.close()
+
+
 def echo(custodian, token):
     checked = check_response(custodian, token, call_result(f"got {SECRET}"), NOW + 2)
     assert isinstance(checked, ResponseChecked) and checked.result is not None
@@ -1057,8 +1065,8 @@ def test_the_own_trip_and_the_same_secret_rows_commit_apart_before_the_alerts(
     claims = custodian._claims
     trip_echoes = claims.trip_echoes
 
-    def recorded_trip(trips):
-        flags = trip_echoes(trips)
+    def recorded_trip(trips, secret=None):
+        flags = trip_echoes(trips, secret)
         events.append("committed")
         return flags
 
@@ -1079,15 +1087,19 @@ def test_an_echo_trips_same_secret_rows_in_bounded_batches_under_one_trip_alert(
     claims = custodian._claims
     real = claims.trip_echoes
     batches = []
+    secrets = set()
 
-    def recorded(trips):
+    def recorded(trips, secret=None):
         batches.append([trip.credential_id for trip in trips])
-        return real(trips)
+        secrets.add(secret.seal.wrapped_key)
+        return real(trips, secret)
 
     claims.trip_echoes = recorded
     with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
         echo(custodian, token)
     assert batches == [["deploy-api"], ["copy-0"], ["copy-1", "copy-2"], ["copy-3", "copy-4"]]
+    assert len(secrets) == 1
+    assert len(echoed_secrets(state)) == 1
     assert sorted(tripped(state)) == sorted([DEPLOY_KEY, *copies])
     assert echo_reasons(workdir) == ["ok", "credential_echo", "echo_breaker_tripped"]
     assert (

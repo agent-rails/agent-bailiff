@@ -265,6 +265,7 @@ def _refuse_an_echoed_secret(settings: CustodianSettings, store: CredentialStore
     claims = ClaimsStore.open(settings.claims)
     try:
         trips = claims.echo_trips()
+        secrets = claims.echoed_secrets(tenant)
     finally:
         claims.close()
     for trip in trips:
@@ -281,6 +282,19 @@ def _refuse_an_echoed_secret(settings: CustodianSettings, store: CredentialStore
             raise EchoedSecret(
                 f"the secret matches credential {trip.credential_id!r} for target {trip.target!r} whose echo "
                 "breaker tripped; rotate it at the provider and store the new secret"
+            )
+    for record in secrets:
+        try:
+            retired = store.matches_secret(tenant, value, record.seal)
+        except (BackendError, TripSealInvalid):
+            raise EchoedSecret(
+                f"echoed-secret record {record.id} of tenant {tenant!r} cannot be verified; delete the row by hand "
+                "after rotating"
+            ) from None
+        if retired:
+            raise EchoedSecret(
+                f"the secret was echoed by an upstream (entry {record.alert_entry}) and is retired; rotate it at the "
+                "provider and store a new secret"
             )
 
 

@@ -40,6 +40,7 @@ from agent_bailiff.custodian.store import (
     _add_exception_column,
     decode_exceptions,
     encode_exceptions,
+    secret_context,
     trip_context,
 )
 
@@ -1092,6 +1093,61 @@ def test_an_unknown_seal_version_or_a_malformed_v1_seal_cannot_be_verified(store
 
 def test_a_seal_holds_no_form_of_the_secret(store):
     seal = store.seal_trip(*BINDING, VALUE)
+    for form in (VALUE.encode(), TOKEN.encode(), hashlib.sha256(TOKEN.encode()).digest()):
+        assert form not in seal.wrapped_key + seal.macs
+
+
+def test_an_echoed_secret_key_opens_only_under_its_tenant_secret_context(store, backend):
+    seal = store.seal_secret("tenant-a", VALUE)
+    digest = hashlib.sha256(seal.macs).digest()
+    assert len(backend.unwrap(seal.wrapped_key, secret_context("tenant-a", seal.version, digest))) == 32
+    for context in (
+        secret_context("tenant-b", seal.version, digest),
+        secret_context("tenant-a", 2, digest),
+        trip_context(*BINDING, seal.version, digest),
+    ):
+        with pytest.raises(BackendError):
+            backend.unwrap(seal.wrapped_key, context)
+    assert secret_context("tenant-a", 1, b"\0" * 32) == (
+        b'{"macs_sha256":"' + b"00" * 32 + b'","purpose":"echoed-secret","seal_version":1,"tenant":"tenant-a"}'
+    )
+
+
+def test_a_trip_seal_does_not_open_as_an_echoed_secret(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    with pytest.raises(BackendError):
+        store.matches_secret("tenant-a", VALUE, seal)
+
+
+def test_an_echoed_secret_matches_any_shared_form_in_its_tenant_only(store):
+    seal = store.seal_secret("tenant-a", VALUE)
+    assert store.matches_secret("tenant-a", VALUE, seal)
+    assert store.matches_secret("tenant-a", "Token " + TOKEN, seal)
+    assert store.matches_secret("tenant-a", basic_value(b"other-user:" + TOKEN.encode()), seal)
+    assert not store.matches_secret("tenant-a", "Bearer rotated-secret-value", seal)
+    with pytest.raises(BackendError):
+        store.matches_secret("tenant-b", VALUE, seal)
+
+
+def test_an_echoed_secret_covers_a_value_only_when_it_holds_every_form(store):
+    seal = store.seal_secret("tenant-a", VALUE)
+    assert store.covers_secret("tenant-a", VALUE, seal)
+    assert store.covers_secret("tenant-a", TOKEN, seal)
+    assert not store.covers_secret("tenant-a", "Token " + TOKEN, seal)
+    assert not store.covers_secret("tenant-a", basic_value(b"deploy-user:" + TOKEN.encode()), seal)
+    assert not store.covers_secret("tenant-a", "Bearer rotated-secret-value", seal)
+
+
+@pytest.mark.parametrize("change", [{"version": 2}, {"macs": b""}, {"macs": b"m" * 33}, {"macs": b"m" * 160}])
+def test_a_malformed_echoed_secret_seal_cannot_be_verified(store, change):
+    seal = store.seal_secret("tenant-a", VALUE)
+    for check in (store.matches_secret, store.covers_secret):
+        with pytest.raises(TripSealInvalid):
+            check("tenant-a", VALUE, dataclasses.replace(seal, **change))
+
+
+def test_an_echoed_secret_seal_holds_no_form_of_the_secret(store):
+    seal = store.seal_secret("tenant-a", VALUE)
     for form in (VALUE.encode(), TOKEN.encode(), hashlib.sha256(TOKEN.encode()).digest()):
         assert form not in seal.wrapped_key + seal.macs
 
