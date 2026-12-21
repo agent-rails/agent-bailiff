@@ -604,24 +604,31 @@ class WrapsAfter:
         return self.real(key, context)
 
 
-def test_a_sibling_whose_trip_was_not_sealed_is_refused_while_its_secret_is_held(
-    make_custodian, make_decider, state, monkeypatch
-):
+def sibling_issuer(make_decider, state):
     test_custodian_echo.put(state, test_custodian_echo.SIBLING_KEY, DEPLOY_SECRET)
     decider = make_decider(
         bindings=(*test_custodian.DECIDE_BINDINGS, SIBLING_DECIDE_BINDING),
         costs=CostTable(1, {"deploy.service": 1, "deploy.scale": 1}),
     )
 
-    def issue(tool="deploy.service", nonce="n-1"):
-        request = make_request(make_root(), tool=tool, nonce=nonce)
+    def issue(tool="deploy.service", nonce="n-1", task_id="task-1"):
+        request = make_request(make_root(task_id=task_id), tool=tool, nonce=nonce)
         decision = decider.check(request, NOW)
         assert decision.allowed, decision.reason
         return request, decision.clearance
 
-    custodian, token, _ = test_custodian_echo.released(
-        make_custodian, issue, bindings=(*CUSTODIAN_BINDINGS, SIBLING_BINDING)
-    )
+    return issue
+
+
+def released_with_sibling(make_custodian, issue):
+    return test_custodian_echo.released(make_custodian, issue, bindings=(*CUSTODIAN_BINDINGS, SIBLING_BINDING))
+
+
+def test_a_sibling_whose_trip_was_not_sealed_is_refused_while_its_secret_is_held(
+    make_custodian, make_decider, state, monkeypatch
+):
+    issue = sibling_issuer(make_decider, state)
+    custodian, token, _ = released_with_sibling(make_custodian, issue)
     wraps = WrapsAfter(custodian._store._backend.wrap, 1)
     monkeypatch.setattr(custodian._store._backend, "wrap", wraps.wrap)
     test_custodian_echo.echo(custodian, token)
@@ -699,3 +706,85 @@ def test_a_reset_the_docket_did_not_take_keeps_the_trip_and_refuses(make_custodi
     assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
     assert test_custodian_echo.tripped(state) == {}
     assert custodian_reasons(workdir)[-2:] == ["echo_breaker_reset", "ok"]
+
+
+def test_siblings_are_not_tripped_before_the_echoed_secret_is_written_and_the_record_refuses_them(
+    make_custodian, make_decider, state
+):
+    issue = sibling_issuer(make_decider, state)
+    custodian, token, _ = released_with_sibling(make_custodian, issue)
+    claims = custodian._claims
+    real = claims._connection
+    claims._connection = FailingTripWrites(real, sqlite3.SQLITE_FULL, "SQLITE_FULL")
+    test_custodian_echo.echo(custodian, token)
+    assert DEPLOY_KEY in {key for key, _ in claims._pending}
+    assert test_custodian_echo.SIBLING_KEY not in {key for key, _ in claims._pending}
+    request, sibling = issue(tool="deploy.scale", nonce="n-2")
+    assert custodian.release(sibling, request, NOW + 3) == Refused("claims_unavailable")
+    claims._connection = real
+    request, sibling = issue(tool="deploy.scale", nonce="n-3")
+    assert custodian.release(sibling, request, NOW + 4) == Refused("echoed_secret_retired")
+    assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
+
+
+def test_an_echo_past_the_tenant_hold_cap_refuses_the_tenant_until_a_restart(
+    make_custodian, issue, state, monkeypatch, caplog
+):
+    monkeypatch.setattr(custodian_module, "MAX_HOLDS_PER_TENANT", 1)
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
+    wraps = failing_wraps(monkeypatch, custodian, 100)
+    test_custodian_echo.echo(custodian, token)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        echo_rotated(custodian, issue, "n-2")
+        test_custodian_echo.put(state, DEPLOY_KEY, b"Bearer third-secret-value")
+        assert release_next(custodian, issue, "n-3", task_id="task-2") == Refused("claims_unavailable")
+        wraps.failures = 0
+        assert release_next(custodian, issue, "n-4", now=NOW + 5, task_id="task-2") == Refused("claims_unavailable")
+    assert [
+        message for message in test_custodian_echo.custodian_messages(caplog) if "not held or written" in message
+    ] == [
+        f"tenant {TENANT!r} has 1 unsealed echoes held; an echo past them was not held or written, so the tenant's "
+        "credential releases are refused until the custodian restarts"
+    ]
+    restarted = release_next(make_custodian(), issue, "n-5", now=NOW + 6, task_id="task-3")
+    assert isinstance(restarted, Released)
+
+
+def test_a_reset_held_on_the_docket_does_not_hold_another_credential_reset(
+    make_custodian, make_decider, state, workdir, monkeypatch
+):
+    issue = sibling_issuer(make_decider, state)
+    custodian, token, _ = released_with_sibling(make_custodian, issue)
+    test_custodian_echo.echo(custodian, token)
+    assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY, test_custodian_echo.SIBLING_KEY}
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    test_custodian_echo.put(state, test_custodian_echo.SIBLING_KEY, b"Bearer copy-secret-value")
+    real = custodian._docket.append
+    entered = threading.Event()
+    resume = threading.Event()
+
+    def append(entry):
+        if entry.reason == "echo_breaker_reset" and entry.tool == "deploy.service":
+            entered.set()
+            assert resume.wait(10)
+        return real(entry)
+
+    monkeypatch.setattr(custodian._docket, "append", append)
+    deploy_request, deploy_token = issue(nonce="n-2", task_id="task-2")
+    held = threading.Thread(target=custodian.release, args=(deploy_token, deploy_request, NOW + 3))
+    held.start()
+    assert entered.wait(10)
+    request, sibling = issue(tool="deploy.scale", nonce="n-3", task_id="task-3")
+    results = []
+    other = threading.Thread(target=lambda: results.append(custodian.release(sibling, request, NOW + 3)))
+    other.start()
+    other.join(5)
+    done = not other.is_alive()
+    resume.set()
+    for thread in (held, other):
+        thread.join(10)
+        assert not thread.is_alive()
+    assert done
+    assert isinstance(results[0], Released) and results[0].header_value == "Bearer copy-secret-value"
+    assert test_custodian_echo.tripped(state) == {}

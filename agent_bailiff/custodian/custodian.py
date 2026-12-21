@@ -79,6 +79,7 @@ MAX_RECORDED_REFUSALS = 65536
 UNMATCHED_RECORD_LIMIT = 4
 UNMATCHED_LOG_INTERVAL_NS = 10_000_000_000
 TRIP_LOG_IDS = 10
+MAX_HOLDS_PER_TENANT = 256
 REFUSAL_ENTRY = "docket entry for custodian refusal (tenant %r, task %r, op %r, reason %s)"
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,16 @@ class _Hold:
     alert_id: str
     tripped_at: int
     echoes: int = 1
+
+
+@dataclass
+class _Tripped:
+    sample: list[StoreKey] = field(default_factory=list)
+    count: int = 0
+
+    def add(self, keys: tuple[StoreKey, ...]) -> None:
+        self.sample.extend(keys[: TRIP_LOG_IDS - len(self.sample)])
+        self.count += len(keys)
 
 
 @dataclass(frozen=True)
@@ -214,8 +225,9 @@ class Custodian:
         self._unmatched_skipped = ReportedCount(monotonic_ns, UNMATCHED_LOG_INTERVAL_NS)
         self._echo_scanned: dict[tuple[str, str, str, bytes], None] = {}
         self._echo_lock = threading.Lock()
-        self._breaker_lock = threading.Lock()
+        self._breaker_locks: dict[StoreKey, threading.Lock] = {}
         self._holds: dict[str, dict[str, _Hold]] = {}
+        self._blocked: set[str] = set()
         self._holds_lock = threading.Lock()
         self._tenant_locks: dict[str, threading.Lock] = {}
         self._tenant_locks_lock = threading.Lock()
@@ -359,21 +371,33 @@ class Custodian:
         if credential is None:
             self._alert_echo(release, alert_id, now)
             return
-        self._take_hold(credential, release.header_value, alert_id, now)
-        tripped, secret = self._trip_own_echo(credential, release.header_value, alert_id, now, release.entry.op_id)
-        tripped += self._trip_same_secret_rows(release, credential, alert_id, now, secret)
+        held = self._take_hold(credential, release.header_value, alert_id, now)
+        tripped = _Tripped()
+        committed, secret = self._trip_own_echo(credential, release.header_value, alert_id, now, release, tripped)
+        if not (committed or held):
+            self._block_tenant(credential.tenant)
+        if committed:
+            self._trip_same_secret_rows(release, credential, alert_id, now, secret, tripped)
         self._alert_echo(release, alert_id, now)
         self._alert_echo_trips(release, tripped, alert_id, now)
 
     def _trip_own_echo(
-        self, credential: CredentialKey, released: str, alert_id: str, now: int, op_id: str | None
-    ) -> tuple[tuple[StoreKey, ...], EchoedSecretRecord | None]:
+        self,
+        credential: CredentialKey,
+        released: str,
+        alert_id: str,
+        now: int,
+        release: InflightRelease,
+        tripped: _Tripped,
+    ) -> tuple[bool, EchoedSecretRecord | None]:
+        op_id = release.entry.op_id
         committed = False
         try:
             with self._tenant_lock(credential.tenant):
-                tripped, secret = self._commit_echo(credential, released, alert_id, now)
+                keys, secret = self._commit_echo(credential, released, alert_id, now)
             committed = True
-            return tripped, secret
+            tripped.add(keys)
+            return True, secret
         except ClaimsUnavailable:
             logger.error(
                 "echo trip for op %s held pending; credential releases are refused until the claims database is "
@@ -391,7 +415,8 @@ class Custodian:
             )
         finally:
             self._finish_hold(credential.tenant, released, committed)
-        return (credential.store_key,), None
+        tripped.add((credential.store_key,))
+        return False, None
 
     def _commit_echo(
         self, credential: CredentialKey, value: str, alert_id: str, now: int
@@ -403,14 +428,29 @@ class Custodian:
         flags = self._claims.trip_echoes(trips, secret)
         return tuple(trip.store_key for trip, flag in zip(trips, flags, strict=True) if flag), secret
 
-    def _take_hold(self, credential: CredentialKey, value: str, alert_id: str, now: int) -> None:
+    def _take_hold(self, credential: CredentialKey, value: str, alert_id: str, now: int) -> bool:
         with self._holds_lock:
             held = self._holds.setdefault(credential.tenant, {})
             hold = held.get(value)
-            if hold is None:
-                held[value] = _Hold(credential, alert_id, now)
-            else:
+            if hold is not None:
                 hold.echoes += 1
+                return True
+            if len(held) >= MAX_HOLDS_PER_TENANT:
+                return False
+            held[value] = _Hold(credential, alert_id, now)
+            return True
+
+    def _block_tenant(self, tenant: str) -> None:
+        with self._holds_lock:
+            if tenant in self._blocked:
+                return
+            self._blocked.add(tenant)
+        logger.error(
+            "tenant %r has %d unsealed echoes held; an echo past them was not held or written, so the tenant's "
+            "credential releases are refused until the custodian restarts",
+            tenant,
+            MAX_HOLDS_PER_TENANT,
+        )
 
     def _finish_hold(self, tenant: str, value: str, committed: bool) -> None:
         with self._holds_lock:
@@ -453,6 +493,8 @@ class Custodian:
 
     def _refuse_held(self, tenant: str, value: str) -> None:
         with self._holds_lock:
+            if tenant in self._blocked:
+                raise _Refusal("claims_unavailable")
             held = tuple(self._holds.get(tenant, ()))
         if any(forms_intersect(value, secret) for secret in held):
             raise _Refusal("echo_breaker_open")
@@ -469,6 +511,10 @@ class Custodian:
     def _tenant_lock(self, tenant: str) -> threading.Lock:
         with self._tenant_locks_lock:
             return self._tenant_locks.setdefault(tenant, threading.Lock())
+
+    def _breaker_lock(self, key: StoreKey) -> threading.Lock:
+        with self._tenant_locks_lock:
+            return self._breaker_locks.setdefault(key, threading.Lock())
 
     def _write_echo_trips(
         self, trips: tuple[EchoTrip, ...], secret: EchoedSecretRecord | None, op_id: str | None
@@ -527,11 +573,11 @@ class Custodian:
         alert_id: str,
         now: int,
         secret: EchoedSecretRecord | None,
-    ) -> tuple[StoreKey, ...]:
+        tripped: _Tripped,
+    ) -> None:
         guard = (*credential.store_key, credential.generation)
         if not self._mark_echo_scanned(guard):
-            return ()
-        tripped: tuple[StoreKey, ...] = ()
+            return
         after: tuple[str, str] | None = None
         try:
             while True:
@@ -540,9 +586,9 @@ class Custodian:
                 )
                 trips = self._unchanged_echo_trips(credential.tenant, found, alert_id, now)
                 if trips:
-                    tripped += self._write_echo_trips(trips, secret, release.entry.op_id)
+                    tripped.add(self._write_echo_trips(trips, secret, release.entry.op_id))
                 if after is None:
-                    return tripped
+                    return
         except (CredentialUnavailable, BackendError):
             logger.error(
                 "same-secret rows of tenant %r were not checked after the echo of credential %r for target %r; a "
@@ -555,7 +601,6 @@ class Custodian:
         except Exception:
             logger.exception("same-secret trips for op %s failed with an internal error", release.entry.op_id)
         self._forget_echo_scanned(guard)
-        return tripped
 
     def _unchanged_echo_trips(
         self, tenant: str, found: tuple[tuple[StoreKey, bytes, TripSeal], ...], alert_id: str, now: int
@@ -594,16 +639,14 @@ class Custodian:
         with self._echo_lock:
             self._echo_scanned.pop(guard, None)
 
-    def _alert_echo_trips(
-        self, release: InflightRelease, tripped: tuple[StoreKey, ...], alert_id: str, now: int
-    ) -> None:
-        if not tripped:
+    def _alert_echo_trips(self, release: InflightRelease, tripped: _Tripped, alert_id: str, now: int) -> None:
+        if not tripped.count:
             return
-        listed = ", ".join(f"credential {key[1]!r} for target {key[2]!r}" for key in tripped[:TRIP_LOG_IDS])
-        unlisted = len(tripped) - TRIP_LOG_IDS
+        listed = ", ".join(f"credential {key[1]!r} for target {key[2]!r}" for key in tripped.sample)
+        unlisted = tripped.count - len(tripped.sample)
         logger.error(
             "echo breaker of tenant %r tripped after an echo in op %s for %s%s",
-            tripped[0][0],
+            tripped.sample[0][0],
             release.entry.op_id,
             listed,
             f" and {unlisted} more" if unlisted > 0 else "",
@@ -919,7 +962,7 @@ class Custodian:
             if not self._claims.echo_trips_of(*key):
                 self._check_echoed_secrets(key, value, generation)
                 return
-            with self._breaker_lock:
+            with self._breaker_lock(key):
                 trips = self._claims.echo_trips_of(*key)
                 if trips:
                     self._refuse_an_open_breaker(key, value, generation, trips)

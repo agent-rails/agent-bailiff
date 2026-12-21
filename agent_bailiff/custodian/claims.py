@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Iterable
@@ -17,6 +18,8 @@ from agent_bailiff.custodian.files import (
 from agent_bailiff.custodian.store import TripSeal
 
 CLAIMS_LABEL = "claims database"
+MAX_TRIP_GENERATIONS = 4
+MAX_PENDING = 4096
 CLAIMS_UNAVAILABLE = "claims database is unavailable"
 ECHO_TRIPS = """
 CREATE TABLE echo_trips (
@@ -62,12 +65,18 @@ UPSERT_TRIP = (
     "ON CONFLICT (tenant, credential_id, target, generation) DO NOTHING"
 )
 TRIP_WHERE = "WHERE tenant = ? AND credential_id = ? AND target = ?"
+PRUNE_TRIPS = (
+    f"DELETE FROM echo_trips {TRIP_WHERE} AND rowid NOT IN "
+    f"(SELECT rowid FROM echo_trips {TRIP_WHERE} ORDER BY rowid DESC LIMIT {MAX_TRIP_GENERATIONS})"
+)
 SECRET_COLUMNS = "id, tenant, seal_version, wrapped_key, macs, echoed_at, alert_entry"
 INSERT_SECRET = (
     "INSERT INTO echoed_secrets (tenant, seal_version, wrapped_key, macs, echoed_at, alert_entry) "
     "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (wrapped_key) DO NOTHING"
 )
 
+
+logger = logging.getLogger(__name__)
 
 ClaimResult = Literal["claimed", "already_issued", "task_denied"]
 StoreKey = tuple[str, str, str]
@@ -113,6 +122,7 @@ class ClaimsStore:
         self._latched: set[tuple[str, str]] = set()
         self._pending: dict[TripKey, EchoTrip] = {}
         self._pending_secrets: dict[bytes, EchoedSecretRecord] = {}
+        self._overflowed: set[str] = set()
         self._lock = threading.Lock()
 
     @classmethod
@@ -186,10 +196,7 @@ class ClaimsStore:
                 self._pinned.check()
                 flags = self._write_trips(trips, secrets)
             except (sqlite3.Error, OwnedFileError):
-                for trip in trips:
-                    self._pending.setdefault(trip.trip_key, trip)
-                for record in secrets:
-                    self._pending_secrets.setdefault(record.seal.wrapped_key, record)
+                self._hold_pending(trips, secrets)
                 raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
             for trip in trips:
                 self._pending.pop(trip.trip_key, None)
@@ -200,6 +207,7 @@ class ClaimsStore:
     def flush_pending(self) -> None:
         with self._lock:
             if not self._pending and not self._pending_secrets:
+                self._overflowed.clear()
                 return
             try:
                 self._pinned.check()
@@ -208,6 +216,26 @@ class ClaimsStore:
                 raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
             self._pending.clear()
             self._pending_secrets.clear()
+            self._overflowed.clear()
+
+    def _hold_pending(self, trips: tuple[EchoTrip, ...], secrets: tuple[EchoedSecretRecord, ...]) -> None:
+        for trip in trips:
+            if trip.trip_key in self._pending or self._has_room(trip.tenant):
+                self._pending.setdefault(trip.trip_key, trip)
+        for record in secrets:
+            if record.seal.wrapped_key in self._pending_secrets or self._has_room(record.tenant):
+                self._pending_secrets.setdefault(record.seal.wrapped_key, record)
+
+    def _has_room(self, tenant: str) -> bool:
+        if len(self._pending) + len(self._pending_secrets) < MAX_PENDING:
+            return True
+        if tenant not in self._overflowed:
+            self._overflowed.add(tenant)
+            logger.error(
+                "echo state held for the claims database is full; tenant %r releases are refused until it is written",
+                tenant,
+            )
+        return False
 
     def echoed_secrets(self, tenant: str, after: int = 0) -> tuple[EchoedSecretRecord, ...]:
         try:
@@ -225,6 +253,8 @@ class ClaimsStore:
         key = (tenant, credential_id, target)
         try:
             with self._lock:
+                if tenant in self._overflowed:
+                    raise ClaimsUnavailable(CLAIMS_UNAVAILABLE)
                 self._pinned.check()
                 rows = self._connection.execute(
                     f"SELECT tenant, credential_id, target, {TRIP_COLUMNS} FROM echo_trips {TRIP_WHERE}", key
@@ -234,14 +264,15 @@ class ClaimsStore:
             raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
         return _merged(rows, pending)
 
-    def echo_trips(self) -> tuple[EchoTrip, ...]:
+    def echo_trips(self, tenant: str | None = None) -> tuple[EchoTrip, ...]:
+        where, parameters = ("", ()) if tenant is None else ("WHERE tenant = ?", (tenant,))
         try:
             with self._lock:
                 self._pinned.check()
                 rows = self._connection.execute(
-                    f"SELECT tenant, credential_id, target, {TRIP_COLUMNS} FROM echo_trips"
+                    f"SELECT tenant, credential_id, target, {TRIP_COLUMNS} FROM echo_trips {where}", parameters
                 ).fetchall()
-                pending = dict(self._pending)
+                pending = {key: trip for key, trip in self._pending.items() if tenant in (None, trip.tenant)}
         except (sqlite3.Error, OwnedFileError):
             raise ClaimsUnavailable(CLAIMS_UNAVAILABLE) from None
         return _merged(rows, pending)
@@ -291,9 +322,15 @@ class ClaimsStore:
         def write() -> tuple[bool, ...]:
             for record in secrets:
                 self._connection.execute(INSERT_SECRET, _secret_row(record))
-            return tuple(self._connection.execute(UPSERT_TRIP, _trip_row(trip)).rowcount == 1 for trip in trips)
+            return tuple(self._write_trip(trip) for trip in trips)
 
         return _in_transaction(self._connection, write)
+
+    def _write_trip(self, trip: EchoTrip) -> bool:
+        written = self._connection.execute(UPSERT_TRIP, _trip_row(trip)).rowcount == 1
+        if written:
+            self._connection.execute(PRUNE_TRIPS, (*trip.store_key, *trip.store_key))
+        return written
 
 
 def _in_transaction[T](connection: sqlite3.Connection, work: Callable[[], T]) -> T:

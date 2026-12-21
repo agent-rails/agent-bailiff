@@ -956,6 +956,27 @@ def test_generations_read_many_keys_in_one_select_without_decrypting(state, stor
     assert len([statement for statement in statements if statement.startswith("SELECT")]) == 1
 
 
+def test_generations_read_only_the_asked_keys_by_the_primary_key_in_bounded_batches(state, store, monkeypatch):
+    monkeypatch.setattr(credential_store, "SCAN_BATCH", 2)
+    keys = [("tenant-a", f"api-{index}", "deploy.example") for index in range(5)]
+    for key in keys:
+        store.put(*key, SECRET)
+    store.put("tenant-a", "unasked-api", "deploy.example", SECRET)
+    statements = []
+    store._connection.set_trace_callback(statements.append)
+    found = store.generations(keys)
+    store._connection.set_trace_callback(None)
+    selects = [statement for statement in statements if statement.startswith("SELECT")]
+    assert set(found) == set(keys)
+    assert [statement.count("'api-") for statement in selects] == [2, 2, 1]
+    assert not any("unasked-api" in statement for statement in selects)
+    plan = store._connection.execute(
+        "EXPLAIN QUERY PLAN SELECT nonce FROM credentials WHERE (tenant, credential_id, target) IN (VALUES (?, ?, ?))",
+        keys[0],
+    ).fetchall()
+    assert any("sqlite_autoindex_credentials" in str(step[-1]) for step in plan)
+
+
 def test_current_returns_the_generation_and_the_header_value(store):
     store.put(*BINDING, SECRET)
     assert store.current(*BINDING) == (store.get(*BINDING).generation, SECRET.decode())

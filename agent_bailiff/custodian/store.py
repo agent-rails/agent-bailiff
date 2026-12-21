@@ -292,22 +292,22 @@ class CredentialStore:
         return stored.generation, value
 
     def generations(self, keys: Iterable[tuple[str, str, str]]) -> dict[tuple[str, str, str], bytes]:
-        wanted = set(keys)
-        tenants = sorted({key[0] for key in wanted})
-        if not tenants:
-            return {}
-        try:
-            with self._read_lock():
-                self._pinned.check()
-                rows = self._connection.execute(
-                    "SELECT tenant, credential_id, target, nonce FROM credentials "
-                    f"WHERE tenant IN ({', '.join('?' * len(tenants))})",
-                    tenants,
-                ).fetchall()
-        except (sqlite3.Error, OwnedFileError) as exc:
-            raise _read_refusal(exc) from None
-        found = {(tenant, credential_id, target): nonce for tenant, credential_id, target, nonce in rows}
-        return {key: found[key] for key in wanted if key in found}
+        wanted = sorted(set(keys))
+        found: dict[tuple[str, str, str], bytes] = {}
+        for start in range(0, len(wanted), SCAN_BATCH):
+            batch = wanted[start : start + SCAN_BATCH]
+            try:
+                with self._read_lock():
+                    self._pinned.check()
+                    rows = self._connection.execute(
+                        "SELECT tenant, credential_id, target, nonce FROM credentials "
+                        f"WHERE (tenant, credential_id, target) IN (VALUES {', '.join(['(?, ?, ?)'] * len(batch))})",
+                        [part for key in batch for part in key],
+                    ).fetchall()
+            except (sqlite3.Error, OwnedFileError) as exc:
+                raise _read_refusal(exc) from None
+            found.update(((tenant, credential_id, target), nonce) for tenant, credential_id, target, nonce in rows)
+        return found
 
     def seal_trip(self, tenant: str, credential_id: str, target: str, value: str) -> TripSeal:
         key = os.urandom(TRIP_KEY_BYTES)

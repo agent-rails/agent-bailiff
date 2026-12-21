@@ -264,13 +264,11 @@ def put_credential(
 def _refuse_an_echoed_secret(settings: CustodianSettings, store: CredentialStore, tenant: str, value: str) -> None:
     claims = ClaimsStore.open(settings.claims)
     try:
-        trips = claims.echo_trips()
+        trips = claims.echo_trips(tenant)
         secrets = claims.echoed_secrets(tenant)
     finally:
         claims.close()
     for trip in trips:
-        if trip.tenant != tenant:
-            continue
         try:
             echoed = store.matches_trip(*trip.store_key, value, trip.seal)
         except (BackendError, TripSealInvalid):

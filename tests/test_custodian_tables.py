@@ -21,8 +21,9 @@ from agent_bailiff.custodian import (
     TaskRateLimiter,
     files,
 )
+from agent_bailiff.custodian import claims as claims_module
 from agent_bailiff.custodian.bindings import EffectorBinding
-from agent_bailiff.custodian.claims import ECHO_TRIPS, EchoedSecretRecord, EchoTrip
+from agent_bailiff.custodian.claims import ECHO_TRIPS, MAX_TRIP_GENERATIONS, EchoedSecretRecord, EchoTrip
 from agent_bailiff.custodian.files import create_owned
 from agent_bailiff.custodian.store import TripSeal
 
@@ -529,7 +530,11 @@ def test_a_trip_batch_is_one_transaction(state, claims):
     claims._connection.set_trace_callback(statements.append)
     batch = (trip(), trip(SIBLING), trip(OTHER))
     assert claims.trip_echoes(batch) == (True, True, True)
-    assert [statement.split(" ")[0] for statement in statements] == ["BEGIN", "INSERT", "INSERT", "INSERT", "COMMIT"]
+    assert [statement.split(" ")[0] for statement in statements] == [
+        "BEGIN",
+        *(["INSERT", "DELETE"] * 3),
+        "COMMIT",
+    ]
     assert claims.echo_trips() == tuple(sorted(batch, key=lambda item: item.store_key))
 
 
@@ -537,8 +542,54 @@ def test_an_echoed_secret_commits_in_the_transaction_of_its_trips(state, claims)
     statements = []
     claims._connection.set_trace_callback(statements.append)
     assert claims.trip_echoes((trip(), trip(SIBLING)), echoed()) == (True, True)
-    assert [statement.split(" ")[0] for statement in statements] == ["BEGIN", "INSERT", "INSERT", "INSERT", "COMMIT"]
+    assert [statement.split(" ")[0] for statement in statements] == [
+        "BEGIN",
+        "INSERT",
+        *(["INSERT", "DELETE"] * 2),
+        "COMMIT",
+    ]
     assert stored_secrets(state / "claims.db") == [(1, "tenant-a", b"k" * 60, "alert-1")]
+
+
+def test_a_key_keeps_only_its_newest_trip_generations(state, claims):
+    generations = [bytes([index]) * 12 for index in range(MAX_TRIP_GENERATIONS + 3)]
+    for generation in generations:
+        claims.trip_echoes((trip(generation=generation), trip(SIBLING, generation=generation)))
+    kept = sorted(generations[-MAX_TRIP_GENERATIONS:])
+    assert [held.generation for held in claims.echo_trips_of(*KEY)] == kept
+    assert [held.generation for held in claims.echo_trips_of(*SIBLING)] == kept
+    assert claims.trip_echoes((trip(generation=generations[-1], alert_entry="alert-2"),)) == (False,)
+    assert [held.generation for held in claims.echo_trips_of(*KEY)] == kept
+
+
+def test_echo_trips_of_one_tenant_are_filtered_in_the_query(state, claims):
+    claims.trip_echoes((trip(), trip(SIBLING), trip(OTHER)))
+    statements = []
+    claims._connection.set_trace_callback(statements.append)
+    assert claims.echo_trips("tenant-b") == (trip(OTHER),)
+    assert any("WHERE tenant = 'tenant-b'" in statement for statement in statements)
+    assert len(claims.echo_trips()) == 3
+
+
+def test_a_full_pending_map_refuses_the_overflowed_tenant_until_a_flush(state, claims, monkeypatch, caplog):
+    monkeypatch.setattr(claims_module, "MAX_PENDING", 2)
+    real = failing(claims, sqlite3.SQLITE_FULL, "SQLITE_FULL")
+    with pytest.raises(ClaimsUnavailable):
+        claims.trip_echoes((trip(), trip(SIBLING)))
+    for _ in range(2):
+        with pytest.raises(ClaimsUnavailable):
+            claims.trip_echoes((trip(OTHER),), echoed("tenant-b"))
+    assert len(claims._pending) + len(claims._pending_secrets) == 2
+    assert claims.echo_trips_of(*KEY) == (trip(),)
+    with pytest.raises(ClaimsUnavailable):
+        claims.echo_trips_of(*OTHER)
+    assert [record.getMessage() for record in caplog.records].count(
+        "echo state held for the claims database is full; tenant 'tenant-b' releases are refused until it is written"
+    ) == 1
+    claims._connection = real
+    claims.flush_pending()
+    assert claims.echo_trips_of(*OTHER) == ()
+    assert len(stored_trips(state / "claims.db")) == 2
 
 
 def test_an_echoed_secret_written_again_with_another_batch_is_stored_once(state, claims):
