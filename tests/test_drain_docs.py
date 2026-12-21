@@ -14,20 +14,42 @@ from agent_bailiff.webhook.manifests import TIMEOUT_SECONDS
 
 ROOT = Path(__file__).resolve().parent.parent
 DRAIN_DOCS = ["docs/UPGRADE.md", "docs/MANAGED_CLUSTERS.md"]
-DRAIN = re.compile(r"\bwait (\d+) s\b")
+DRAIN = re.compile(r"\b(?:wait|sleep) (\d+)(?: ?(?:seconds|sec|s))?\b", re.IGNORECASE)
 DRAIN_SECONDS = RELEASE_LIFETIME + MAX_SKEW_SECONDS + TIMEOUT_SECONDS
 
 
-def drains(name):
-    return [int(seconds) for seconds in DRAIN.findall((ROOT / name).read_text())]
+SCANNED = sorted(
+    path.relative_to(ROOT).as_posix()
+    for pattern in ("docs/**/*", "README*", "examples/**/*")
+    for path in ROOT.glob(pattern)
+    if path.is_file() and "__pycache__" not in path.parts
+)
+
+
+def drains(text):
+    return [int(seconds) for seconds in DRAIN.findall(text)]
+
+
+def short_drains(text):
+    return [seconds for seconds in drains(text) if seconds < DRAIN_SECONDS]
 
 
 @pytest.mark.parametrize("name", DRAIN_DOCS)
+def test_the_drain_docs_give_a_drain(name):
+    assert drains((ROOT / name).read_text()), name
+
+
+@pytest.mark.parametrize("name", SCANNED)
 def test_every_documented_drain_outlasts_a_release_issued_before_the_suspension(name):
-    waits = drains(name)
-    assert waits, name
-    assert min(waits) >= RELEASE_LIFETIME + MAX_SKEW_SECONDS, (name, waits)
-    assert min(waits) >= DRAIN_SECONDS, (name, waits)
+    assert short_drains((ROOT / name).read_text()) == [], name
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["wait 10 s", "wait 10s", "wait 10 sec", "wait 10 seconds", "sleep 10", "sleep 10s", "Wait 10 seconds"],
+)
+def test_a_short_drain_is_found_in_any_spelling(text):
+    assert short_drains(f"then {text} and apply") == [10]
 
 
 def test_the_upgrade_guide_derives_the_drain_from_the_release_constants():
