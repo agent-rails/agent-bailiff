@@ -249,7 +249,7 @@ def put_credential(
         value = header_value(secret) if isinstance(secret, bytes) else None
         if value is not None:
             _refuse_an_echoed_secret(settings, store, tenant, value)
-        store.put(
+        generation = store.put(
             tenant,
             credential_id,
             target,
@@ -257,8 +257,26 @@ def put_credential(
             accept_unredactable=accept_unredactable,
             accept_broader=accept_broader,
         )
+        if value is not None:
+            _recheck_the_stored_secret(settings, store, (tenant, credential_id, target), value, generation)
     finally:
         store.close()
+
+
+def _recheck_the_stored_secret(
+    settings: CustodianSettings, store: CredentialStore, key: tuple[str, str, str], value: str, generation: bytes
+) -> None:
+    try:
+        _refuse_an_echoed_secret(settings, store, key[0], value)
+    except BaseException:
+        removed = store.delete_generation(*key, generation)
+        logger.error(
+            "the secret put-credential stored for tenant %r credential %r target %r was echoed while it was stored "
+            "or could not be checked after; %s",
+            *key,
+            "it was removed and nothing is stored for it now" if removed else "another secret has replaced it",
+        )
+        raise
 
 
 def _refuse_an_echoed_secret(settings: CustodianSettings, store: CredentialStore, tenant: str, value: str) -> None:

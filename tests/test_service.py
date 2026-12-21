@@ -1488,3 +1488,84 @@ def test_serve_docket_passes_snapshot_every_to_the_sink(deployment, monkeypatch)
     assert seen["snapshot_every"] == 7
     assert seen["free_space_floor"] == 1 << 30
     assert seen["segment_bytes"] == 1 << 27
+
+
+RACING_SECRET = b"Bearer racing-secret-value"
+
+
+def burn_racing(deployment):
+    burn_bound_secret(deployment, RACING_SECRET)
+
+
+def trip_racing(deployment):
+    key = (TENANT, "deploy-api", "t")
+    store = open_bound_store(deployment)
+    try:
+        generation, value = store.current(*key)
+        seal = store.seal_trip(*key, value)
+    finally:
+        store.close()
+    claims = ClaimsStore.open(deployment.custodian / "claims.db")
+    try:
+        claims.trip_echoes((EchoTrip(*key, generation, seal, TRIPPED_AT, "alert-1"),))
+    finally:
+        claims.close()
+
+
+def burn_racing_unverifiably(deployment):
+    seal = burn_bound_secret(deployment, RACING_SECRET)
+    connection = sqlite3.connect(deployment.custodian / "claims.db")
+    connection.execute("UPDATE echoed_secrets SET wrapped_key = ?", (bytes(len(seal.wrapped_key)),))
+    connection.commit()
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("race", "refusal"),
+    [
+        (burn_racing, "the secret was echoed by an upstream (entry alert-1) and is retired"),
+        (trip_racing, "the secret matches credential 'deploy-api' for target 't' whose echo breaker tripped"),
+        (burn_racing_unverifiably, f"echoed-secret record 1 of tenant {TENANT!r} cannot be verified"),
+    ],
+    ids=["burned", "tripped", "unverifiable"],
+)
+def test_put_credential_removes_a_secret_echoed_while_it_was_stored(
+    deployment, capsys, caplog, monkeypatch, race, refusal
+):
+    store_bound(deployment, SECRET)
+    real = CredentialStore.put
+
+    def put_then_race(store, *args, **options):
+        generation = real(store, *args, **options)
+        race(deployment)
+        return generation
+
+    monkeypatch.setattr(CredentialStore, "put", put_then_race)
+    with caplog.at_level(logging.ERROR, logger=run.__name__):
+        assert put_bound_credential(deployment, RACING_SECRET, "deploy-api") == cli.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"put-credential refused: {refusal}" in captured.err
+    assert RACING_SECRET.decode() not in captured.err + caplog.text
+    assert stored_ids(deployment) == ["deploy-api"]
+    assert (
+        f"the secret put-credential stored for tenant {TENANT!r} credential 'deploy-api' target 't' was echoed while "
+        "it was stored or could not be checked after; it was removed and nothing is stored for it now"
+    ) in [record.getMessage() for record in caplog.records]
+
+
+def test_put_credential_keeps_a_secret_another_put_replaced_before_the_recheck(deployment, capsys, monkeypatch):
+    store_bound(deployment, SECRET)
+    real = CredentialStore.put
+
+    def put_then_race(store, *args, **options):
+        generation = real(store, *args, **options)
+        monkeypatch.setattr(CredentialStore, "put", real)
+        real(store, TENANT, "deploy-api", "t", b"Bearer replacing-secret-value")
+        burn_racing(deployment)
+        return generation
+
+    monkeypatch.setattr(CredentialStore, "put", put_then_race)
+    assert put_bound_credential(deployment, RACING_SECRET, "deploy-api") == cli.EXIT_REFUSED
+    capsys.readouterr()
+    assert stored_ids(deployment) == ["deploy-api", "deploy-api"]

@@ -228,7 +228,7 @@ class CredentialStore:
         *,
         accept_unredactable: bool = False,
         accept_broader: bool = False,
-    ) -> None:
+    ) -> bytes:
         if not isinstance(secret, bytes) or not secret:
             raise ValueError("secret must be non-empty bytes")
         value = header_value(secret)
@@ -275,6 +275,19 @@ class CredentialStore:
                 target,
                 BROADER,
             )
+        return nonce
+
+    def delete_generation(self, tenant: str, credential_id: str, target: str, generation: bytes) -> bool:
+        with self._lock:
+            self._pinned.check()
+            try:
+                deleted = self._connection.execute(
+                    "DELETE FROM credentials WHERE tenant = ? AND credential_id = ? AND target = ? AND nonce = ?",
+                    (tenant, credential_id, target, generation),
+                ).rowcount
+            except sqlite3.Error as exc:
+                raise_database_error(f"cannot write the {STORE_LABEL} at {self._pinned.path}", exc)
+        return deleted == 1
 
     def get(self, tenant: str, credential_id: str, target: str) -> StoredCredential:
         stored = self._read_one(tenant, credential_id, target)
