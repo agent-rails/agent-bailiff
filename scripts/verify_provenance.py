@@ -121,7 +121,7 @@ CHECKSUM_TOOL = re.compile(r"sha256sum|shasum", re.IGNORECASE)
 URL = re.compile(r"https://[^\s\"']+")
 FETCH = re.compile(r"\b(?:curl|wget|aria2c|Invoke-WebRequest|iwr)\b")
 CURL_FLAGS = ("--fail", "--silent", "--show-error", "--location", "--tlsv1.2")
-CURL_SHORT_FLAGS = re.compile(r"-[fsSL]*(o?)")
+CURL_SHORT_FLAGS = re.compile(r"-(?=[fsSLo])[fsSL]*(o?)")
 UNREADABLE_FETCH = "cannot read this fetch; write one curl [-fsSL] -o <file> <https URL> command on its own line"
 CHECK_FORM = 'echo "${X_SHA256}  <file>" | sha256sum -c -'
 SUMS_TOOL = r"(?:sha256sum|shasum -a 256) -c -"
@@ -165,10 +165,12 @@ BAD_IMAGE_NAME = "cannot read this image name; write a lowercase path under a ho
 ANY_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}", re.IGNORECASE)
 ANY_DIGEST_PATTERN = "@[sS][hH][aA]256:[0-9a-fA-F]{64}"
 ISSUERS = ("https://token.actions.githubusercontent.com", "https://accounts.google.com")
+GITHUB_OWNER = r"[A-Za-z0-9](?:-?[A-Za-z0-9])*"
+GITHUB_REPOSITORY = r"(?!\.\.?/)[A-Za-z0-9_.-]+"
 WORKFLOW_IDENTITY = re.compile(
-    r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@refs/tags/\{tag\}"
+    rf"https://github\.com/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@refs/tags/\{{tag\}}"
 )
-EMAIL_IDENTITY = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+")
+EMAIL_IDENTITY = re.compile(rf"[A-Za-z0-9_.+-]+@{HOST_NAME}")
 IMAGE_FIELDS = ("issuer", "identity")
 BLOB_FIELDS = ("issuer", "identity", "signature")
 

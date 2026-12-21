@@ -117,14 +117,16 @@ def test_the_repository_policy_loads():
 ISSUERS = f"issuer must be one of {ACTIONS}, {GOOGLE}"
 IDENTITY_FORMS = "identity must be a GitHub workflow URI ending @refs/tags/{tag} or an email-form identity"
 SIGNED_IMAGE = f'[image."{GATEWAY}"]\nissuer = "{ACTIONS}"\nidentity = "{GATEWAY_IDENTITY}"\n'
-SIGNED_BLOB = f'[blob."dl.k8s.io/release"]\nissuer = "{GOOGLE}"\nidentity = "krel-staging@x"\nsignature = "sig-cert"\n'
+SIGNED_BLOB = (
+    f'[blob."dl.k8s.io/release"]\nissuer = "{GOOGLE}"\nidentity = "krel-staging@x.example"\nsignature = "sig-cert"\n'
+)
 
 
 def test_a_policy_with_signed_and_unsigned_entries_parses():
     text = SIGNED_IMAGE + SIGNED_BLOB + '[unsigned]\nimage = ["docker.io/library/python"]\nnpm = ["left-pad"]\n'
     assert verify_provenance.parse_policy(text, "test.toml") == {
         ("image", GATEWAY): Signed(ACTIONS, GATEWAY_IDENTITY, None),
-        ("blob", "dl.k8s.io/release"): Signed(GOOGLE, "krel-staging@x", "sig-cert"),
+        ("blob", "dl.k8s.io/release"): Signed(GOOGLE, "krel-staging@x.example", "sig-cert"),
         ("image", PYTHON_IMAGE): Unsigned(),
         ("npm", "left-pad"): Unsigned(),
     }
@@ -175,9 +177,26 @@ def test_a_policy_is_refused_with_a_reason_that_names_its_source(text, reason):
         (ACTIONS, GATEWAY_IDENTITY.replace("/.github/workflows/", "/"), IDENTITY_FORMS),
         (ACTIONS, "https://github.com/agentgateway/.github/workflows/release.yml@refs/tags/{tag}", IDENTITY_FORMS),
         (ACTIONS, ".*", IDENTITY_FORMS),
-        (GOOGLE, "krel@k8s@x", IDENTITY_FORMS),
-        (GOOGLE, "krel staging@x", IDENTITY_FORMS),
-        (GOOGLE, "{tag}@x", IDENTITY_FORMS),
+        (GOOGLE, "krel@k8s.example@x.example", IDENTITY_FORMS),
+        (GOOGLE, "krel staging@x.example", IDENTITY_FORMS),
+        (GOOGLE, "{tag}@x.example", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/../../.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/./x/.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/a/./.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/a/../.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/-a/b/.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/a-/b/.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/a--b/c/.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/a_b/c/.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/a.b/c/.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (GOOGLE, "a@b", IDENTITY_FORMS),
+        (GOOGLE, "@", IDENTITY_FORMS),
+        (GOOGLE, "x@-", IDENTITY_FORMS),
+        (GOOGLE, "x@.example.com", IDENTITY_FORMS),
+        (GOOGLE, "x@example.com.", IDENTITY_FORMS),
+        (GOOGLE, "x@example..com", IDENTITY_FORMS),
+        (GOOGLE, "x@-example.com", IDENTITY_FORMS),
+        (GOOGLE, "x@example-.com", IDENTITY_FORMS),
     ],
 )
 def test_a_signer_must_name_an_allowed_issuer_and_a_workflow_or_email_identity(issuer, identity, reason):
@@ -185,6 +204,43 @@ def test_a_signer_must_name_an_allowed_issuer_and_a_workflow_or_email_identity(i
     with pytest.raises(CheckError) as caught:
         verify_provenance.parse_policy(text, "test.toml")
     assert str(caught.value) == f"test.toml: image {GATEWAY}: {reason}"
+
+
+@pytest.mark.parametrize(
+    ("issuer", "identity"),
+    [
+        (ACTIONS, "https://github.com/a-b/c.d_e-f/.github/workflows/r.yaml@refs/tags/{tag}"),
+        (ACTIONS, "https://github.com/a/.x/.github/workflows/r.yml@refs/tags/{tag}"),
+        (GOOGLE, "krel-staging+x@k8s-releng-prod.iam.gserviceaccount.com"),
+    ],
+)
+def test_a_signer_identity_in_github_and_dns_grammar_is_accepted(issuer, identity):
+    text = f'[image."{GATEWAY}"]\nissuer = "{issuer}"\nidentity = "{identity}"\n'
+    assert verify_provenance.parse_policy(text, "test.toml")[("image", GATEWAY)].identity == identity
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "curl - -o t https://x.example/v1.0/t",
+        "curl - https://x.example/v1.0/t",
+        "curl -o t - https://x.example/v1.0/t",
+    ],
+)
+def test_a_curl_word_that_is_a_bare_dash_is_not_a_flag(line):
+    assert verify_provenance.curl_fetch(line) is None
+
+
+@pytest.mark.parametrize(
+    ("line", "fetch"),
+    [
+        ("curl -fsSL -o t https://x.example/v1.0/t", ("t", "https://x.example/v1.0/t")),
+        ("curl -fsSLo t https://x.example/v1.0/t", ("t", "https://x.example/v1.0/t")),
+        ("curl -o t https://x.example/v1.0/t", ("t", "https://x.example/v1.0/t")),
+    ],
+)
+def test_curl_short_flags_with_at_least_one_letter_are_read(line, fetch):
+    assert verify_provenance.curl_fetch(line) == fetch
 
 
 def test_every_signer_in_the_policy_names_an_allowed_issuer_and_identity_form():
@@ -319,7 +375,7 @@ def test_the_checker_passes_the_python_image_scan_that_covers_it():
     assert verify_pins.python_errors(path, (ROOT / path).read_text()) == []
 
 
-PAUSE = '[image."registry.k8s.io/pause"]\nissuer = "https://accounts.google.com"\nidentity = "krel-trust@k8s"\n'
+PAUSE = '[image."registry.k8s.io/pause"]\nissuer = "https://accounts.google.com"\nidentity = "krel-trust@k8s.example"\n'
 BUSYBOX = '"docker.io/library/busybox"'
 UNSIGNED = f'[unsigned]\nimage = ["{PYTHON_IMAGE}", {BUSYBOX}]\n'
 POLICY_TEXT = SIGNED_IMAGE + PAUSE + UNSIGNED
@@ -435,15 +491,15 @@ def test_a_changed_signed_image_is_verified_by_digest_against_the_identity_for_i
 def test_a_literal_identity_is_passed_unchanged(repository, cosign):
     commit(repository, {"kubernetes.py": f'PAUSE = "registry.k8s.io/pause:3.10@sha256:{NODE}"\n'})
     assert pull_request(repository) == []
-    assert cosign.argv() == [verify_argv("krel-trust@k8s", GOOGLE, f"registry.k8s.io/pause@sha256:{NODE}")]
+    assert cosign.argv() == [verify_argv("krel-trust@k8s.example", GOOGLE, f"registry.k8s.io/pause@sha256:{NODE}")]
 
 
 def test_a_head_identity_that_looks_like_a_flag_stays_inside_its_flag_value(repository, cosign):
-    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(GATEWAY_IDENTITY, "--output-file@x")})
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(GATEWAY_IDENTITY, "--output-file@x.example")})
     assert pull_request(repository) == []
     assert cosign.argv() == [
         verify_argv(GATEWAY_V181, ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
-        verify_argv("--output-file@x", ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
+        verify_argv("--output-file@x.example", ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
     ]
 
 
@@ -521,13 +577,13 @@ def test_a_renamed_signer_identity_in_head_is_checked_against_both_identities(re
 
 
 def test_an_unsigned_upstream_that_head_marks_signed_is_checked_against_the_head_identity(repository, cosign):
-    signed_python = f'[image."{PYTHON_IMAGE}"]\nissuer = "{ACTIONS}"\nidentity = "python@x"\n'
+    signed_python = f'[image."{PYTHON_IMAGE}"]\nissuer = "{ACTIONS}"\nidentity = "python@x.example"\n'
     commit(
         repository,
         {verify_provenance.POLICY: SIGNED_IMAGE + PAUSE + signed_python + UNSIGNED.replace(f'"{PYTHON_IMAGE}", ', "")},
     )
     assert pull_request(repository) == []
-    assert cosign.argv() == [verify_argv("python@x", ACTIONS, f"python@sha256:{NODE}")]
+    assert cosign.argv() == [verify_argv("python@x.example", ACTIONS, f"python@sha256:{NODE}")]
 
 
 def test_a_signed_image_marked_unsigned_in_head_fails_without_a_probe(repository, cosign):
@@ -639,7 +695,7 @@ def test_a_new_image_whose_unsigned_entry_is_only_in_head_is_probed(repository, 
 
 
 def test_a_new_signed_upstream_only_in_head_needs_a_policy_first_pull_request(repository, cosign):
-    mcp = f'[image."ghcr.io/github/github-mcp-server"]\nissuer = "{ACTIONS}"\nidentity = "mcp@x"\n'
+    mcp = f'[image."ghcr.io/github/github-mcp-server"]\nissuer = "{ACTIONS}"\nidentity = "mcp@x.example"\n'
     commit(
         repository,
         {
@@ -1733,7 +1789,7 @@ def test_a_changed_signed_download_is_fetched_checked_and_verified(
     [call] = cosign.argv()
     assert artifact_argv(call) == [
         "verify-blob",
-        "--certificate-identity=krel-staging@x",
+        "--certificate-identity=krel-staging@x.example",
         f"--certificate-oidc-issuer={GOOGLE}",
         *signature,
     ]
@@ -1767,7 +1823,7 @@ def test_a_download_that_fails_signature_verification_names_the_identity(kubectl
     cosign.install({"verify-blob": 12}, stderr="none of the expected identities matched")
     commit(kubectl, {"tools/Dockerfile": KUBECTL_ADD.format(digest=KUBECTL_SHA)})
     assert pull_request(kubectl) == [
-        f"{KUBECTL} sha256:{KUBECTL_SHA}: no signature by krel-staging@x ({GOOGLE}): cosign exit 12:"
+        f"{KUBECTL} sha256:{KUBECTL_SHA}: no signature by krel-staging@x.example ({GOOGLE}): cosign exit 12:"
         " none of the expected identities matched"
     ]
     assert list(served.temporary.iterdir()) == []
