@@ -292,6 +292,7 @@ Each scan worker now serves one result and is then killed, and on Linux it insta
 - Off Linux, on Linux before 5.9 and under amd64 emulation the filter cannot be installed or checked, and the custodian does not start unless the key is `true`. Workers then run without the filter, with the custodian's file access, and the custodian logs a warning at every start.
 - A worker start now comes with every result. A custodian that ran close to its CPU limit with reused workers may shed results at the 16 admission slots; see the start cost in D30.
 - Run the shipped images, or compile the installed package to bytecode at build time, as they do. Without that a start took 88 to 132 ms of CPU on the CI runners.
+- On Linux with the filter on, workers are forked from one zygote instead of started (D30, amendment: zygote). A tenant whose results failed 3 scans in the last 60 s has its results refused as `response_internal_error` until the oldest failure is 60 s old, and one tenant runs at most 3 scans at once, so a deployment with one tenant uses 3 of the 4 workers.
 
 ### Rollback
 
