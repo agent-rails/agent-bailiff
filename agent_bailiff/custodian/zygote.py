@@ -144,15 +144,25 @@ class Zygote:
         self.generation = generation
         self.forks = 0
         self.started = 0.0
+        self.owed: float | None = None
         self.pidfd = os.pidfd_open(process.pid)
 
-    def request(self, fds: tuple[int, int]) -> int:
+    def request(self, fds: tuple[int, int]) -> None:
         try:
             self.control.sendmsg([FORK], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds).tobytes())])
         except OSError as error:
             raise ZygoteDied(f"refused the fork request: {error.strerror}") from error
-        if not self._readable(START_DEADLINE):
+        self.owed = time.monotonic()
+
+    def reply(self, deadline: float) -> int | None:
+        if self.owed is None:
+            raise ValueError("scan zygote reply awaited without a fork request")
+        stalled = self.owed + START_DEADLINE
+        if not self._readable(max(0.0, min(deadline, stalled) - time.monotonic())):
+            if deadline < stalled:
+                return None
             raise ZygoteDied(f"sent no fork reply within {START_DEADLINE * 1000:.0f} ms")
+        self.owed = None
         reply = self.control.recv(PID.size + 1)
         if not reply:
             raise ZygoteDied("closed its control socket")
@@ -316,7 +326,15 @@ class ZygoteLauncher:
             zygote = self._current_zygote(deadline)
             self._rotate_if_due(zygote)
             try:
-                pid = zygote.request(theirs)
+                if zygote.owed is not None:
+                    self._retire_late(zygote, deadline)
+                zygote.request(theirs)
+                pid = zygote.reply(deadline)
+                if pid is None:
+                    raise ScanWorkerFailed(
+                        "scan zygote sent no fork reply before the caller deadline; "
+                        "the worker will be retired when the reply comes"
+                    )
                 if pid == 0:
                     self._sweep()
                     raise ScanWorkerFailed("scan zygote could not fork a worker")
@@ -330,6 +348,15 @@ class ZygoteLauncher:
             return process, zygote.generation
         finally:
             self._fork_lock.release()
+
+    def _retire_late(self, zygote: Zygote, deadline: float) -> None:
+        late = zygote.reply(deadline)
+        if late is None:
+            raise ScanWorkerFailed("scan zygote still owed an earlier fork reply at the caller deadline")
+        if late:
+            zygote.forks += 1
+            self._forks += 1
+        self._sweep()
 
     def _current_zygote(self, deadline: float) -> Zygote:
         while self._current is None:

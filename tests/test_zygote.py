@@ -40,6 +40,10 @@ HOSTILE = b'{"a": "hostile"}'
 SIGSYS_AT_SCAN = "scan worker closed its output; the child hit the scan filter (unlisted syscall)"
 OVER_BUDGET = "scan worker not used: the tenant is over its scan failure budget"
 SLOW_READY = 0.5
+DEADLINE_SLACK = 0.1
+LATE_REPLY = (
+    "scan zygote sent no fork reply before the caller deadline; the worker will be retired when the reply comes"
+)
 STATS = {
     "failure_rotations",
     "forks",
@@ -445,18 +449,60 @@ def test_pipe_oserror_raises_scan_worker_failed(launchers, monkeypatch, failing)
 def test_slow_zygote_short_caller_deadline_keeps_zygote(launchers):
     launcher = launchers("slow_reply")
     kept = current(launcher)
-    with pytest.raises(
-        ScanWorkerFailed, match="^scan worker fork outlasted the caller deadline; the worker was retired$"
-    ):
+    began = time.monotonic()
+    with pytest.raises(ScanWorkerFailed, match=f"^{LATE_REPLY}$"):
         launched(launcher, budget=0.3)
+    assert time.monotonic() - began < 0.3 + DEADLINE_SLACK
     assert current(launcher) is kept
     assert kept.process.poll() is None
     assert kept.generation == 0
     began = time.monotonic()
     assert ended(launched(launcher)) == 0
     assert time.monotonic() - began < 0.4 + REPLACE_BACKOFF
-    assert launcher.stats()["zygote_starts"] == 1
-    assert launcher.stats()["forks"] == 2
+    stats = launcher.stats()
+    assert stats["zygote_starts"] == 1
+    assert stats["forks"] == 2
+    assert stats["strays_reaped"] == 1
+
+
+def test_stopped_zygote_returns_each_caller_by_its_deadline(launchers, no_child_left):
+    launcher = launchers()
+    kept = current(launcher)
+    outcomes = []
+    lock = threading.Lock()
+
+    def caller():
+        began = time.monotonic()
+        try:
+            launched(launcher, budget=0.5)
+        except ScanWorkerFailed as error:
+            outcome = str(error)
+        else:
+            outcome = "launched"
+        with lock:
+            outcomes.append((time.monotonic() - began, outcome))
+
+    callers = [threading.Thread(target=caller) for _ in range(4)]
+    os.kill(kept.process.pid, signal.SIGSTOP)
+    try:
+        for thread in callers:
+            thread.start()
+        for thread in callers:
+            thread.join()
+    finally:
+        os.kill(kept.process.pid, signal.SIGCONT)
+    assert len(outcomes) == 4
+    assert all(elapsed < 0.5 + DEADLINE_SLACK for elapsed, _ in outcomes), outcomes
+    refusals = [outcome for _, outcome in outcomes]
+    assert refusals.count(LATE_REPLY) == 1
+    assert "launched" not in refusals
+    assert ended(launched(launcher)) == 0
+    assert current(launcher) is kept
+    stats = launcher.stats()
+    assert stats["zygote_starts"] == 1
+    assert stats["forks"] == 2
+    assert stats["strays_reaped"] == 1
+    assert child_pids() - no_child_left == {kept.process.pid}
 
 
 def test_fork_lock_wait_timeout_keeps_zygote(launchers):
@@ -491,8 +537,9 @@ def test_zygote_pidfd_readable_is_death():
     request_read, request_write = os.pipe()
     try:
         os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        dead.request((request_read, request_write))
         with pytest.raises(ZygoteDied, match="^exited$"):
-            dead.request((request_read, request_write))
+            dead.reply(time.monotonic() + WAIT)
     finally:
         os.close(request_read)
         os.close(request_write)
