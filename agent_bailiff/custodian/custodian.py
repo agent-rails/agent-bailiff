@@ -115,11 +115,12 @@ class Refused:
 ReleaseResult = Released | Refused
 
 
-@dataclass(frozen=True)
-class _UnsealedTrip:
-    value: str = field(repr=False)
+@dataclass
+class _Hold:
+    credential: CredentialKey
     alert_id: str
     tripped_at: int
+    echoes: int = 1
 
 
 @dataclass(frozen=True)
@@ -214,8 +215,8 @@ class Custodian:
         self._echo_scanned: dict[tuple[str, str, str, bytes], None] = {}
         self._echo_lock = threading.Lock()
         self._breaker_lock = threading.Lock()
-        self._unsealed: dict[StoreKey, dict[bytes, _UnsealedTrip]] = {}
-        self._unsealed_lock = threading.Lock()
+        self._holds: dict[str, dict[str, _Hold]] = {}
+        self._holds_lock = threading.Lock()
         self._tenant_locks: dict[str, threading.Lock] = {}
         self._tenant_locks_lock = threading.Lock()
         self._secrets_checked: dict[StoreKey, tuple[bytes, int, bool]] = {}
@@ -358,6 +359,7 @@ class Custodian:
         if credential is None:
             self._alert_echo(release, alert_id, now)
             return
+        self._take_hold(credential, release.header_value, alert_id, now)
         tripped, secret = self._trip_own_echo(credential, release.header_value, alert_id, now, release.entry.op_id)
         tripped += self._trip_same_secret_rows(release, credential, alert_id, now, secret)
         self._alert_echo(release, alert_id, now)
@@ -366,24 +368,94 @@ class Custodian:
     def _trip_own_echo(
         self, credential: CredentialKey, released: str, alert_id: str, now: int, op_id: str | None
     ) -> tuple[tuple[StoreKey, ...], EchoedSecretRecord | None]:
+        committed = False
         try:
             with self._tenant_lock(credential.tenant):
-                secret = self._new_echoed_secret(credential.tenant, released, alert_id, now)
-                trips = self._own_echo_trip(credential, released, alert_id, now)
-                return self._write_echo_trips(trips, secret, op_id), secret
+                tripped, secret = self._commit_echo(credential, released, alert_id, now)
+            committed = True
+            return tripped, secret
+        except ClaimsUnavailable:
+            logger.error(
+                "echo trip for op %s held pending; credential releases are refused until the claims database is "
+                "written",
+                op_id,
+            )
         except Exception:
             logger.exception(
-                "echo trip for credential %r for target %r of tenant %r after op %s was not written; its releases "
-                "are refused until it is",
+                "echo trip for credential %r for target %r of tenant %r after op %s was not written; releases of its "
+                "secret in the tenant are refused until it is",
                 credential.credential_id,
                 credential.target,
                 credential.tenant,
                 op_id,
             )
-            with self._unsealed_lock:
-                held = self._unsealed.setdefault(credential.store_key, {})
-                held.setdefault(credential.generation, _UnsealedTrip(released, alert_id, now))
-            return (credential.store_key,), None
+        finally:
+            self._finish_hold(credential.tenant, released, committed)
+        return (credential.store_key,), None
+
+    def _commit_echo(
+        self, credential: CredentialKey, value: str, alert_id: str, now: int
+    ) -> tuple[tuple[StoreKey, ...], EchoedSecretRecord | None]:
+        secret = self._new_echoed_secret(credential.tenant, value, alert_id, now)
+        trips = self._own_echo_trip(credential, value, alert_id, now)
+        if not trips and secret is None:
+            return (), None
+        flags = self._claims.trip_echoes(trips, secret)
+        return tuple(trip.store_key for trip, flag in zip(trips, flags, strict=True) if flag), secret
+
+    def _take_hold(self, credential: CredentialKey, value: str, alert_id: str, now: int) -> None:
+        with self._holds_lock:
+            held = self._holds.setdefault(credential.tenant, {})
+            hold = held.get(value)
+            if hold is None:
+                held[value] = _Hold(credential, alert_id, now)
+            else:
+                hold.echoes += 1
+
+    def _finish_hold(self, tenant: str, value: str, committed: bool) -> None:
+        with self._holds_lock:
+            held = self._holds.get(tenant)
+            hold = None if held is None else held.get(value)
+            if held is None or hold is None:
+                return
+            if committed:
+                del held[value]
+            else:
+                hold.echoes = max(0, hold.echoes - 1)
+            if not held:
+                del self._holds[tenant]
+
+    def _settle_holds(self, tenant: str) -> None:
+        with self._holds_lock:
+            idle = tuple((value, hold) for value, hold in self._holds.get(tenant, {}).items() if not hold.echoes)
+        if not idle:
+            return
+        lock = self._tenant_lock(tenant)
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            for value, hold in idle:
+                self._settle_hold(value, hold)
+        finally:
+            lock.release()
+
+    def _settle_hold(self, value: str, hold: _Hold) -> None:
+        try:
+            self._commit_echo(hold.credential, value, hold.alert_id, hold.tripped_at)
+        except Exception:
+            logger.error(
+                "echo of tenant %r credential %r target %r is still not sealed; releases of its secret stay refused",
+                *hold.credential.store_key,
+                exc_info=True,
+            )
+            return
+        self._finish_hold(hold.credential.tenant, value, True)
+
+    def _refuse_held(self, tenant: str, value: str) -> None:
+        with self._holds_lock:
+            held = tuple(self._holds.get(tenant, ()))
+        if any(forms_intersect(value, secret) for secret in held):
+            raise _Refusal("echo_breaker_open")
 
     def _new_echoed_secret(self, tenant: str, value: str, alert_id: str, now: int) -> EchoedSecretRecord | None:
         for record in self._claims.echoed_secrets(tenant):
@@ -413,38 +485,6 @@ class Custodian:
             )
             return tuple(trip.store_key for trip in trips)
         return tuple(trip.store_key for trip, flag in zip(trips, flags, strict=True) if flag)
-
-    def _write_unsealed_trips(self, key: StoreKey) -> None:
-        with self._unsealed_lock:
-            held = self._unsealed.get(key)
-            if held is None:
-                return
-            try:
-                for generation, unsealed in tuple(held.items()):
-                    self._write_unsealed_trip(CredentialKey(*key, generation), unsealed)
-                    del held[generation]
-            except ClaimsUnavailable:
-                del held[generation]
-                raise
-            finally:
-                if not held:
-                    del self._unsealed[key]
-
-    def _write_unsealed_trip(self, credential: CredentialKey, unsealed: _UnsealedTrip) -> None:
-        tenant = credential.tenant
-        with self._tenant_lock(tenant):
-            try:
-                secret = self._new_echoed_secret(tenant, unsealed.value, unsealed.alert_id, unsealed.tripped_at)
-                trips = self._own_echo_trip(credential, unsealed.value, unsealed.alert_id, unsealed.tripped_at)
-            except Exception:
-                logger.error(
-                    "echo trip for tenant %r credential %r target %r is still not sealed; its releases stay refused",
-                    *credential.store_key,
-                    exc_info=True,
-                )
-                raise _Refusal("echo_breaker_open") from None
-            if trips or secret is not None:
-                self._claims.trip_echoes(trips, secret)
 
     def _own_echo_trip(self, credential: CredentialKey, released: str, alert_id: str, now: int) -> tuple[EchoTrip, ...]:
         tenant, credential_id, target = credential.store_key
@@ -874,7 +914,8 @@ class Custodian:
         key = (binding.tenant, binding.credential_id, binding.target)
         try:
             self._claims.flush_pending()
-            self._write_unsealed_trips(key)
+            self._settle_holds(binding.tenant)
+            self._refuse_held(binding.tenant, value)
             if not self._claims.echo_trips_of(*key):
                 self._check_echoed_secrets(key, value, generation)
                 return

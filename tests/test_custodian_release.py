@@ -12,12 +12,12 @@ import test_custodian
 import test_custodian_echo
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_custodian import CUSTODIAN_BINDINGS, DEPLOY_SECRET, Refused, Released, custodian_entries
-from test_decide import CUSTODIAN_ID, DECIDE_KEY, MAX_PROOF_AGE, NOW, TENANT, Suspension, make_root
+from test_decide import CUSTODIAN_ID, DECIDE_KEY, MAX_PROOF_AGE, NOW, TENANT, Suspension, make_request, make_root
 
 from agent_bailiff.custodian import ClaimsStore, LocalBackend
 from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian.backend import BackendError
-from agent_bailiff.custodian.bindings import BindingTable, BindingTableError, EffectorBinding
+from agent_bailiff.custodian.bindings import BindingTable, BindingTableError, CredentialBinding, EffectorBinding
 from agent_bailiff.custodian.claims import EchoTrip
 from agent_bailiff.custodian.release import (
     RELEASE_FIELDS,
@@ -29,6 +29,7 @@ from agent_bailiff.custodian.release import (
     verify_release,
 )
 from agent_bailiff.custodian.store import trip_context
+from agent_bailiff.decide import CostTable, TargetBinding
 from agent_bailiff.decide.clearance import CLEARANCE_TYP, decode_clearance
 from agent_bailiff.docket.entry import ENTRY_TYP
 from agent_bailiff.signing import Refused as SigningRefused
@@ -560,21 +561,77 @@ def test_an_echo_whose_trip_cannot_be_sealed_keeps_refusing(make_custodian, issu
     assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
 
 
-def test_an_unsealed_echo_refuses_until_its_secret_is_burned_then_only_that_secret(
+def test_an_unsealed_echo_holds_its_secret_after_a_rotation_until_the_secret_is_burned(
     make_custodian, issue, state, monkeypatch
 ):
     custodian, token, _ = test_custodian_echo.released(make_custodian, issue)
     wraps = failing_wraps(monkeypatch, custodian, 100)
     test_custodian_echo.echo(custodian, token)
     test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
-    assert release_next(custodian, issue, "n-2") == Refused("echo_breaker_open")
-    wraps.failures = 0
-    result = release_next(custodian, issue, "n-3", now=NOW + 5)
+    result = release_next(custodian, issue, "n-2")
     assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
-    assert custodian._unsealed == {}
-    assert len(test_custodian_echo.echoed_secrets(state)) == 1
     test_custodian_echo.put(state, DEPLOY_KEY, DEPLOY_SECRET)
-    assert release_next(custodian, issue, "n-4", now=NOW + 6) == Refused("echoed_secret_retired")
+    assert release_next(custodian, issue, "n-3", now=NOW + 5) == Refused("echo_breaker_open")
+    assert test_custodian_echo.echoed_secrets(state) == ()
+    wraps.failures = 0
+    assert release_next(custodian, issue, "n-4", now=NOW + 6) == Refused("echo_breaker_open")
+    assert len(test_custodian_echo.echoed_secrets(state)) == 1
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    result = release_next(custodian, issue, "n-5", now=NOW + 7, task_id="task-2")
+    assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
+    test_custodian_echo.put(state, DEPLOY_KEY, DEPLOY_SECRET)
+    assert release_next(custodian, issue, "n-6", now=NOW + 8, task_id="task-2") == Refused("echoed_secret_retired")
+
+
+SIBLING_DECIDE_BINDING = TargetBinding(
+    TENANT, "deploy.scale", "env/staging/*", "deploy-copy", "copy.example", CUSTODIAN_ID
+)
+SIBLING_BINDING = CredentialBinding(
+    TENANT, "deploy.scale", "env/staging/*", "deploy-copy", "copy.example", "Authorization", False
+)
+
+
+class WrapsAfter:
+    def __init__(self, wrap, successes):
+        self.real = wrap
+        self.successes = successes
+        self.failing = True
+
+    def wrap(self, key, context):
+        if self.failing and self.successes <= 0:
+            raise BackendError("kek backend down")
+        self.successes -= 1
+        return self.real(key, context)
+
+
+def test_a_sibling_whose_trip_was_not_sealed_is_refused_while_its_secret_is_held(
+    make_custodian, make_decider, state, monkeypatch
+):
+    test_custodian_echo.put(state, test_custodian_echo.SIBLING_KEY, DEPLOY_SECRET)
+    decider = make_decider(
+        bindings=(*test_custodian.DECIDE_BINDINGS, SIBLING_DECIDE_BINDING),
+        costs=CostTable(1, {"deploy.service": 1, "deploy.scale": 1}),
+    )
+
+    def issue(tool="deploy.service", nonce="n-1"):
+        request = make_request(make_root(), tool=tool, nonce=nonce)
+        decision = decider.check(request, NOW)
+        assert decision.allowed, decision.reason
+        return request, decision.clearance
+
+    custodian, token, _ = test_custodian_echo.released(
+        make_custodian, issue, bindings=(*CUSTODIAN_BINDINGS, SIBLING_BINDING)
+    )
+    wraps = WrapsAfter(custodian._store._backend.wrap, 1)
+    monkeypatch.setattr(custodian._store._backend, "wrap", wraps.wrap)
+    test_custodian_echo.echo(custodian, token)
+    assert test_custodian_echo.tripped(state) == {}
+    request, sibling = issue(tool="deploy.scale", nonce="n-2")
+    assert custodian.release(sibling, request, NOW + 3) == Refused("echo_breaker_open")
+    wraps.failing = False
+    request, sibling = issue(tool="deploy.scale", nonce="n-3")
+    assert custodian.release(sibling, request, NOW + 4) == Refused("echoed_secret_retired")
+    assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
 
 
 def test_a_secret_echoed_before_a_reset_stays_refused_when_it_is_stored_again(
