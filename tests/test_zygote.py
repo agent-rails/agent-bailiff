@@ -564,6 +564,23 @@ def test_zygote_that_exits_without_reading_the_request_is_death():
         dead.reap()
 
 
+def test_zygote_deaths_between_single_forks_grow_the_backoff_to_its_cap(launchers):
+    launcher = launchers()
+    for _ in range(5):
+        assert ended(launched(launcher)) == 0
+        os.kill(zygote_pid(launcher), signal.SIGKILL)
+        with pytest.raises(ScanWorkerFailed, match=NEW_ZYGOTE):
+            launched(launcher)
+    assert launcher._troubles == 5
+    assert zygote._backoff(launcher._troubles) == REPLACE_BACKOFF * 2**4
+    eventually(lambda: current(launcher) is not None)
+    for _ in range(zygote.STABLE_FORKS - 1):
+        assert ended(launched(launcher)) == 0
+    assert launcher._troubles == 5
+    assert ended(launched(launcher)) == 0
+    assert launcher._troubles == 0
+
+
 def test_fork_failed_reply_keeps_zygote(launchers):
     launcher = launchers("pid_zero")
     kept = current(launcher)

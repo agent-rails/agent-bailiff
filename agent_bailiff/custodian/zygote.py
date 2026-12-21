@@ -39,6 +39,7 @@ WAIT_BUCKETS = 16
 ROTATE_FORKS = 128
 ROTATE_AGE = 60.0
 FAILURE_ROTATION_INTERVAL = 1.0
+STABLE_FORKS = 8
 BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); from agent_bailiff import scan_zygote; "
     "sys.exit(scan_zygote.main(sys.argv[1:]))"
@@ -236,6 +237,7 @@ class ZygoteLauncher:
         self._current: Zygote | None = None
         self._generation = 0
         self._troubles = 0
+        self._stable_forks = 0
         self._building: threading.Thread | None = None
         self._failed_generation = -1
         self._last_failure_rotation = -math.inf
@@ -348,7 +350,9 @@ class ZygoteLauncher:
                 raise ScanWorkerFailed(f"scan zygote {error}; a new zygote is being started") from error
             zygote.forks += 1
             self._forks += 1
-            self._troubles = 0
+            self._stable_forks += 1
+            if self._stable_forks >= STABLE_FORKS:
+                self._troubles = 0
             return process, zygote.generation
         finally:
             self._fork_lock.release()
@@ -412,6 +416,7 @@ class ZygoteLauncher:
         self._zygote_pids.discard(zygote.process.pid)
         self._sweep()
         self._troubles += 1
+        self._stable_forks = 0
         self._request_build(after_death=True)
 
     def _request_build(self, after_death: bool = False) -> bool:
