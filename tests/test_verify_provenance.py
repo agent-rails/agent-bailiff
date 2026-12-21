@@ -2007,17 +2007,38 @@ def test_rotation_probes_a_weekly_slice_that_wraps(week, numbers):
     assert verify_provenance.rotation(list(reversed(pins)), week) == [pins[number] for number in numbers]
 
 
-@pytest.mark.parametrize(("names", "start"), [(12, 0), (12, 3), (11, 7), (6, 2), (25, 1)])
-def test_rotation_probes_every_name_within_its_weeks_however_many_digests_each_has(names, start):
+def probe_keys(pins):
+    return {(verify_provenance.canonical_image(pin.name), pin.digest) for pin in pins}
+
+
+@pytest.mark.parametrize(("names", "start"), [(12, 0), (12, 3), (11, 7), (6, 2), (25, 1), (1, 0), (1, 4)])
+def test_rotation_probes_at_most_the_budget_and_every_digest_within_its_weeks(names, start):
     pins = unsigned_pins(names)
     pins += [Pin("image", pins[0].name, f"2.{number}", f"{number:064x}") for number in range(9)]
-    pins += [Pin("image", "docker.io/" + pins[1].name, "1.0", f"{number + 100:064x}") for number in range(9)]
-    weeks = -(-names // verify_provenance.PROBES_PER_WEEK)
+    pins += [Pin("image", "docker.io/" + pins[-1].name, f"3.{number}", f"{number + 100:064x}") for number in range(9)]
+    pins += [Pin("image", pins[0].name, f"4.{number}", f"{number:064x}") for number in range(9)]
+    total = len(probe_keys(pins))
+    weeks = -(-total // verify_provenance.PROBES_PER_WEEK)
     probed = [verify_provenance.rotation(pins, week) for week in range(start, start + weeks)]
-    canonical = [{verify_provenance.canonical_image(pin.name) for pin in week} for week in probed]
-    assert set().union(*canonical) == {verify_provenance.canonical_image(pin.name) for pin in pins}
-    assert all(len(week) == verify_provenance.PROBES_PER_WEEK for week in canonical)
-    assert {pin for week in probed for pin in week} == set(pins)
+    assert all(len(week) == len(probe_keys(week)) == verify_provenance.PROBES_PER_WEEK for week in probed)
+    assert set().union(*(probe_keys(week) for week in probed)) == probe_keys(pins)
+
+
+def test_rotation_caps_many_tags_under_one_name_at_the_budget():
+    pins = [Pin("image", "library/python", f"3.{number}", f"{number:064x}") for number in range(40)]
+    weeks = [verify_provenance.rotation(pins, week) for week in range(8)]
+    assert all(len(week) == verify_provenance.PROBES_PER_WEEK for week in weeks)
+    assert {pin.digest for week in weeks for pin in week} == {pin.digest for pin in pins}
+
+
+def test_rotation_probes_a_digest_once_however_many_tags_name_it():
+    pins = [Pin("image", name, tag, NODE) for name in ("python", "docker.io/library/python") for tag in ("3", "3.13")]
+    assert verify_provenance.rotation(pins, 0) == [Pin("image", "docker.io/library/python", "3", NODE)]
+
+
+def test_rotation_moves_across_names_before_a_second_digest_of_one_name():
+    pins = unsigned_pins(3) + [Pin("image", "library/image00", "2.0", ARBITRARY)]
+    assert verify_provenance.rotation(pins, 0) == [*unsigned_pins(3), pins[-1]]
 
 
 @pytest.mark.parametrize("count", [1, 5])
