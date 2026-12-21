@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_custodian import CUSTODIAN_BINDINGS, DEPLOY_SECRET, Refused, Released, custodian_entries
 from test_decide import CUSTODIAN_ID, DECIDE_KEY, MAX_PROOF_AGE, NOW, TENANT, Suspension, make_request, make_root
 
-from agent_bailiff.custodian import ClaimsStore, LocalBackend
+from agent_bailiff.custodian import ClaimsStore, ClaimsUnavailable, LocalBackend
 from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.bindings import BindingTable, BindingTableError, CredentialBinding, EffectorBinding
@@ -788,3 +788,23 @@ def test_a_reset_held_on_the_docket_does_not_hold_another_credential_reset(
     assert done
     assert isinstance(results[0], Released) and results[0].header_value == "Bearer copy-secret-value"
     assert test_custodian_echo.tripped(state) == {}
+
+
+def test_a_reset_whose_trips_cannot_be_cleared_is_docketed_once(make_custodian, issue, state, workdir, monkeypatch):
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    real = custodian._claims.clear_echo_trips
+
+    def clear(*args):
+        raise ClaimsUnavailable("claims database is unavailable")
+
+    monkeypatch.setattr(custodian._claims, "clear_echo_trips", clear)
+    for index in range(2, 6):
+        result = release_next(custodian, issue, f"n-{index}", now=NOW + index, task_id=f"task-{index}")
+        assert result == Refused("claims_unavailable")
+    assert custodian_reasons(workdir).count("echo_breaker_reset") == 1
+    monkeypatch.setattr(custodian._claims, "clear_echo_trips", real)
+    result = release_next(custodian, issue, "n-6", now=NOW + 6, task_id="task-6")
+    assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
+    assert test_custodian_echo.tripped(state) == {}
+    assert custodian_reasons(workdir).count("echo_breaker_reset") == 1

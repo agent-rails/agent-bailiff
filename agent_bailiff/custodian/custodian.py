@@ -226,6 +226,7 @@ class Custodian:
         self._echo_scanned: dict[tuple[str, str, str, bytes], None] = {}
         self._echo_lock = threading.Lock()
         self._breaker_locks: dict[StoreKey, threading.Lock] = {}
+        self._resets_recorded: dict[StoreKey, frozenset[bytes]] = {}
         self._holds: dict[str, dict[str, _Hold]] = {}
         self._blocked: set[str] = set()
         self._holds_lock = threading.Lock()
@@ -968,8 +969,7 @@ class Custodian:
                     self._refuse_an_open_breaker(key, value, generation, trips)
                 self._check_echoed_secrets(key, value, generation)
                 if trips:
-                    self._record_echo_reset(key, entry)
-                    self._claims.clear_echo_trips(*key, (trip.generation for trip in trips))
+                    self._reset_echo_breaker(key, entry, trips)
         except ClaimsUnavailable:
             raise _Refusal("claims_unavailable") from None
 
@@ -1026,6 +1026,14 @@ class Custodian:
                         *key,
                     )
                 raise _Refusal("echo_breaker_open")
+
+    def _reset_echo_breaker(self, key: StoreKey, entry: Entry, trips: tuple[EchoTrip, ...]) -> None:
+        generations = frozenset(trip.generation for trip in trips)
+        if self._resets_recorded.get(key) != generations:
+            self._record_echo_reset(key, entry)
+            self._resets_recorded[key] = generations
+        self._claims.clear_echo_trips(*key, generations)
+        del self._resets_recorded[key]
 
     def _record_echo_reset(self, key: StoreKey, entry: Entry) -> None:
         logger.warning("echo breaker reset for tenant %r credential %r target %r: a different secret is stored", *key)
