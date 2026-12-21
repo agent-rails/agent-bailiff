@@ -393,6 +393,29 @@ def test_sweep_kills_live_stray_after_zygote_sigkill(launchers, no_child_left):
     assert zombies() == []
 
 
+def children_of(parent):
+    return [pid for pid in map(int, filter(str.isdigit, os.listdir("/proc"))) if parent_and_state(pid)[0] == parent]
+
+
+def test_worker_adopted_after_the_sweep_lists_children_is_reaped(launchers, no_child_left):
+    launcher = launchers("slow_intermediate")
+    old = zygote_pid(launcher)
+
+    def kill_zygote_once_its_worker_exists():
+        eventually(lambda: any(children_of(intermediate) for intermediate in children_of(old)))
+        os.kill(old, signal.SIGKILL)
+
+    killer = threading.Thread(target=kill_zygote_once_its_worker_exists)
+    killer.start()
+    with pytest.raises(ScanWorkerFailed, match=r"^scan zygote (exited|closed its control socket)" + NEW_ZYGOTE):
+        launched(launcher)
+    killer.join()
+    assert launcher.stats()["strays_reaped"] == 2
+    eventually(lambda: current(launcher) is not None)
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+    assert zombies() == []
+
+
 def test_fork_after_50_intermediate_kills_under_pids_limit_24(launchers, no_child_left):
     limit = os.environ.get("AGENT_BAILIFF_TEST_PIDS_LIMIT")
     if limit is not None:

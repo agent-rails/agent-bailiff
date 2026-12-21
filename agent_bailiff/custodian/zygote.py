@@ -41,6 +41,7 @@ WAIT_SAMPLES = 8192
 ROTATE_FORKS = 128
 ROTATE_AGE = 60.0
 FORK_LIMIT = 256
+SWEEP_PASSES = 3
 AGE_LIMIT = 120.0
 FAILURE_ROTATION_INTERVAL = 1.0
 STABLE_FORKS = 8
@@ -538,11 +539,15 @@ class ZygoteLauncher:
 
     def _sweep(self) -> None:
         began = time.monotonic()
-        with self._children.lock:
-            known = self._children.pids | self._zygote_pids
-        for pid in custodian_children():
-            if pid not in known:
-                self._kill_stray(pid)
+        for _ in range(SWEEP_PASSES):
+            reaped = self._strays
+            with self._children.lock:
+                known = self._children.pids | self._zygote_pids
+            for pid in custodian_children():
+                if pid not in known:
+                    self._kill_stray(pid)
+            if self._strays == reaped:
+                break
         self._sweeps += 1
         self._sweep_max = max(self._sweep_max, time.monotonic() - began)
 
