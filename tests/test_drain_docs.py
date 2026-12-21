@@ -93,3 +93,12 @@ def test_the_upgrade_guide_does_not_call_the_drain_a_completion_of_admitted_writ
     assert "every release issued before the suspension fails webhook verification at any pod" in text
     assert "The 15 s does not mean that Kubernetes writes already admitted have finished" in text
     assert "confirm that no Bailiff write is still in flight" in text
+
+
+def test_the_upgrade_guide_gives_each_control_exit_code_its_effect():
+    section = (ROOT / "docs/UPGRADE.md").read_text().split("### Suspend and drain")[1]
+    assert section.count("this command changed nothing; read the state back") == 2
+    uncertain = "state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome"
+    assert section.count(uncertain) == 2
+    assert "the docket holds no entry" not in section
+    assert ": nothing was suspended." not in section

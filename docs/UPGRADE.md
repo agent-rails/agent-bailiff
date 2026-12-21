@@ -326,8 +326,8 @@ The suspension is in force when `control suspend` exits 0 with `"reason": "suspe
 
 If `control suspend` exits nonzero or `cat` fails, do not roll. `set -e` stops the script at the first failure.
 
-- Exit 1, `agent-bailiff control refused: ...`: nothing was suspended. Fix the cause, such as an empty record (`record_malformed`) or one from a writer control does not pin, and run again.
-- Exit 3, `suspend was applied but its docket entry was not acknowledged`: Bailiff is suspended, but the docket holds no entry for it. Leave the suspension in place, restore the docket sink, and run the same commands again: `control suspend` exits 0 with `already_suspended` and records the entry. Start the 15 s from that read-back.
+- Exit 1, `agent-bailiff control refused: ...`: this command changed nothing; read the state back, since a suspension from an earlier run may still be in force. Fix the cause, such as an empty record (`record_malformed`) or one from a writer control does not pin, and run again.
+- Exit 3, `suspend was applied but its docket entry was not acknowledged`: state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome. Bailiff is suspended, and the docket may or may not hold an entry for it. Leave the suspension in place, restore the docket sink, and run the same commands again: `control suspend` exits 0 with `already_suspended` and records that outcome. Start the 15 s from that read-back.
 
 Resume as decide's uid once the audit is clean:
 
@@ -336,4 +336,4 @@ agent-bailiff control resume --config CONTROL --actor NAME
 test ! -e LEDGER.suspension/suspended
 ```
 
-Bailiff is resumed when `control resume` exits 0 with `"reason": "resumed"`, or `"not_suspended"` if nothing was suspended, and `test` exits 0. Exit 1 changes nothing and Bailiff stays suspended: fix the cause and run again. Exit 3 means the suspension was lifted but the docket holds no entry for it: restore the docket sink and run `control resume` again, which records `not_suspended`.
+Bailiff is resumed when `control resume` exits 0 with `"reason": "resumed"`, or `"not_suspended"` if nothing was suspended, and `test` exits 0. Exit 1: this command changed nothing; read the state back, then fix the cause and run again. Exit 3: state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome. The suspension was lifted, and the docket may or may not hold an entry for it: restore the docket sink and run `control resume` again, which records `not_suspended`.
