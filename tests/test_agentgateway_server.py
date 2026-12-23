@@ -561,6 +561,29 @@ def test_a_tenant_over_its_share_is_shed_with_its_own_detail_while_another_tenan
     ]
 
 
+def test_a_borrower_and_two_tenants_within_their_share_leave_a_victim_no_place_at_four_workers():
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=4, limit=RESPONSE_MAX_CONCURRENT_RPCS)
+    held = [
+        AdmissionCall(admission, tenant=tenant)
+        for tenant, count in (("borrower", 8), ("within-b", 4), ("within-c", 4))
+        for _ in range(count)
+    ]
+    for call in held:
+        assert call.context.asked.wait(5)
+    assert (admission._places._total, admission._places._held) == (
+        16,
+        {"borrower": 8, "within-b": 4, "within-c": 4},
+    )
+    refused = shed(admission, "victim")
+    assert (refused.code, refused.details) == (grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit reached")
+    redactor.release.set()
+    for call in held:
+        call.join()
+    assert [call.code for call in held] == [None] * 16
+    assert "victim" not in {message.mcp_response.decode() for message in redactor.messages}
+
+
 def test_tenant_shed_report_counts_per_tenant(caplog):
     now = [100.0]
     redactor = GatedRedactor()
