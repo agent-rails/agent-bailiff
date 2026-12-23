@@ -118,6 +118,8 @@ WORKFLOW_VERSION = re.compile(r"\s+([A-Z][A-Z0-9_]*)_VERSION: (\S+)")
 WORKFLOW_SHA256 = re.compile(r"\s+([A-Z][A-Z0-9_]*)_SHA256: ([0-9a-f]{64})")
 HEX = re.compile(r"[0-9a-fA-F]{64}")
 CHECKSUM_TOOL = re.compile(r"sha256sum|shasum", re.IGNORECASE)
+CHECKSUM_WORD = re.compile(r"\b(?:sha256sum|shasum)\b", re.IGNORECASE)
+LOCAL_MANIFEST_LINES = ("sha256sum -- *", "printf '%s\\n' \"$SHA256SUMS\" | sha256sum --check --strict")
 URL = re.compile(r"https://[^\s\"']+")
 FETCH = re.compile(r"\b(?:curl|wget|aria2c|Invoke-WebRequest|iwr)\b")
 CURL_FLAGS = ("--fail", "--silent", "--show-error", "--location", "--tlsv1.2")
@@ -670,7 +672,7 @@ def workflow_downloads(path: str, text: str) -> Sites:
             for digest in HEX.findall(DIGEST.sub("", line))
             if digest not in sums.values()
         ]
-    if not sums and CHECKSUM_TOOL.search(text):
+    if not sums and any(CHECKSUM_WORD.search(line) and line.strip() not in LOCAL_MANIFEST_LINES for line in lines):
         errors.append(f"{path}: has sha256sum or shasum but no _VERSION and _SHA256 pair")
     return downloads, errors
 
