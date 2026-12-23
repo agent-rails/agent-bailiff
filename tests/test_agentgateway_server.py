@@ -673,6 +673,49 @@ def test_a_response_check_abandoned_at_its_grant_is_cancelled_unscanned_and_retu
     assert (admission._places._total, admission._slots._free, admission._slots._waiting) == (0, 1, {})
 
 
+def test_a_lone_tenant_is_shed_at_its_ninth_check_at_default_workers_with_eight_places_free(
+    responding, workdir, monkeypatch
+):
+    admissions = []
+
+    class RecordedAdmission(ResponseAdmission):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            admissions.append(self)
+
+    monkeypatch.setattr(server_module, "ResponseAdmission", RecordedAdmission)
+    redactor = GatedRedactor()
+    responding(redactor)
+    socket_path = workdir / "s" / "redactor.sock"
+    [admission] = admissions
+    results = []
+
+    def check():
+        results.append(call(socket_path, CHECK_RESPONSE, tenant_response(), ext_mcp_pb2.McpResponseResult, 20))
+
+    admitted = [threading.Thread(target=check) for _ in range(8)]
+    for thread in admitted:
+        thread.start()
+    deadline = time.monotonic() + 10
+    while admission._places._total < 8 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert admission._places._held == {"tenant-a": 8}
+    with pytest.raises(grpc.RpcError) as refused:
+        call(socket_path, CHECK_RESPONSE, tenant_response(), ext_mcp_pb2.McpResponseResult)
+    assert (refused.value.code(), refused.value.details()) == (
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        "response check limit for the tenant reached",
+    )
+    assert admission._places._total == 8
+    redactor.release.set()
+    for thread in admitted:
+        thread.join(30)
+        assert not thread.is_alive()
+    assert len(results) == 8
+    assert len(redactor.claims) == 9
+    assert len(redactor.messages) == 8
+
+
 class FaultyRedactor:
     def __init__(self, seed):
         self.rng = random.Random(seed)

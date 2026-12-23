@@ -337,8 +337,8 @@ The redactor's 16 admission places are now shared by tenant. Each tenant has a s
 | 16 | 1 | 2 | 14 |
 
 - Before, one tenant could hold all 16 places. Now a tenant past its limit is refused with `RESOURCE_EXHAUSTED` and the detail `response check limit for the tenant reached` while other places are free, after the upstream acted. The agent sees the same JSON-RPC `-32603` as for any other shed, and the client reports `OutcomeUnknown`.
-- A deployment with one tenant that runs more than the last column's checks at once now sheds them. Raise `response_workers` to raise the limit, within the memory budget in [Scan worker processes](AGENTGATEWAY.md#scan-worker-processes).
-- The custodian logs these sheds in a new warning, at most once every 10 seconds, that starts `shed N response checks of tenants over their share` and names up to five tenants with their counts. The warning for a full limit is unchanged.
+- A deployment with one tenant that runs more than the last column's checks at once now sheds them. At the default 4 workers a lone tenant's 9th concurrent check is shed while 8 of the 16 places are free. The shed happens after the upstream acted, so the agent sees `-32603` for a call whose effect may have happened. Raising `response_workers` to 5, 8 or 16 raises the ceiling to 10, 12 or 14, within the memory budget in [Scan worker processes](AGENTGATEWAY.md#scan-worker-processes); 2 workers keep it at 8. Spreading the load across tenants also changes it, since each tenant has its own share.
+- The custodian logs these sheds in a new warning, at most once every 10 seconds, that starts `shed N response checks of tenants over their share` and names up to five tenants with their counts, from the first 16 tenants shed since the last warning; later tenants' sheds are counted together. The warning for a full limit is unchanged.
 - At `response_workers` 1 nothing changes, and the start warning now says tenants are not isolated.
 
 ### Rollback
