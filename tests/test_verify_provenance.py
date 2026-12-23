@@ -189,6 +189,9 @@ def test_a_policy_is_refused_with_a_reason_that_names_its_source(text, reason):
         (ACTIONS, "https://github.com/a--b/c/.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
         (ACTIONS, "https://github.com/a_b/c/.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
         (ACTIONS, "https://github.com/a.b/c/.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
+        (ACTIONS, f"https://github.com/{'a' * 40}/c/.github/workflows/r.yml@refs/tags/{{tag}}", IDENTITY_FORMS),
+        (ACTIONS, f"https://github.com/a/{'c' * 101}/.github/workflows/r.yml@refs/tags/{{tag}}", IDENTITY_FORMS),
+        (ACTIONS, "https://github.com/a/.../.github/workflows/r.yml@refs/tags/{tag}", IDENTITY_FORMS),
         (GOOGLE, "a@b", IDENTITY_FORMS),
         (GOOGLE, "@", IDENTITY_FORMS),
         (GOOGLE, "x@-", IDENTITY_FORMS),
@@ -211,6 +214,7 @@ def test_a_signer_must_name_an_allowed_issuer_and_a_workflow_or_email_identity(i
     [
         (ACTIONS, "https://github.com/a-b/c.d_e-f/.github/workflows/r.yaml@refs/tags/{tag}"),
         (ACTIONS, "https://github.com/a/.x/.github/workflows/r.yml@refs/tags/{tag}"),
+        (ACTIONS, f"https://github.com/{'a-' * 19}a/{'c' * 100}/.github/workflows/r.yml@refs/tags/{{tag}}"),
         (GOOGLE, "krel-staging+x@k8s-releng-prod.iam.gserviceaccount.com"),
     ],
 )

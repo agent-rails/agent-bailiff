@@ -196,8 +196,8 @@ BAD_IMAGE_NAME = "cannot read this image name; write a lowercase path under a ho
 ANY_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}", re.IGNORECASE)
 ANY_DIGEST_PATTERN = "@[sS][hH][aA]256:[0-9a-fA-F]{64}"
 ISSUERS = ("https://token.actions.githubusercontent.com", "https://accounts.google.com")
-GITHUB_OWNER = r"[A-Za-z0-9](?:-?[A-Za-z0-9])*"
-GITHUB_REPOSITORY = r"(?!\.\.?/)[A-Za-z0-9_.-]+"
+GITHUB_OWNER = r"(?=[A-Za-z0-9-]{1,39}/)[A-Za-z0-9](?:-?[A-Za-z0-9])*"
+GITHUB_REPOSITORY = r"(?!\.+/)(?=[A-Za-z0-9_.-]{1,100}/)[A-Za-z0-9_.-]+"
 WORKFLOW_IDENTITY = re.compile(
     rf"https://github\.com/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@refs/tags/\{{tag\}}"
 )
