@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import resource
 import statistics
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import time
 from collections import Counter
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import test_agentgateway_e2e
@@ -53,9 +55,10 @@ from agent_bailiff.adapters.agentgateway.server import (
 )
 from agent_bailiff.client import BailiffClient, GatewayError, Holder, NeedsApproval, OutcomeUnknown, Refused, Result
 from agent_bailiff.custodian import CredentialBinding, CredentialStore, LocalBackend
+from agent_bailiff.custodian import scan_workers as scan_workers_module
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL
 from agent_bailiff.custodian.echo import MARKER, needles, redact
-from agent_bailiff.custodian.scan_workers import ScanWorkers
+from agent_bailiff.custodian.scan_workers import ADDRESS_SPACE_BYTES, SCAN_DEADLINE, ScanWorker, ScanWorkers
 from agent_bailiff.decide import TargetBinding
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 from agent_bailiff.signing import token_hash
@@ -121,6 +124,17 @@ ARMS = (
     ("relay", "echo_4"),
 )
 WORKER_ARMS = {"workers_4": 4, "workers_16": 16, "echo_4": 4}
+FAILING_WORKER = str(Path(__file__).with_name("scan_worker_failing.py"))
+FAILING_TRIGGERS = {"steady": b"", "crash": b"scan-worker-bench-crash", "stall": b"scan-worker-bench-stall"}
+FAILING_RATES = {"1x": 1, "10x": 10}
+NOISY_TENANT_COUNTS = (2, 3, 8)
+STALLING_CLIENTS = 20
+TENANT_RESULT_BYTES = 64 * 1024
+OTHER_TENANTS = tuple(f"tenant-{letter}" for letter in "bcdefghi")
+NORMAL_LOADS = ((8, 2), (4, 4))
+SINGLE_WORKERS = (4, 8, 16)
+SINGLE_CLIENTS = (1, 4, 8, 16, 32)
+ADVERSARIAL_WORKERS = (4, 8)
 SHORT_SWITCH_SECONDS = 0.0005
 SOLO_SCAN_REPEATS = 5
 WAKE_SECONDS = 0.001
@@ -156,6 +170,55 @@ MARKS = (
     "scan_in",
     "handler_out",
 )
+
+
+def tenant_group(name, tenant, clients, kind=None):
+    return {
+        "name": name,
+        "tenant": tenant,
+        "clients": clients,
+        "shape": "text",
+        "size": TENANT_RESULT_BYTES,
+        "match": False,
+        "pause": VICTIM_PAUSE_SECONDS,
+        "trigger": FAILING_TRIGGERS[kind] if kind else b"",
+    }
+
+
+def tenant_arm(workers, groups, failing):
+    return {"workers": workers, "groups": groups, "failing": failing, "solo": failing}
+
+
+def tenant_arms():
+    victim = tenant_group("victim", TENANT, VICTIM["clients"])
+    arms = {}
+    for kind in FAILING_TRIGGERS:
+        for rate, times in FAILING_RATES.items():
+            noisy = tenant_group("noisy", NOISY_TENANT, VICTIM["clients"] * times, kind)
+            arms[f"{kind}_{rate}"] = tenant_arm(4, [victim, noisy], True)
+    for count in NOISY_TENANT_COUNTS:
+        noisy = [
+            tenant_group(f"noisy{index}", OTHER_TENANTS[index], STALLING_CLIENTS, "stall") for index in range(count)
+        ]
+        arms[f"stall_10x_noisy_{count}"] = tenant_arm(4, [victim, *noisy], True)
+    for tenants, clients in NORMAL_LOADS:
+        others = [tenant_group(f"t{index}", OTHER_TENANTS[index], clients) for index in range(tenants - 1)]
+        arms[f"normal_{tenants}x{clients}"] = tenant_arm(4, [tenant_group("victim", TENANT, clients), *others], False)
+    for workers in SINGLE_WORKERS:
+        for clients in SINGLE_CLIENTS:
+            arms[f"single_w{workers}_c{clients}"] = tenant_arm(
+                workers, [tenant_group("victim", TENANT, clients)], False
+            )
+    for workers in ADVERSARIAL_WORKERS:
+        share = RESPONSE_MAX_CONCURRENT_RPCS // workers
+        borrower = tenant_group("a", OTHER_TENANTS[0], STALLING_CLIENTS, "stall")
+        within = [tenant_group(name, OTHER_TENANTS[index], share, "stall") for index, name in enumerate("bc", 1)]
+        arms[f"adversarial_w{workers}_ab"] = tenant_arm(workers, [victim, borrower, within[0]], True)
+        arms[f"adversarial_w{workers}_abc"] = tenant_arm(workers, [victim, borrower, *within], True)
+    return arms
+
+
+TENANT_ARMS = tenant_arms()
 
 
 class TicketUpstream(ThreadingHTTPServer):
@@ -329,9 +392,7 @@ def drive_tenants(connection):
 
 def _drive_tenants(upstream, setting):
     groups = setting["groups"]
-    upstream.reset_groups(
-        {group["name"]: make_document(group["shape"], group["size"], group["match"]) for group in groups}
-    )
+    upstream.reset_groups({group["name"]: tenant_document(group) for group in groups})
     deadline = []
     ready = threading.Barrier(
         sum(group["clients"] for group in groups) + 1,
@@ -386,6 +447,69 @@ def _drive_tenants(upstream, setting):
     assert not failures, failures
     executions = upstream.take()
     return {"calls": calls, "executions": executions, "client": sent, "upstream": upstream.take_times()}
+
+
+def tenant_document(group):
+    document = make_document(group["shape"], group["size"], group["match"])
+    trigger = group.get("trigger", b"")
+    if not trigger:
+        return document
+    assert group["shape"] == "text"
+    return document.replace(b"x" * len(trigger), trigger, 1)
+
+
+def failing_worker_command():
+    package_root = os.path.dirname(os.path.dirname(os.path.dirname(scan_workers_module.__file__)))
+    return (sys.executable, "-I", FAILING_WORKER, package_root, str(ADDRESS_SPACE_BYTES), str(SCAN_DEADLINE))
+
+
+class WorkerStarts:
+    def __init__(self):
+        self.count = 0
+        self.lock = threading.Lock()
+        self.began = time.monotonic()
+        self.usage = self.usages()
+
+    def worker(self):
+        starts = self
+
+        class CountedWorker(ScanWorker):
+            def __init__(self, command):
+                with starts.lock:
+                    starts.count += 1
+                super().__init__(command)
+
+        return CountedWorker
+
+    @staticmethod
+    def usages():
+        return {
+            who: resource.getrusage(scope)
+            for who, scope in (("processor", resource.RUSAGE_SELF), ("reaped", resource.RUSAGE_CHILDREN))
+        }
+
+    def take(self):
+        now = time.monotonic()
+        usage = self.usages()
+        with self.lock:
+            count, self.count = self.count, 0
+        seconds = now - self.began
+        cpu = {
+            who: round(
+                (usage[who].ru_utime + usage[who].ru_stime - self.usage[who].ru_utime - self.usage[who].ru_stime)
+                / seconds,
+                2,
+            )
+            for who in usage
+        }
+        self.began, self.usage = now, usage
+        return {
+            "worker_starts": count,
+            "worker_starts_per_s": round(count / seconds, 1),
+            "processor_cpu_cores": cpu["processor"],
+            "reaped_children_cpu_cores": cpu["reaped"],
+            "processor_rss_mib": rss_mib(os.getpid()),
+        }
 
 
 def _call(instance, setting, ticket):
@@ -495,6 +619,25 @@ class AbortRecorder:
         self.context.abort(code, details)
 
 
+class Gate:
+    def __init__(self, inner, taken, given, refused):
+        self.inner = inner
+        self.taken = taken
+        self.given = given
+        self.refused = refused
+
+    def acquire(self, *args, **kwargs):
+        if self.inner.acquire(*args, **kwargs):
+            self.taken()
+            return True
+        self.refused()
+        return False
+
+    def release(self):
+        self.given()
+        self.inner.release()
+
+
 class TenantAdmission(ResponseAdmission):
     def __init__(self, processor, workers, limit, tenant_of, timeline):
         super().__init__(processor, workers, limit)
@@ -502,24 +645,56 @@ class TenantAdmission(ResponseAdmission):
         self.timeline = timeline
         self.calling = threading.local()
         self.lock = threading.Lock()
+        self.held = Counter()
+        self._admitted = Gate(self._admitted, self.took_place, self.gave_place, self.refused_place)
+        self._scanning = Gate(self._scanning, self.took_slot, lambda: None, lambda: None)
         self.reset()
 
     def reset(self):
         with self.lock:
             self.reached = Counter()
             self.aborted = {}
+            self.sheds = {}
             self.inside = Counter()
             self.peak_inside = Counter()
+            self.peak_held = Counter()
 
     def take(self):
         with self.lock:
             taken = {
                 "reached": dict(self.reached),
                 "aborted": {tenant: dict(counts) for tenant, counts in self.aborted.items()},
+                "sheds": {
+                    tenant: [
+                        {"abort": label, "tenant_held": mine, "total_held": total, "count": count}
+                        for (label, mine, total), count in sorted(counts.items())
+                    ]
+                    for tenant, counts in self.sheds.items()
+                },
                 "peak_inside": dict(self.peak_inside),
+                "peak_held": dict(self.peak_held),
             }
         self.reset()
         return taken
+
+    def took_place(self):
+        self.timeline.mark(self.calling.ticket, "admitted")
+        with self.lock:
+            self.held[self.calling.tenant] += 1
+            self.peak_held[self.calling.tenant] = max(
+                self.peak_held[self.calling.tenant], self.held[self.calling.tenant]
+            )
+
+    def gave_place(self):
+        with self.lock:
+            self.held[self.calling.tenant] -= 1
+
+    def refused_place(self):
+        with self.lock:
+            self.calling.holding = (self.held[self.calling.tenant], self.held.total())
+
+    def took_slot(self):
+        self.timeline.mark(self.calling.ticket, "scan_in")
 
     def check_response(self, message, context):
         tenant = self.tenant_of(message)
@@ -527,6 +702,7 @@ class TenantAdmission(ResponseAdmission):
             return super().check_response(message, context)
         ticket = self.timeline.ticket_of(message)
         self.calling.ticket = ticket
+        self.calling.tenant = tenant
         self.timeline.mark(ticket, "handler_in")
         with self.lock:
             self.reached[tenant] += 1
@@ -539,16 +715,11 @@ class TenantAdmission(ResponseAdmission):
             with self.lock:
                 self.inside[tenant] -= 1
 
-    def _wait_to_scan(self, context):
-        self.timeline.mark(self.calling.ticket, "admitted")
-        scanning = super()._wait_to_scan(context)
-        if scanning:
-            self.timeline.mark(self.calling.ticket, "scan_in")
-        return scanning
-
     def abort(self, tenant, label):
         with self.lock:
             self.aborted.setdefault(tenant, Counter())[label] += 1
+            if label.startswith("RESOURCE_EXHAUSTED"):
+                self.sheds.setdefault(tenant, Counter())[(label, *self.calling.holding)] += 1
 
 
 class RelayCounts:
@@ -675,8 +846,8 @@ class IdleStrings:
 def started_scan_workers():
     started = []
 
-    def start(count):
-        workers = ScanWorkers(count)
+    def start(count, command=None):
+        workers = ScanWorkers(count, command=command)
         started.append(workers)
         workers.start()
         return workers
@@ -767,6 +938,8 @@ def summarize_tenant(group, calls, executions, admission, marks):
         "not_reached_handler": executed - reached,
         "handler_aborts": admission["aborted"].get(tenant, {}),
         "peak_inside_handler": admission["peak_inside"].get(tenant, 0),
+        "peak_places_held": admission["peak_held"].get(tenant, 0),
+        "shed_holdings": admission["sheds"].get(tenant, []),
         "stages": stage_times(calls, marks),
         "failed_last_mark": last_marks(calls, marks),
     }
@@ -1167,6 +1340,223 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
     assert not [form for form in needles(SECRET) if form in recorded_text]
     BENCHMARKS.mkdir(exist_ok=True)
     path = BENCHMARKS / f"redactor-gateway-two-tenant-{redactor_path}-{scan}-run-{run}-{now:%Y-%m-%d}.local.json"
+    path.write_text(recorded_text)
+    assert not [phase for phase in phases.values() if phase["duplicate_executions"]]
+    assert not [
+        tenant
+        for phase in phases.values()
+        for tenant in phase["tenants"].values()
+        if "result_wrong" in tenant["outcomes"]
+    ]
+
+
+@bench
+@pytest.mark.parametrize("run", [1, 2, 3])
+@pytest.mark.parametrize("arm", sorted(TENANT_ARMS))
+def test_tenants_through_agentgateway(
+    binary,
+    workdir,
+    private,
+    state,
+    make_decider,
+    make_custodian,
+    started_scan_workers,
+    monkeypatch,
+    run,
+    arm,
+):
+    setting = TENANT_ARMS[arm]
+    groups = setting["groups"]
+    worker_count = setting["workers"]
+    others = sorted({group["tenant"] for group in groups} - {TENANT})
+    allowance = IssuerAllowance(
+        tenants={tenant: TenantAllowance(principals={PRINCIPAL}) for tenant in (TENANT, *others)},
+        max_budget=TENANT_BUDGET,
+        max_depth=4,
+    )
+    monkeypatch.setattr(test_custodian, "trust_policy", lambda: IssuerTrustPolicy({ISSUER_ID: allowance}))
+    store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
+    for tenant in others:
+        store.put(tenant, "deploy-api", "deploy.example", DEPLOY_SECRET)
+    store.close()
+    starts = WorkerStarts()
+    monkeypatch.setattr(scan_workers_module, "ScanWorker", starts.worker())
+    result_strings = started_scan_workers(worker_count, failing_worker_command() if setting["failing"] else None)
+    custodian = make_custodian(
+        result_strings=result_strings,
+        rate_limit=TENANT_BUDGET,
+        bindings=(
+            *CUSTODIAN_BINDINGS,
+            *(
+                CredentialBinding(
+                    tenant, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", "Authorization", False
+                )
+                for tenant in others
+            ),
+        ),
+    )
+    decider = make_decider(
+        bindings=(
+            *DECIDE_BINDINGS,
+            *(
+                TargetBinding(tenant, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID)
+                for tenant in others
+            ),
+        )
+    )
+
+    def tenant_of(message):
+        if message.method != TOOLS_CALL:
+            return None
+        value = message.metadata_context.fields.get(CLEARANCE_KEY)
+        slot = custodian._inflight._slots.get(token_hash(value.string_value)) if value is not None else None
+        return "unmatched" if slot is None else slot.reservation.tenant
+
+    admissions = []
+
+    def admit(processor, workers, limit):
+        admissions.append(TenantAdmission(processor, workers, limit, tenant_of, timeline))
+        return admissions[0]
+
+    timeline = Timeline()
+    monkeypatch.setattr(server_module, "ResponseAdmission", admit)
+    decide = StagedProcessor(DecideProcessor(decider, ROUTES, clock=lambda: NOW), timeline, "decide")
+    releases = TimedProcessor(
+        StagedProcessor(
+            CustodianProcessor(custodian, ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW + 1), timeline, "custodian"
+        )
+    )
+    redactor = CountingRedactor(RedactorProcessor(custodian, clock=lambda: NOW + 2))
+    sockets = {name: workdir / name[0] / f"{name}.sock" for name in ("decide", "custodian", "redactor")}
+    servers = [
+        ProcessorServer(request_handlers(decide), sockets["decide"], private("decide-grpc"), gateway_uid=os.geteuid()),
+        ProcessorServer(
+            request_handlers(releases), sockets["custodian"], private("custodian-grpc"), gateway_uid=os.geteuid()
+        ),
+        response_server(
+            redactor, sockets["redactor"], private("redactor-grpc"), gateway_uid=os.geteuid(), workers=worker_count
+        ),
+    ]
+    (admission,) = admissions
+    connection = driver = gateway = None
+    phases = {}
+    try:
+        for server in servers:
+            server.start()
+        recorded = host()
+        connection, driver = start_driver(drive_tenants)
+        upstream_url = receive(connection, driver, DRIVER_REPLY_SECONDS)
+        config = gateway_config(
+            sockets["decide"], sockets["custodian"], upstream_url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
+        )
+        admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
+        config["config"] = {
+            "adminAddr": f"127.0.0.1:{admin}",
+            "statsAddr": f"127.0.0.1:{stats}",
+            "readinessAddr": f"127.0.0.1:{readiness}",
+        }
+        expected = GatewayExpectations(
+            sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+        )
+        assert validate_gateway_config(config, expected) == ()
+        gateway = Gateway(binary, config, workdir)
+        url = f"http://127.0.0.1:{gateway.port}/mcp"
+        gateway_log = GatewayLog(gateway.log_path)
+        schedule = [("solo", SOLO_SECONDS, groups[:1])] if setting["solo"] else []
+        for phase, seconds, phase_groups in (*schedule, ("contended", CONTENDED_SECONDS, groups)):
+            releases.take()
+            admission.take()
+            timeline.take()
+            gateway_log.take()
+            starts.take()
+            connection.send({"url": url, "tag": f"{phase}{run}", "seconds": seconds, "groups": phase_groups})
+            measured = receive(connection, driver, DRIVER_REPLY_SECONDS)
+            wait_drained(redactor)
+            counted = admission.take()
+            timed = releases.take()
+            marks = timeline.take()
+            for ticket, (began, ended) in measured["client"].items():
+                marks.setdefault(ticket, {}).update(client_sent=began, client_done=ended)
+            for ticket, (received, written) in measured["upstream"].items():
+                marks.setdefault(ticket, {}).update(upstream_received=received, upstream_written=written)
+            phases[phase] = {
+                "seconds": seconds,
+                "duplicate_executions": sum(count - 1 for count in measured["executions"].values()),
+                "release_p50_ms": percentile(timed, 50),
+                "release_p99_ms": percentile(timed, 99),
+                "inflight_left": len(custodian._inflight._slots),
+                "unmatched_reached_handler": counted["reached"].get("unmatched", 0),
+                **starts.take(),
+                "gateway_log": gateway_log.take(),
+                "tenants": {
+                    group["name"]: summarize_tenant(
+                        group, measured["calls"][group["name"]], measured["executions"], counted, marks
+                    )
+                    for group in phase_groups
+                },
+            }
+        connection.send(None)
+        driver.join(DRIVER_EXIT_SECONDS)
+        assert driver.exitcode == 0
+    finally:
+        if driver is not None:
+            stop_driver(connection, driver)
+        if gateway is not None:
+            gateway.stop()
+        for server in servers:
+            server.close()
+    now = datetime.now(UTC)
+    baseline = {
+        "recorded_at": now.isoformat(timespec="seconds"),
+        "host": recorded,
+        "measured_at": (
+            "tenants calling a non-idempotent create_ticket tool through agentgateway v1.8.1 at the same time; "
+            "decide, custodian, redactor and the docket sink share the test process; the upstream runs in the client "
+            "process and picks the result by group; every group sends 64 KiB text results with a pause between calls"
+        ),
+        "arm": arm,
+        "run": run,
+        "groups": [{key: value for key, value in group.items() if key != "trigger"} for group in groups],
+        "stalling_or_crashing": {group["name"]: group["trigger"].decode() for group in groups if group["trigger"]},
+        "scan_workers": (
+            "the production scan worker with a hook that kills the worker on the crash marker and sleeps past the "
+            "scan deadline on the stall marker"
+            if setting["failing"]
+            else "the production scan worker"
+        ),
+        "workers": worker_count,
+        "admission_limit": RESPONSE_MAX_CONCURRENT_RPCS,
+        "grpc_threads": RESPONSE_GRPC_THREADS,
+        "client_timeout_s": CLIENT_TIMEOUT_SECONDS,
+        "worker_starts": (
+            "scan worker processes started from the start of the phase until it drained, pool starts excluded; "
+            "processor_cpu_cores is the CPU time of the process that runs decide, the custodian and the redactor "
+            "over the same span, divided by the span; reaped_children_cpu_cores is the same for child processes "
+            "reaped in the span; processor_rss_mib is that process's resident set when the phase drained"
+        ),
+        "reached_handler": "CheckResponse calls for the tenant that entered the redactor's admission handler",
+        "not_reached_handler": (
+            "upstream executions minus reached_handler: results refused or lost before the handler ran, "
+            "by the gRPC server's concurrent call limit or by the gateway; the two are not told apart"
+        ),
+        "handler_aborts": "calls the admission handler aborted, by status and detail; the shed is RESOURCE_EXHAUSTED",
+        "peak_inside_handler": "most calls of the tenant inside the admission handler at once, queued or scanning",
+        "peak_places_held": "most admission places the tenant held at once",
+        "shed_holdings": (
+            "each shed by its abort and by the places the tenant and all tenants held when it was refused, "
+            "with how many sheds saw that holding"
+        ),
+        "stages": (
+            "for calls that returned a result, the time between two marks of the same call; claim ends when the call "
+            "holds an admission place; scan_queue is the wait for a scan slot; scan ends when the handler returns"
+        ),
+        "failed_last_mark": "for calls that returned no result, the last mark before client_done that was recorded",
+        "phases": phases,
+    }
+    recorded_text = json.dumps(baseline, indent=2) + "\n"
+    assert not [form for form in needles(SECRET) if form in recorded_text]
+    BENCHMARKS.mkdir(exist_ok=True)
+    path = BENCHMARKS / f"redactor-gateway-tenants-{arm}-run-{run}-{now:%Y-%m-%d}.local.json"
     path.write_text(recorded_text)
     assert not [phase for phase in phases.values() if phase["duplicate_executions"]]
     assert not [
