@@ -675,7 +675,7 @@ On an echo the custodian:
 
 1. Holds the echoed value in memory for the tenant (see below), then seals a trip for the echoed credential and, unless a record of the tenant already covers every form of the value, an echoed-secret record (see Seal format below). If a record of the tenant cannot be verified, or the tenant already has 1,024 records, it writes neither and keeps the hold. It writes both to the claims database in one transaction, and drops the hold when that transaction commits.
 2. Only after that commit, reads the tenant's other stored credentials in batches of 1,000 rows, ordered by credential id and target. It seals a trip for each one that holds the same secret and writes each batch's trips in one transaction.
-3. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry for the echo, however many credentials it tripped, whose `parent_entry` is that echo alert.
+3. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry for the echo, however many credentials it tripped, whose `parent_entry` is that echo alert. A repeat echo whose credential's trip is already written or held writes its own pair too, so every `credential_echo` of a stored credential the echo trips has a trip alert. An echo of a credential that is no longer stored, or whose stored secret has changed, trips nothing and writes only its `credential_echo`.
 4. Logs one ERROR for the echo, naming the tenant, the credential id and target of at most 10 tripped credentials, and the count of the rest.
 
 The hold is keyed by the tenant and the echoed value, not by the stored row, and the custodian takes it before it seals anything. While it is held, every credential release of the tenant whose stored secret shares a form with the held value is refused as `echo_breaker_open`, whatever row holds it. A hold drops only when its trip and record commit. Storing a different secret under the row, and then the echoed one again, does not drop it.
@@ -760,10 +760,10 @@ Matching is exact because a provider compares a secret byte for byte. Normalizin
 - `put-credential` runs in its own process and cannot see the custodian's holds. Only while the custodian's key encryption key backend or claims database write is failing, so that the record is not written, it can accept the held secret under any credential of the tenant. The running custodian still refuses its releases by the hold; a restart before the record commits loses the hold, and the stored secret is released ([#344](https://github.com/agent-rails/agent-bailiff/issues/344)).
 - An echo past a tenant's 256 holds that also fails to commit is not recorded. Its tenant is refused until its holds are written, then its secret is released again until its next echo.
 - The sibling scan runs only after the echoed credential's trip and record commit. When that commit fails, the other credentials holding the secret are refused by the hold and then by the record, but get no trip: neither the trip alert nor `check-credentials` names them.
-- A held echo that a later release writes gets no new alert; the echo's alerts were written at the echo. A new echo of the same secret that races that write can find its trip already written and then writes its `credential_echo` alert but no trip alert of its own.
+- A held echo that a later release writes gets no new alert; the echo's alerts were written at the echo.
 - A crash before the echoed credential's trip commits records no trip and no echo alert. A crash after it and before the alerts leaves trips the docket does not show; the batches not yet written are tripped only by a later echo of the secret.
 - A scan that fails part way keeps the trips of the batches written before it. The custodian logs that the rows were not checked, and a later echo of the secret scans them again.
-- While the echoed credential's trip cannot be written, each further echo of it writes another trip alert.
+- Each further echo of a tripped credential writes another trip alert, whether its trip is written or held.
 - A credential stored again between the check before the commit and the commit keeps a trip at a stale generation; its next release clears it by MAC compare and records a reset.
 - The same secret stored under another tenant.
 - More than one custodian: trips are per claims database (D24).

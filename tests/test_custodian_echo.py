@@ -31,6 +31,7 @@ from agent_bailiff.client.client import REFUSAL_REASONS
 from agent_bailiff.custodian import ClaimsStore, CredentialStore, CustodianConfig, LocalBackend, credential_context
 from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian import store as store_module
+from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.config import (
     DEFAULT_INFLIGHT_MAX,
     DEFAULT_INFLIGHT_MAX_BYTES,
@@ -1116,7 +1117,16 @@ def test_a_clean_result_trips_nothing(make_custodian, issue, state, workdir):
     assert echo_reasons(workdir) == ["ok"]
 
 
-def test_concurrent_echoes_of_one_release_write_one_trip_entry(make_custodian, issue, state, workdir):
+def echo_alert_pairs(workdir):
+    entries = custodian_entries(workdir)
+    echoes = sorted(entry.entry_id for entry in entries if entry.reason == "credential_echo")
+    trips = sorted(entry.parent_entry for entry in entries if entry.reason == "echo_breaker_tripped")
+    return echoes, trips
+
+
+def test_concurrent_echoes_of_one_release_write_one_trip_row_and_a_trip_alert_per_echo(
+    make_custodian, issue, state, workdir
+):
     custodian, token, _ = released(make_custodian, issue)
     held = custodian.claim_response(token, 0, NOW + 2)
     threads = 8
@@ -1133,8 +1143,29 @@ def test_concurrent_echoes_of_one_release_write_one_trip_entry(make_custodian, i
         worker.join(10)
         assert not worker.is_alive()
     assert list(tripped(state)) == [DEPLOY_KEY]
-    reasons = echo_reasons(workdir)
-    assert (reasons.count("credential_echo"), reasons.count("echo_breaker_tripped")) == (threads, 1)
+    echoes, trips = echo_alert_pairs(workdir)
+    assert len(echoes) == threads
+    assert trips == echoes
+
+
+def test_every_repeat_echo_of_a_held_or_written_trip_writes_its_own_trip_alert(
+    make_custodian, issue, workdir, monkeypatch
+):
+    custodian, token, _ = released(make_custodian, issue)
+    held = custodian.claim_response(token, 0, NOW + 2)
+    real = custodian._commit_echo
+
+    def failing_commit(*args):
+        raise BackendError("kek backend down")
+
+    monkeypatch.setattr(custodian, "_commit_echo", failing_commit)
+    custodian._trip_echo_breaker(held, "alert-held", NOW + 2)
+    monkeypatch.setattr(custodian, "_commit_echo", real)
+    custodian._trip_echo_breaker(held, "alert-first", NOW + 2)
+    custodian._trip_echo_breaker(held, "alert-repeat", NOW + 3)
+    echoes, trips = echo_alert_pairs(workdir)
+    assert echoes == ["alert-first", "alert-held", "alert-repeat"]
+    assert trips == echoes
 
 
 def test_an_echo_trips_every_row_of_the_tenant_holding_the_same_secret(make_custodian, issue, state):

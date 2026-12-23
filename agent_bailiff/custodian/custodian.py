@@ -440,8 +440,8 @@ class Custodian:
         trips = self._own_echo_trip(credential, value, alert_id, now)
         if not trips and secret is None:
             return (), None
-        flags = self._claims.trip_echoes(trips, secret)
-        return tuple(trip.store_key for trip, flag in zip(trips, flags, strict=True) if flag), secret
+        self._claims.trip_echoes(trips, secret)
+        return tuple(trip.store_key for trip in trips), secret
 
     def _take_hold(self, credential: CredentialKey, value: str, alert_id: str, now: int) -> bool:
         with self._holds_lock:
