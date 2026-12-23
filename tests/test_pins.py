@@ -303,12 +303,56 @@ def test_a_token_grant_the_reader_cannot_read_is_refused(old, new, line):
         token_grants(text)
 
 
+RELEASE_PATH = RELEASE.relative_to(ROOT).as_posix()
+
+
+SIGN_OR_PUBLISH_ACTIONS = re.compile(r"pypa/gh-action-pypi-publish|actions/attest")
+PUBLISH_COMMANDS = re.compile(r"\b(?:uv|hatch|poetry|flit|pdm) publish\b|\btwine\b")
+
+
+def sign_or_publish_files(root):
+    found = []
+    for path in sorted((root / ".github").rglob("*")):
+        if not path.is_file():
+            continue
+        name = path.relative_to(root).as_posix()
+        text = path.read_text().lower()
+        if PUBLISH_COMMANDS.search(text) or (SIGN_OR_PUBLISH_ACTIONS.search(text) and name != RELEASE_PATH):
+            found.append(name)
+    return found
+
+
 def test_only_the_release_workflow_signs_or_publishes():
-    for path in WORKFLOWS:
-        text = path.read_text()
-        assert "uv publish" not in text and "twine" not in text, path.name
-        if path != RELEASE:
-            assert "pypa/gh-action-pypi-publish" not in text and "actions/attest" not in text, path.name
+    """A tripwire for a sign or publish step outside release.yml, not the boundary that stops one.
+
+    The boundaries are the token scopes checked above, which leave every other job without
+    id-token or attestations write, and the PyPI trusted publisher, which accepts only
+    release.yml running in the pypi environment.
+    """
+    assert sign_or_publish_files(ROOT) == []
+
+
+RELEASE_STEPS = "      - uses: actions/attest@x\n      - uses: pypa/gh-action-pypi-publish@x\n"
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        (".github/actions/pub/action.yml", "runs:\n  steps:\n    - uses: pypa/gh-action-pypi-publish@x\n"),
+        (".github/actions/sign/action.yaml", "runs:\n  steps:\n    - uses: Actions/Attest@x\n"),
+        (".github/workflows/x.yaml", "    steps:\n      - uses: ACTIONS/ATTEST-BUILD-PROVENANCE@x\n"),
+        (".github/workflows/ci.yml", "    steps:\n      - uses: PyPA/gh-action-pypi-publish@x\n"),
+        (".github/workflows/ci.yml", "    steps:\n      - run: hatch publish\n"),
+        (".github/workflows/release.yml", f"{RELEASE_STEPS}      - run: Twine upload dist/*\n"),
+    ],
+)
+def test_a_sign_or_publish_step_outside_the_release_workflow_is_found(tmp_path, path, text):
+    (tmp_path / RELEASE_PATH).parent.mkdir(parents=True)
+    (tmp_path / RELEASE_PATH).write_text(RELEASE_STEPS)
+    assert sign_or_publish_files(tmp_path) == []
+    (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / path).write_text(text)
+    assert sign_or_publish_files(tmp_path) == [path]
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
