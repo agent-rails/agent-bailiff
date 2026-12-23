@@ -316,7 +316,7 @@ def test_a_token_grant_the_reader_cannot_read_is_refused(old, new, line):
 RELEASE_PATH = RELEASE.relative_to(ROOT).as_posix()
 
 
-SIGN_OR_PUBLISH_ACTIONS = re.compile(r"pypa/gh-action-pypi-publish|actions/attest")
+SIGN_OR_PUBLISH_ACTIONS = re.compile(r"pypa/gh-action-pypi-publish|actions/attest|gh attestation attest|cosign sign")
 PUBLISH_COMMANDS = re.compile(r"\b(?:uv|hatch|poetry|flit|pdm) publish\b|\btwine\b")
 
 
@@ -353,6 +353,8 @@ RELEASE_STEPS = "      - uses: actions/attest@x\n      - uses: pypa/gh-action-py
         (".github/workflows/x.yaml", "    steps:\n      - uses: ACTIONS/ATTEST-BUILD-PROVENANCE@x\n"),
         (".github/workflows/ci.yml", "    steps:\n      - uses: PyPA/gh-action-pypi-publish@x\n"),
         (".github/workflows/ci.yml", "    steps:\n      - run: hatch publish\n"),
+        (".github/workflows/ci.yml", "    steps:\n      - run: gh attestation attest dist/x.whl\n"),
+        (".github/actions/sign/action.yml", "runs:\n  steps:\n    - run: COSIGN sign-blob dist/x.whl\n"),
         (".github/workflows/release.yml", f"{RELEASE_STEPS}      - run: Twine upload dist/*\n"),
     ],
 )
