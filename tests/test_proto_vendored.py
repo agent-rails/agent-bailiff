@@ -24,7 +24,7 @@ DEBIAN = ROOT / "deploy" / "debian"
 FLOORS = DEBIAN / "floors.txt"
 UPGRADE = DEBIAN / "upgrade.sh"
 FLOOR_ROW_ERE = (
-    "^[a-z0-9][a-z0-9.+-]+ ([0-9]+:)?[0-9][A-Za-z0-9.+~-]*"
+    "^[a-z0-9][a-z0-9.+-]*[a-z0-9] ([0-9]+:)?[0-9][A-Za-z0-9.+~-]*"
     " CVE-[0-9]{4}-[0-9]+(,CVE-[0-9]{4}-[0-9]+)* [0-9]{4}-[0-9]{2}-[0-9]{2}$"
 )
 FLOOR_ROW = re.compile(FLOOR_ROW_ERE)
@@ -425,6 +425,15 @@ def malformed_table(tmp_path, name):
     return table
 
 
+APT_ACTION_SUFFIXES = ["-", "+"]
+
+
+def table_with_a_package_ending_in(tmp_path, suffix):
+    table = tmp_path / "floors.txt"
+    table.write_bytes(FLOORS.read_bytes().replace(b" ", suffix.encode() + b" ", 1))
+    return table
+
+
 @pytest.mark.parametrize("name", MALFORMED_TABLES)
 def test_the_floor_table_check_refuses_a_malformed_table(tmp_path, name):
     with pytest.raises(AssertionError):
@@ -435,6 +444,12 @@ def test_the_shell_floor_readers_check_each_row_with_the_parser_pattern():
     check = f"grep -cvE '{FLOOR_ROW_ERE}'"
     assert check in UPGRADE.read_text()
     assert check in IMAGE_SCAN.read_text()
+
+
+@pytest.mark.parametrize("suffix", APT_ACTION_SUFFIXES)
+def test_the_floor_table_check_refuses_a_package_name_apt_reads_as_an_action(tmp_path, suffix):
+    with pytest.raises(AssertionError):
+        floor_rows(table_with_a_package_ending_in(tmp_path, suffix))
 
 
 def test_every_debian_floor_names_its_advisories_and_a_recheck_date():
@@ -557,6 +572,16 @@ def test_the_debian_upgrade_fails_when_a_package_stays_below_its_floor(tmp_path,
 def test_the_debian_upgrade_fails_on_a_malformed_table(tmp_path, name):
     versions = {package: floor for package, floor, *_ in floor_rows()}
     returncode, log = run_upgrade(tmp_path, versions, malformed_table(tmp_path, name))
+    assert returncode != 0
+    assert log == []
+
+
+@needs_dpkg
+@pytest.mark.parametrize("suffix", APT_ACTION_SUFFIXES)
+def test_the_debian_upgrade_refuses_a_package_name_apt_reads_as_an_action(tmp_path, suffix):
+    versions = {package: floor for package, floor, *_ in floor_rows()}
+    versions[FLOOR_PACKAGES[0] + suffix] = versions[FLOOR_PACKAGES[0]]
+    returncode, log = run_upgrade(tmp_path, versions, table_with_a_package_ending_in(tmp_path, suffix))
     assert returncode != 0
     assert log == []
 
@@ -713,7 +738,7 @@ SCAN_JOB = (
           test -s deploy/debian/floors.txt
           test "$(tail -c 1 deploy/debian/floors.txt | wc -l)" -eq 1
           test "$(LC_ALL=C tr -d '\n -~' < deploy/debian/floors.txt | wc -c)" -eq 0
-          test "$(LC_ALL=C grep -cvE '^[a-z0-9][a-z0-9.+-]+ ([0-9]+:)?[0-9][A-Za-z0-9.+~-]*"""
+          test "$(LC_ALL=C grep -cvE '^[a-z0-9][a-z0-9.+-]*[a-z0-9] ([0-9]+:)?[0-9][A-Za-z0-9.+~-]*"""
     r""" CVE-[0-9]{4}-[0-9]+(,CVE-[0-9]{4}-[0-9]+)* [0-9]{4}-[0-9]{2}-[0-9]{2}$' deploy/debian/floors.txt)" -eq 0
           rows=0
           while read -r package floor _; do
@@ -1057,6 +1082,15 @@ def test_the_floor_check_fails_an_image_below_a_floor(tmp_path, package):
 def test_the_floor_check_fails_on_a_malformed_table(tmp_path, name):
     floors = malformed_table(tmp_path, name)
     assert run_floor_check(tmp_path, at_the_floors(), floors=floors).returncode != 0
+
+
+@needs_dpkg
+@pytest.mark.parametrize("suffix", APT_ACTION_SUFFIXES)
+def test_the_floor_check_refuses_a_package_name_apt_reads_as_an_action(tmp_path, suffix):
+    installed = at_the_floors()
+    installed[FLOOR_PACKAGES[0] + suffix] = installed[FLOOR_PACKAGES[0]]
+    floors = table_with_a_package_ending_in(tmp_path, suffix)
+    assert run_floor_check(tmp_path, installed, floors=floors).returncode != 0
 
 
 @needs_dpkg
