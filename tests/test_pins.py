@@ -554,6 +554,7 @@ permissions:
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
@@ -751,8 +752,8 @@ def test_release_publishes_only_from_the_pypi_environment_after_building_within_
     assert RELEASE.read_text() == RELEASE_YML
 
 
-def test_release_runs_one_at_a_time_and_never_cancels_a_running_one():
-    assert "\n\nconcurrency:\n  group: release\n  cancel-in-progress: false\n\njobs:\n" in RELEASE.read_text()
+def test_release_runs_one_at_a_time_and_queues_instead_of_cancelling():
+    assert "\n\nconcurrency:\n  group: release\n  cancel-in-progress: false\n  queue: max\n\njobs:\n" in RELEASE.read_text()
 
 
 def test_release_attests_the_build_and_verifies_it_before_it_publishes():
