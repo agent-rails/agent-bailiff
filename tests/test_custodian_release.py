@@ -18,7 +18,7 @@ from agent_bailiff.custodian import ClaimsStore, ClaimsUnavailable, LocalBackend
 from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.bindings import BindingTable, BindingTableError, CredentialBinding, EffectorBinding
-from agent_bailiff.custodian.claims import EchoTrip
+from agent_bailiff.custodian.claims import EchoedSecretRecord, EchoTrip
 from agent_bailiff.custodian.release import (
     RELEASE_FIELDS,
     RELEASE_HEADER,
@@ -702,6 +702,11 @@ def echo_rotated_token(custodian, token):
     assert checked.result is not None
 
 
+def burn(custodian, value, tenant=TENANT, alert_entry="alert-burned"):
+    seal = custodian._store.seal_secret(tenant, value)
+    custodian._claims.trip_echoes((), EchoedSecretRecord(tenant, seal, NOW, alert_entry))
+
+
 def failing_unwraps(monkeypatch, custodian):
     real = custodian._store._backend.unwrap
 
@@ -719,17 +724,76 @@ def test_an_echo_while_a_record_cannot_be_verified_adds_no_record_and_keeps_its_
     custodian = tripped_custodian(make_custodian, issue)
     test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
     tokens = rotated_releases(custodian, issue, 4)
+    burn(custodian, "Bearer another-burned-secret")
     with monkeypatch.context() as patched:
         failing_unwraps(patched, custodian)
         rows = []
         for token in tokens:
             echo_rotated_token(custodian, token)
             rows.append(len(test_custodian_echo.echoed_secrets(state)))
-        assert rows == [1, 1, 1, 1]
+        assert rows == [2, 2, 2, 2]
         assert release_next(custodian, issue, "n-9", now=NOW + 5, task_id="task-9") == Refused("echo_breaker_open")
     assert release_next(custodian, issue, "n-10", now=NOW + 6, task_id="task-10") == Refused("echo_breaker_open")
-    assert len(test_custodian_echo.echoed_secrets(state)) == 2
+    assert len(test_custodian_echo.echoed_secrets(state)) == 3
     assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
+
+
+class CountingSecretUnwraps:
+    def __init__(self, unwrap):
+        self.real = unwrap
+        self.calls = 0
+
+    def unwrap(self, wrapped, context):
+        if b"echoed-secret" in context:
+            self.calls += 1
+        return self.real(wrapped, context)
+
+
+def counting_secret_unwraps(monkeypatch, custodian):
+    unwraps = CountingSecretUnwraps(custodian._store._backend.unwrap)
+    monkeypatch.setattr(custodian._store._backend, "unwrap", unwraps.unwrap)
+    return unwraps
+
+
+def check_secret(custodian, key, value):
+    try:
+        custodian._check_echoed_secrets(key, value, b"g" * 12)
+    except custodian_module._Refusal as refusal:
+        return refusal.reason
+    return None
+
+
+def test_the_first_checks_of_many_credentials_unwrap_each_echoed_secret_record_once(make_custodian, monkeypatch):
+    custodian = make_custodian()
+    records, credentials = 20, 50
+    for index in range(records):
+        burn(custodian, f"Bearer burned-secret-{index:04d}")
+    burn(custodian, "Bearer other-tenant-secret", tenant="tenant-b")
+    unwraps = counting_secret_unwraps(monkeypatch, custodian)
+    for index in range(credentials):
+        key = (TENANT, f"credential-{index}", "deploy.example")
+        assert check_secret(custodian, key, f"Bearer fresh-secret-{index:04d}") is None
+    assert unwraps.calls == records
+    assert check_secret(custodian, (TENANT, "late", "deploy.example"), "Bearer other-tenant-secret") is None
+    retired = check_secret(custodian, (TENANT, "burned", "deploy.example"), "Bearer burned-secret-0007")
+    assert retired == "echoed_secret_retired"
+    burn(custodian, "Bearer burned-after-the-index")
+    later = check_secret(custodian, (TENANT, "credential-0", "deploy.example"), "Bearer burned-after-the-index")
+    assert later == "echoed_secret_retired"
+    assert unwraps.calls == records + 1
+
+
+def test_an_echoed_secret_record_moved_to_another_tenant_cannot_be_verified(make_custodian, state):
+    custodian = make_custodian()
+    burn(custodian, "Bearer burned-secret-value")
+    connection = sqlite3.connect(state / "claims.db")
+    connection.execute("UPDATE echoed_secrets SET tenant = 'tenant-b'")
+    connection.commit()
+    connection.close()
+    key = ("tenant-b", "deploy-api", "deploy.example")
+    assert check_secret(custodian, key, "Bearer burned-secret-value") == "echo_breaker_open"
+    assert check_secret(custodian, key, "Bearer fresh-secret-value") == "echo_breaker_open"
+    assert check_secret(custodian, DEPLOY_KEY, "Bearer burned-secret-value") is None
 
 
 def test_an_echo_past_the_tenant_record_cap_is_held_and_logged(make_custodian, issue, state, monkeypatch, caplog):

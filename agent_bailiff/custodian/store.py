@@ -84,6 +84,20 @@ class TripSeal:
 
 
 @dataclass(frozen=True)
+class OpenedSecret:
+    key: bytes = field(repr=False)
+    macs: bytes = field(repr=False)
+
+    def matches(self, value: str) -> bool:
+        stored, current = _mac_blocks(self.macs), _mac_blocks(_trip_macs(self.key, value))
+        return any(hmac.compare_digest(mac, other) for mac in stored for other in current)
+
+    def covers(self, value: str) -> bool:
+        stored, current = _mac_blocks(self.macs), _mac_blocks(_trip_macs(self.key, value))
+        return all(any(hmac.compare_digest(mac, other) for mac in stored) for other in current)
+
+
+@dataclass(frozen=True)
 class StoredCredential:
     secret: bytes = field(repr=False)
     exceptions: frozenset[str]
@@ -341,16 +355,15 @@ class CredentialStore:
         return TripSeal(SEAL_VERSION, self._backend.wrap(key, context), macs)
 
     def matches_secret(self, tenant: str, value: str, seal: TripSeal) -> bool:
-        stored, current = self._secret_macs(tenant, value, seal)
-        return any(hmac.compare_digest(mac, other) for mac in stored for other in current)
+        return self.open_secret(tenant, seal).matches(value)
 
     def covers_secret(self, tenant: str, value: str, seal: TripSeal) -> bool:
-        stored, current = self._secret_macs(tenant, value, seal)
-        return all(any(hmac.compare_digest(mac, other) for mac in stored) for other in current)
+        return self.open_secret(tenant, seal).covers(value)
 
-    def _secret_macs(self, tenant: str, value: str, seal: TripSeal) -> tuple[list[bytes], list[bytes]]:
+    def open_secret(self, tenant: str, seal: TripSeal) -> OpenedSecret:
         _check_seal(seal)
-        return self._macs_of(seal, secret_context(tenant, seal.version, hashlib.sha256(seal.macs).digest()), value)
+        context = secret_context(tenant, seal.version, hashlib.sha256(seal.macs).digest())
+        return OpenedSecret(self._backend.unwrap(seal.wrapped_key, context), seal.macs)
 
     def _macs_of(self, seal: TripSeal, context: bytes, value: str) -> tuple[list[bytes], list[bytes]]:
         key = self._backend.unwrap(seal.wrapped_key, context)

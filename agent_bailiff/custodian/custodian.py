@@ -39,6 +39,7 @@ from agent_bailiff.custodian.store import (
     CredentialStore,
     CredentialStoreBusy,
     CredentialUnavailable,
+    OpenedSecret,
     TripSeal,
     TripSealInvalid,
     header_value,
@@ -133,6 +134,13 @@ class _Tripped:
     def add(self, keys: tuple[StoreKey, ...]) -> None:
         self.sample.extend(keys[: TRIP_LOG_IDS - len(self.sample)])
         self.count += len(keys)
+
+
+@dataclass
+class _BurnedSecrets:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    last_id: int = 0
+    opened: list[tuple[int, OpenedSecret]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -239,6 +247,7 @@ class Custodian:
         self._tenant_locks_lock = threading.Lock()
         self._secrets_checked: dict[StoreKey, tuple[bytes, int, bool]] = {}
         self._secrets_checked_lock = threading.Lock()
+        self._burned: dict[str, _BurnedSecrets] = {}
         logger.info("custodian %s effective scope_v1_cutoff=%d", config.custodian_id, config.scope_v1_cutoff)
 
     def release(self, clearance_token: object, request: object, now: int) -> ReleaseResult:
@@ -506,19 +515,37 @@ class Custodian:
             raise _Refusal("echo_breaker_open")
 
     def _new_echoed_secret(self, tenant: str, value: str, alert_id: str, now: int) -> EchoedSecretRecord | None:
-        records = self._claims.echoed_secrets(tenant)
-        for record in records:
-            if self._store.covers_secret(tenant, value, record.seal):
-                return None
-        if len(records) >= MAX_ECHOED_SECRETS_PER_TENANT:
+        burned = self._burned_secrets(tenant)
+        if any(opened.covers(value) for _, opened in burned):
+            return None
+        if len(burned) >= MAX_ECHOED_SECRETS_PER_TENANT:
             logger.error(
                 "tenant %r has %d echoed-secret records; a new echoed secret was not recorded, so it stays held and "
                 "its releases are refused",
                 tenant,
-                len(records),
+                len(burned),
             )
             raise _EchoedSecretsFull(tenant)
         return EchoedSecretRecord(tenant, self._store.seal_secret(tenant, value), now, alert_id)
+
+    def _burned_secrets(self, tenant: str) -> tuple[tuple[int, OpenedSecret], ...]:
+        with self._tenant_locks_lock:
+            burned = self._burned.setdefault(tenant, _BurnedSecrets())
+        with burned.lock:
+            for record in self._claims.echoed_secrets(tenant, burned.last_id):
+                try:
+                    opened = self._store.open_secret(tenant, record.seal)
+                except (BackendError, TripSealInvalid):
+                    logger.error(
+                        "echoed-secret record %d of tenant %r cannot be verified; the tenant's releases are refused",
+                        record.id,
+                        tenant,
+                        exc_info=True,
+                    )
+                    raise
+                burned.opened.append((record.id, opened))
+                burned.last_id = record.id
+            return tuple(burned.opened)
 
     def _tenant_lock(self, tenant: str) -> threading.Lock:
         with self._tenant_locks_lock:
@@ -993,27 +1020,20 @@ class Custodian:
             if checked[2]:
                 raise _Refusal("echoed_secret_retired")
             after = checked[1]
-        records = self._claims.echoed_secrets(tenant, after)
-        for record in records:
-            try:
-                echoed = self._store.matches_secret(tenant, value, record.seal)
-            except (BackendError, TripSealInvalid):
-                logger.error(
-                    "echoed-secret record %d of tenant %r cannot be verified; the tenant's releases are refused",
-                    record.id,
-                    tenant,
-                    exc_info=True,
-                )
-                raise _Refusal("echo_breaker_open") from None
-            if echoed:
-                self._mark_secrets_checked(key, (generation, record.id, True))
+        try:
+            burned = self._burned_secrets(tenant)
+        except (BackendError, TripSealInvalid):
+            raise _Refusal("echo_breaker_open") from None
+        for record_id, opened in burned:
+            if record_id > after and opened.matches(value):
+                self._mark_secrets_checked(key, (generation, record_id, True))
                 logger.error(
                     "tenant %r credential %r target %r holds a secret an upstream echoed; rotate it at the provider "
                     "and store a new secret",
                     *key,
                 )
                 raise _Refusal("echoed_secret_retired")
-        self._mark_secrets_checked(key, (generation, records[-1].id if records else after, False))
+        self._mark_secrets_checked(key, (generation, burned[-1][0] if burned else after, False))
 
     def _mark_secrets_checked(self, key: StoreKey, checked: tuple[bytes, int, bool]) -> None:
         with self._secrets_checked_lock:
