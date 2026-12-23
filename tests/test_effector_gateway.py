@@ -90,6 +90,7 @@ def effector_server(transport, docket, suspension, rbac):
         suspension,
         docket,
         rbac,
+        lambda: NOW + 2,
     )
     server = EffectorServer(effector, 0, clock=lambda: NOW + 2)
     server.RequestHandlerClass = RecordingHandler

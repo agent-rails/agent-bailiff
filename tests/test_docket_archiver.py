@@ -1,3 +1,4 @@
+import errno
 import functools
 import hashlib
 import json
@@ -681,6 +682,63 @@ def test_a_follower_refuses_an_archived_copy_cut_short(layout):
         follow_archive(layout)
 
 
+def replace_with_fifo(path):
+    path.unlink()
+    os.mkfifo(path)
+    os.chmod(path, 0o640)
+
+
+def refusal_without_blocking(fifo, operation):
+    raised = []
+
+    def attempt():
+        try:
+            operation()
+        except ArchiveMismatch as exc:
+            raised.append(str(exc))
+
+    opener = threading.Thread(target=attempt, daemon=True)
+    opener.start()
+    opener.join(5)
+    try:
+        assert not opener.is_alive()
+    finally:
+        if opener.is_alive():
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError as exc:
+                if exc.errno != errno.ENXIO:
+                    raise
+            opener.join(5)
+    return raised
+
+
+@pytest.mark.parametrize("name", ["seg-000000000001.json", "seg-000000000001"])
+def test_a_follower_refuses_a_fifo_in_the_archive_without_waiting_for_a_writer(layout, name):
+    manifest, _ = archived_and_removed(layout)
+    fifo = copies(layout, manifest) / name
+    replace_with_fifo(fifo)
+    assert refusal_without_blocking(fifo, lambda: follow_archive(layout)) == [
+        f"{name} in the archive is not a regular file"
+    ]
+
+
+@pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"])
+def test_a_rebuild_refuses_a_fifo_in_the_archive_without_waiting_for_a_writer(layout, name):
+    _, docket = layout
+    manifest = two_segments(docket)
+    assert run(layout) == 2
+    first, second = manifest.segments
+    write_manifest(
+        manifest_path(docket.path),
+        Manifest(manifest.docket_id, manifest.generation + 1, Base(1, first.entries, first.end_heads), (second,)),
+    )
+    fifo = copies(layout, manifest) / name
+    replace_with_fifo(fifo)
+    (layout[0] / "state" / "archiver.json").unlink()
+    assert refusal_without_blocking(fifo, lambda: run(layout)) == [f"{name} in the archive is not a regular file"]
+
+
 class Clock:
     def __init__(self, now=NOW):
         self.now = now
@@ -772,10 +830,43 @@ def test_refresh_removes_the_receipt_of_a_missing_copy(layout, caplog):
     run(layout)
     assert receipt(layout, 1) is None
     assert receipt(layout, 2) is not None
-    assert "missing or differs from its manifest entry" in caplog.text
+    assert "segment 1 cannot be read (FileNotFoundError: " in caplog.text
 
 
-def test_refresh_removes_the_receipt_of_a_changed_copy(layout):
+def replace_with_directory(path):
+    path.unlink()
+    path.mkdir()
+
+
+@pytest.mark.parametrize("replace_copy", [replace_with_fifo, replace_with_directory])
+def test_refresh_removes_the_receipt_of_a_copy_that_is_not_a_regular_file(layout, caplog, replace_copy):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    copy = copies(layout, manifest) / "seg-000000000001"
+    replace_copy(copy)
+    assert refusal_without_blocking(copy, lambda: run(layout)) == []
+    assert receipt(layout, 1) is None
+    assert receipt(layout, 2) is not None
+    assert (
+        "segment 1 cannot be read (ArchiveMismatch: seg-000000000001 in the archive is not a regular file)"
+        in caplog.text
+    )
+
+
+def test_refresh_removes_the_receipt_of_a_copy_replaced_by_a_symlink(layout, caplog):
+    _, docket = layout
+    manifest = two_segments(docket)
+    assert run(layout) == 2
+    copy = copies(layout, manifest) / "seg-000000000001"
+    copy.unlink()
+    copy.symlink_to(segment_path(docket.path, 1))
+    run(layout)
+    assert receipt(layout, 1) is None
+    assert receipt(layout, 2) is not None
+    assert "segment 1 cannot be read (OSError: " in caplog.text
+
+
+def test_refresh_removes_the_receipt_of_a_changed_copy(layout, caplog):
     manifest = two_segments(layout[1])
     assert run(layout) == 2
     copy = copies(layout, manifest) / "seg-000000000002"
@@ -784,6 +875,7 @@ def test_refresh_removes_the_receipt_of_a_changed_copy(layout):
     run(layout)
     assert receipt(layout, 2) is None
     assert receipt(layout, 1) is not None
+    assert "segment 2 or its receipt differs from its manifest entry" in caplog.text
 
 
 def test_refresh_removes_a_receipt_differing_from_its_manifest_entry(layout):

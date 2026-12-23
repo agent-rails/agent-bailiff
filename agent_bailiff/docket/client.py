@@ -156,7 +156,9 @@ class DocketClient:
     def _load_acked(self) -> Head | None:
         directory_fd = self._open_state_dir("state_invalid")
         try:
-            fd = os.open(self._state_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
+            fd = os.open(
+                self._state_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory_fd
+            )
         except FileNotFoundError:
             return None
         finally:

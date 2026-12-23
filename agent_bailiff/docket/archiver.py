@@ -133,13 +133,15 @@ def decode_sidecar(raw: bytes, docket_id: str, segment: int) -> SegmentEntry:
 
 
 def open_uncached(name: str, dir_fd: int) -> int:
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dir_fd)
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ArchiveMismatch(f"{name} in the archive is not a regular file")
         if sys.platform == "darwin":
             fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
         else:
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    except OSError:
+    except (OSError, ArchiveMismatch):
         os.close(fd)
         raise
     return fd
@@ -450,17 +452,19 @@ class DocketArchiver:
         receipt = self._receipts.read(entry.segment)
         if receipt is None:
             return
+        problem = "or its receipt differs from its manifest entry"
         try:
             copied = _hash_copy(copy_name(entry.segment), copies)
-        except FileNotFoundError:
+        except (OSError, ArchiveMismatch) as exc:
             copied = None
+            problem = f"cannot be read ({type(exc).__name__}: {exc})"
         expected = (docket_id, entry.size, entry.sha256, dict(entry.end_heads))
         if copied != (entry.size, entry.sha256) or _receipt_fields(receipt) != expected:
             self._receipts.remove(entry.segment, fsync=self._fsync)
             logger.error(
-                "the archived copy of docket segment %d is missing or differs from its manifest entry; "
-                "its receipt was removed, so the segment is kept",
+                "the archived copy of docket segment %d %s; its receipt was removed, so the segment is kept",
                 entry.segment,
+                problem,
             )
             return
         self._check_pinned(docket_id)
@@ -597,7 +601,7 @@ def _hash_copy(name: str, copies: int) -> tuple[int, str]:
 
 def _read_small(name: str, copies: int) -> bytes:
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=copies)
+        fd = open_uncached(name, copies)
     except FileNotFoundError:
         return b""
     try:
