@@ -435,7 +435,7 @@ jobs:
         run: |
           name=agent_bailiff-${TAG#v}
           test "$(ls dist | sort)" = "$(printf '%s\n' "$name-py3-none-any.whl" "$name.tar.gz")"
-      - name: Check each file was attested by this workflow run's commit and tag
+      - name: Check each file has provenance signed by release.yml at this tag and commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
