@@ -852,7 +852,7 @@ def test_siblings_are_not_tripped_before_the_echoed_secret_is_written_and_the_re
     assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
 
 
-def test_an_echo_past_the_tenant_hold_cap_refuses_the_tenant_until_its_held_echoes_are_written(
+def test_an_echo_past_the_tenant_hold_cap_refuses_the_tenant_until_a_restart(
     make_custodian, issue, state, monkeypatch, caplog
 ):
     monkeypatch.setattr(custodian_module, "MAX_HOLDS_PER_TENANT", 1)
@@ -860,25 +860,20 @@ def test_an_echo_past_the_tenant_hold_cap_refuses_the_tenant_until_its_held_echo
     wraps = failing_wraps(monkeypatch, custodian, 100)
     test_custodian_echo.echo(custodian, token)
     test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
-    with caplog.at_level(logging.WARNING, logger=custodian_module.__name__):
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
         echo_rotated(custodian, issue, "n-2")
         test_custodian_echo.put(state, DEPLOY_KEY, b"Bearer third-secret-value")
         assert release_next(custodian, issue, "n-3", task_id="task-2") == Refused("claims_unavailable")
-        assert release_next(custodian, issue, "n-4", now=NOW + 5, task_id="task-2") == Refused("claims_unavailable")
         wraps.failures = 0
-        result = release_next(custodian, issue, "n-5", now=NOW + 6, task_id="task-3")
-        assert isinstance(result, Released) and result.header_value == "Bearer third-secret-value"
+        assert release_next(custodian, issue, "n-4", now=NOW + 5, task_id="task-2") == Refused("claims_unavailable")
     assert [
         message for message in test_custodian_echo.custodian_messages(caplog) if "not held or written" in message
     ] == [
         f"tenant {TENANT!r} has 1 unsealed echoes held; an echo past them was not held or written, so the tenant's "
-        "credential releases are refused until its held echoes are written",
-        f"tenant {TENANT!r} has no unsealed echoes held; its credential releases resume, and the echo that was not "
-        "held or written is not refused",
+        "credential releases are refused until the custodian restarts"
     ]
-    assert len(test_custodian_echo.echoed_secrets(state)) == 1
-    test_custodian_echo.put(state, DEPLOY_KEY, DEPLOY_SECRET)
-    assert release_next(custodian, issue, "n-6", now=NOW + 7, task_id="task-4") == Refused("echoed_secret_retired")
+    restarted = release_next(make_custodian(), issue, "n-5", now=NOW + 6, task_id="task-3")
+    assert isinstance(restarted, Released)
 
 
 def test_a_reset_held_on_the_docket_does_not_hold_another_credential_reset(

@@ -682,7 +682,7 @@ The hold is keyed by the tenant and the echoed value, not by the stored row, and
 
 If the claims database cannot be written, the trips and the record are held pending in memory, and the hold stays. Every credential release then first writes them, and while it cannot, the custodian refuses every credential release as `claims_unavailable`. The pending set holds at most 4,096 trips and records across tenants. A tenant whose trip or record does not fit is refused as `claims_unavailable` until the pending set is written, logged once.
 
-If the trip or the record cannot be sealed or written for another reason, such as a failing key encryption key backend, the custodian logs `was not written` and keeps the hold. Each later credential release of the tenant tries to seal and write it again. A tenant holds at most 256 values. An echo past them that also fails to commit has no hold, so the custodian refuses every credential release of that tenant as `claims_unavailable`, logged once, until a release finds the tenant's holds written and its held-pending state flushed. Releases then resume, logged with `its credential releases resume`; the echo past the cap is not refused, as after a restart.
+If the trip or the record cannot be sealed or written for another reason, such as a failing key encryption key backend, the custodian logs `was not written` and keeps the hold. Each later credential release of the tenant tries to seal and write it again. A tenant holds at most 256 values. An echo past them that also fails to commit has no hold, so the custodian refuses every credential release of that tenant as `claims_unavailable` until it restarts, logged once.
 
 At each credential release the custodian checks, after it decrypts the credential and before it checks suspension, reserves or claims:
 
@@ -758,7 +758,7 @@ Matching is exact because a provider compares a secret byte for byte. Normalizin
 - A release that passed the trip check before the trip row was written proceeds.
 - A hold, and a trip or record held pending, because the claims database could not be written (the ERROR log says `held pending`) or the trip or record could not be sealed (`was not written`), is lost by a restart before a release writes it, and the secret is released again until its next echo. This is an accepted risk; a durable marker is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
 - `put-credential` runs in its own process and cannot see the custodian's holds. Only while the custodian's key encryption key backend or claims database write is failing, so that the record is not written, it can accept the held secret under any credential of the tenant. The running custodian still refuses its releases by the hold; a restart before the record commits loses the hold, and the stored secret is released ([#344](https://github.com/agent-rails/agent-bailiff/issues/344)).
-- An echo past a tenant's 256 holds that also fails to commit is not recorded. Its tenant is refused until its holds are written, then its secret is released again until its next echo.
+- A tenant blocked past its 256 holds stays refused until the custodian restarts, even after the backend recovers, and the restart loses its holds as above.
 - The sibling scan runs only after the echoed credential's trip and record commit. When that commit fails, the other credentials holding the secret are refused by the hold and then by the record, but get no trip: neither the trip alert nor `check-credentials` names them.
 - A held echo that a later release writes gets no new alert; the echo's alerts were written at the echo.
 - A crash before the echoed credential's trip commits records no trip and no echo alert. A crash after it and before the alerts leaves trips the docket does not show; the batches not yet written are tripped only by a later echo of the secret.
@@ -775,7 +775,7 @@ Every echo state is bounded, each row or entry at most 128 bytes of MACs and one
 - Echoed-secret records: at most 1,024 per tenant, and at most the distinct secrets ever echoed in the tenant, since an echo whose forms a record already covers adds none. An echo past the cap, or while a record cannot be verified, adds none and is held.
 - Trip rows: at most 4 generations per stored credential. Writing a fifth deletes the oldest by insertion order; the record keeps refusing the secret they held.
 - Trips and records held pending for the claims database: at most 4,096 across tenants; past that the tenant is refused, not held.
-- Holds: at most 256 values per tenant; past that the tenant is refused until its holds are written.
+- Holds: at most 256 values per tenant; past that the tenant is refused until a restart.
 - The per-process records of checked secrets, breaker locks and pending resets: one entry per credential binding, since only a bound credential is released or checked; tenant locks and opened records, one entry per tenant of the bindings. None is evicted. The opened echoed-secret records: at most 1,024 per tenant, two 32-byte values each.
 
 The trip check and reset lock one stored credential, and the echo's own commit locks one tenant, so one tenant's echo does not hold another tenant's release on a lock.

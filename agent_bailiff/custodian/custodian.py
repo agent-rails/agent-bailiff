@@ -462,20 +462,9 @@ class Custodian:
             self._blocked.add(tenant)
         logger.error(
             "tenant %r has %d unsealed echoes held; an echo past them was not held or written, so the tenant's "
-            "credential releases are refused until its held echoes are written",
+            "credential releases are refused until the custodian restarts",
             tenant,
             MAX_HOLDS_PER_TENANT,
-        )
-
-    def _unblock_settled_tenant(self, tenant: str) -> None:
-        with self._holds_lock:
-            if tenant not in self._blocked or tenant in self._holds:
-                return
-            self._blocked.discard(tenant)
-        logger.warning(
-            "tenant %r has no unsealed echoes held; its credential releases resume, and the echo that was not held "
-            "or written is not refused",
-            tenant,
         )
 
     def _finish_hold(self, tenant: str, value: str, committed: bool) -> None:
@@ -1008,7 +997,6 @@ class Custodian:
         try:
             self._claims.flush_pending()
             self._settle_holds(binding.tenant)
-            self._unblock_settled_tenant(binding.tenant)
             self._refuse_held(binding.tenant, value)
             if not self._claims.echo_trips_of(*key):
                 self._check_echoed_secrets(key, value, generation)
