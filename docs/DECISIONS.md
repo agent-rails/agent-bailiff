@@ -776,7 +776,7 @@ Every echo state is bounded, each row or entry at most 128 bytes of MACs and one
 - Trip rows: at most 4 generations per stored credential. Writing a fifth deletes the oldest by insertion order; the record keeps refusing the secret they held.
 - Trips and records held pending for the claims database: at most 4,096 across tenants; past that the tenant is refused, not held.
 - Holds: at most 256 values per tenant; past that the tenant is refused until its holds are written.
-- The per-process records of checked secrets, breaker locks and pending resets: one entry per stored credential. The opened echoed-secret records: at most 1,024 per tenant, two 32-byte values each.
+- The per-process records of checked secrets, breaker locks and pending resets: one entry per credential binding, since only a bound credential is released or checked; tenant locks and opened records, one entry per tenant of the bindings. None is evicted. The opened echoed-secret records: at most 1,024 per tenant, two 32-byte values each.
 
 The trip check and reset lock one stored credential, and the echo's own commit locks one tenant, so one tenant's echo does not hold another tenant's release on a lock.
 

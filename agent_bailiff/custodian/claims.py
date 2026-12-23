@@ -354,7 +354,11 @@ def _merged(rows: Iterable[tuple[object, ...]], pending: dict[TripKey, EchoTrip]
 
 
 def _create_echo_tables(connection: sqlite3.Connection) -> None:
-    if _has_table(connection, "echo_trips") and _has_table(connection, "echoed_secrets"):
+    if (
+        _has_table(connection, "echo_trips")
+        and _has_table(connection, "echoed_secrets")
+        and _has_index(connection, "echoed_secrets_by_tenant")
+    ):
         return
 
     def create() -> None:
@@ -362,13 +366,22 @@ def _create_echo_tables(connection: sqlite3.Connection) -> None:
             connection.execute(ECHO_TRIPS)
         if not _has_table(connection, "echoed_secrets"):
             connection.execute(ECHOED_SECRETS)
+        if not _has_index(connection, "echoed_secrets_by_tenant"):
             connection.execute(ECHOED_SECRETS_INDEX)
 
     _in_transaction(connection, create)
 
 
 def _has_table(connection: sqlite3.Connection, name: str) -> bool:
-    found = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
+    return _has_schema_object(connection, "table", name)
+
+
+def _has_index(connection: sqlite3.Connection, name: str) -> bool:
+    return _has_schema_object(connection, "index", name)
+
+
+def _has_schema_object(connection: sqlite3.Connection, kind: str, name: str) -> bool:
+    found = connection.execute("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?", (kind, name)).fetchone()
     return found is not None
 
 

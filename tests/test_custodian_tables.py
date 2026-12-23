@@ -477,6 +477,29 @@ def test_open_adds_echoed_secrets_to_a_database_that_has_echo_trips(state):
         connection.close()
 
 
+def echoed_secrets_indexes(path):
+    connection = sqlite3.connect(path)
+    try:
+        rows = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'echoed_secrets' AND sql IS NOT NULL"
+        )
+        return [row[0] for row in rows]
+    finally:
+        connection.close()
+
+
+def test_open_repairs_a_missing_echoed_secrets_index(state):
+    path = state / "claims.db"
+    ClaimsStore.create(path).close()
+    connection = sqlite3.connect(path)
+    connection.execute("DROP INDEX echoed_secrets_by_tenant")
+    connection.commit()
+    connection.close()
+    assert echoed_secrets_indexes(path) == []
+    ClaimsStore.open(path).close()
+    assert echoed_secrets_indexes(path) == ["echoed_secrets_by_tenant"]
+
+
 def test_open_on_a_read_only_pre_259_database_names_the_claims_database(state):
     path = state / "claims.db"
     pre_259_database(path)

@@ -288,7 +288,7 @@ The custodian starts each worker from the installed package. If the package is r
 
 The custodian now refuses releases of a credential after one of its results echoed it (D31 in [DECISIONS.md](DECISIONS.md)). It is always on, with no config key. The agent sees `release_refused`; the docket entry carries the new reason `echo_breaker_open`.
 
-- The first start after upgrading writes the `echo_trips` and `echoed_secrets` tables into the claims database. A claims database the custodian cannot write stops it at start with an error that names the file; make it writable first.
+- The first start after upgrading writes the `echo_trips` and `echoed_secrets` tables, and the `echoed_secrets_by_tenant` index, into the claims database; each open adds any of them that is missing. A claims database the custodian cannot write stops it at start with an error that names the file; make it writable first.
 - An echo also burns the secret for its tenant: the `echoed_secrets` record refuses that secret under any credential of the tenant, as the new reason `echoed_secret_retired`, and no reset or command removes it. Rotation at the provider is the only remedy, so a secret the provider cannot rotate cannot be bound again in that tenant.
 - Before upgrading, search the docket for `credential_echo` alerts. Each credential named there trips on its next echo. Move an upstream that echoes its credential by design off bailiff credentials first ([ADOPT.md](ADOPT.md#requirements)).
 - A trip also trips every other credential of the tenant that holds the same secret.
