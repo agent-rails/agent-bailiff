@@ -454,6 +454,30 @@ def run_upgrade(tmp_path, versions):
 
 
 needs_dpkg = pytest.mark.skipif(shutil.which("dpkg") is None, reason="dpkg compares Debian versions")
+LOWEST_FLOORS = {
+    "libzstd1": "1.5.7+dfsg-1+deb13u1",
+    "libssl3t64": "3.5.10-1~deb13u1",
+    "openssl": "3.5.10-1~deb13u1",
+    "openssl-provider-legacy": "3.5.10-1~deb13u1",
+    "libc6": "2.41-12+deb13u6",
+    "libc-bin": "2.41-12+deb13u6",
+    "login.defs": "1:4.17.5-0+deb13u1",
+    "passwd": "1:4.17.5-0+deb13u1",
+}
+
+
+def test_the_floor_table_keeps_every_package_that_has_a_lowest_floor():
+    assert set(LOWEST_FLOORS) <= {package for package, *_ in floor_rows()}
+
+
+@needs_dpkg
+@pytest.mark.parametrize("package", LOWEST_FLOORS)
+def test_no_debian_floor_is_below_its_lowest_floor(package):
+    floor = {name: floor for name, floor, *_ in floor_rows()}[package]
+    result = subprocess.run(
+        ["dpkg", "--compare-versions", floor, "ge", LOWEST_FLOORS[package]], timeout=30, check=False
+    )
+    assert result.returncode == 0, (package, floor)
 
 
 @needs_dpkg
