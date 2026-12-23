@@ -16,6 +16,7 @@ from agent_bailiff.adapters.agentgateway.config_check import (
     validate_gateway_config,
 )
 from agent_bailiff.client.client import REFUSAL_REASONS
+from agent_bailiff.client.contract import PROTOCOL_HEADER, PROTOCOL_VERSION
 
 DECIDE_SOCKET = Path("/run/bailiff-decide/decide.sock")
 CUSTODIAN_SOCKET = Path("/run/bailiff-custodian/custodian.sock")
@@ -33,6 +34,7 @@ EXPECTED = GatewayExpectations(
 
 
 METHOD_RULE = 'mcp.methodName == "tools/call" || mcp.methodName == "tools/list"'
+PROTOCOL_RULE = '"mcp-protocol-version" in request.headers && request.headers["mcp-protocol-version"] == "2026-07-28"'
 AGENT_CREDENTIALS = ["authorization", "proxy-authorization", "cookie", "bailiff-release"]
 
 
@@ -52,6 +54,7 @@ def gateway_config(
             "targets": [{"name": "deploy", "mcp": {"host": upstream}}],
             "policies": {
                 "mcpAuthorization": {"rules": [METHOD_RULE]},
+                "authorization": {"rules": [PROTOCOL_RULE]},
                 "requestHeaderModifier": {"remove": [*AGENT_CREDENTIALS, *credential_headers]},
                 "timeout": dict(TIMEOUTS),
                 "mcpGuardrails": {
@@ -463,7 +466,6 @@ UNUSED_POLICIES = {
         "mcpAuthentication",
         {"issuer": "i", "jwks": {"url": "http://169.254.169.254/jwks"}},
     ),
-    "authorization that allows everything": ("authorization", {"rules": ["true"]}),
     "cors from any origin": ("cors", {"allowOrigins": ["*"], "allowHeaders": ["*"]}),
     "csrf": ("csrf", {"additionalOrigins": ["https://attacker.example"]}),
     "apiKey": ("apiKey", {"mode": "optional", "keys": [{"key": "k"}]}),
@@ -776,6 +778,8 @@ def test_unknown_bailiff_processor_fields_are_refused(key):
         lambda config: config["mcp"]["policies"].update(
             mcpAuthorization={"rules": ['has(request.headers["X-API-KEY"])']}
         ),
+        lambda config: config["mcp"]["policies"].update(authorization={"rules": ['has(request.headers["X-API-KEY"])']}),
+        lambda config: config["mcp"]["policies"].update(authorization={"x-api-key": [PROTOCOL_RULE]}),
         lambda config: config["config"].update(logging={"fields": {"add": {"key": "request.headers.x-api-key"}}}),
         lambda config: config["config"].update(logging={"fields": {"add": {"x-api-key": "1"}}}),
     ],
@@ -790,6 +794,27 @@ def test_a_header_name_inside_a_longer_token_or_the_remove_list_is_not_a_match()
         DECIDE_SOCKET, CUSTODIAN_SOCKET, REDACTOR_SOCKET, frozenset({"deploy"}), frozenset({"authorization"})
     )
     assert validate_gateway_config(gateway_config(credential_headers=()), expected) == ()
+
+
+@pytest.mark.parametrize("header", ["Authorization", "authorization"])
+def test_an_authorization_credential_header_does_not_match_the_protocol_policy_key(header):
+    expected = GatewayExpectations(
+        DECIDE_SOCKET, CUSTODIAN_SOCKET, REDACTOR_SOCKET, frozenset({"deploy"}), frozenset({header})
+    )
+    assert validate_gateway_config(gateway_config(credential_headers=(header,)), expected) == ()
+
+
+def test_an_authorization_credential_header_in_a_protocol_rule_is_flagged():
+    expected = GatewayExpectations(
+        DECIDE_SOCKET, CUSTODIAN_SOCKET, REDACTOR_SOCKET, frozenset({"deploy"}), frozenset({"Authorization"})
+    )
+    config = gateway_config(credential_headers=("Authorization",))
+    config["mcp"]["policies"]["authorization"] = {"rules": ['has(request.headers["authorization"])']}
+    problems = validate_gateway_config(config, expected)
+    assert (
+        "credential header Authorization appears in the gateway config at $.mcp.policies.authorization.rules[0]"
+        in problems
+    )
 
 
 def test_the_credential_header_in_the_remove_list_is_not_flagged():
@@ -812,6 +837,40 @@ def modifier(config):
 )
 def test_the_method_rule_is_required_exactly(change):
     assert any("mcpAuthorization" in problem for problem in problems_after(change))
+
+
+def protocol_rules(config, rules):
+    config["mcp"]["policies"]["authorization"] = {"rules": rules}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda config: config["mcp"]["policies"].pop("authorization"),
+        lambda config: protocol_rules(config, []),
+        lambda config: protocol_rules(config, ["true"]),
+        lambda config: protocol_rules(config, [PROTOCOL_RULE, "true"]),
+        lambda config: protocol_rules(config, ["true", PROTOCOL_RULE]),
+        lambda config: protocol_rules(config, [PROTOCOL_RULE.replace("2026-07-28", "2025-11-25")]),
+        lambda config: protocol_rules(config, [PROTOCOL_RULE.replace(" == ", " != ")]),
+        lambda config: protocol_rules(config, [{"allow": PROTOCOL_RULE}]),
+        lambda config: config["mcp"]["policies"]["authorization"].update(extra=1),
+        lambda config: config["mcp"]["policies"].update(authorization=PROTOCOL_RULE),
+    ],
+)
+def test_the_protocol_rule_is_required_exactly_and_is_the_only_problem(change):
+    problems = problems_after(change)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("mcp.policies.authorization must be exactly")
+
+
+def test_the_protocol_rule_pins_the_clients_protocol_header_and_version():
+    assert f'request.headers["{PROTOCOL_HEADER}"] == "{PROTOCOL_VERSION}"' in PROTOCOL_RULE
+
+
+def test_the_quickstart_gateway_carries_the_protocol_rule():
+    config = json.loads((Path(__file__).parents[1] / "examples/quickstart/gateway.json").read_text())
+    assert config["mcp"]["policies"]["authorization"] == {"rules": [PROTOCOL_RULE]}
 
 
 @pytest.mark.parametrize(

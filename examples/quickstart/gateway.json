@@ -33,6 +33,11 @@
           "mcp.methodName == \"tools/call\" || mcp.methodName == \"tools/list\""
         ]
       },
+      "authorization": {
+        "rules": [
+          "\"mcp-protocol-version\" in request.headers && request.headers[\"mcp-protocol-version\"] == \"2026-07-28\""
+        ]
+      },
       "requestHeaderModifier": {
         "remove": [
           "authorization",

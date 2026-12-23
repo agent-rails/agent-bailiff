@@ -78,11 +78,10 @@ def result_kind(result):
     return result.WhichOneof("result")
 
 
-@pytest.mark.parametrize("method", ["initialize", "ping", "tools/list"])
-def test_decide_passes_the_allowed_session_methods_untouched(method):
+def test_decide_passes_a_tool_listing_untouched():
     decider = FakeDecider()
     result = DecideProcessor(decider, ROUTES, clock=lambda: NOW).check_request(
-        ext_mcp_pb2.McpRequest(method=method, service_names=["deploy"])
+        ext_mcp_pb2.McpRequest(method="tools/list", service_names=["deploy"])
     )
     assert result_kind(result) == "pass"
     assert not result.HasField("metadata") and not result.HasField("header_mutation")
@@ -92,6 +91,9 @@ def test_decide_passes_the_allowed_session_methods_untouched(method):
 @pytest.mark.parametrize(
     "method",
     [
+        "initialize",
+        "ping",
+        "notifications/initialized",
         "prompts/get",
         "prompts/list",
         "resources/read",

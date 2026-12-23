@@ -29,7 +29,6 @@ HOP = "effector"
 REASON_PREFIX = "effector_"
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BODY_BYTES = 65536
-SESSION_METHODS = frozenset({"initialize", "ping", "tools/list"})
 
 logger = logging.getLogger(__name__)
 

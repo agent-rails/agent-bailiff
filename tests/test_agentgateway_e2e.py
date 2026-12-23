@@ -197,11 +197,6 @@ class UpstreamHandler(BaseHTTPRequestHandler):
 
     def result(self, body):
         results = {
-            "initialize": {
-                "protocolVersion": body.get("params", {}).get("protocolVersion", "2025-06-18"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "fake-deploy", "version": "1"},
-            },
             "tools/list": {"tools": [{"name": "deploy_service", "inputSchema": {"type": "object"}}]},
             "tools/call": self.server.call_result,
         }
@@ -863,29 +858,105 @@ def test_a_request_body_over_the_buffer_limit_is_refused_before_decide(stack, mo
     assert stack["upstream"].calls() == []
 
 
-def test_a_stateless_call_without_a_session_sends_a_handshake_upstream_before_decide(stack, monkeypatch):
-    order = []
+def send_bare(agent, verb, message, pairs):
+    url = urllib.parse.urlsplit(agent.url)
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=15)
+    try:
+        connection.putrequest(verb, url.path, skip_accept_encoding=True)
+        body = json.dumps(message).encode() if message is not None else b""
+        base = [("accept", b"application/json, text/event-stream"), ("content-length", str(len(body)).encode())]
+        if message is not None:
+            base.append(("content-type", b"application/json"))
+        for key, value in base + pairs:
+            connection.putheader(key, value)
+        connection.endheaders(body)
+        response = connection.getresponse()
+        return response.status, response.read().decode(errors="replace")
+    finally:
+        connection.close()
+
+
+def record_decided(monkeypatch):
+    decided = []
     check_request = DecideProcessor.check_request
 
     def recording(processor, message):
-        with stack["upstream"].lock:
-            order.append(f"decide:{message.method}")
+        decided.append(message.method)
         return check_request(processor, message)
 
     monkeypatch.setattr(DecideProcessor, "check_request", recording)
-    agent = stack["agent"]
-    with stack["upstream"].lock:
-        stack["upstream"].requests.clear()
+    return decided
+
+
+LEGACY_CALL = {"jsonrpc": "2.0", "id": 5, "method": "tools/call"}
+LEGACY_INITIALIZE = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "legacy", "version": "1"}},
+}
+
+
+@pytest.mark.parametrize("legacy", ["tools/call", "initialize"])
+def test_a_legacy_request_is_refused_before_decide_and_the_upstream(stack, monkeypatch, legacy):
+    decided = record_decided(monkeypatch)
     request = make_request()
-    call = {"jsonrpc": "2.0", "id": 5, "method": "tools/call"}
-    call["params"] = {"name": "deploy_service", "arguments": request.args}
+    call = {**LEGACY_CALL, "params": {"name": "deploy_service", "arguments": request.args}}
+    message = call if legacy == "tools/call" else LEGACY_INITIALIZE
     headers = {**agent_headers(request), "mcp-protocol-version": "2025-11-25"}
-    status, text = agent.exchange(call, headers)
-    assert status == 200 and _json_rpc(text)["result"] == text_result("deployed"), text
+    pairs = [(key, value.encode()) for key, value in headers.items()]
+    status, text = send_bare(stack["agent"], "POST", message, pairs)
+    assert status == 403, text
+    assert decided == []
     with stack["upstream"].lock:
-        seen = [method for method, _ in stack["upstream"].requests]
-    assert order == ["decide:tools/call"]
-    assert seen == ["initialize", "notifications/initialized", "tools/call"]
+        assert stack["upstream"].requests == []
+
+
+def modern_call_pairs():
+    request = make_request()
+    message = modern({**LEGACY_CALL, "params": {"name": "deploy_service", "arguments": request.args}})
+    pairs = [(key, value.encode()) for key, value in agent_headers(request).items()]
+    return message, [*pairs, ("mcp-method", b"tools/call"), ("mcp-name", b"deploy_service")]
+
+
+VERSION_HEADERS = {
+    "duplicate_modern_first": [("mcp-protocol-version", b"2026-07-28"), ("mcp-protocol-version", b"2025-11-25")],
+    "duplicate_legacy_first": [("mcp-protocol-version", b"2025-11-25"), ("mcp-protocol-version", b"2026-07-28")],
+    "comma_joined": [("mcp-protocol-version", b"2026-07-28, 2025-11-25")],
+    "future_version": [("mcp-protocol-version", b"2027-01-01")],
+    "absent_with_modern_meta": [],
+}
+
+
+@pytest.mark.parametrize("variant", sorted(VERSION_HEADERS))
+def test_a_call_without_exactly_one_2026_version_header_is_refused_before_decide(stack, monkeypatch, variant):
+    decided = record_decided(monkeypatch)
+    message, pairs = modern_call_pairs()
+    status, text = send_bare(stack["agent"], "POST", message, pairs + VERSION_HEADERS[variant])
+    assert status == 403, text
+    assert decided == []
+    with stack["upstream"].lock:
+        assert stack["upstream"].requests == []
+
+
+@pytest.mark.parametrize("verb", ["GET", "DELETE"])
+def test_a_get_or_delete_without_the_version_header_is_refused_before_the_upstream(stack, monkeypatch, verb):
+    decided = record_decided(monkeypatch)
+    status, text = send_bare(stack["agent"], verb, None, [("mcp-session-id", b"from-the-agent")])
+    assert status == 403, text
+    assert decided == []
+    with stack["upstream"].lock:
+        assert stack["upstream"].requests == []
+
+
+def test_the_same_call_with_the_2026_version_header_reaches_the_upstream_once(stack, monkeypatch):
+    decided = record_decided(monkeypatch)
+    message, pairs = modern_call_pairs()
+    status, text = send_bare(stack["agent"], "POST", message, [*pairs, ("mcp-protocol-version", b"2026-07-28")])
+    assert status == 200 and _json_rpc(text)["result"]["content"] == text_result("deployed")["content"], text
+    assert decided == ["tools/call"]
+    with stack["upstream"].lock:
+        assert [method for method, _ in stack["upstream"].requests] == ["tools/call"]
 
 
 @pytest.mark.parametrize("stack_options", [{"max_buffer_size": 3 * MIB}], ids=["3MiB"])
@@ -1371,6 +1442,7 @@ UNSAFE = {
     "redactor_on_every_method": lambda policies, processors: processors[REDACTOR].update(methods={"*": "response"}),
     "no_upstream_timeout": lambda policies, processors: policies.pop("timeout"),
     "no_method_rule": lambda policies, processors: policies.pop("mcpAuthorization"),
+    "no_protocol_rule": lambda policies, processors: policies.pop("authorization"),
     "header_modifier_sets": lambda policies, processors: policies["requestHeaderModifier"].update(set={"x-a": "1"}),
     "chain_headers_stripped": lambda policies, processors: policies["requestHeaderModifier"]["remove"].append(
         "x-bailiff-leaf-proof"

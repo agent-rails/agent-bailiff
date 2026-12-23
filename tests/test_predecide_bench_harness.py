@@ -361,16 +361,37 @@ def test_an_upstream_that_prints_more_after_the_port_line_is_accepted(tmp_path, 
         running.stop()
 
 
-def test_the_gateway_config_the_bench_starts_passes_check_config(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("value", "protocol"), [(None, PROTOCOL_VERSION), (LEGACY_PROTOCOL, LEGACY_PROTOCOL)])
+def test_the_bench_runs_the_2026_arm_unless_the_legacy_arm_is_asked_for(value, protocol):
+    env = {key: item for key, item in os.environ.items() if key != "AGENT_BAILIFF_PREDECIDE_PROTOCOL"}
+    if value is not None:
+        env["AGENT_BAILIFF_PREDECIDE_PROTOCOL"] = value
+    printed = subprocess.run(
+        [sys.executable, "-c", "import test_predecide_bench; print(test_predecide_bench.PROTOCOL)"],
+        cwd=Path(__file__).parent, env=env, capture_output=True, text=True, timeout=120, check=True,
+    )  # fmt: skip
+    assert printed.stdout.strip() == protocol
+
+
+PROTOCOL_PROBLEM = (
+    "mcp.policies.authorization must be exactly {'rules': ['\"mcp-protocol-version\" in request.headers && "
+    'request.headers["mcp-protocol-version"] == "2026-07-28"\']}'
+)
+
+
+@pytest.mark.parametrize(("protocol", "problems"), [(PROTOCOL_VERSION, ()), (LEGACY_PROTOCOL, (PROTOCOL_PROBLEM,))])
+def test_the_gateway_config_the_bench_starts_fails_check_config_only_by_the_legacy_arms_missing_rule(
+    tmp_path, monkeypatch, protocol, problems
+):
     started = []
     monkeypatch.setattr(
         test_predecide_bench, "Gateway", lambda binary, config, directory, process_group: started.append(config)
     )
     sockets = {name: tmp_path / f"{name}.sock" for name in ("decide", "custodian", "redactor")}
-    config, expected = bench_gateway(sockets, "http://127.0.0.1:8080/mcp")
-    start_gateway(tmp_path / "agentgateway", config, expected, tmp_path, 0)
+    config, expected, allowed = bench_gateway(sockets, "http://127.0.0.1:8080/mcp", protocol)
+    start_gateway(tmp_path / "agentgateway", config, expected, allowed, tmp_path, 0)
     [config] = started
-    assert validate_gateway_config(config, expected) == ()
+    assert validate_gateway_config(config, expected) == problems
     assert "agentgateway.session" in config["frontendPolicies"]["accessLog"]["remove"]
     assert not {"tracing", "metrics"} & set(config["config"])
 

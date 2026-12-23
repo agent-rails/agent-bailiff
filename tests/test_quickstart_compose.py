@@ -566,8 +566,7 @@ def test_the_github_sidecar_config_is_the_gitea_one_with_its_own_leaf_backend_an
     assert transformations == {
         "conditional": [
             {
-                "condition": "!has(request.headers.authorization) && json(request.body).method in "
-                "['initialize', 'notifications/initialized', 'ping', 'tools/list']",
+                "condition": "!has(request.headers.authorization) && json(request.body).method == 'tools/list'",
                 "request": {"set": {"authorization": "'Bearer ghs_placeholder'"}},
             }
         ]

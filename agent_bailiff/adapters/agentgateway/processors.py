@@ -35,7 +35,7 @@ from agent_bailiff.routes import ToolRoutes
 CLEARANCE_KEY = "clearance"
 RELEASE_REFUSED = "release_refused"
 METHOD_REFUSED = "method_refused"
-SESSION_METHODS = frozenset({"initialize", "ping", "tools/list"})
+LISTING_METHODS = frozenset({"tools/list"})
 AGENT_CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", RELEASE_HEADER})
 CHAIN_HEADERS = frozenset({LEAF_PROOF_HEADER, LINKS_HEADER, NONCE_HEADER, TASK_ROOT_HEADER})
 UPSTREAM_HEADERS = frozenset({"accept", "content-type", "mcp-protocol-version", TRACEPARENT_HEADER, "tracestate"})
@@ -77,7 +77,7 @@ class DecideProcessor:
             return refuse("internal_error")
 
     def _check(self, message: ext_mcp_pb2.McpRequest) -> ext_mcp_pb2.McpRequestResult:
-        if message.method in SESSION_METHODS:
+        if message.method in LISTING_METHODS:
             return passed()
         if message.method != TOOLS_CALL:
             logger.warning("decide processor refused a method outside the allowlist: %r", message.method[:64])

@@ -69,7 +69,11 @@ from test_redactor_load_bench import make_result as make_document
 
 from agent_bailiff.adapters.agentgateway import server as server_module
 from agent_bailiff.adapters.agentgateway.calls import TOOLS_CALL
-from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
+from agent_bailiff.adapters.agentgateway.config_check import (
+    PROTOCOL_RULE,
+    GatewayExpectations,
+    validate_gateway_config,
+)
 from agent_bailiff.adapters.agentgateway.processors import (
     CustodianProcessor,
     DecideProcessor,
@@ -124,7 +128,7 @@ FDS_PER_CLIENT = 2
 LEGACY_PROTOCOL = "2025-11-25"
 PROTOCOLS = (LEGACY_PROTOCOL, PROTOCOL_VERSION)
 MODERN_HEADERS = frozenset({PROTOCOL_HEADER, METHOD_HEADER, NAME_HEADER})
-PROTOCOL = os.environ.get("AGENT_BAILIFF_PREDECIDE_PROTOCOL", LEGACY_PROTOCOL)
+PROTOCOL = os.environ.get("AGENT_BAILIFF_PREDECIDE_PROTOCOL", PROTOCOL_VERSION)
 if PROTOCOL not in PROTOCOLS:
     raise ValueError(f"AGENT_BAILIFF_PREDECIDE_PROTOCOL must be one of {PROTOCOLS}, not {PROTOCOL!r}")
 
@@ -497,17 +501,25 @@ class NativeUpstream:
         self.process.stdout.close()
 
 
-def bench_gateway(sockets, upstream_url):
+def config_problems(protocol):
+    if protocol == LEGACY_PROTOCOL:
+        return (f"mcp.policies.authorization must be exactly {{'rules': [{PROTOCOL_RULE!r}]}}",)
+    return ()
+
+
+def bench_gateway(sockets, upstream_url, protocol):
     config = gateway_config(
         sockets["decide"], sockets["custodian"], upstream_url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
     )
+    if protocol == LEGACY_PROTOCOL:
+        del config["mcp"]["policies"]["authorization"]
     expected = GatewayExpectations(
         sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
     )
-    return config, expected
+    return config, expected, config_problems(protocol)
 
 
-def start_gateway(binary, config, expected, directory, pgid):
+def start_gateway(binary, config, expected, problems, directory, pgid):
     for attempt in range(1, GATEWAY_START_ATTEMPTS + 1):
         admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
         config["config"] = {
@@ -515,7 +527,7 @@ def start_gateway(binary, config, expected, directory, pgid):
             "statsAddr": f"127.0.0.1:{stats}",
             "readinessAddr": f"127.0.0.1:{readiness}",
         }
-        assert validate_gateway_config(config, expected) == ()
+        assert validate_gateway_config(config, expected) == problems
         try:
             return Gateway(binary, config, directory, process_group=pgid)
         except AssertionError as error:
@@ -736,7 +748,13 @@ def write_session_summary():
     records = [
         json.loads(path.read_text()) for path in sorted(BENCHMARKS.glob(f"predecide-bench-{SESSION}-run-*.local.json"))
     ]
-    summary = {"session": SESSION, "protocol": PROTOCOL, "runs": len(records), "table": summarize_session(records)}
+    summary = {
+        "session": SESSION,
+        "protocol": PROTOCOL,
+        "gateway_config": "not a valid deployment config" if config_problems(PROTOCOL) else "passes check-config",
+        "runs": len(records),
+        "table": summarize_session(records),
+    }
     (BENCHMARKS / f"predecide-bench-{SESSION}-summary.local.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
@@ -801,8 +819,8 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
         group.record_workers(receive(custodian, custodian_process, CHILD_REPLY_SECONDS)["scan_workers"])
         recorded = host()
         upstream = NativeUpstream(native, workdir, group.pgid)
-        config, expected = bench_gateway(sockets, upstream.url)
-        gateway = start_gateway(binary, config, expected, workdir, group.pgid)
+        config, expected, problems = bench_gateway(sockets, upstream.url, PROTOCOL)
+        gateway = start_gateway(binary, config, expected, problems, workdir, group.pgid)
         url = f"http://127.0.0.1:{gateway.port}/mcp"
         victim = dict(VICTIM, pause=VICTIM_PAUSE_SECONDS)
         noisy = dict(NOISY, pause=0, clients=NOISY_CLIENTS)
@@ -850,6 +868,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
         "agentgateway": test_agentgateway_e2e.VERSION,
         "run": run,
         "protocol": PROTOCOL,
+        "gateway_config": "not a valid deployment config" if config_problems(PROTOCOL) else "passes check-config",
         "decide_workers": server_module.DEFAULT_WORKERS,
         "response_workers": DEFAULT_RESPONSE_WORKERS,
         "noisy_clients": NOISY_CLIENTS,
