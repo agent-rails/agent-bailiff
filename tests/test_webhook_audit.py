@@ -276,6 +276,9 @@ def test_the_webhook_may_not_use_a_reserved_namespace():
             manifests_in(namespace)
 
 
+PARTIAL = "findings: audit incomplete; this list is partial"
+
+
 def audit_problems(mutate):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
@@ -366,9 +369,66 @@ def test_the_webhook_namespace_as_the_effector_namespace_is_reported():
     assert any("bailiff-system is also the effector namespace" in issue for issue in audit.check())
 
 
-def test_an_endpoint_slice_list_failure_is_reported():
-    problems = audit_problems(lambda api: api.objects.pop(api.slices_path))
-    assert any(problem.startswith("endpoint: webhook audit API returned 404") for problem in problems)
+MALFORMED_POD_IPS = (
+    f"endpoint: webhook audit API returned Pod webhook-ns/{NAME}-abc-0 whose status.podIPs is not a list of objects "
+    "with a string ip; inspect the Pod and the API response that returned it, then rerun audit"
+)
+
+
+@pytest.mark.parametrize(
+    "pod_ips",
+    [[{"ip": ["10.0.0.1"]}], [{"ip": {"v": 1}}], 5, "10.0.0.1", {"ip": "10.0.0.1"}, ["10.0.0.1"], [{}]],
+    ids=["list-ip", "object-ip", "number", "string", "object", "list-of-strings", "no-ip"],
+)
+def test_a_pod_whose_pod_ips_are_malformed_is_one_finding_that_names_the_pod(pod_ips):
+    assert audit_problems(lambda api: api.pod()["status"].update(podIPs=pod_ips)) == [MALFORMED_POD_IPS]
+
+
+@pytest.mark.parametrize("status", [{}, {"podIPs": None}, {"podIPs": []}])
+def test_a_pod_without_pod_ips_is_a_pod_that_does_not_serve_its_address(status):
+    def change(api):
+        api.pod()["status"] = status
+
+    problems = audit_problems(change)
+    assert len(problems) == 1 and "does not match the generated pod template" in problems[0]
+
+
+def test_audit_cli_exits_1_on_a_malformed_pod_ips_without_a_traceback(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        if path.endswith(f"/pods/{NAME}-abc-0"):
+            pod = FakeApi(manifests_in("webhook-ns")).pod()
+            pod["status"]["podIPs"] = [{"ip": ["10.0.0.1"]}]
+            return 200, json.dumps(pod).encode()
+        return None
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert (code, out.splitlines(), err) == (1, [MALFORMED_POD_IPS], "")
+
+
+def test_a_failed_first_endpoint_slice_page_aborts_the_audit_before_any_review():
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.objects.pop(api.slices_path)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        f"webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 404 for "
+        f"{api.slices_path}; rerun audit"
+    )
+    assert api.reviews == []
+
+
+def test_audit_cli_exits_2_when_the_first_endpoint_slice_page_fails(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        return (403, b"") if "/endpointslices?" in path else None
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    assert (code, out) == (2, PARTIAL + "\n")
+    assert err.splitlines() == [
+        "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 403 for "
+        f"{FakeApi(manifests_in('webhook-ns')).slices_path}; {SLICE_RBAC}"
+    ]
 
 
 def test_no_ready_endpoint_is_reported():
@@ -506,7 +566,12 @@ def test_access_reviews_cover_minting_and_impersonating_controller_identities():
     assert (None, "signers", None, "kubernetes.io/kube-apiserver-client-kubelet", "approve") in reviewed
 
 
-def test_a_cluster_scoped_access_finding_names_cluster_scope():
+@pytest.fixture
+def every_finding(monkeypatch):
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 10**6)
+
+
+def test_a_cluster_scoped_access_finding_names_cluster_scope(every_finding):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
     api.allowed = True
@@ -782,7 +847,7 @@ NODES = "webhook audit incomplete, cannot read the node list: webhook audit API 
 @pytest.mark.parametrize(
     ("page", "message"),
     [
-        (None, f"{NODES} 404 for /api/v1/nodes?limit=500; grant the audit account list on nodes"),
+        (None, f"{NODES} 404 for /api/v1/nodes?limit=500; rerun audit"),
         ({"items": "x"}, f"{NODES} nodes without items; rerun audit"),
         ({"items": [{"metadata": {}}]}, f"{NODES} a node without a name; rerun audit"),
         ({"items": ["node-a"]}, f"{NODES} nodes that are not objects; rerun audit"),
@@ -834,7 +899,7 @@ def test_access_reviews_run_concurrently_up_to_the_worker_cap():
     assert api.peak == 4
 
 
-def test_access_review_problems_keep_review_order_under_concurrency():
+def test_access_review_problems_keep_review_order_under_concurrency(every_finding):
     manifests = manifests_in("webhook-ns")
     serial = FakeApi(manifests)
     serial.allowed = True
@@ -1654,7 +1719,7 @@ def test_audit_cli_prints_one_line_to_stderr_and_exits_2_when_the_audit_is_incom
     monkeypatch.setattr(webhook_cli, "_pins", lambda path: {})
     assert webhook_cli.main(audit_argv(tmp_path)) == 2
     captured = capsys.readouterr()
-    assert (captured.out, captured.err) == ("", message + "\n")
+    assert (captured.out, captured.err) == (PARTIAL + "\n", message + "\n")
     assert closed == [True]
 
 
@@ -1674,7 +1739,7 @@ def test_audit_cli_exits_2_on_a_failed_review_and_never_prints_the_token(tmp_pat
     monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
     assert webhook_cli.main(audit_argv(tmp_path)) == 2
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out == PARTIAL + "\n"
     assert captured.err.splitlines() == [
         "webhook audit incomplete, an access review failed: webhook audit API returned 500 for "
         "/apis/authorization.k8s.io/v1/subjectaccessreviews"
@@ -1767,19 +1832,20 @@ def test_the_audit_cli_exits_within_its_deadline_when_the_api_server_trickles_re
     assert result.returncode == 2, result.stderr
     assert elapsed < CLI_DEADLINE + startup + CLI_GRACE, (elapsed, startup)
     assert (result.stdout, result.stderr.splitlines()) == (
-        "",
+        PARTIAL + "\n",
         ["webhook audit passed its 2 s deadline; check API server latency, then rerun audit with a longer --deadline"],
     )
     assert token not in result.stdout + result.stderr
 
 
-def run_audit_cli(tmp_path, monkeypatch, capsys, answer):
+def run_audit_cli(tmp_path, monkeypatch, capsys, answer, mutate=lambda api: None, base=FakeApi):
     manifests = manifests_in("webhook-ns")
     token = service_account_token("effector-audit", issued_at=int(time.time()))
 
-    class AnsweringTransport(FakeApi):
+    class AnsweringTransport(base):
         def __init__(self, host, port, ca, size):
             super().__init__(manifests)
+            mutate(self)
 
         def request(self, method, path, headers, body, timeout=None, deadline=None):
             answered = answer(method, path, token)
@@ -1812,7 +1878,7 @@ def test_audit_cli_exits_2_when_a_response_is_not_json(tmp_path, monkeypatch, ca
 
     code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
     assert code == 2
-    assert out == ""
+    assert out == PARTIAL + "\n"
     [line] = err.splitlines()
     assert line.startswith("webhook audit incomplete, the API server returned a response that is not JSON for ")
     assert token not in out + err
@@ -2015,6 +2081,109 @@ class PodGets(FakeApi):
         return super().request(method, path, headers, body)
 
 
+def dual_stack(api):
+    for index in range(len(api.endpoints())):
+        api.pod(index)["status"]["podIPs"].append({"ip": f"fd00::{index + 1}"})
+    ipv6 = copy.deepcopy(api.objects[api.slices_path]["items"][0])
+    ipv6["metadata"]["name"] += "-v6"
+    for index, endpoint in enumerate(ipv6["endpoints"]):
+        endpoint["addresses"] = [f"fd00::{index + 1}"]
+    api.objects[api.slices_path]["items"].append(ipv6)
+
+
+def test_each_pod_is_read_once_when_several_endpoints_target_it():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    dual_stack(api)
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert problems == []
+    assert api.pod_paths == [f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-{index}" for index in range(2)]
+
+
+def test_a_pod_that_cannot_be_read_is_read_and_reported_once():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    dual_stack(api)
+    api.objects.pop(f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-0")
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert problems == [f"webhook audit API returned 404 for /api/v1/namespaces/webhook-ns/pods/{NAME}-abc-0"]
+    assert api.pod_paths == [f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-{index}" for index in range(2)]
+
+
+def test_an_endpoint_whose_address_its_pod_does_not_hold_is_reported_even_after_the_pod_was_read():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    dual_stack(api)
+    api.objects[api.slices_path]["items"][1]["endpoints"][0]["addresses"] = ["fd00::99"]
+    problems = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    ).check()
+    assert problems == [
+        f"endpoint: pod webhook-ns/{NAME}-abc-0 serves the webhook Service but does not match the generated pod "
+        "template; delete the pod, find who created it, then rerun audit"
+    ]
+    assert len(api.pod_paths) == 2
+
+
+def with_extra_endpoints(api, count):
+    endpoints = [{"addresses": [f"10.1.{index // 256}.{index % 256}"]} for index in range(count)]
+    api.objects[api.slices_path]["items"].append({"metadata": {"name": "extra"}, "endpoints": endpoints})
+
+
+def excess_endpoints(total):
+    return (
+        f"endpoint: EndpointSlices of Service webhook-ns/{NAME} hold {total} endpoints, {total - 100} more than the "
+        "100 the audit checks; it checked the first 100 in list order and no pod past them; delete the endpoints "
+        "that do not belong, find who created them, then rerun audit"
+    )
+
+
+def test_endpoints_past_the_cap_are_reported_and_the_first_100_are_still_checked():
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    with_extra_endpoints(api, 99)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    problems = audit.check()
+    assert problems[0] == excess_endpoints(101)
+    assert len(problems) == 99
+    assert all("in EndpointSlice webhook-ns/extra does not target a webhook pod" in problem for problem in problems[1:])
+    assert "10.1.0.98" not in "\n".join(problems)
+    assert api.pod_paths == [f"/api/v1/namespaces/webhook-ns/pods/{NAME}-abc-{index}" for index in range(2)]
+    assert api.reviews != []
+
+
+def test_endpoints_past_the_cap_are_skipped_in_list_order_and_no_ready_pod_is_scoped_to_those_checked(monkeypatch):
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 10**6)
+    manifests = manifests_in("webhook-ns")
+    api = PodGets(manifests)
+    with_extra_endpoints(api, 100)
+    items = api.objects[api.slices_path]["items"]
+    items.reverse()
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    problems = audit.check()
+    assert problems[0] == excess_endpoints(102)
+    assert len(problems) == 102
+    assert all(
+        "in EndpointSlice webhook-ns/extra does not target a webhook pod" in problem for problem in problems[1:-1]
+    )
+    assert problems[-1] == (
+        f"endpoint: no ready webhook pod among the first 100 endpoints checked for webhook-ns/{NAME}; if none serves "
+        "it, in Enforce every bailiff write is denied and in Audit none is checked; delete the endpoints that do not "
+        "belong, fix the rollout, then rerun audit"
+    )
+    assert api.pod_paths == []
+
+
+def test_endpoints_at_the_cap_are_each_checked():
+    problems = audit_problems(lambda api: with_extra_endpoints(api, 98))
+    assert len(problems) == 98
+    assert all("in EndpointSlice webhook-ns/extra does not target a webhook pod" in problem for problem in problems)
+
+
 def test_a_malformed_endpoint_slice_still_lets_the_audit_read_the_pod_of_a_good_slice():
     manifests = manifests_in("webhook-ns")
     api = PodGets(manifests)
@@ -2176,6 +2345,28 @@ def test_a_continue_token_the_list_already_returned_stops_the_audit_at_once(toke
     assert api.reviews == []
 
 
+@pytest.mark.parametrize("length", [4097, 1 << 16])
+def test_a_continue_token_past_its_bound_stops_the_audit_before_the_next_page(length):
+    manifests = manifests_in("webhook-ns")
+    api = RepeatedSliceTokens(manifests, ["x" * length])
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        f"{SLICES} EndpointSlices with a continue token longer than 4096 characters; rerun audit"
+    )
+    assert api.pages == 1
+    assert api.reviews == []
+
+
+def test_a_continue_token_at_its_bound_is_sent():
+    manifests = manifests_in("webhook-ns")
+    api = RepeatedSliceTokens(manifests, ["x" * 4096, ""])
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    assert any("no ready webhook pod" in problem for problem in audit.check())
+    assert api.pages == 2
+
+
 @pytest.mark.parametrize(
     ("page", "message"),
     [
@@ -2226,7 +2417,7 @@ def test_every_character_of_an_api_server_string_is_printable_after_escaping():
     assert all(problem.isprintable() for problem in problems)
 
 
-def test_a_group_subject_name_with_control_characters_is_escaped_in_access_findings():
+def test_a_group_subject_name_with_control_characters_is_escaped_in_access_findings(every_finding):
     manifests = manifests_in("webhook-ns")
     api = FakeApi(manifests)
     api.allowed = True
@@ -2274,7 +2465,7 @@ def test_an_endpoint_slice_list_past_the_byte_budget_exits_2_before_any_review(t
 
     code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
     assert code == 2
-    assert out == ""
+    assert out == PARTIAL + "\n"
     assert err.splitlines() == [
         f"{SLICES} EndpointSlices larger than {audit_module.MAX_SLICE_BYTES} bytes; rerun audit",
     ]
@@ -2308,6 +2499,153 @@ class SizedLists(FakeApi):
 def audit_over(api, manifests, **kwargs):
     return WebhookAudit(
         api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW, **kwargs
+    )
+
+
+def test_findings_past_the_cap_are_counted_not_printed(monkeypatch):
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.allowed = True
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 10**6)
+    every = audit_over(api, manifests).check()
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 100)
+    capped = audit_over(api, manifests).check()
+    assert len(every) > 100
+    assert capped == [
+        *every[:100],
+        f"findings: {len(every) - 100} more findings not shown; fix the findings above, then rerun audit",
+    ]
+
+
+def test_findings_at_the_cap_are_all_printed(monkeypatch):
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.allowed = True
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 10**6)
+    every = audit_over(api, manifests).check()
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", len(every))
+    assert audit_over(api, manifests).check() == every
+
+
+def test_the_audit_keeps_no_more_access_findings_than_the_cap(monkeypatch):
+    manifests = manifests_in("webhook-ns")
+    api = FakeApi(manifests)
+    api.allowed = True
+    monkeypatch.setattr(audit_module, "MAX_FINDINGS", 100)
+    audit = audit_over(api, manifests)
+    audit._deadline = time.monotonic() + 60
+    audit._access_reviews()
+    assert len(audit._access) == 100 and audit._omitted > 0
+
+
+def drift_the_service(api):
+    service = next(path for path in api.objects if path.endswith(f"/services/{NAME}"))
+    api.objects[service]["spec"]["publishNotReadyAddresses"] = True
+
+
+SERVICE_DRIFT = (
+    f"drift: Service webhook-ns/{NAME} differs from generated manifest; restore the generated object or move "
+    "webhook to Audit mode, investigate, then rerun audit"
+)
+
+
+def test_audit_cli_prints_the_findings_an_incomplete_audit_collected_and_exits_2(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        return (500, b"") if path == NODES_PATH else None
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer, drift_the_service)
+    assert code == 2
+    assert out.splitlines() == [SERVICE_DRIFT, PARTIAL]
+    assert err.splitlines() == [
+        f"webhook audit incomplete, cannot read the node list: webhook audit API returned 500 for {NODES_PATH}; "
+        "rerun audit"
+    ]
+
+
+class LaterReviewsFail(GroupGrant):
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if method == "POST" and json.loads(body)["spec"]["user"] == "bailiff:ta:read":
+            return 500, b""
+        return super().request(method, path, headers, body)
+
+
+def test_an_access_review_failure_keeps_the_access_findings_of_earlier_batches(monkeypatch):
+    monkeypatch.setattr(audit_module, "REVIEW_BATCH", 1)
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        LaterReviewsFail(manifests),
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        ["bailiff:ta:read"],
+        ["staging"],
+        clock=lambda: NOW,
+    )
+    with pytest.raises(audit_module.AuditIncomplete, match="an access review failed") as raised:
+        audit.check()
+    assert [finding for finding in raised.value.findings if "ops-admins" in finding] == [
+        "access: system:serviceaccount:bailiff-system:effector may impersonate groups/ops-admins in cluster scope; "
+        "remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
+        "access: system:serviceaccount:bailiff-system:effector may impersonate:user-info groups/ops-admins in "
+        "cluster scope; remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
+    ]
+
+
+GROUP_GRANTS = [
+    "access: system:serviceaccount:bailiff-system:effector may impersonate groups/ops-admins in cluster scope; "
+    "remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
+    "access: system:serviceaccount:bailiff-system:effector may impersonate:user-info groups/ops-admins in "
+    "cluster scope; remove the grant, keep webhook in Enforce only after a clean audit, then rerun audit",
+]
+
+
+def test_endpoint_findings_up_to_the_cap_do_not_bury_a_later_access_finding():
+    manifests = manifests_in("webhook-ns")
+    api = GroupGrant(manifests)
+    with_extra_endpoints(api, 98)
+    api.objects[api.slices_path]["items"].extend(["not-an-object", "not-an-object"])
+    problems = audit_over(api, manifests).check()
+    assert problems[:2] == GROUP_GRANTS
+    assert len(problems) == 101
+    assert problems[-1] == "findings: 2 more findings not shown; fix the findings above, then rerun audit"
+
+
+def test_audit_cli_reports_drift_excess_endpoints_and_grants_together_and_exits_1(tmp_path, monkeypatch, capsys):
+    def flood(api):
+        drift_the_service(api)
+        with_extra_endpoints(api, 99)
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, lambda *_: None, flood, GroupGrant)
+    lines = out.splitlines()
+    assert (code, err) == (1, "")
+    grants = [line for line in lines if line.startswith("access: ") and "groups/ops-admins" in line]
+    assert grants[:2] == GROUP_GRANTS
+    assert len(grants) == 8
+    assert SERVICE_DRIFT in lines
+    assert excess_endpoints(101) in lines
+    assert len(lines) == 101
+    assert lines[-1].startswith("findings: ")
+
+
+def test_the_finding_cap_is_shared_evenly_and_unused_shares_go_to_the_other_classes():
+    access = [f"a{index}" for index in range(5)]
+    objects = [f"o{index}" for index in range(60)]
+    serving = [f"s{index}" for index in range(60)]
+    assert audit_module._capped([access, objects, serving], 100) == ([*access, *objects[:48], *serving[:47]], 25)
+    assert audit_module._capped([access, [], serving], 100) == ([*access, *serving], 0)
+    assert audit_module._capped([[], [], []], 100) == ([], 0)
+
+
+def test_audit_cli_prints_at_most_the_finding_cap_and_exits_1(tmp_path, monkeypatch, capsys):
+    def answer(method, path, token):
+        return (200, b'{"status": {"allowed": true}}') if method == "POST" else None
+
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
+    lines = out.splitlines()
+    assert (code, err, len(lines)) == (1, "", audit_module.MAX_FINDINGS + 1)
+    assert lines[-1].startswith("findings: ") and lines[-1].endswith(
+        " more findings not shown; fix the findings above, then rerun audit"
     )
 
 
@@ -2444,7 +2782,7 @@ def test_audit_cli_exits_2_without_quoting_a_serving_pod_node_name_past_the_limi
 
     code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
     assert code == 2
-    assert out == ""
+    assert out == PARTIAL + "\n"
     assert err.splitlines() == [LONG_POD_NODE]
     assert long_node not in err
 
@@ -2515,7 +2853,7 @@ def test_audit_cli_exits_2_without_quoting_a_name_past_its_limit(tmp_path, monke
 
     code, out, err, token = run_audit_cli(tmp_path, monkeypatch, capsys, answer)
     assert code == 2
-    assert out == ""
+    assert out == PARTIAL + "\n"
     assert err.splitlines() == [message]
     assert "n" * 254 not in err
     assert "g" * 1025 not in err
@@ -2637,7 +2975,7 @@ def test_audit_cli_exits_2_when_an_endpoint_slice_continue_page_has_expired(tmp_
     monkeypatch.setattr(webhook_cli, "_pins", lambda path: manifests)
     assert webhook_cli.main(audit_argv(tmp_path)) == 2
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out == PARTIAL + "\n"
     assert captured.err.splitlines() == [
         "webhook audit incomplete, cannot read the EndpointSlice list: webhook audit API returned 410 for "
         f"{sent[0].slices_path} (next page); rerun audit"
@@ -2679,6 +3017,105 @@ def test_a_cut_inside_an_echoed_token_shows_no_part_of_it(segment):
     leaked = [part[start : start + 8] for part in parts for start in range(len(part) - 7)]
     assert [piece for piece in leaked if piece in printed] == []
     assert "webhook-ns/" + "n" * (253 - inside) + "[redacted]" in printed
+
+
+class EchoingTransport(FakeApi):
+    def __init__(self, manifests, echo):
+        super().__init__(manifests)
+        self.echo = echo
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path == NODES_PATH:
+            raise KubernetesUnavailable(self.echo)
+        return super().request(method, path, headers, body)
+
+
+def transport_echo(echo):
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        EchoingTransport(manifests, echo),
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        clock=lambda: NOW,
+    )
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    prefix = f"webhook audit incomplete, cannot read the node list: webhook audit request for {NODES_PATH} failed: "
+    message = str(raised.value)
+    assert message.startswith(prefix) and message.endswith("; rerun audit")
+    return message.removeprefix(prefix).removesuffix("; rerun audit")
+
+
+PAYLOAD_START = AUDIT_TOKEN.index(".") + 1
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        AUDIT_TOKEN[:40],
+        AUDIT_TOKEN[:8],
+        AUDIT_TOKEN[PAYLOAD_START + 30 : PAYLOAD_START + 38],
+        AUDIT_TOKEN[PAYLOAD_START - 5 : PAYLOAD_START + 5],
+        AUDIT_TOKEN[-20:],
+    ],
+    ids=["prefix-40", "prefix-8", "inside-a-part", "across-a-dot", "suffix-20"],
+)
+def test_an_echoed_token_fragment_of_8_or_more_characters_is_redacted(fragment):
+    assert transport_echo(f"BadStatusLine {fragment} end") == "BadStatusLine [redacted] end"
+
+
+def test_two_echoed_token_fragments_are_redacted_apart():
+    echo = f"a {AUDIT_TOKEN[:12]} b {AUDIT_TOKEN[PAYLOAD_START + 40 : PAYLOAD_START + 60]} c"
+    assert transport_echo(echo) == "a [redacted] b [redacted] c"
+
+
+def percent_encoded(text, case=str.upper):
+    return "".join(case(f"%{ord(character):02x}") for character in text)
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        percent_encoded(AUDIT_TOKEN),
+        percent_encoded(AUDIT_TOKEN, str.lower),
+        AUDIT_TOKEN.replace(".", "%2E"),
+        AUDIT_TOKEN[:20] + percent_encoded(AUDIT_TOKEN[20:60]) + AUDIT_TOKEN[60:],
+        percent_encoded(AUDIT_TOKEN[:10]),
+    ],
+    ids=["every-character", "lower-case-hex", "dots", "middle", "prefix-10"],
+)
+def test_a_percent_encoded_echoed_token_is_redacted(echo):
+    assert transport_echo(f"GET /x?token={echo}&y=%41") == "GET /x?token=[redacted]&y=%41"
+
+
+def test_an_echoed_token_fragment_shorter_than_8_characters_is_printed_as_sent():
+    fragment = AUDIT_TOKEN[PAYLOAD_START + 30 : PAYLOAD_START + 37]
+    assert transport_echo(f"BadStatusLine {fragment} end") == f"BadStatusLine {fragment} end"
+
+
+def test_redacting_a_long_echo_of_a_repeated_token_part_takes_linear_time():
+    token = AUDIT_TOKEN.rsplit(".", 1)[0] + "." + "a" * 600
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        EchoingTransport(manifests, "a" * 1_000_000),
+        token,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        clock=lambda: NOW,
+    )
+    started = time.perf_counter()
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    elapsed = time.perf_counter() - started
+    assert str(raised.value).endswith(" failed: [redacted]; rerun audit")
+    assert elapsed < 2.0
 
 
 NODE_RBAC = "grant the audit account list on nodes with agent-bailiff effector manifests, then rerun audit"
@@ -2756,6 +3193,84 @@ def test_a_later_page_that_spends_the_shared_retry_budget_gives_its_remedy_once(
     assert message.count("rerun audit") == 1
 
 
+FIRST_PAGES = [*INVENTORY_LISTS, ("endpointslices", "EndpointSlice", SLICE_RBAC)]
+
+
+class FailedFirstPage(FakeApi):
+    def __init__(self, manifests, path, failure):
+        super().__init__(manifests)
+        self.first_page = self.slices_path if path == "endpointslices" else path
+        self.failure = failure
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path != self.first_page:
+            return super().request(method, path, headers, body)
+        if self.failure == 429:
+            raise Throttled(0.0)
+        return self.failure, b""
+
+
+def first_page_failure(path, failure):
+    manifests = manifests_in("webhook-ns")
+    api = FailedFirstPage(manifests, path, failure)
+    audit = WebhookAudit(api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW)
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert api.reviews == []
+    return api.first_page, str(raised.value)
+
+
+@pytest.mark.parametrize(("path", "inventory", "grant"), FIRST_PAGES)
+@pytest.mark.parametrize("status", [410, 500, 404, 403])
+def test_a_failed_first_page_of_an_inventory_list_names_the_grant_only_for_a_403(path, inventory, grant, status):
+    remedy = grant if status == 403 else "rerun audit"
+    shown, message = first_page_failure(path, status)
+    assert message == (
+        f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned {status} for "
+        f"{shown}; {remedy}"
+    )
+
+
+@pytest.mark.parametrize(("path", "inventory", "grant"), FIRST_PAGES)
+def test_a_first_page_that_stays_throttled_gives_its_remedy_once(monkeypatch, path, inventory, grant):
+    monkeypatch.setattr(audit_module.random, "uniform", lambda low, high: low)
+    shown, message = first_page_failure(path, 429)
+    assert message == (
+        f"webhook audit incomplete, cannot read the {inventory} list: webhook audit API returned 429 for "
+        f"{shown} after 5 retries; lower --review-workers, then rerun audit"
+    )
+
+
+class ExpiresAfterFirstPage(FakeApi):
+    def __init__(self, manifests, path, clock):
+        super().__init__(manifests)
+        self.first_page = self.slices_path if path == "endpointslices" else path
+        self.objects[self.first_page] = {**self.objects[self.first_page], "metadata": {"continue": "next"}}
+        self.clock = clock
+
+    def request(self, method, path, headers, body, timeout=None, deadline=None):
+        if path == self.first_page:
+            self.clock.append(NOW + 600)
+        return super().request(method, path, headers, body)
+
+
+@pytest.mark.parametrize(("path", "inventory", "grant"), FIRST_PAGES)
+def test_a_token_that_expires_between_list_pages_gives_its_remedy_once(path, inventory, grant):
+    manifests = manifests_in("webhook-ns")
+    now = [NOW]
+    api = ExpiresAfterFirstPage(manifests, path, now)
+    audit = WebhookAudit(
+        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: now[-1]
+    )
+    with pytest.raises(audit_module.AuditIncomplete) as raised:
+        audit.check()
+    assert str(raised.value) == (
+        f"webhook audit incomplete, cannot read the {inventory} list: the webhook audit token expired before GET "
+        f"{api.first_page} (next page); install a fresh token, then rerun audit"
+    )
+    assert api.reviews == []
+
+
 class LongTransportFailure(FakeApi):
     def request(self, method, path, headers, body, timeout=None, deadline=None):
         if path == NODES_PATH:
@@ -2780,5 +3295,5 @@ def test_a_long_transport_failure_is_redacted_then_cut_to_the_field_bound():
     shown = "BadStatusLine [redacted] " + "x" * 228 + "...[cut 64782 more characters]"
     assert str(raised.value) == (
         f"webhook audit incomplete, cannot read the node list: webhook audit request for {NODES_PATH} failed: "
-        f"{shown}; {NODE_RBAC}"
+        f"{shown}; rerun audit"
     )
