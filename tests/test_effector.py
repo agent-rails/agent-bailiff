@@ -1246,6 +1246,32 @@ def test_the_pooled_transport_never_resends_after_a_timeout(pooled, monkeypatch)
     assert len(PooledConnection.opened) == 1 and PooledConnection.opened[0].closed
 
 
+SOCKET_ERRORS = [
+    TimeoutError("timed out"),
+    ConnectionResetError("reset"),
+    ConnectionRefusedError("refused"),
+    BrokenPipeError("broken pipe"),
+    OSError(errno.EHOSTUNREACH, "no route to host"),
+    ssl.SSLError("bad record mac"),
+]
+
+
+@pytest.mark.parametrize("error", SOCKET_ERRORS, ids=lambda error: type(error).__name__)
+@pytest.mark.parametrize("stage", ["request", "getresponse", "read"])
+@pytest.mark.parametrize("reused", [False, True])
+def test_the_pooled_transport_reports_every_socket_error_as_unavailable(pooled, monkeypatch, error, stage, reused):
+    if reused:
+        pooled.request("GET", "/api", {}, None)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(PooledResponse if stage == "read" else PooledConnection, stage, fail)
+    with pytest.raises(KubernetesUnavailable):
+        pooled.request("GET", "/api", {}, None)
+    assert all(connection.closed for connection in PooledConnection.opened)
+
+
 def test_the_pooled_transport_drops_a_connection_the_server_closes_or_that_overflows(pooled):
     pooled.request("GET", "/api", {}, None)
     PooledConnection.opened[0].responses = [PooledResponse(will_close=True)]

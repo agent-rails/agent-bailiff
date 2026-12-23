@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
+import heapq
 import itertools
 import json
 import math
@@ -11,9 +12,9 @@ import re
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from agent_bailiff.effector.drift import MAX_PAGES, AuditTransport
 from agent_bailiff.effector.kubernetes import (
@@ -78,6 +79,11 @@ MAX_LIST_OBJECTS = 25_000
 MAX_INVENTORY_OBJECTS = 50_000
 MAX_SLICE_BYTES = 1 << 20
 MAX_BOUND_GROUPS = 5_000
+MAX_CONTINUE_LENGTH = 4096
+MAX_ENDPOINTS = 100
+MAX_FINDINGS = 100
+REDACTED_FRAGMENT = 8
+PERCENT_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 NODE_NAME_MAX_LENGTH = 253
 LONG_NODE_NAME = f"webhook audit API returned a node name longer than {NODE_NAME_MAX_LENGTH} characters"
 GROUP_NAME_MAX_LENGTH = 1024
@@ -336,7 +342,25 @@ def _unscheduled_pod_spec(spec: Mapping[str, Any]) -> dict[str, Any] | None:
     return unscheduled
 
 
-def _is_webhook_pod(pod: Mapping[str, Any], template: Mapping[str, Any], addresses: Sequence[str]) -> bool:
+def _pod_ips(pod: Mapping[str, Any]) -> set[str] | None:
+    status = pod.get("status")
+    entries = status.get("podIPs") if isinstance(status, dict) else None
+    if entries is None:
+        return set()
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("ip"), str) for entry in entries
+    ):
+        return None
+    return {entry["ip"] for entry in entries}
+
+
+class PodFacts(NamedTuple):
+    matches_template: bool
+    ips: set[str]
+    node: object
+
+
+def _is_webhook_pod(pod: Mapping[str, Any], template: Mapping[str, Any]) -> bool:
     metadata = pod.get("metadata")
     spec = pod.get("spec")
     status = pod.get("status")
@@ -346,10 +370,7 @@ def _is_webhook_pod(pod: Mapping[str, Any], template: Mapping[str, Any], address
         return False
     unscheduled = _unscheduled_pod_spec(spec)
     expected = template["spec"]
-    if unscheduled is None or _pod_spec_drift(expected, unscheduled):
-        return False
-    pod_ips = {entry.get("ip") for entry in status.get("podIPs") or [] if isinstance(entry, dict)}
-    return bool(addresses) and set(addresses) <= pod_ips
+    return unscheduled is not None and not _pod_spec_drift(expected, unscheduled)
 
 
 def _guard_specs(items: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], Any]:
@@ -405,7 +426,9 @@ class ReviewNotStarted(Exception):
 
 
 class AuditIncomplete(Exception):
-    pass
+    def __init__(self, message: str, findings: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.findings = list(findings)
 
 
 class AuditDeadlineExceeded(AuditIncomplete):
@@ -422,13 +445,17 @@ class ThrottleExhausted(RuntimeError):
     pass
 
 
-class NextPageFailed(RuntimeError):
+class TokenExpired(RuntimeError):
+    pass
+
+
+class PageFailed(RuntimeError):
     def __init__(self, failure: RuntimeError) -> None:
         super().__init__(str(failure))
         self.failure = failure
 
     def remedy(self, grant: str) -> str | None:
-        if isinstance(self.failure, ThrottleExhausted):
+        if isinstance(self.failure, ThrottleExhausted | TokenExpired):
             return None
         if isinstance(self.failure, RequestRefused) and self.failure.status == 403:
             return grant
@@ -438,6 +465,52 @@ class NextPageFailed(RuntimeError):
 def _incomplete(inventory: str, problem: object, remedy: str | None = "rerun audit") -> AuditIncomplete:
     message = f"webhook audit incomplete, cannot read the {inventory} list: {problem}"
     return AuditIncomplete(f"{message}; {remedy}" if remedy else message)
+
+
+def _percent_decoded(text: str) -> tuple[str, Sequence[int]]:
+    if "%" not in text:
+        return text, range(len(text) + 1)
+    characters: list[str] = []
+    starts: list[int] = []
+    index = 0
+    while index < len(text):
+        escape = PERCENT_ESCAPE.match(text, index)
+        code = int(escape[1], 16) if escape else 0x80
+        characters.append(chr(code) if code < 0x80 else text[index])
+        starts.append(index)
+        index += 3 if code < 0x80 else 1
+    starts.append(index)
+    return "".join(characters), starts
+
+
+def _occurrences(text: str, needle: str) -> Iterator[tuple[int, int]]:
+    start = text.find(needle)
+    while start != -1:
+        yield start, start + len(needle)
+        start = text.find(needle, start + 1)
+
+
+def _merged(runs: Iterable[tuple[int, int]]) -> Iterator[tuple[int, int]]:
+    begin, end = 0, -1
+    for start, stop in runs:
+        if start > end:
+            if end >= 0:
+                yield begin, end
+            begin = start
+        end = max(end, stop)
+    if end >= 0:
+        yield begin, end
+
+
+def _capped(groups: Sequence[Sequence[str]], limit: int) -> tuple[list[str], int]:
+    quotas = [0] * len(groups)
+    for _ in range(limit):
+        open_groups = [index for index, group in enumerate(groups) if quotas[index] < len(group)]
+        if not open_groups:
+            break
+        quotas[min(open_groups, key=quotas.__getitem__)] += 1
+    kept = [problem for group, quota in zip(groups, quotas, strict=True) for problem in group[:quota]]
+    return kept, sum(len(group) for group in groups) - len(kept)
 
 
 def _review_failure(failure: BaseException) -> BaseException:
@@ -525,6 +598,10 @@ class WebhookAudit:
         self._transport = transport
         self._clock = clock
         self._token = token
+        self._fragments = {
+            token[start : start + REDACTED_FRAGMENT] for start in range(len(token) - REDACTED_FRAGMENT + 1)
+        }
+        self._short_secrets = {part for part in (token, *token.split(".")) if 0 < len(part) < REDACTED_FRAGMENT}
         self._manifests = manifests
         self._namespace = effector_namespace
         self._account = effector_account
@@ -556,6 +633,10 @@ class WebhookAudit:
         self._nodes: set[str] = set()
         self._groups: set[str] = set()
         self._serving_pods: set[str] = set()
+        self._access: list[str] = []
+        self._objects: list[str] = []
+        self._serving: list[str] = []
+        self._omitted = 0
         self._objects_read = 0
         self._retries_used = 0
         self._retry_lock = threading.Lock()
@@ -632,7 +713,7 @@ class WebhookAudit:
             if stop.is_set():
                 raise RuntimeError(f"webhook audit stopped before {shown}; the audit has already failed")
             if expired(self._token, self._clock()):
-                raise RuntimeError(
+                raise TokenExpired(
                     f"the webhook audit token expired before {method} {shown}; install a fresh token, then rerun audit"
                 )
             timeout = min(TIMEOUT_SECONDS, self._remaining())
@@ -704,23 +785,46 @@ class WebhookAudit:
 
     def check(self) -> list[str]:
         try:
-            problems = self._check()
+            self._check()
         except AuditIncomplete as exc:
-            raise type(exc)(_escaped(self._redact(str(exc)))) from None
-        return [_escaped(self._redact(problem)) for problem in problems]
+            raise type(exc)(_escaped(self._redact(str(exc))), self._shown()) from None
+        return self._shown()
+
+    def _shown(self) -> list[str]:
+        problems, omitted = _capped([self._access, self._objects, self._serving], MAX_FINDINGS)
+        omitted += self._omitted
+        shown = [_escaped(self._redact(problem)) for problem in problems]
+        if omitted:
+            shown.append(f"findings: {omitted} more findings not shown; fix the findings above, then rerun audit")
+        return shown
 
     def _redact(self, text: str) -> str:
-        for secret in (self._token, *self._token.split(".")):
-            if secret:
-                text = text.replace(secret, "[redacted]")
-        return text
+        decoded, starts = _percent_decoded(text)
+        fragments = (
+            (start, start + REDACTED_FRAGMENT)
+            for start in range(len(decoded) - REDACTED_FRAGMENT + 1)
+            if decoded[start : start + REDACTED_FRAGMENT] in self._fragments
+        )
+        runs = [_merged(fragments), *(_merged(_occurrences(decoded, secret)) for secret in self._short_secrets)]
+        shown: list[str] = []
+        last = 0
+        for begin, end in _merged(heapq.merge(*runs)):
+            shown.append(text[last : starts[begin]])
+            shown.append("[redacted]")
+            last = starts[end]
+        shown.append(text[last:])
+        return "".join(shown)
 
-    def _check(self) -> list[str]:
+    def _check(self) -> None:
+        self._access = []
+        self._objects = []
+        self._serving = []
+        self._omitted = 0
         self._limit = min(self._deadline_seconds, self._expires - TOKEN_SKEW_SECONDS - self._clock())
         if self._limit <= 0:
             raise self._overrun()
         self._deadline = time.monotonic() + self._limit
-        problems: list[str] = []
+        problems = self._objects
         self._nodes = set()
         self._groups = set()
         self._serving_pods = set()
@@ -744,8 +848,8 @@ class WebhookAudit:
                 problems.append(str(exc))
                 continue
             if item["kind"] == "Deployment":
-                problems.extend(self._rollout(live))
-                problems.extend(self._serving_endpoints(item["spec"]["template"]))
+                self._serving.extend(self._rollout(live))
+                self._serving_endpoints(item["spec"]["template"])
             fields = {key: item[key] for key in ("spec", "data", "webhooks") if key in item}
             if not _contains(fields, live) or _security_drift(item["kind"], item, live):
                 problems.append(
@@ -755,8 +859,7 @@ class WebhookAudit:
                 )
         self._cluster_nodes()
         self._bound_groups()
-        problems.extend(self._access_reviews())
-        return problems
+        self._access_reviews()
 
     def _list(
         self,
@@ -779,9 +882,7 @@ class WebhookAudit:
                     raise ValueError(f"webhook audit API returned {kind} larger than {max_bytes} bytes")
                 page = self._parsed(response, page_path)
             except RuntimeError as exc:
-                if page_path == path:
-                    raise
-                raise NextPageFailed(exc) from None
+                raise PageFailed(exc) from None
             items = page.get("items")
             metadata = page.get("metadata", {})
             if not isinstance(items, list) or not isinstance(metadata, dict):
@@ -801,6 +902,11 @@ class WebhookAudit:
                 raise ValueError(f"webhook audit API returned {kind} with an invalid continue token")
             if not token:
                 return listed
+            if len(token) > MAX_CONTINUE_LENGTH:
+                raise ValueError(
+                    f"webhook audit API returned {kind} with a continue token longer than {MAX_CONTINUE_LENGTH} "
+                    "characters"
+                )
             digest = hashlib.sha256(token.encode(errors="surrogatepass")).digest()
             if digest in tokens:
                 raise ValueError(f"webhook audit API returned {kind} with a continue token it returned before")
@@ -813,10 +919,8 @@ class WebhookAudit:
             nodes = self._list(NODES_PATH, "nodes", _node_name, METADATA_LIST)
         except ValueError as exc:
             raise _incomplete("node", exc) from None
-        except NextPageFailed as exc:
+        except PageFailed as exc:
             raise _incomplete("node", exc, exc.remedy(NODE_RBAC)) from None
-        except RuntimeError as exc:
-            raise _incomplete("node", exc, NODE_RBAC) from None
         self._nodes.update(nodes)
 
     def _bound_groups(self) -> None:
@@ -825,10 +929,8 @@ class WebhookAudit:
                 self._list(path, f"{kind}s", functools.partial(self._keep_groups, kind))
             except ValueError as exc:
                 raise _incomplete(kind, exc) from None
-            except NextPageFailed as exc:
+            except PageFailed as exc:
                 raise _incomplete(kind, exc, exc.remedy(BINDING_RBAC)) from None
-            except RuntimeError as exc:
-                raise _incomplete(kind, exc, BINDING_RBAC) from None
 
     def _keep_groups(self, kind: str, binding: Mapping[str, Any]) -> None:
         new = set(_binding_groups(kind, binding)) - self._groups
@@ -853,7 +955,7 @@ class WebhookAudit:
             ]
         return []
 
-    def _serving_endpoints(self, template: Mapping[str, Any]) -> list[str]:
+    def _serving_endpoints(self, template: Mapping[str, Any]) -> None:
         try:
             slices = self._list(
                 f"/apis/discovery.k8s.io/v1/namespaces/{self._webhook_namespace}/endpointslices"
@@ -865,14 +967,22 @@ class WebhookAudit:
             )
         except ValueError as exc:
             raise _incomplete("EndpointSlice", exc) from None
-        except NextPageFailed as exc:
+        except PageFailed as exc:
             raise _incomplete("EndpointSlice", exc, exc.remedy(SLICE_RBAC)) from None
-        except RuntimeError as exc:
-            return [f"endpoint: {exc}; {SLICE_RBAC}"]
-        problems: list[str] = []
+        checked = [(endpoint_slice, self._malformed_slice(endpoint_slice)) for endpoint_slice in slices]
+        total = sum(len(item.get("endpoints") or []) for item, malformed in checked if not malformed)
+        problems = self._serving
+        if total > MAX_ENDPOINTS:
+            problems.append(
+                f"endpoint: EndpointSlices of Service {self._webhook_namespace}/{NAME} hold {total} endpoints, "
+                f"{total - MAX_ENDPOINTS} more than the {MAX_ENDPOINTS} the audit checks; it checked the first "
+                f"{MAX_ENDPOINTS} in list order and no pod past them; delete the endpoints that do not belong, "
+                "find who created them, then rerun audit"
+            )
+        budget = MAX_ENDPOINTS
+        pods: dict[str, PodFacts | str] = {}
         ready = 0
-        for endpoint_slice in slices:
-            malformed = self._malformed_slice(endpoint_slice)
+        for endpoint_slice, malformed in checked:
             if malformed:
                 problems.append(
                     f"endpoint: webhook audit API returned {malformed}; inspect the EndpointSlices of Service "
@@ -880,7 +990,9 @@ class WebhookAudit:
                 )
                 continue
             slice_name = self._field(endpoint_slice.get("metadata", {}).get("name", "<unnamed>"))
-            for endpoint in endpoint_slice.get("endpoints") or []:
+            endpoints = (endpoint_slice.get("endpoints") or [])[:budget]
+            budget -= len(endpoints)
+            for endpoint in endpoints:
                 addresses = endpoint.get("addresses") or []
                 reference = endpoint.get("targetRef") or {}
                 pod_name = reference.get("name")
@@ -896,12 +1008,14 @@ class WebhookAudit:
                         "does not target a webhook pod; delete the EndpointSlice, find who created it, then rerun audit"
                     )
                     continue
-                try:
-                    pod = self._request("GET", f"/api/v1/namespaces/{self._webhook_namespace}/pods/{pod_name}")
-                except RuntimeError as exc:
-                    problems.append(str(exc))
+                if pod_name not in pods:
+                    pods[pod_name] = self._pod_facts(pod_name, template)
+                    if isinstance(pods[pod_name], str):
+                        problems.append(str(pods[pod_name]))
+                facts = pods[pod_name]
+                if isinstance(facts, str):
                     continue
-                if not _is_webhook_pod(pod, template, addresses):
+                if not facts.matches_template or not addresses or not set(addresses) <= facts.ips:
                     problems.append(
                         f"endpoint: pod {self._webhook_namespace}/{self._field(pod_name)} serves the webhook Service "
                         "but does not match the generated pod template; delete the pod, find who created it, "
@@ -909,7 +1023,7 @@ class WebhookAudit:
                     )
                     continue
                 self._serving_pods.add(pod_name)
-                node = pod["spec"].get("nodeName")
+                node = facts.node
                 if isinstance(node, str) and node:
                     if len(node) > NODE_NAME_MAX_LENGTH:
                         raise AuditIncomplete(
@@ -919,12 +1033,33 @@ class WebhookAudit:
                     self._nodes.add(node)
                 if (endpoint.get("conditions") or {}).get("ready") is not False:
                     ready += 1
-        if ready == 0:
+        if ready == 0 and total <= MAX_ENDPOINTS:
             problems.append(
                 f"endpoint: no ready webhook pod serves {self._webhook_namespace}/{NAME}; in Enforce every bailiff "
                 "write is denied and in Audit none is checked; fix the rollout, then rerun audit"
             )
-        return problems
+        elif ready == 0:
+            problems.append(
+                f"endpoint: no ready webhook pod among the first {MAX_ENDPOINTS} endpoints checked for "
+                f"{self._webhook_namespace}/{NAME}; if none serves it, in Enforce every bailiff write is denied and "
+                "in Audit none is checked; delete the endpoints that do not belong, fix the rollout, then rerun audit"
+            )
+
+    def _pod_facts(self, pod_name: str, template: Mapping[str, Any]) -> PodFacts | str:
+        try:
+            pod = self._request("GET", f"/api/v1/namespaces/{self._webhook_namespace}/pods/{pod_name}")
+        except RuntimeError as exc:
+            return str(exc)
+        pod_ips = _pod_ips(pod)
+        if pod_ips is None:
+            return (
+                f"endpoint: webhook audit API returned Pod {self._webhook_namespace}/{self._field(pod_name)} "
+                "whose status.podIPs is not a list of objects with a string ip; inspect the Pod and the API "
+                "response that returned it, then rerun audit"
+            )
+        if not _is_webhook_pod(pod, template):
+            return PodFacts(False, pod_ips, None)
+        return PodFacts(True, pod_ips, pod["spec"].get("nodeName"))
 
     def _reviews(self) -> list[Review]:
         reviews = list(PROTECTED_REVIEWS)
@@ -953,11 +1088,10 @@ class WebhookAudit:
             reviews.append((CONSTRAINED, "groups", None, None, group, ("impersonate:user-info",)))
         return reviews
 
-    def _access_reviews(self) -> list[str]:
+    def _access_reviews(self) -> None:
         stop = threading.Event()
         failures: list[BaseException] = []
         executor = ThreadPoolExecutor(max_workers=self._review_workers, thread_name_prefix="webhook-audit-review")
-        problems: list[str] = []
         try:
             for batch in itertools.batched(self._access_requests(), REVIEW_BATCH, strict=False):
                 denied = list(
@@ -967,7 +1101,10 @@ class WebhookAudit:
                         timeout=self._remaining(),
                     )
                 )
-                problems.extend(problem for (problem, _), refused in zip(batch, denied, strict=True) if not refused)
+                found = [problem for (problem, _), refused in zip(batch, denied, strict=True) if not refused]
+                kept = found[: max(MAX_FINDINGS - len(self._access), 0)]
+                self._access.extend(kept)
+                self._omitted += len(found) - len(kept)
         except TimeoutError:
             if failures:
                 raise _review_failure(failures[0]) from None
@@ -979,7 +1116,6 @@ class WebhookAudit:
         finally:
             stop.set()
             executor.shutdown(wait=False, cancel_futures=True)
-        return problems
 
     def _denied(self, review: Mapping[str, Any], stop: threading.Event, failures: list[BaseException]) -> bool:
         if failures:
