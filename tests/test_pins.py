@@ -83,56 +83,224 @@ def test_an_action_in_any_yaml_form_must_be_pinned(line):
     assert unpinned_uses(f"    steps:\n{line}\n") == [line]
 
 
-@pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
-def test_workflow_token_is_read_only_and_credentials_are_not_persisted(workflow):
-    text = workflow.read_text()
-    assert re.search(r"^permissions:\n  contents: read$", text, re.MULTILINE)
-    assert text.count("persist-credentials: false") == text.count("actions/checkout@")
-
-
+READ_ONLY = {"contents": "read"}
 JOB_GRANTS = {
-    ("release.yml", "attest"): ["contents: read", "id-token: write", "attestations: write"],
-    ("release.yml", "verify"): ["contents: read", "attestations: read"],
-    ("release.yml", "publish"): ["id-token: write"],
+    ("release.yml", "attest"): {"contents": "read", "id-token": "write", "attestations": "write"},
+    ("release.yml", "verify"): {"contents": "read", "attestations": "read"},
+    ("release.yml", "publish"): {"id-token": "write"},
 }
+YAML_KEY_LINE = re.compile(r"(?P<indent> *)(?P<items>(?:- )*)(?P<key>[A-Za-z_][A-Za-z0-9_-]*):(?P<rest>(?: .*)?)")
+YAML_ITEM_LINE = re.compile(r"(?P<indent> *)(?P<items>(?:- )+)(?P<rest>\S.*)")
+YAML_SCALAR = re.compile(
+    r"""(?P<value>"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'"""
+    r"""|\[(?:"[^"\\]*"|[\w.-]+)(?:, (?:"[^"\\]*"|[\w.-]+))*\]"""
+    r"""|(?P<block>[|>][+-]?)"""
+    r"""|(?:[^\s\[\]{}&*!|>'"%@`?#,-]|-(?=\S))(?:[^#]|(?<=\S)#)*?)(?: +#.*)?"""
+)
 
 
-def job_grants(name, text):
-    grants = {}
-    job = None
-    lines = text.split("\njobs:\n", 1)[1].splitlines()
-    for index, line in enumerate(lines):
-        if re.fullmatch(r"  [a-z][a-z0-9-]*:", line):
-            job = line.strip().removesuffix(":")
-        found = re.fullmatch(r"( +)permissions:(.*)", line)
-        if not found:
+def yaml_entries(text):
+    """Read each mapping key's path and value from the YAML subset the workflows use.
+
+    Any line outside that subset (flow mappings, quoted or explicit keys, anchors, aliases,
+    tags, a space before a key's colon, tabs, documents) fails, as does a repeated key, so
+    no YAML form can set a key this reader does not see.
+    """
+    assert text.isascii()
+    entries = []
+    stack = []
+    seen = {}
+    items = 0
+    block = None
+    for line in text.splitlines():
+        indent = len(line) - len(line.lstrip(" "))
+        if block is not None and (not line.strip() or indent > block):
             continue
-        depth = len(found.group(1))
-        block = [found.group(2).strip()] if found.group(2).strip() else []
-        for following in lines[index + 1 :]:
-            if len(following) - len(following.lstrip()) <= depth:
-                break
-            block.append(following.strip())
-        grants[(name, job)] = block
+        block = None
+        if not line.strip() or line.lstrip(" ").startswith("#"):
+            continue
+        found = YAML_KEY_LINE.fullmatch(line) or YAML_ITEM_LINE.fullmatch(line)
+        assert found, line
+        column = len(found["indent"])
+        while stack and stack[-1][0] >= column:
+            stack.pop()
+        for _ in range(len(found["items"]) // 2):
+            items += 1
+            stack.append((column, f"- {items}"))
+            column += 2
+        path = tuple(label for _, label in stack)
+        rest = found["rest"].strip()
+        key = found.groupdict().get("key")
+        if key is not None:
+            assert key not in seen.setdefault(path, set()), f"repeated key: {line}"
+            seen[path].add(key)
+        if key is not None and (not rest or rest.startswith("#")):
+            entries.append((path, key, None))
+            stack.append((column, key))
+            continue
+        scalar = YAML_SCALAR.fullmatch(rest)
+        assert scalar, line
+        if scalar["block"]:
+            block = column
+        if key is not None:
+            entries.append((path, key, scalar["value"]))
+    return entries
+
+
+def token_grants(text):
+    entries = yaml_entries(text)
+    grants = {}
+    for path, key, value in entries:
+        if key.lower() != "permissions":
+            continue
+        assert path == () or (len(path) == 2 and path[0] == "jobs"), f"permissions under {path}"
+        scope = (*path, key)
+        below = [(inner, name, setting) for inner, name, setting in entries if inner[: len(scope)] == scope]
+        assert value is None or not below, scope
+        assert all(inner == scope and setting is not None for inner, _, setting in below), below
+        grants[path[1] if path else None] = {name: setting for _, name, setting in below} if value is None else value
     return grants
 
 
+@pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
+def test_workflow_token_is_read_only_and_credentials_are_not_persisted(workflow):
+    text = workflow.read_text()
+    assert token_grants(text).get(None) == READ_ONLY
+    assert text.count("persist-credentials: false") == text.count("actions/checkout@")
+
+
 def test_only_the_release_attest_verify_and_publish_jobs_widen_the_token():
-    grants = {key: value for path in WORKFLOWS for key, value in job_grants(path.name, path.read_text()).items()}
+    grants = {
+        (path.name, job): grant
+        for path in WORKFLOWS
+        for job, grant in token_grants(path.read_text()).items()
+        if job is not None
+    }
     assert grants == JOB_GRANTS
 
 
+READ_ONLY_WORKFLOW = """name: x
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read # the top level
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "permissions: write-all"
+        env:
+          A: "{b: c}"
+"""
+BUILD_JOB = "  build:\n    runs-on: ubuntu-latest\n"
+TOP_GRANT = "permissions:\n  contents: read # the top level\n"
+
+
+def test_the_token_reader_reads_a_read_only_workflow():
+    assert token_grants(READ_ONLY_WORKFLOW) == {None: READ_ONLY}
+
+
 @pytest.mark.parametrize(
-    "job",
+    ("old", "new", "grants"),
     [
-        "    permissions:\n      id-token: write\n",
-        "    permissions: write-all\n",
-        "    permissions:\n      contents: write\n",
+        (TOP_GRANT, "permissions:\n  contents: read\n  id-token: write\n", {None: {**READ_ONLY, "id-token": "write"}}),
+        (TOP_GRANT, "permissions: write-all\n", {None: "write-all"}),
+        (
+            BUILD_JOB,
+            f"{BUILD_JOB}    permissions:\n      id-token: write\n",
+            {None: READ_ONLY, "build": {"id-token": "write"}},
+        ),
+        (BUILD_JOB, f"{BUILD_JOB}    permissions: write-all\n", {None: READ_ONLY, "build": "write-all"}),
+        (
+            BUILD_JOB,
+            f"{BUILD_JOB}    permissions:   # widen\n      id-token: write\n",
+            {None: READ_ONLY, "build": {"id-token": "write"}},
+        ),
+        (BUILD_JOB, f"{BUILD_JOB}    Permissions: write-all\n", {None: READ_ONLY, "build": "write-all"}),
+        (
+            BUILD_JOB,
+            f"{BUILD_JOB}  Evil_Job:\n    permissions: write-all\n    runs-on: x\n",
+            {None: READ_ONLY, "Evil_Job": "write-all"},
+        ),
+        (
+            BUILD_JOB,
+            f"{BUILD_JOB}  call:\n    permissions:\n      id-token: write\n    uses: o/r/.github/workflows/p.yml@v1\n",
+            {None: READ_ONLY, "call": {"id-token": "write"}},
+        ),
+    ],
+    ids=[
+        "top-level-extra-scope",
+        "top-level-write-all",
+        "job-block",
+        "job-write-all",
+        "job-key-with-comment",
+        "capitalised-key",
+        "capitalised-job-id",
+        "reusable-workflow-call",
     ],
 )
-def test_a_widened_token_in_any_other_job_is_found(job):
-    text = f"permissions:\n  contents: read\n\njobs:\n  release-build:\n    runs-on: ubuntu-latest\n{job}    steps:\n"
-    assert list(job_grants("ci.yml", text)) == [("ci.yml", "release-build")]
+def test_a_widened_token_is_read(old, new, grants):
+    assert token_grants(READ_ONLY_WORKFLOW.replace(old, new, 1)) == grants
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "line"),
+    [
+        (
+            BUILD_JOB,
+            "  evil: {runs-on: ubuntu-latest, permissions: {id-token: write}, steps: [{run: echo}]}\n" + BUILD_JOB,
+            "  evil: {",
+        ),
+        (BUILD_JOB, f"{BUILD_JOB}    permissions: {{id-token: write}}\n", "    permissions: {id-token: write}"),
+        (BUILD_JOB, f'{BUILD_JOB}    "permissions": write-all\n', '    "permissions": write-all'),
+        (BUILD_JOB, f"{BUILD_JOB}    'permissions': write-all\n", "    'permissions': write-all"),
+        (BUILD_JOB, f"{BUILD_JOB}    permissions : write-all\n", "    permissions : write-all"),
+        (BUILD_JOB, f"{BUILD_JOB}    ? permissions\n    : write-all\n", "    ? permissions"),
+        (BUILD_JOB, f"{BUILD_JOB}    env: &grant\n      id-token: write\n    permissions: *grant\n", "    env: &grant"),
+        (BUILD_JOB, f"{BUILD_JOB}    <<: *grant\n", "    <<: *grant"),
+        (BUILD_JOB, f"{BUILD_JOB}    permissions: !!str write-all\n", "    permissions: !!str write-all"),
+        (BUILD_JOB, f"{BUILD_JOB}    permissions:\n      {{id-token: write}}\n", "      {id-token: write}"),
+        (BUILD_JOB, f"{BUILD_JOB}    permissions:\n      write-all\n", "      write-all"),
+        (BUILD_JOB, f"{BUILD_JOB}\tpermissions: write-all\n", "\tpermissions: write-all"),
+        (BUILD_JOB, f"{BUILD_JOB}    steps: [{{run: echo}}]\n", "    steps: [{run: echo}]"),
+        (BUILD_JOB, f"{BUILD_JOB}    run: |2\n      x\n", "    run: |2"),
+        (TOP_GRANT, f"{TOP_GRANT}---\n", "---"),
+        (TOP_GRANT, f"{TOP_GRANT}permissions: write-all\n", "repeated key: permissions: write-all"),
+        (BUILD_JOB, f"{BUILD_JOB}  build:\n    permissions: write-all\n", "repeated key:   build:"),
+        (
+            BUILD_JOB,
+            f"{BUILD_JOB}    env:\n      permissions: write-all\n",
+            "permissions under ('jobs', 'build', 'env')",
+        ),
+    ],
+    ids=[
+        "flow-style-job",
+        "flow-style-permissions",
+        "double-quoted-key",
+        "single-quoted-key",
+        "space-before-colon",
+        "explicit-key",
+        "anchor",
+        "merge-key",
+        "tag",
+        "flow-mapping-on-next-line",
+        "scalar-on-next-line",
+        "tab-indent",
+        "flow-sequence-of-mappings",
+        "block-indentation-indicator",
+        "second-document",
+        "repeated-top-level-permissions",
+        "repeated-job-id",
+        "permissions-under-another-key",
+    ],
+)
+def test_a_token_grant_the_reader_cannot_read_is_refused(old, new, line):
+    text = READ_ONLY_WORKFLOW.replace(old, new, 1)
+    assert text != READ_ONLY_WORKFLOW
+    with pytest.raises(AssertionError, match=re.escape(line)):
+        token_grants(text)
 
 
 def test_only_the_release_workflow_signs_or_publishes():
