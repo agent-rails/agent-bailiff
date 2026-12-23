@@ -1041,7 +1041,7 @@ def test_check_credentials_lists_a_credential_release_would_refuse(deployment, c
             "tenant": TENANT,
         }
     ]
-    assert "1 would be refused at release (0 echo-tripped); 1 stored" in captured.err
+    assert "1 would be refused at release (0 echo-tripped, 0 echo-retired); 1 stored" in captured.err
     assert SECRET.decode() not in captured.out + captured.err
 
 
@@ -1057,7 +1057,7 @@ def test_check_credentials_lists_a_binding_with_no_stored_credential(deployment,
         "target": "deploy.example",
         "tenant": TENANT,
     }
-    assert "1 would be refused at release (0 echo-tripped); 0 stored" in captured.err
+    assert "1 would be refused at release (0 echo-tripped, 0 echo-retired); 0 stored" in captured.err
 
 
 def test_check_credentials_prints_a_malformed_row(deployment, capsys):
@@ -1100,7 +1100,7 @@ def test_check_credentials_lists_a_live_echo_trip(deployment, capsys):
             "tenant": TENANT,
         }
     ]
-    assert "1 would be refused at release (1 echo-tripped); 1 stored" in err
+    assert "1 would be refused at release (1 echo-tripped, 0 echo-retired); 1 stored" in err
     assert SECRET.decode() not in json.dumps(problems) + err
 
 
@@ -1184,6 +1184,53 @@ def test_put_credential_stores_a_secret_echoed_only_in_another_tenant(deployment
     assert capsys.readouterr().out == "stored\nstored\n"
 
 
+def test_check_credentials_lists_a_stored_secret_an_echoed_secret_record_retires(deployment, capsys):
+    store_bound(deployment, SECRET)
+    store_again_as(deployment, "deploy-fresh", b"Bearer a-fresh-secret-value")
+    burn_bound_secret(deployment)
+    burn_bound_secret(deployment, b"Bearer a-fresh-secret-value", tenant="tenant-b")
+    status, problems, err = checked_problems(deployment, capsys)
+    assert status == cli.EXIT_REFUSED
+    assert problems == [
+        {
+            "credential_id": "deploy-api",
+            "problem": "secret was echoed by an upstream (entry alert-1) and is retired; rotate at the provider, then "
+            "store a new secret",
+            "target": "deploy.example",
+            "tenant": TENANT,
+        }
+    ]
+    assert "1 would be refused at release (0 echo-tripped, 1 echo-retired); 2 stored" in err
+    assert SECRET.decode() not in json.dumps(problems) + err
+
+
+def test_check_credentials_lists_every_credential_of_a_tenant_whose_echoed_secret_record_cannot_be_verified(
+    deployment, capsys
+):
+    store_bound(deployment, SECRET)
+    store_again_as(deployment, "deploy-fresh", b"Bearer a-fresh-secret-value")
+    seal = burn_bound_secret(deployment, b"Bearer another-burned-secret")
+    connection = sqlite3.connect(deployment.custodian / "claims.db")
+    connection.execute("UPDATE echoed_secrets SET wrapped_key = ?", (bytes(len(seal.wrapped_key)),))
+    connection.commit()
+    connection.close()
+    status, problems, err = checked_problems(deployment, capsys)
+    assert status == cli.EXIT_REFUSED
+    assert [(problem["credential_id"], problem["problem"]) for problem in problems] == [
+        ("deploy-api", run.RETIRED_UNVERIFIABLE),
+        ("deploy-fresh", run.RETIRED_UNVERIFIABLE),
+    ]
+    assert "2 would be refused at release (0 echo-tripped, 2 echo-retired); 2 stored" in err
+
+
+def store_again_as(deployment, credential_id, secret):
+    store = open_bound_store(deployment)
+    try:
+        store.put(TENANT, credential_id, "deploy.example", secret)
+    finally:
+        store.close()
+
+
 def test_put_credential_refuses_when_an_echoed_secret_record_cannot_be_verified(deployment, capsys):
     store_bound(deployment, SECRET)
     seal = burn_bound_secret(deployment)
@@ -1264,7 +1311,7 @@ def test_check_credentials_reports_an_echo_trip_of_a_deleted_credential(deployme
     assert [(found["credential_id"], found["problem"]) for found in problems] == [
         ("removed", "echo trip for a deleted credential")
     ]
-    assert "1 would be refused at release (1 echo-tripped); 1 stored" in err
+    assert "1 would be refused at release (1 echo-tripped, 0 echo-retired); 1 stored" in err
 
 
 def test_check_config_runs_the_adapter_check_unchanged(tmp_path, capsys):

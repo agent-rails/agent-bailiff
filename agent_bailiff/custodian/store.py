@@ -117,6 +117,7 @@ class CredentialCheck:
     checked: int
     problems: tuple[CredentialProblem, ...]
     tripped: int = 0
+    retired: int = 0
 
 
 def encode_exceptions(exceptions: frozenset[str]) -> str | None:
@@ -398,6 +399,17 @@ class CredentialStore:
                 continue
             trips.append((key, stored.generation, self.seal_trip(tenant, credential_id, target, stored_value)))
         return tuple(trips), last
+
+    def stored_keys(self) -> tuple[tuple[str, str, str], ...]:
+        try:
+            with self._read_lock():
+                self._pinned.check()
+                rows = self._connection.execute(
+                    "SELECT tenant, credential_id, target FROM credentials ORDER BY tenant, credential_id, target"
+                ).fetchall()
+        except (sqlite3.Error, OwnedFileError) as exc:
+            raise _read_refusal(exc) from None
+        return tuple((tenant, credential_id, target) for tenant, credential_id, target in rows)
 
     def _read_one(self, tenant: str, credential_id: str, target: str) -> StoredCredential | None:
         try:

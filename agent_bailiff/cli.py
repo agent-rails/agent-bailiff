@@ -375,7 +375,8 @@ def _parser() -> argparse.ArgumentParser:
             put.set_defaults(handler=_put_credential)
             check = component.add_parser(
                 "check-credentials",
-                help="list stored credentials the custodian would refuse to release, echo-tripped ones included",
+                help="list stored credentials the custodian would refuse to release, echo-tripped and echo-retired "
+                "ones included",
             )
             check.add_argument("--config", type=Path, required=True)
             check.set_defaults(handler=_check_credentials)
@@ -1207,7 +1208,10 @@ def _check_credentials(args: argparse.Namespace) -> int:
     for problem in check.problems:
         print(json.dumps(dataclasses.asdict(problem), sort_keys=True))
     if check.problems:
-        found = f"{len(check.problems)} would be refused at release ({check.tripped} echo-tripped)"
+        found = (
+            f"{len(check.problems)} would be refused at release "
+            f"({check.tripped} echo-tripped, {check.retired} echo-retired)"
+        )
         print(f"{PROG} check-credentials: {found}; {check.checked} stored", file=sys.stderr)
         return EXIT_REFUSED
     print(f"{PROG} check-credentials: none would be refused at release; {check.checked} stored", file=sys.stderr)

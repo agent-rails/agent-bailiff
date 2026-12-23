@@ -65,6 +65,7 @@ from agent_bailiff.service.settings import (
 logger = logging.getLogger(__name__)
 sink_euid = os.geteuid
 TRIP_UNVERIFIABLE = "echo trip cannot be verified; delete the row by hand after rotating"
+RETIRED_UNVERIFIABLE = "an echoed-secret record of the tenant cannot be verified; delete the row by hand after rotating"
 
 
 class EchoedSecret(ValueError):
@@ -345,12 +346,49 @@ def check_credentials(settings: CustodianSettings) -> CredentialCheck:
         try:
             check = store.check(required)
             trips = claims.echo_trips()
+            tripped = tuple(
+                problem for problem in (_trip_problem(store, trip) for trip in trips) if problem is not None
+            )
+            listed = {(problem.tenant, problem.credential_id, problem.target) for problem in check.problems + tripped}
+            retired = _retired_problems(store, claims, listed)
         finally:
             claims.close()
-        tripped = tuple(problem for problem in (_trip_problem(store, trip) for trip in trips) if problem is not None)
-        return CredentialCheck(check.checked, check.problems + tripped, len(tripped))
+        return CredentialCheck(check.checked, check.problems + tripped + retired, len(tripped), len(retired))
     finally:
         store.close()
+
+
+def _retired_problems(
+    store: CredentialStore, claims: ClaimsStore, listed: set[tuple[str, str, str]]
+) -> tuple[CredentialProblem, ...]:
+    tenants: dict[str, list[tuple[str, str, str]]] = {}
+    for key in store.stored_keys():
+        if key not in listed:
+            tenants.setdefault(key[0], []).append(key)
+    problems: list[CredentialProblem] = []
+    for tenant, keys in tenants.items():
+        records = claims.echoed_secrets(tenant)
+        if not records:
+            continue
+        try:
+            opened = tuple((record, store.open_secret(tenant, record.seal)) for record in records)
+        except (BackendError, TripSealInvalid):
+            problems.extend(CredentialProblem(*key, RETIRED_UNVERIFIABLE) for key in keys)
+            continue
+        for key in keys:
+            current = store.current(*key)
+            if current is None:
+                continue
+            echoed = next((record for record, secret in opened if secret.matches(current[1])), None)
+            if echoed is not None:
+                problems.append(
+                    CredentialProblem(
+                        *key,
+                        f"secret was echoed by an upstream (entry {echoed.alert_entry}) and is retired; "
+                        "rotate at the provider, then store a new secret",
+                    )
+                )
+    return tuple(problems)
 
 
 def _trip_problem(store: CredentialStore, trip: EchoTrip) -> CredentialProblem | None:
