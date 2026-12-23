@@ -633,9 +633,9 @@ class Gate:
         self.refused()
         return False
 
-    def release(self):
+    def release(self, *args):
         self.given()
-        self.inner.release()
+        self.inner.release(*args)
 
 
 class CountedPlaces:
@@ -667,7 +667,7 @@ class TenantAdmission(ResponseAdmission):
         self.lock = threading.Lock()
         self.held = Counter()
         self._places = CountedPlaces(self._places, self.took_place, self.gave_place, self.refused_place)
-        self._scanning = Gate(self._scanning, self.took_slot, lambda: None, lambda: None)
+        self._slots = Gate(self._slots, self.took_slot, lambda: None, lambda: None)
         self.reset()
 
     def reset(self):

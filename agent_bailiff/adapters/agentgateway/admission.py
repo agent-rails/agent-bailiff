@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import threading
 from collections import Counter
 from collections.abc import Callable
@@ -62,3 +63,81 @@ class TenantCounts:
             self._unreported = Counter()
             self._reported_at = now
         return due
+
+
+class FairSlots:
+    def __init__(self, slots: int, poll: float) -> None:
+        if slots < 1:
+            raise ValueError(f"slots must be at least 1, got {slots}")
+        self._condition = threading.Condition()
+        self._poll = poll
+        self._free = slots
+        self._held: dict[str, int] = {}
+        self._waiting: dict[int, str] = {}
+        self._arrivals = itertools.count()
+        self._grants = itertools.count(1)
+        self._last_grant: dict[str, int] = {}
+
+    def acquire(self, tenant: str, wanted: Callable[[], bool]) -> bool:
+        with self._condition:
+            seq = next(self._arrivals)
+            self._waiting[seq] = tenant
+            granted = False
+            try:
+                while wanted():
+                    if self._free and self._next() == seq:
+                        del self._waiting[seq]
+                        self._grant(tenant)
+                        granted = True
+                        if wanted():
+                            return True
+                        break
+                    self._condition.wait(self._poll)
+            except BaseException:
+                self._leave(seq, tenant, granted)
+                raise
+            self._leave(seq, tenant, granted)
+            return False
+
+    def release(self, tenant: str) -> None:
+        with self._condition:
+            self._return(tenant)
+            self._condition.notify_all()
+
+    def _next(self) -> int:
+        return min(
+            self._waiting,
+            key=lambda seq: (
+                self._held.get(self._waiting[seq], 0),
+                self._last_grant.get(self._waiting[seq], 0),
+                seq,
+            ),
+        )
+
+    def _grant(self, tenant: str) -> None:
+        self._free -= 1
+        self._held[tenant] = self._held.get(tenant, 0) + 1
+        self._last_grant[tenant] = next(self._grants)
+        if self._free and self._waiting:
+            self._condition.notify_all()
+
+    def _return(self, tenant: str) -> None:
+        held = self._held[tenant] - 1
+        self._free += 1
+        if held:
+            self._held[tenant] = held
+        else:
+            del self._held[tenant]
+        self._prune(tenant)
+
+    def _leave(self, seq: int, tenant: str, granted: bool) -> None:
+        self._waiting.pop(seq, None)
+        if granted:
+            self._return(tenant)
+        else:
+            self._prune(tenant)
+        self._condition.notify_all()
+
+    def _prune(self, tenant: str) -> None:
+        if tenant not in self._held and tenant not in self._waiting.values():
+            self._last_grant.pop(tenant, None)

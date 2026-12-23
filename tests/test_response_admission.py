@@ -1,9 +1,10 @@
 import random
 import threading
+import time
 
 import pytest
 
-from agent_bailiff.adapters.agentgateway.admission import TenantCounts, TenantPlaces
+from agent_bailiff.adapters.agentgateway.admission import FairSlots, TenantCounts, TenantPlaces
 from agent_bailiff.adapters.agentgateway.server import RESPONSE_MAX_CONCURRENT_RPCS, ResponseAdmission
 
 LIMIT = 16
@@ -135,3 +136,267 @@ def test_tenant_counts_report_per_tenant_counts_since_the_last_report():
     assert counts.add("c") == ({"a": 2, "b": 1, "c": 1}, 5)
     now[0] = 120.0
     assert counts.add("b") == ({"b": 1}, 6)
+
+
+POLL = 0.05
+
+
+class Waiter:
+    def __init__(self, slots, tenant, wanted=None):
+        self.slots = slots
+        self.tenant = tenant
+        self.wanted = wanted or (lambda: True)
+        self.result = None
+        self.error = None
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            self.result = self.slots.acquire(self.tenant, self.wanted)
+        except BaseException as error:
+            self.error = error
+        finally:
+            self.done.set()
+
+
+def waiting(slots, count):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with slots._condition:
+            if len(slots._waiting) == count:
+                return True
+        time.sleep(0.005)
+    return False
+
+
+def granted(waiter):
+    assert waiter.done.wait(5)
+    return waiter.result
+
+
+def test_lone_tenant_uses_all_slots():
+    slots = FairSlots(4, POLL)
+    assert [slots.acquire("a", lambda: True) for _ in range(4)] == [True] * 4
+    assert (slots._free, slots._held) == (0, {"a": 4})
+
+
+def test_freed_slot_goes_to_the_tenant_holding_fewest():
+    slots = FairSlots(2, POLL)
+    slots.acquire("a", lambda: True)
+    slots.acquire("b", lambda: True)
+    heavy = Waiter(slots, "a")
+    assert waiting(slots, 1)
+    light = Waiter(slots, "c")
+    assert waiting(slots, 2)
+    slots.release("b")
+    assert granted(light)
+    assert not heavy.done.is_set()
+    slots.release("a")
+    assert granted(heavy)
+
+
+def test_tie_goes_to_tenant_granted_least_recently():
+    slots = FairSlots(3, POLL)
+    slots.acquire("a", lambda: True)
+    slots.acquire("b", lambda: True)
+    slots.acquire("x", lambda: True)
+    late = Waiter(slots, "b")
+    assert waiting(slots, 1)
+    early = Waiter(slots, "a")
+    assert waiting(slots, 2)
+    slots.release("x")
+    assert granted(early)
+    assert not late.done.is_set()
+    slots.release("a")
+    assert granted(late)
+
+
+def test_never_granted_tenant_goes_before_equally_held_tenants():
+    slots = FairSlots(1, POLL)
+    slots.acquire("x", lambda: True)
+    first = Waiter(slots, "a")
+    assert waiting(slots, 1)
+    slots.release("x")
+    assert granted(first)
+    again = Waiter(slots, "a")
+    assert waiting(slots, 1)
+    fresh = Waiter(slots, "c")
+    assert waiting(slots, 2)
+    slots.release("a")
+    assert granted(fresh)
+    slots.release("c")
+    assert granted(again)
+
+
+def test_waiter_not_wanted_before_wait_returns_false():
+    slots = FairSlots(1, POLL)
+    assert slots.acquire("a", lambda: False) is False
+    assert (slots._free, slots._held, slots._waiting, slots._last_grant) == (1, {}, {}, {})
+
+
+def test_waiter_that_stops_being_wanted_while_queued_returns_false():
+    slots = FairSlots(1, POLL)
+    slots.acquire("x", lambda: True)
+    gone = threading.Event()
+    waiter = Waiter(slots, "a", lambda: not gone.is_set())
+    assert waiting(slots, 1)
+    gone.set()
+    assert granted(waiter) is False
+    assert slots._waiting == {}
+    slots.release("x")
+    assert (slots._free, slots._held, slots._last_grant) == (1, {}, {})
+
+
+def test_selected_waiter_cancelled_at_grant_returns_slot():
+    slots = FairSlots(1, POLL)
+    slots.acquire("x", lambda: True)
+    cancelled = threading.Event()
+
+    def wanted():
+        if slots._held.get("a"):
+            cancelled.set()
+            return False
+        return True
+
+    chosen = Waiter(slots, "a", wanted)
+    assert waiting(slots, 1)
+    next_in_line = Waiter(slots, "b")
+    assert waiting(slots, 2)
+    slots.release("x")
+    assert granted(chosen) is False
+    assert cancelled.is_set()
+    began = time.monotonic()
+    assert granted(next_in_line)
+    assert time.monotonic() - began < POLL * 4
+    assert (slots._free, slots._held) == (0, {"b": 1})
+
+
+def test_an_exception_while_queued_removes_the_waiter_and_wakes_the_others():
+    slots = FairSlots(1, POLL)
+    slots.acquire("x", lambda: True)
+    raised = threading.Event()
+
+    def wanted():
+        if raised.is_set():
+            raise KeyboardInterrupt
+        return True
+
+    broken = Waiter(slots, "a", wanted)
+    assert waiting(slots, 1)
+    raised.set()
+    assert broken.done.wait(5)
+    assert isinstance(broken.error, KeyboardInterrupt)
+    assert (slots._waiting, slots._free, slots._held) == ({}, 0, {"x": 1})
+    slots.release("x")
+    assert (slots._free, slots._held, slots._last_grant) == (1, {}, {})
+
+
+def test_an_exception_at_grant_returns_the_slot():
+    slots = FairSlots(1, POLL)
+    slots.acquire("x", lambda: True)
+
+    def wanted():
+        if slots._held.get("a"):
+            raise KeyboardInterrupt
+        return True
+
+    broken = Waiter(slots, "a", wanted)
+    assert waiting(slots, 1)
+    slots.release("x")
+    assert broken.done.wait(5)
+    assert isinstance(broken.error, KeyboardInterrupt)
+    assert (slots._waiting, slots._free, slots._held, slots._last_grant) == ({}, 1, {}, {})
+
+
+def test_last_grant_map_bounded():
+    slots = FairSlots(2, POLL)
+    for number in range(1000):
+        tenant = f"tenant-{number}"
+        assert slots.acquire(tenant, lambda: True)
+        slots.release(tenant)
+    assert (slots._held, slots._waiting, slots._last_grant) == ({}, {}, {})
+
+
+class CountingCondition(threading.Condition):
+    def __init__(self):
+        super().__init__()
+        self.wakeups = 0
+
+    def wait(self, timeout=None):
+        woken = super().wait(timeout)
+        self.wakeups += 1
+        return woken
+
+
+def test_wakeups_per_grant_bounded():
+    slots = FairSlots(4, 30)
+    slots._condition = CountingCondition()
+    for tenant in "abcd":
+        slots.acquire(tenant, lambda: True)
+    stop = threading.Event()
+    waiters = [Waiter(slots, f"w{number}", lambda: not stop.is_set()) for number in range(16)]
+    assert waiting(slots, 16)
+    before = slots._condition.wakeups
+    slots.release("a")
+    assert waiting(slots, 15)
+    time.sleep(0.2)
+    with slots._condition:
+        assert slots._condition.wakeups - before <= 16
+    stop.set()
+    with slots._condition:
+        slots._condition.notify_all()
+    for waiter in waiters:
+        assert waiter.done.wait(5)
+        if waiter.result:
+            slots.release(waiter.tenant)
+    for tenant in "bcd":
+        slots.release(tenant)
+    assert sum(bool(waiter.result) for waiter in waiters) == 1
+    assert (slots._free, slots._held, slots._waiting, slots._last_grant) == (4, {}, {}, {})
+
+
+def test_a_stalled_tenant_gives_the_first_freed_slot_to_the_victim():
+    slots = FairSlots(4, POLL)
+    for _ in range(4):
+        slots.acquire("noisy", lambda: True)
+    more_noisy = [Waiter(slots, "noisy") for _ in range(4)]
+    assert waiting(slots, 4)
+    victim = Waiter(slots, "victim")
+    assert waiting(slots, 5)
+    slots.release("noisy")
+    assert granted(victim)
+    assert not any(waiter.done.is_set() for waiter in more_noisy)
+    for _ in range(3):
+        slots.release("noisy")
+    slots.release("victim")
+    for waiter in more_noisy:
+        assert granted(waiter)
+        slots.release("noisy")
+    assert (slots._free, slots._held, slots._waiting, slots._last_grant) == (4, {}, {}, {})
+
+
+def test_slots_are_conserved_under_random_acquire_release_and_cancel():
+    slots = FairSlots(4, 0.01)
+    start = threading.Barrier(24)
+    failures = []
+
+    def call(seed):
+        rng = random.Random(seed)
+        start.wait()
+        for _ in range(100):
+            tenant = rng.choice("abcdef")
+            cancel_after = time.monotonic() + rng.choice((0.0, 0.005, 1.0))
+            if slots.acquire(tenant, lambda until=cancel_after: time.monotonic() < until):
+                if slots._free < 0:
+                    failures.append(slots._free)
+                slots.release(tenant)
+
+    threads = [threading.Thread(target=call, args=(seed,)) for seed in range(24)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert failures == []
+    assert (slots._free, slots._held, slots._waiting, slots._last_grant) == (4, {}, {}, {})

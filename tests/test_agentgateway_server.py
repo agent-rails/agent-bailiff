@@ -1,6 +1,8 @@
+import contextlib
 import errno
 import logging
 import os
+import random
 import shutil
 import socket
 import stat
@@ -12,6 +14,7 @@ from pathlib import Path
 import grpc
 import pytest
 
+from agent_bailiff.adapters.agentgateway import server as server_module
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.adapters.agentgateway.processors import passed, refuse, refuse_response
 from agent_bailiff.adapters.agentgateway.server import (
@@ -583,6 +586,86 @@ def test_tenant_shed_report_counts_per_tenant(caplog):
         f"shed 8 {prefix} (9 shed since start); per tenant: 'a'=2, 'b'=1, 'c'=1, 'd'=1, 'e'=1 and 2 more tenants",
         f"shed 1 {prefix} (10 shed since start); per tenant: 'b'=1",
     ]
+
+
+class LeavingAtGrant(FakeContext):
+    def __init__(self, admission, tenant):
+        super().__init__()
+        self.admission = admission
+        self.tenant = tenant
+
+    def is_active(self):
+        self.asked.set()
+        return self.tenant not in self.admission._slots._held
+
+
+def test_a_response_check_abandoned_at_its_grant_is_cancelled_unscanned_and_returns_both_slots():
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=1, limit=4)
+    scanning = AdmissionCall(admission)
+    assert redactor.entered.acquire(timeout=5)
+    leaving = AdmissionCall(admission, LeavingAtGrant(admission, "tenant-b"), tenant="tenant-b")
+    assert leaving.context.asked.wait(5)
+    redactor.release.set()
+    scanning.join()
+    leaving.join()
+    assert (scanning.code, leaving.code) == (None, grpc.StatusCode.CANCELLED)
+    assert [message.mcp_response for message in redactor.messages] == [b"tenant-a"]
+    assert (admission._places._total, admission._slots._free, admission._slots._waiting) == (0, 1, {})
+
+
+class FaultyRedactor:
+    def __init__(self, seed):
+        self.rng = random.Random(seed)
+        self.lock = threading.Lock()
+
+    def claim_response(self, message):
+        return Claimed(message.mcp_response.decode())
+
+    def scan_response(self, claimed, message):
+        with self.lock:
+            pause = self.rng.choice((0.0, 0.01, 0.05))
+            fails = self.rng.random() < 0.2
+        time.sleep(pause)
+        if fails:
+            raise RuntimeError("scan failed")
+        return passed()
+
+
+@pytest.mark.parametrize("workers", [1, 4, 16])
+def test_faults_leave_no_place_slot_or_waiter_held(responding, workdir, monkeypatch, workers):
+    admissions = []
+
+    class RecordedAdmission(ResponseAdmission):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            admissions.append(self)
+
+    monkeypatch.setattr(server_module, "ResponseAdmission", RecordedAdmission)
+    responding(FaultyRedactor(workers), workers=workers)
+    rng = random.Random(272 + workers)
+    plans = [(f"tenant-{rng.randrange(4)}", rng.choice(("wait", "deadline", "cancel"))) for _ in range(200)]
+    with grpc.insecure_channel(f"unix:{workdir / 's' / 'redactor.sock'}") as channel:
+        stub = channel.unary_unary(
+            CHECK_RESPONSE,
+            request_serializer=ext_mcp_pb2.McpResponse.SerializeToString,
+            response_deserializer=ext_mcp_pb2.McpResponseResult.FromString,
+        )
+        futures = []
+        for tenant, fault in plans:
+            future = stub.future(tenant_response(tenant), timeout=0.02 if fault == "deadline" else 10)
+            if fault == "cancel":
+                future.cancel()
+            futures.append(future)
+        for future in futures:
+            with contextlib.suppress(grpc.RpcError, grpc.FutureCancelledError):
+                future.result(timeout=30)
+    [admission] = admissions
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and admission._places._total:
+        time.sleep(0.05)
+    assert (admission._places._total, admission._places._held) == (0, {})
+    assert (admission._slots._free, admission._slots._held, admission._slots._waiting) == (workers, {}, {})
 
 
 def test_sixteen_response_workers_are_accepted(responding):

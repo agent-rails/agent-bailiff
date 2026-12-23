@@ -15,7 +15,7 @@ from typing import Any, Protocol
 import grpc
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
-from agent_bailiff.adapters.agentgateway.admission import Refusal, TenantCounts, TenantPlaces
+from agent_bailiff.adapters.agentgateway.admission import FairSlots, Refusal, TenantCounts, TenantPlaces
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS, MAX_RESPONSE_WORKERS
 from agent_bailiff.custodian.inflight import InflightRelease
 from agent_bailiff.docket.peer import PeerCredentialsUnavailable, peer_uid
@@ -81,7 +81,7 @@ class ResponseAdmission:
         self._limit = limit
         share = limit // workers
         self._places = TenantPlaces(limit, share, min(2 * share, limit))
-        self._scanning = threading.BoundedSemaphore(workers)
+        self._slots = FairSlots(workers, SCAN_WAIT_POLL_SECONDS)
         self._shed = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
         self._tenant_shed = TenantCounts(clock, SHED_LOG_INTERVAL_SECONDS)
         self._abandoned = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
@@ -94,24 +94,15 @@ class ResponseAdmission:
         if refusal is not None:
             self._refuse_place(refusal, claim.tenant, context)
         try:
-            if not self._wait_to_scan(context):
+            if not self._slots.acquire(claim.tenant, context.is_active):
                 self._record_abandon()
                 context.abort(grpc.StatusCode.CANCELLED, "response check abandoned while queued")
             try:
                 return self._processor.scan_response(claim, message)
             finally:
-                self._scanning.release()
+                self._slots.release(claim.tenant)
         finally:
             self._places.give(claim.tenant)
-
-    def _wait_to_scan(self, context: Any) -> bool:
-        while context.is_active():
-            if self._scanning.acquire(timeout=SCAN_WAIT_POLL_SECONDS):
-                if context.is_active():
-                    return True
-                self._scanning.release()
-                return False
-        return False
 
     def _refuse_place(self, refusal: Refusal, tenant: str, context: Any) -> None:
         if refusal == "limit":
