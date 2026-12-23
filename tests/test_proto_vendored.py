@@ -27,7 +27,8 @@ FLOOR_ROW = re.compile(
     r"([a-z0-9][a-z0-9.+-]+) ((?:[0-9]+:)?[0-9][A-Za-z0-9.+~-]*) (CVE-\d{4}-\d+(?:,CVE-\d{4}-\d+)*) (\d{4}-\d{2}-\d{2})"
 )
 DEBIAN_UPGRADE = (
-    "COPY deploy/debian/ /tmp/debian/\nRUN sh /tmp/debian/upgrade.sh /tmp/debian/floors.txt && rm -r /tmp/debian\n"
+    "COPY deploy/debian/upgrade.sh deploy/debian/floors.txt /tmp/debian/\n"
+    "RUN sh /tmp/debian/upgrade.sh /tmp/debian/floors.txt && rm -r /tmp/debian\n"
 )
 PYTHON_STAGES = 4
 

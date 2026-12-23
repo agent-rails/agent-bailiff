@@ -16,7 +16,7 @@ ADD --checksum=sha256:c80655859647440468679f93644503860ac232016ebda57364db57cfc2
 
 FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
-COPY deploy/debian/ /tmp/debian/
+COPY deploy/debian/upgrade.sh deploy/debian/floors.txt /tmp/debian/
 RUN sh /tmp/debian/upgrade.sh /tmp/debian/floors.txt && rm -r /tmp/debian
 ARG TARGETARCH
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DISABLE_AUTOUPDATER=1 AGENT_BAILIFF_CACHE=/opt/agent-bailiff \
