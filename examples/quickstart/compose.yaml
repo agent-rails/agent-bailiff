@@ -541,6 +541,8 @@ services:
       - gitea-mcp-tls
       - --stack-host
       - github-mcp-tls
+      - --upstream-host
+      - ${BAILIFF_UPSTREAM_HOST:-stub-upstream}
     volumes:
       - custodian-data:/var/lib/bailiff/custodian:ro
       - gateway-config:/var/lib/bailiff/gateway:ro

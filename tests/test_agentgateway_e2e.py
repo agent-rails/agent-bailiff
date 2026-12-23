@@ -420,7 +420,12 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
     if "logging" in stack_options:
         config["config"]["logging"] = stack_options["logging"]
     expected = GatewayExpectations(
-        sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+        sockets["decide"],
+        sockets["custodian"],
+        sockets["redactor"],
+        ROUTES.services,
+        frozenset({"Authorization"}),
+        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     context = serve_over_tls(config, workdir) if stack_options.get("tls") else None
     assert validate_gateway_config(config, expected) == ()

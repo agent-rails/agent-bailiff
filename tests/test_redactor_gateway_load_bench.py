@@ -860,7 +860,12 @@ def test_redactor_load_through_agentgateway(binary, workdir, private, make_decid
             "readinessAddr": f"127.0.0.1:{readiness}",
         }
         expected = GatewayExpectations(
-            sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+            sockets["decide"],
+            sockets["custodian"],
+            sockets["redactor"],
+            ROUTES.services,
+            frozenset({"Authorization"}),
+            upstream_hosts=frozenset({"127.0.0.1"}),
         )
         assert validate_gateway_config(config, expected) == ()
         gateway = Gateway(binary, config, workdir)
@@ -1024,7 +1029,12 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
             "readinessAddr": f"127.0.0.1:{readiness}",
         }
         expected = GatewayExpectations(
-            sockets["decide"], sockets["custodian"], redactor_socket, ROUTES.services, frozenset({"Authorization"})
+            sockets["decide"],
+            sockets["custodian"],
+            redactor_socket,
+            ROUTES.services,
+            frozenset({"Authorization"}),
+            upstream_hosts=frozenset({"127.0.0.1"}),
         )
         assert validate_gateway_config(config, expected) == ()
         gateway = Gateway(binary, config, workdir)

@@ -53,7 +53,12 @@ def stack():
     root = Path(tempfile.mkdtemp(prefix="bailiff-tls-"))
     try:
         certs, upstreams = write_tls_files(root)
-        env = {"UPSTREAM": "tls", "BAILIFF_UPSTREAMS": str(upstreams), "BAILIFF_TEST_CERTS": str(certs)}
+        env = {
+            "UPSTREAM": "tls",
+            "BAILIFF_UPSTREAMS": str(upstreams),
+            "BAILIFF_UPSTREAM_HOST": "tls-upstream",
+            "BAILIFF_TEST_CERTS": str(certs),
+        }
         with started(Stack(f"bailiff-qs-{uuid.uuid4().hex[:8]}", files=(OVERRIDE,), env=env)) as running:
             yield running
     finally:
@@ -66,8 +71,9 @@ def calls(stack, host):
     return [line for line in lines if line["method"] == "tools/call"]
 
 
-def point_gateway(stack, upstream):
+def point_gateway(stack, upstream, host):
     stack.env["UPSTREAM"] = upstream
+    stack.env["BAILIFF_UPSTREAM_HOST"] = host
     stack.compose("run", "--rm", "--no-deps", "-T", "gateway-init")
     stack.compose("run", "--rm", "--no-deps", "-T", "gateway-check")
     stack.compose("restart", "gateway", timeout=RUN_TIMEOUT_SECONDS)
@@ -175,7 +181,7 @@ def test_a_redirect_to_another_host_is_not_followed(stack, proxy):
 
 
 def test_an_upstream_outside_the_configured_ca_is_refused(stack, adopter):
-    point_gateway(stack, "stranger")
+    point_gateway(stack, "stranger", "tls-stranger")
     try:
         adopter.issue()
         stranger = Proxy(adopter, adopter.routes)
@@ -187,11 +193,11 @@ def test_an_upstream_outside_the_configured_ca_is_refused(stack, adopter):
         finally:
             stranger.close()
     finally:
-        point_gateway(stack, "tls")
+        point_gateway(stack, "tls", "tls-upstream")
 
 
 def test_an_install_leaf_for_another_stack_name_is_refused(stack, adopter):
-    point_gateway(stack, "impostor")
+    point_gateway(stack, "impostor", "tls-upstream")
     try:
         adopter.issue()
         impostor = Proxy(adopter, adopter.routes)
@@ -204,4 +210,4 @@ def test_an_install_leaf_for_another_stack_name_is_refused(stack, adopter):
         finally:
             impostor.close()
     finally:
-        point_gateway(stack, "tls")
+        point_gateway(stack, "tls", "tls-upstream")

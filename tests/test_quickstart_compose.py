@@ -281,10 +281,14 @@ def test_the_rule_pins_the_same_writers_as_the_docket_readers():
     assert rule_module.GRANT_PIN == b.GRANT_PIN
 
 
-def test_the_gateway_reads_its_config_read_only(config):
-    for name in ("gateway", "gateway-check"):
-        mounts = {volume["source"]: volume for volume in config["services"][name]["volumes"]}
-        assert mounts["gateway-config"]["read_only"] is True
+def test_only_gateway_init_writes_the_gateway_config(config):
+    readers = set()
+    for name, service in config["services"].items():
+        mounts = {volume["source"]: volume for volume in service.get("volumes", [])}
+        if "gateway-config" in mounts and name != "gateway-init":
+            assert mounts["gateway-config"].get("read_only") is True, name
+            readers.add(name)
+    assert {"gateway", "gateway-check"} <= readers
 
 
 def test_no_agentgateway_service_sets_an_environment(config):
@@ -350,6 +354,25 @@ def test_the_gateway_check_names_every_processor_socket(config):
 
 def test_the_gateway_check_requires_a_backend_root_for_every_upstream_in_the_stack(config):
     assert flag_values(config["services"]["gateway-check"]["command"], "--stack-host") == b.UPSTREAM_HOSTS
+
+
+def gateway_check_upstream_hosts(environment):
+    result = subprocess.run(
+        ["docker", "compose", "--file", str(COMPOSE_FILE), "--profile", "*", "config", "--format", "json"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+        env=environment,
+    )
+    return flag_values(json.loads(result.stdout)["services"]["gateway-check"]["command"], "--upstream-host")
+
+
+def test_the_gateway_check_approves_the_stub_upstream_unless_the_operator_names_another_host():
+    environment = {key: value for key, value in os.environ.items() if key != "BAILIFF_UPSTREAM_HOST"}
+    assert gateway_check_upstream_hosts(environment) == {"stub-upstream"}
+    named = {**environment, "BAILIFF_UPSTREAM_HOST": "notes.example.com"}
+    assert gateway_check_upstream_hosts(named) == {"notes.example.com"}
 
 
 def test_every_tls_upstream_the_install_ca_signs_is_a_stack_host():

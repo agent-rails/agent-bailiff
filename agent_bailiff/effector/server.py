@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -22,7 +23,7 @@ from agent_bailiff.effector.kubernetes import (
     TokenUnchecked,
     TokenUnusable,
 )
-from agent_bailiff.effector.release import CheckedCall, ReleaseCheck, ReleaseRefused
+from agent_bailiff.effector.release import MAX_TRACKED_RELEASES, CheckedCall, ReleaseCheck, ReleaseRefused
 from agent_bailiff.strict_json import parse_strict_json
 
 HOP = "effector"
@@ -37,6 +38,22 @@ logger = logging.getLogger(__name__)
 class EffectorConfig:
     component: str
     docket_writer: str
+
+
+@dataclass
+class _TokenRefusal:
+    exp: int
+    tenant: str
+    task: str
+    count: int = 0
+    first_seen: int = 0
+    last_seen: int = 0
+
+    def suppress(self, now: int) -> None:
+        if self.count == 0:
+            self.first_seen = now
+        self.count += 1
+        self.last_seen = now
 
 
 class RbacCheck(Protocol):
@@ -57,6 +74,7 @@ class Effector:
         suspension: SuspensionCheck,
         docket: DocketWriter,
         rbac: RbacCheck,
+        clock: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
         self._config = config
         self._catalog = catalog
@@ -65,6 +83,10 @@ class Effector:
         self._suspension = suspension
         self._docket = docket
         self._rbac = rbac
+        self._clock = clock
+        self._token_refusals: dict[tuple[str, str], _TokenRefusal] = {}
+        self._token_refusals_due: float = math.inf
+        self._token_refusals_lock = threading.Lock()
 
     def tools(self) -> list[dict[str, Any]]:
         return [_tool(item) for item in self._catalog.operations]
@@ -79,14 +101,16 @@ class Effector:
             self._check.unclaimed(checked, now)
             token_state = self._client.token_state()
             if token_state == "expired":
-                _log_token_refusal("token_expired", checked)
+                self._log_token_refusal("token_expired", checked, now)
                 return _error("token_expired")
             if token_state == "unusable":
-                _log_token_refusal("token_unusable", checked)
+                self._log_token_refusal("token_unusable", checked, now)
                 return _error("token_unusable")
             if token_state != "usable":
-                _log_token_refusal("token_unchecked", checked)
+                self._log_token_refusal("token_unchecked", checked, now)
                 return _error("token_unchecked")
+            self._expire_token_refusals(now)
+            now = self._clock()
             self._check.claim(checked, now)
         except ReleaseRefused as refusal:
             logger.warning("effector refused a call: %s", refusal.reason)
@@ -157,6 +181,37 @@ class Effector:
             return _error("response_too_large")
         return {"content": [{"type": "text", "text": text}], "isError": False}
 
+    def _log_token_refusal(self, reason: str, checked: CheckedCall, now: int) -> None:
+        release = checked.release
+        key = (release.op_id, reason)
+        with self._token_refusals_lock:
+            expired = self._sweep_token_refusals(now)
+            tracked = self._token_refusals.get(key)
+            if tracked is not None:
+                tracked.suppress(now)
+            elif len(self._token_refusals) < MAX_TRACKED_RELEASES:
+                self._token_refusals[key] = _TokenRefusal(release.exp, release.tenant, release.task)
+                self._token_refusals_due = min(self._token_refusals_due, release.exp)
+        _log_suppressed(expired)
+        if tracked is not None:
+            return
+        event = {"event": f"effector_{reason}", "op_id": release.op_id, "tenant": release.tenant, "task": release.task}
+        logger.warning("%s", json.dumps(event, sort_keys=True))
+
+    def _expire_token_refusals(self, now: int) -> None:
+        with self._token_refusals_lock:
+            expired = self._sweep_token_refusals(now)
+        _log_suppressed(expired)
+
+    def _sweep_token_refusals(self, now: int) -> list[tuple[tuple[str, str], _TokenRefusal]]:
+        if self._token_refusals_due > now:
+            return []
+        expired = [(key, refusal) for key, refusal in self._token_refusals.items() if refusal.exp <= now]
+        for key, _ in expired:
+            del self._token_refusals[key]
+        self._token_refusals_due = min((refusal.exp for refusal in self._token_refusals.values()), default=math.inf)
+        return expired
+
     def _refuse(self, checked: CheckedCall, reason: str, now: int) -> dict[str, Any]:
         handles = {"tenant": checked.release.tenant, "task": checked.release.task}
         status = self._append(replace(self._entry(checked, "refuse", now), reason=reason, handles=handles))
@@ -219,14 +274,21 @@ class Effector:
         return "unacknowledged"
 
 
-def _log_token_refusal(reason: str, checked: CheckedCall) -> None:
-    event = {
-        "event": f"effector_{reason}",
-        "op_id": checked.release.op_id,
-        "tenant": checked.release.tenant,
-        "task": checked.release.task,
-    }
-    logger.warning("%s", json.dumps(event, sort_keys=True))
+def _log_suppressed(expired: list[tuple[tuple[str, str], _TokenRefusal]]) -> None:
+    for (op_id, reason), refusal in expired:
+        if refusal.count == 0:
+            continue
+        event = {
+            "event": "effector_token_refusals_suppressed",
+            "op_id": op_id,
+            "reason": reason,
+            "count": refusal.count,
+            "first_seen": refusal.first_seen,
+            "last_seen": refusal.last_seen,
+            "tenant": refusal.tenant,
+            "task": refusal.task,
+        }
+        logger.warning("%s", json.dumps(event, sort_keys=True))
 
 
 def _error(reason: str) -> dict[str, Any]:
