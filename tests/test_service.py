@@ -744,12 +744,12 @@ def test_one_response_worker_is_warned_at_start(stack, deployment, caplog, worke
 @pytest.mark.parametrize(
     ("inflight", "warned"),
     [
-        ({"inflight_max_bytes": 63, "inflight_per_tenant": 1}, ["is 0: every credential release is refused"]),
         ({"inflight_per_tenant": 64}, ["share (65536 bytes) is not below inflight_max_bytes (65536)"]),
+        ({"inflight_max_bytes": 64, "inflight_per_tenant": 1}, []),
         ({}, []),
     ],
 )
-def test_a_byte_share_of_zero_or_the_whole_cap_is_warned_at_start(stack, deployment, caplog, inflight, warned):
+def test_a_byte_share_of_the_whole_cap_is_warned_at_start(stack, deployment, caplog, inflight, warned):
     stack.custodian.close()
     document = mutate(deployment.documents["custodian"], lambda doc: doc.update(inflight))
     write_owned(deployment.paths["custodian"], document)
@@ -758,6 +758,22 @@ def test_a_byte_share_of_zero_or_the_whole_cap_is_warned_at_start(stack, deploym
     shares = [record.getMessage() for record in caplog.records if "in-flight byte share" in record.getMessage()]
     assert [any(text in share for share in shares) for text in warned] == [True] * len(warned)
     assert len(shares) == len(warned)
+
+
+def test_a_byte_share_of_zero_is_refused_at_start_before_anything_opens(stack, deployment):
+    stack.custodian.close()
+    before = len(scan_worker_children())
+    zero = mutate(
+        deployment.documents["custodian"], lambda doc: doc.update(inflight_max_bytes=63, inflight_per_tenant=1)
+    )
+    write_owned(deployment.paths["custodian"], zero)
+    with pytest.raises(ValueError, match=r"the per-tenant in-flight byte share .* is 0: every credential release"):
+        run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
+    assert not deployment.sockets["redactor"].exists()
+    assert not deployment.sockets["custodian"].exists()
+    assert len(scan_worker_children()) == before
+    write_owned(deployment.paths["custodian"], deployment.documents["custodian"])
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
 
 
 def test_closing_the_custodian_removes_its_response_socket(stack, deployment):

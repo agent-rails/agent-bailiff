@@ -673,7 +673,7 @@ Response admission keeps D27's order and its 16 places, and shares the places by
 
 A freed scan slot goes to the waiting call whose tenant holds the fewest slots, ties broken by the tenant's most recent grant (a tenant with none goes first), then by arrival (`admission.FairSlots`). A call checks that its caller still waits before each wait and again at the grant; one whose caller has gone gives the slot back and is aborted `CANCELLED` without a scan. Waiters are woken on each release and poll every 0.1 s.
 
-Each tenant also has a share of `inflight_max_bytes`: `inflight_max_bytes` x `inflight_per_tenant` // `inflight_max`, 1 MiB at the defaults. A release over it is refused as `inflight_full` before the upstream acts. `put-credential` refuses a credential longer than the share, `check-credentials` reports a stored one, and `CredentialStore.put` refuses a secret over 64 KiB. The custodian warns at start when the share is 0 or not below `inflight_max_bytes`.
+Each tenant also has a share of `inflight_max_bytes`: `inflight_max_bytes` x `inflight_per_tenant` // `inflight_max`, 1 MiB at the defaults. A release over it is refused as `inflight_full` before the upstream acts. `put-credential` refuses a credential longer than the share, `check-credentials` reports a stored one, and `CredentialStore.put` refuses a secret over 64 KiB. The custodian refuses to start when the share is 0 and warns at start when it is not below `inflight_max_bytes`.
 
 No config key is added. gRPC's limit of 32 concurrent calls on the redactor stays (see Why). Upgrade and rollback are in [UPGRADE.md](UPGRADE.md#per-tenant-response-admission).
 
@@ -712,7 +712,7 @@ gRPC's 32-call limit refuses a call before the handler, tenant-blind and unlogge
 
 ### Rejected
 
-Weighted fair queuing or deficit round robin in front of admission (a queue holds gRPC threads, and no measurement showed the counts insufficient); a semaphore per tenant (a registry with unbounded keys); a fixed share without borrowing, a reserve of one share, and an adaptive share (Why); a new config key for the share or the reserve (every existing config would fail to load); refusing at start a byte share under 64 KiB (refuses configs that follow ADOPT.md and work); a distinct JSON-RPC code for a shed (an upstream can forge it, #92).
+Weighted fair queuing or deficit round robin in front of admission (a queue holds gRPC threads, and no measurement showed the counts insufficient); a semaphore per tenant (a registry with unbounded keys); a fixed share without borrowing, a reserve of one share, and an adaptive share (Why); a new config key for the share or the reserve (every existing config would fail to load); refusing at start a byte share from 1 byte to under 64 KiB (refuses configs that follow ADOPT.md and work; a share of 0 refuses every release and is refused at start); a distinct JSON-RPC code for a shed (an upstream can forge it, #92).
 
 ### Revisit when
 

@@ -45,6 +45,7 @@ from agent_bailiff.keys import key_id, load_signing_key
 from agent_bailiff.routes import ToolRoutes
 from agent_bailiff.service.ledger import open_reader, open_writer
 from agent_bailiff.service.settings import (
+    ConfigError,
     ControlSettings,
     CustodianSettings,
     DecideSettings,
@@ -162,6 +163,7 @@ def start_decide(settings: DecideSettings, stop: threading.Event) -> RunningDeci
 
 
 def start_custodian(settings: CustodianSettings, stop: threading.Event) -> RunningCustodian:
+    _check_byte_share(settings)
     key = load_signing_key(settings.key)
     routes = load_routes(settings.routes)
     bindings = BindingTable.load(settings.bindings)
@@ -182,7 +184,6 @@ def start_custodian(settings: CustodianSettings, stop: threading.Event) -> Runni
                 "raise response_workers in the custodian config",
                 RESPONSE_MAX_CONCURRENT_RPCS,
             )
-        _warn_byte_share(settings)
         scan_workers = ScanWorkers(settings.response_workers)
         scan_workers.start()
         opened.append(scan_workers)
@@ -238,15 +239,15 @@ def _byte_share(settings: CustodianSettings) -> int:
     return tenant_byte_share(settings.inflight_max_bytes, settings.inflight_per_tenant, settings.inflight_max)
 
 
-def _warn_byte_share(settings: CustodianSettings) -> None:
+def _check_byte_share(settings: CustodianSettings) -> None:
     share = _byte_share(settings)
     if share == 0:
-        logger.warning(
+        raise ConfigError(
             "the per-tenant in-flight byte share (inflight_max_bytes x inflight_per_tenant // inflight_max) is 0: "
-            "every credential release is refused inflight_full; raise inflight_max_bytes or inflight_per_tenant "
-            "in the custodian config"
+            "every credential release would be refused inflight_full; raise inflight_max_bytes or "
+            "inflight_per_tenant in the custodian config"
         )
-    elif share >= settings.inflight_max_bytes:
+    if share >= settings.inflight_max_bytes:
         logger.warning(
             "the per-tenant in-flight byte share (%d bytes) is not below inflight_max_bytes (%d): one tenant can "
             "fill every in-flight byte; lower inflight_per_tenant below inflight_max in the custodian config",
