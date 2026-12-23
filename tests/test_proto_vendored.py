@@ -385,6 +385,9 @@ def floor_rows(path=FLOORS):
     return [row.groups() for row in rows if row]
 
 
+FLOOR_PACKAGES = [package for package, *_ in floor_rows()]
+
+
 def join_the_last_two_rows(data, separator):
     split = data.rstrip(b"\n").rfind(b"\n")
     return data[:split] + separator + data[split + 1 :]
@@ -520,13 +523,10 @@ def test_the_debian_upgrade_raises_every_package_in_the_table_and_passes_at_the_
 
 
 @needs_dpkg
-@pytest.mark.parametrize("index", range(8))
-def test_the_debian_upgrade_fails_when_a_package_stays_below_its_floor(tmp_path, index):
-    rows = floor_rows()
-    assert len(rows) == 8
-    versions = {package: floor for package, floor, *_ in rows}
-    package, floor, *_ = rows[index]
-    versions[package] = floor.replace("deb13u", "deb12u")
+@pytest.mark.parametrize("package", FLOOR_PACKAGES)
+def test_the_debian_upgrade_fails_when_a_package_stays_below_its_floor(tmp_path, package):
+    versions = {name: floor for name, floor, *_ in floor_rows()}
+    versions[package] += "~"
     returncode, log = run_upgrade(tmp_path, versions)
     assert returncode != 0
     assert "dist-clean" not in log
@@ -1022,11 +1022,11 @@ def test_the_floor_check_passes_an_image_at_every_floor(tmp_path):
 
 
 @needs_dpkg
-@pytest.mark.parametrize("index", range(8))
-def test_the_floor_check_fails_an_image_below_a_floor(tmp_path, index):
+@pytest.mark.parametrize("package", FLOOR_PACKAGES)
+def test_the_floor_check_fails_an_image_below_a_floor(tmp_path, package):
     installed = at_the_floors()
-    package, (state, floor) = list(installed.items())[index]
-    installed[package] = (state, floor.replace("deb13u", "deb12u"))
+    state, floor = installed[package]
+    installed[package] = (state, f"{floor}~")
     assert run_floor_check(tmp_path, installed).returncode != 0
 
 
