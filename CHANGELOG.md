@@ -6,6 +6,7 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- Releases: the release workflow signs SLSA build provenance for each wheel and sdist with `actions/attest`, then checks it with `gh attestation verify` against this repository, `release.yml`, the tag and its commit before it publishes. The README shows the same check for a downloaded file. The PyPI publish step keeps PEP 740 attestations on. CI builds the release on every pull request without signing or publishing it, and every hash-pinned `pip install` in the workflows, images and README now takes wheels only (`--only-binary=:all:`) ([#319](https://github.com/agent-rails/agent-bailiff/issues/319)).
 - `docket tasks --ledger PATH --ledger-uid UID --ledger-group GID` reads decide's ledger read-only after the docket scan and adds its revocation state to each row. A task whose docket STATE and ledger state differ is flagged `mismatch` and the command exits 5, so a revocation a control key recorded without changing the ledger no longer reads as revoked. See [docs/DOCKET.md](docs/DOCKET.md).
 
 ### Fixed

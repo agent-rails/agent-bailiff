@@ -515,6 +515,22 @@ def test_release_attests_the_build_and_verifies_it_before_it_publishes():
     assert jobs == [("build", ""), ("attest", "build"), ("verify", "attest"), ("publish", "verify")]
 
 
+def test_the_readme_verifies_a_release_against_the_workflow_that_attests_it():
+    readme = (ROOT / "README.md").read_text()
+    found = re.search(r"\ngh attestation verify (.*?)\n```", readme, re.DOTALL)
+    assert found
+    command = found.group(1).split()
+    assert command[command.index("--repo") + 1] == "agent-rails/agent-bailiff"
+    assert command[command.index("--signer-workflow") + 1] == f"agent-rails/agent-bailiff/{RELEASE.relative_to(ROOT)}"
+    assert command[command.index("--source-ref") + 1] == "refs/tags/vX.Y.Z"
+    assert "--deny-self-hosted-runners" in command
+    release = RELEASE.read_text()
+    assert '--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"' in release
+    assert "--deny-self-hosted-runners" in release
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert project["urls"]["Repository"] == "https://github.com/agent-rails/agent-bailiff"
+
+
 def test_ci_runs_the_release_build_and_checks_what_it_built():
     workflow = WORKFLOW.read_text()
     assert f"\n\n{RELEASE_BUILD_JOB}\n" in workflow
