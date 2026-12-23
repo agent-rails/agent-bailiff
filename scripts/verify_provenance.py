@@ -125,6 +125,7 @@ CURL_SHORT_FLAGS = re.compile(r"-(?=[fsSLo])[fsSL]*(o?)")
 UNREADABLE_FETCH = "cannot read this fetch; write one curl [-fsSL] -o <file> <https URL> command on its own line"
 CHECK_FORM = 'echo "${X_SHA256}  <file>" | sha256sum -c -'
 SUMS_TOOL = r"(?:sha256sum|shasum -a 256) -c -"
+SHELL_SUMS_TOOL = r"shasum -a 256 -c -"
 CHECK_TARGET = r"[^\s\"]+"
 RUN_BLOCK = re.compile(r"(\s*(?:- )?)run: \|[-+]?")
 WORKFLOW_ESCAPES = re.compile(r"\b(?:shell|continue-on-error):|GITHUB_ENV|GITHUB_PATH|BASH_ENV")
@@ -437,8 +438,8 @@ def curl_fetch(line: str) -> tuple[str, str] | None:
     return targets[0], words[-1]
 
 
-def check_pattern(digest: str, target: str) -> str:
-    return rf'echo "(?:\$\{{{digest}\}}|\${digest})  {target}" \| {SUMS_TOOL}'
+def check_pattern(digest: str, target: str, tool: str) -> str:
+    return rf'echo "(?:\$\{{{digest}\}}|\${digest})  {target}" \| {tool}'
 
 
 def installed_path(word: str) -> str:
@@ -455,13 +456,13 @@ def assigns(line: str) -> str | None:
 
 
 class LineForms:
-    def __init__(self, target: str, digest: str, fetch: int, checked: int) -> None:
+    def __init__(self, target: str, digest: str, tool: str, fetch: int, checked: int) -> None:
         spelled = target_spelling(target)
         anywhere = (
             FIXED_FORMS.pattern,
             rf"""trap 'rm -f "{re.escape(target)}"' EXIT""",
             rf"rm -f {spelled}",
-            rf"if {check_pattern(digest, CHECKED_PATH)} >/dev/null 2>&1; then",
+            rf"if {check_pattern(digest, CHECKED_PATH, tool)} >/dev/null 2>&1; then",
         )
         self.anywhere = re.compile("|".join(f"(?:{form})" for form in anywhere))
         self.fetch_form = re.compile(rf"curl(?: {SHELL_WORD})++")
@@ -501,7 +502,7 @@ class LineForms:
 
 
 def guard_errors(
-    scope: list[str], fetch: int, target: str, check: str, digest: str, shown: str
+    scope: list[str], fetch: int, target: str, check: str, digest: str, tool: str, shown: str
 ) -> tuple[list[str], set[str]]:
     following = [index for index in range(fetch + 1, len(scope)) if scope[index].strip()]
     if not following or not re.fullmatch(check, scope[following[0]].strip()):
@@ -509,7 +510,7 @@ def guard_errors(
             f"the fetched file {target} is not checked against {shown} on the next line, written as {CHECK_FORM}"
         ], set()
     errors = ["has a comment on the fetch line"] if "#" in scope[fetch] else []
-    forms = LineForms(target, digest, fetch, following[0])
+    forms = LineForms(target, digest, tool, fetch, following[0])
     for index, line in enumerate(scope):
         stripped = line.strip()
         if stripped and not stripped.startswith("#") and index != following[0] and not forms.reads(index, stripped):
@@ -571,9 +572,9 @@ def workflow_fetches(path: str, lines: list[str], sums: dict[str, str], errors: 
             continue
         step = [number for number, owner in enumerate(owners) if owner == owners[index]]
         digest = f"{names[0]}_SHA256"
-        check = check_pattern(digest, re.escape(target))
+        check = check_pattern(digest, re.escape(target), SUMS_TOOL)
         scope = [lines[number] for number in step]
-        guards, paths = guard_errors(scope, step.index(index), target, check, digest, digest)
+        guards, paths = guard_errors(scope, step.index(index), target, check, digest, SUMS_TOOL, digest)
         errors += [f"{path}: {names[0]}: {error}" for error in guards]
         scopes.update(step)
         installed |= paths
@@ -632,7 +633,8 @@ def digest_use_errors(path: str, text: str, sums: dict[str, str]) -> list[str]:
         digest = f"{name}_SHA256"
         uses = len(re.findall(rf"(?<!\w){digest}(?!\w)", text))
         checks = sum(
-            bool(re.fullmatch(check_pattern(digest, CHECK_TARGET), line.strip())) for line in text.splitlines()
+            bool(re.fullmatch(check_pattern(digest, CHECK_TARGET, SUMS_TOOL), line.strip()))
+            for line in text.splitlines()
         )
         if uses != 1 + checks:
             errors.append(f"{path}: {digest} is used outside its definition and {CHECK_FORM} lines")
@@ -822,7 +824,7 @@ def shell_sums(path: str, script: ShellScript, written: str) -> tuple[str, str]:
 
 
 def check_line_errors(lines: list[str], digest: str) -> list[str]:
-    form = rf"(?:if )?{check_pattern(digest, CHECK_TARGET)}(?: >/dev/null(?: 2>&1)?)?(?:; then)?"
+    form = rf"(?:if )?{check_pattern(digest, CHECK_TARGET, SHELL_SUMS_TOOL)}(?: >/dev/null(?: 2>&1)?)?(?:; then)?"
     checks = [line.strip() for line in lines if CHECKSUM_TOOL.search(line)]
     errors = [f"cannot read this checksum line: {line}" for line in checks if not re.fullmatch(form, line)]
     if mentions("\n".join(lines), digest) != 1 + len(checks):
@@ -853,8 +855,9 @@ def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: s
         digest, owned = shell_sums(path, script, written)
     except ValueError as error:
         return set(), [f"{path}: {error}"]
-    check = check_pattern(digest, re.escape(target)) + "(?: >/dev/null)?"
-    guards = guard_errors(lines, fetches[0], target, check, digest, f"${digest}")[0] + check_line_errors(lines, digest)
+    check = check_pattern(digest, re.escape(target), SHELL_SUMS_TOOL) + "(?: >/dev/null)?"
+    guards = guard_errors(lines, fetches[0], target, check, digest, SHELL_SUMS_TOOL, f"${digest}")[0]
+    guards += check_line_errors(lines, digest)
     if not any(
         SET_ERREXIT.fullmatch(line.strip()) and depths[index] == 0 for index, line in enumerate(lines[: fetches[0]])
     ):

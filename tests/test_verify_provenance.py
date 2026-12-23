@@ -1428,6 +1428,10 @@ SHELL_CHECK = 'echo "$SUM  out" | shasum -a 256 -c -'
         ),
         (('"$PINS" | cut', '"$PINS" "$PINS" | cut'), "s.sh: needs one top-level SUM="),
         (
+            (SHELL_CHECK, 'echo "$SUM  out" | sha256sum -c -'),
+            "s.sh: the fetched file out is not checked against $SUM on the next line",
+        ),
+        (
             ("/adapters/agentgateway", "/elsewhere"),
             "s.sh: claims no *.sha256 file: it names elsewhere/agentgateway-v1.8.1",
         ),
@@ -1438,6 +1442,19 @@ def test_a_shell_fetch_without_its_one_checksum_check_is_an_error(change, error)
     downloads, errors = verify_provenance.shell_downloads("s.sh", SHELL.replace(*change), gateway_sums(), set())
     assert downloads == set()
     assert any(found.startswith(error) for found in errors), errors
+
+
+def test_a_cached_gateway_check_with_sha256sum_is_an_error():
+    script = (ROOT / FETCH_GATEWAY).read_text()
+    cached = '"$SUM  $CACHE/$NAME" | shasum -a 256 -c -'
+    assert script.count(cached) == 1
+    changed = script.replace(cached, '"$SUM  $CACHE/$NAME" | sha256sum -c -')
+    downloads, errors = verify_provenance.shell_downloads(FETCH_GATEWAY, changed, gateway_sums(), set())
+    assert downloads == set()
+    assert (
+        f'{FETCH_GATEWAY}: cannot read this checksum line: if echo "$SUM  $CACHE/$NAME" | sha256sum -c - >/dev/null'
+        " 2>&1; then"
+    ) in errors, errors
 
 
 GATEWAY_CHECK = 'echo "$SUM  $download" | shasum -a 256 -c - >/dev/null\n'
