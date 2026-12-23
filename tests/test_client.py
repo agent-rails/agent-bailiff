@@ -27,6 +27,7 @@ from test_quickstart_bootstrap import issue_certificate, pem, private_pem
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.adapters.agentgateway.calls import read_call
 from agent_bailiff.client import (
+    CONTRACT_VERSION,
     EFFECTOR_ERROR_ACTIONS,
     REFUSAL_REASONS,
     BailiffClient,
@@ -47,11 +48,17 @@ from agent_bailiff.effector.catalog import Argument
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 
 ROOT = Path(__file__).resolve().parent.parent
-VECTORS = json.loads((ROOT / "tests" / "vectors" / "client-v1.json").read_text())
+VECTORS = json.loads((ROOT / "tests" / "vectors" / "client-v2.json").read_text())
 ROUTES = ToolRoutes([ToolRoute("deploy", "deploy_service", "deploy.service", "env/staging/api")])
 ARGS = {"service": "api", "replicas": 2}
 SECRET = "s3cr3t-credential-value"
 DEPLOYED = {"content": [{"type": "text", "text": "deployed"}]}
+GATEWAY_DEPLOYED = {"resultType": "complete", **DEPLOYED}
+META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+    "io.modelcontextprotocol/clientInfo": {"name": "agent-bailiff-client", "version": "1"},
+}
 
 binary = test_agentgateway_e2e.binary
 ledger_path = test_agentgateway_e2e.ledger_path
@@ -88,19 +95,10 @@ def reply(result=None, *, status=200, headers=None, error=None, request_id=None)
     return respond
 
 
-def initialized(version="2025-11-25", session="s-1"):
-    headers = {"mcp-session-id": session} if session else {}
-    return reply(
-        {"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": {"name": "stub"}}, headers=headers
-    )
-
-
 class Stub:
     def __init__(self, context=None):
         self.requests = []
         self.responders = {
-            "initialize": [initialized()],
-            "notifications/initialized": [lambda message: (202, {}, b"")],
             "tools/list": [reply({"tools": [{"name": "deploy_service"}]})],
             "tools/call": [reply(DEPLOYED)],
         }
@@ -235,9 +233,10 @@ def test_the_gateway_adapter_reads_the_golden_vector_back(vector):
     )
 
 
-def test_the_contract_version_is_one():
-    assert VECTORS["contract_version"] == 1
-    assert client_module.PROTOCOL_VERSION == "2025-11-25"
+def test_the_contract_version_is_two_and_speaks_mcp_2026_07_28():
+    assert VECTORS["contract_version"] == CONTRACT_VERSION == 2
+    assert client_module.PROTOCOL_VERSION == "2026-07-28"
+    assert not (ROOT / "tests" / "vectors" / "client-v1.json").exists()
 
 
 def test_a_generated_traceparent_is_w3c_with_random_ids(client):
@@ -369,35 +368,107 @@ def test_an_allowed_call_returns_the_result(client, stub):
     assert outcome == Result(DEPLOYED) and not outcome.is_error
 
 
-def test_the_session_is_initialized_once_and_its_headers_sent(client, stub):
-    client.call("deploy", "deploy_service", ARGS)
-    client.call("deploy", "deploy_service", ARGS)
-    assert stub.methods() == ["initialize", "notifications/initialized", "tools/call", "tools/call"]
-    init_headers = stub.requests[0][0]
-    assert "mcp-session-id" not in init_headers and "mcp-protocol-version" not in init_headers
-    for headers, _ in stub.requests[1:]:
-        assert headers["mcp-session-id"] == "s-1"
-        assert headers["mcp-protocol-version"] == "2025-11-25"
-    assert client.session_id == "s-1"
-
-
-def test_a_stateless_gateway_without_a_session_id_works(client, stub):
-    stub.responders["initialize"] = [initialized(session=None)]
+def test_the_first_call_sends_exactly_one_request(client, stub):
     assert client.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
+    assert stub.methods() == ["tools/call"]
+
+
+def test_every_request_carries_the_protocol_version_meta_and_method_headers(client, stub):
+    stub.responders["tools/list"] = [tool_page(0, "c1"), tool_page(1, None)]
+    client.list_tools()
+    client.call("deploy", "deploy_service", ARGS)
+    assert stub.methods() == ["tools/list", "tools/list", "tools/call"]
+    for headers, message in stub.requests:
+        assert headers["mcp-protocol-version"] == "2026-07-28"
+        assert message["params"]["_meta"] == META
+        assert headers["mcp-method"] == message["method"]
+    assert [headers.get("mcp-name") for headers, _ in stub.requests] == [None, None, "deploy_service"]
+
+
+def test_no_session_id_is_sent_even_when_the_gateway_returns_one(client, stub):
+    stub.responders["tools/list"] = [reply({"tools": []}, headers={"mcp-session-id": "s-1"})]
+    client.list_tools()
+    client.call("deploy", "deploy_service", ARGS)
+    client.list_tools()
+    assert stub.methods() == ["tools/list", "tools/call", "tools/list"]
     assert all("mcp-session-id" not in headers for headers, _ in stub.requests)
 
 
-def test_the_negotiated_protocol_version_is_used(client, stub):
-    stub.responders["initialize"] = [initialized("2025-06-18")]
-    client.call("deploy", "deploy_service", ARGS)
-    assert stub.calls()[0][0]["mcp-protocol-version"] == "2025-06-18"
+def plain(status, text):
+    return lambda message: (status, {"content-type": "text/plain"}, text.encode())
 
 
-def test_an_unsupported_protocol_version_fails(client, stub):
-    stub.responders["initialize"] = [initialized("2024-11-05")]
-    with pytest.raises(GatewayError, match="unsupported MCP protocol version"):
-        client.call("deploy", "deploy_service", ARGS)
-    assert stub.calls() == []
+UNSUPPORTED = {
+    "code": -32022,
+    "message": "Unsupported protocol version",
+    "data": {"supported": ["2025-11-25", "2025-06-18"], "requested": "2026-07-28"},
+}
+
+
+@pytest.mark.parametrize(
+    ("responder", "detail"),
+    [
+        (plain(403, "authorization failed"), "http_403"),
+        (reply(status=400, error=UNSUPPORTED), "http_400"),
+        (reply(status=400, error={"code": -32020, "message": "header mismatch"}), "http_400"),
+    ],
+    ids=["rule_403", "unsupported_version_400", "header_mismatch_400"],
+)
+def test_a_call_the_gateway_turns_away_is_outcome_unknown_and_not_resent(client, stub, sleeps, responder, detail):
+    stub.responders["tools/call"] = [responder]
+    assert client.call("deploy", "deploy_service", ARGS) == OutcomeUnknown(detail)
+    assert stub.methods() == ["tools/call"]
+    assert sleeps == [] and client.retries == 0
+
+
+@pytest.mark.parametrize(
+    ("result_type", "detail"),
+    [
+        ("input_required", "result_type_input_required"),
+        ("incomplete", "result_type_unknown"),
+        (7, "result_type_unknown"),
+        (None, "result_type_unknown"),
+    ],
+)
+def test_a_result_that_is_not_complete_is_outcome_unknown(client, stub, result_type, detail):
+    stub.responders["tools/call"] = [reply({**DEPLOYED, "resultType": result_type})]
+    assert client.call("deploy", "deploy_service", ARGS) == OutcomeUnknown(detail)
+
+
+def test_a_result_that_says_input_required_is_never_read_as_a_refusal(client, stub):
+    stub.responders["tools/call"] = [
+        reply({"content": [{"type": "text", "text": "out_of_scope"}], "isError": True, "resultType": "input_required"})
+    ]
+    assert client.call("deploy", "deploy_service", ARGS) == OutcomeUnknown("result_type_input_required")
+
+
+@pytest.mark.parametrize("result_type", ["complete", "absent"])
+def test_a_complete_or_untyped_result_classifies_as_before(client, stub, result_type):
+    typed = {} if result_type == "absent" else {"resultType": result_type}
+    stub.responders["tools/call"] = [
+        reply({**DEPLOYED, **typed}),
+        reply({"content": [{"type": "text", "text": "out_of_scope"}], "isError": True, **typed}),
+    ]
+    assert client.call("deploy", "deploy_service", ARGS) == Result({**DEPLOYED, **typed})
+    assert client.call("deploy", "deploy_service", ARGS) == Refused("out_of_scope")
+
+
+def test_tools_list_on_an_unsupported_version_names_the_requested_and_supported_versions(client, stub):
+    stub.responders["tools/list"] = [reply(status=400, error=UNSUPPORTED)]
+    with pytest.raises(GatewayError) as failed:
+        client.list_tools()
+    assert str(failed.value) == (
+        "tools/list returned HTTP 400: the gateway does not support MCP 2026-07-28; "
+        "it supports ['2025-11-25', '2025-06-18']"
+    )
+    assert stub.methods() == ["tools/list"]
+
+
+def test_tools_list_refused_by_the_gateway_rule_names_the_status(client, stub):
+    stub.responders["tools/list"] = [plain(403, "authorization failed")]
+    with pytest.raises(GatewayError, match="^tools/list returned HTTP 403$"):
+        client.list_tools()
+    assert stub.methods() == ["tools/list"]
 
 
 def test_the_chain_headers_reach_the_gateway(client, stub):
@@ -510,54 +581,40 @@ def test_a_response_phase_error_in_an_event_stream_is_outcome_unknown(client, st
     assert client.call("deploy", "deploy_service", ARGS) == OutcomeUnknown("jsonrpc_error_-32001")
 
 
-def test_an_expired_session_reinitializes_with_jitter_and_does_not_resend(client, stub, sleeps):
-    client.call("deploy", "deploy_service", ARGS)
+def test_a_404_on_a_call_is_outcome_unknown_and_not_resent(client, stub, sleeps):
     stub.responders["tools/call"] = [reply(status=404), reply(DEPLOYED)]
-    assert client.call("deploy", "deploy_service", ARGS) == OutcomeUnknown("session_expired")
-    stub.responders["initialize"] = [initialized(session="s-2")]
+    assert client.call("deploy", "deploy_service", ARGS) == OutcomeUnknown("http_404")
     assert client.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
-    assert stub.methods().count("initialize") == 2
-    assert sleeps == [0.5 * client_module.BACKOFF_BASE_SECONDS]
-    calls = stub.calls()
-    assert len(calls) == 3
-    assert calls[2][0]["mcp-session-id"] == "s-2"
-    assert len({headers["x-bailiff-nonce"] for headers, _ in calls}) == 3
+    assert stub.methods() == ["tools/call", "tools/call"]
+    assert sleeps == []
 
 
-def test_tools_list_reinitializes_once_on_an_expired_session(client, stub):
-    client.list_tools()
-    stub.responders["tools/list"] = [reply(status=404), reply({"tools": [{"name": "deploy_service"}]})]
-    assert client.list_tools() == [{"name": "deploy_service"}]
-    assert stub.methods().count("initialize") == 2
-
-
-def test_tools_list_expiring_twice_raises_gateway_error(client, stub):
-    client.list_tools()
+def test_tools_list_on_a_404_raises_without_a_retry(client, stub):
     stub.responders["tools/list"] = [reply(status=404)]
-    with pytest.raises(GatewayError, match="tools/list returned HTTP 404"):
+    with pytest.raises(GatewayError, match="^tools/list returned HTTP 404$"):
         client.list_tools()
-    assert stub.methods().count("initialize") == 2
+    assert stub.methods() == ["tools/list"]
 
 
-def test_initialize_retries_with_full_jitter_then_gives_up(client, stub, sleeps):
-    stub.responders["initialize"] = [reply(status=503)]
-    with pytest.raises(GatewayError, match="initialize returned HTTP 503"):
-        client.call("deploy", "deploy_service", ARGS)
-    assert stub.methods() == ["initialize"] * client_module.SETUP_ATTEMPTS
+def test_tools_list_retries_with_full_jitter_then_gives_up(client, stub, sleeps):
+    stub.responders["tools/list"] = [reply(status=503)]
+    with pytest.raises(GatewayError, match="tools/list returned HTTP 503"):
+        client.list_tools()
+    assert stub.methods() == ["tools/list"] * client_module.SETUP_ATTEMPTS
     assert sleeps == [0.5 * 0.2, 0.5 * 0.4]
-    assert stub.calls() == []
 
 
-def test_initialize_recovers_after_a_transient_failure(client, stub, sleeps):
-    stub.responders["initialize"] = [reply(status=503), initialized()]
-    assert client.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
-    assert stub.methods() == ["initialize", "initialize", "notifications/initialized", "tools/call"]
+def test_tools_list_recovers_after_a_transient_failure(client, stub, sleeps):
+    stub.responders["tools/list"] = [reply(status=503), reply({"tools": [{"name": "deploy_service"}]})]
+    assert client.list_tools() == [{"name": "deploy_service"}]
+    assert stub.methods() == ["tools/list", "tools/list"]
+    assert sleeps == [0.5 * 0.2]
 
 
-def test_retries_counts_each_repeated_setup_attempt(client, stub):
+def test_retries_counts_each_repeated_listing_attempt(client, stub):
     assert client.retries == 0
-    stub.responders["initialize"] = [reply(status=503), reply(status=503), initialized()]
-    client.call("deploy", "deploy_service", ARGS)
+    stub.responders["tools/list"] = [reply(status=503), reply(status=503), reply({"tools": []})]
+    client.list_tools()
     assert client.retries == 2
 
 
@@ -568,10 +625,10 @@ def test_retries_stays_zero_without_a_failure_and_a_tool_call_adds_none(client, 
     assert client.retries == 0
 
 
-def test_retries_counts_the_attempts_of_an_unanswered_setup_request(client, stub):
-    stub.responders["initialize"] = [reply(status=503)]
+def test_retries_counts_the_attempts_of_an_unanswered_listing(client, stub):
+    stub.responders["tools/list"] = [reply(status=503)]
     with pytest.raises(GatewayError):
-        client.call("deploy", "deploy_service", ARGS)
+        client.list_tools()
     assert client.retries == client_module.SETUP_ATTEMPTS - 1
 
 
@@ -590,7 +647,7 @@ def test_tools_list_follows_cursors_and_merges_pages(client, stub):
     stub.responders["tools/list"] = [tool_page(0, "c1"), tool_page(1, "c2"), tool_page(2, None)]
     assert client.list_tools() == [{"name": "tool_0"}, {"name": "tool_1"}, {"name": "tool_2"}]
     params = [message["params"] for _, message in stub.requests if message["method"] == "tools/list"]
-    assert params == [{}, {"cursor": "c1"}, {"cursor": "c2"}]
+    assert params == [{"_meta": META}, {"cursor": "c1", "_meta": META}, {"cursor": "c2", "_meta": META}]
 
 
 def test_tools_list_with_more_than_ten_pages_is_refused(client, stub):
@@ -635,14 +692,6 @@ def test_tools_list_counts_padding_outside_the_tools_against_the_budget(client, 
     with pytest.raises(GatewayError, match=f"more than {4 * 1024 * 1024} bytes"):
         client.list_tools()
     assert stub.methods().count("tools/list") == 2
-
-
-def test_tools_list_restarts_from_the_first_page_after_a_session_expires_mid_listing(client, stub):
-    stub.responders["tools/list"] = [tool_page(0, "c1"), reply(status=404), tool_page(0, "c1"), tool_page(1, None)]
-    assert client.list_tools() == [{"name": "tool_0"}, {"name": "tool_1"}]
-    params = [message["params"] for _, message in stub.requests if message["method"] == "tools/list"]
-    assert params == [{}, {"cursor": "c1"}, {}, {"cursor": "c1"}]
-    assert stub.methods().count("initialize") == 2
 
 
 def test_tools_list_refuses_a_repeated_cursor(client, stub):
@@ -952,7 +1001,7 @@ def test_a_pinned_gateway_ca_connects_to_a_tls_gateway(tls_stub, sleeps):
         assert instance.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
     finally:
         instance.close()
-    assert server.methods() == ["initialize", "notifications/initialized", "tools/call"]
+    assert server.methods() == ["tools/call"]
 
 
 @pytest.mark.parametrize(
@@ -1046,7 +1095,7 @@ def test_the_client_imports_without_the_gateway_adapter_grpc_or_protobuf():
         env={"PYTHONPATH": str(ROOT)},
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "1"
+    assert result.stdout.strip() == "2"
 
 
 live = pytest.mark.skipif(BINARY is None, reason="agentgateway v1.8.1 binary not cached; run fetch_gateway.sh")
@@ -1062,23 +1111,19 @@ def gateway_client(stack):
 @live
 def test_the_client_calls_through_agentgateway(gateway_client, stack):
     assert [tool["name"] for tool in gateway_client.list_tools()][0] == "deploy_service"
-    assert gateway_client.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
-    assert gateway_client.protocol_version == client_module.PROTOCOL_VERSION == "2025-11-25"
-    assert len(stack["upstream"].calls()) == 1
+    assert gateway_client.call("deploy", "deploy_service", ARGS) == Result(GATEWAY_DEPLOYED)
+    with stack["upstream"].lock:
+        seen = [(method, dict(headers)) for method, headers in stack["upstream"].requests]
+    assert [method for method, _ in seen] == ["tools/list", "tools/call"]
+    assert {headers["mcp-protocol-version"] for _, headers in seen} == {"2026-07-28"}
+    assert all("mcp-session-id" not in headers for _, headers in seen)
 
 
 @live
 def test_a_replayed_client_call_is_refused_by_agentgateway(gateway_client, stack):
     call = gateway_client.prepare("deploy", "deploy_service", ARGS)
-    assert gateway_client.send(call) == Result(DEPLOYED)
-    headers = {
-        "content-type": "application/json",
-        "accept": "application/json, text/event-stream",
-        "mcp-protocol-version": gateway_client.protocol_version,
-        **dict(call.headers),
-    }
-    if gateway_client.session_id:
-        headers["mcp-session-id"] = gateway_client.session_id
+    assert gateway_client.send(call) == Result(GATEWAY_DEPLOYED)
+    headers = {"content-type": "application/json", "accept": "application/json, text/event-stream", **call.headers}
     request = urllib.request.Request(stack["agent"].url, call.body, headers, method="POST")
     with urllib.request.urlopen(request, timeout=15) as response:
         exchange = client_module._Exchange(
@@ -1158,16 +1203,6 @@ def test_a_json_response_for_another_request_id_is_outcome_unknown(client, stub)
     assert client.call("deploy", "deploy_service", ARGS) == OutcomeUnknown("transport: _ResponseError")
 
 
-def test_a_failed_initialized_notification_leaves_no_session(client, stub):
-    stub.responders["notifications/initialized"] = [lambda message: None] * 3 + [lambda message: (202, {}, b"")]
-    with pytest.raises(GatewayError):
-        client.call("deploy", "deploy_service", ARGS)
-    assert client.protocol_version is None and client.session_id is None
-    assert client.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
-    assert stub.methods().count("initialize") == 2
-    assert len(stub.calls()) == 1
-
-
 def test_a_trickling_event_stream_stops_at_the_deadline(stub):
     def trickle(wfile):
         for _ in range(20):
@@ -1192,7 +1227,7 @@ def test_a_sub_agent_calls_through_agentgateway_under_a_narrowed_link(gateway_cl
     child = Holder(make_root().encode(), links, CHILD_KEY, DECIDER_ID)
     sub_agent = BailiffClient(stack["agent"].url, child, test_agentgateway_e2e.ROUTES, clock=lambda: NOW)
     try:
-        assert sub_agent.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
+        assert sub_agent.call("deploy", "deploy_service", ARGS) == Result(GATEWAY_DEPLOYED)
         assert sub_agent.call("deploy", "deploy_canary", ARGS) == Refused("out_of_scope")
     finally:
         sub_agent.close()
@@ -1215,7 +1250,7 @@ def test_revoking_a_sub_agent_link_stops_the_sub_agent_but_not_its_parent(
         clock=lambda: NOW,
     )
     try:
-        assert sub_agent.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
+        assert sub_agent.call("deploy", "deploy_service", ARGS) == Result(GATEWAY_DEPLOYED)
         control = Control(
             "control",
             test_custodian.WRITERS,
@@ -1230,5 +1265,5 @@ def test_revoking_a_sub_agent_link_stops_the_sub_agent_but_not_its_parent(
         assert sub_agent.call("deploy", "deploy_service", ARGS) == Refused("chain_invalid")
     finally:
         sub_agent.close()
-    assert gateway_client.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
+    assert gateway_client.call("deploy", "deploy_service", ARGS) == Result(GATEWAY_DEPLOYED)
     assert len(stack["upstream"].calls()) == 2

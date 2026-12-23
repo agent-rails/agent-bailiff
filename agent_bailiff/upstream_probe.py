@@ -12,12 +12,11 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from agent_bailiff.client.client import CLIENT_NAME, CLIENT_VERSION
+from agent_bailiff.client.contract import METHOD_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION, request_meta
 from agent_bailiff.plain_http import PLAIN_HTTP_HOSTS, allows_plain_http, parse_transport_url
 from agent_bailiff.route_generation import MAX_TOOLS_BYTES, draft_param_headers
 from agent_bailiff.routes import ToolRoutes
 
-PROTOCOL_VERSION = "2026-07-28"
 LISTING_METHOD = "tools/list"
 MAX_PAGES = 10
 READ_CHUNK_BYTES = 64 * 1024
@@ -25,11 +24,6 @@ RETRY_START = 0.1
 RETRY_CAP = 2.0
 DEFAULT_PROBE_SECONDS = 30.0
 MAX_PROBE_SECONDS = 600.0
-META = {
-    "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-    "io.modelcontextprotocol/clientCapabilities": {},
-    "io.modelcontextprotocol/clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
-}
 
 
 class UpstreamProbeFailed(Exception):
@@ -98,13 +92,18 @@ class Target:
         self, request_id: int, params: dict[str, Any], deadline: float, limit: int
     ) -> tuple[dict[str, Any], int]:
         body = json.dumps(
-            {"jsonrpc": "2.0", "id": request_id, "method": LISTING_METHOD, "params": {**params, "_meta": META}}
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": LISTING_METHOD,
+                "params": {**params, "_meta": request_meta()},
+            }
         ).encode()
         headers = {
             "content-type": "application/json",
             "accept": "application/json, text/event-stream",
-            "mcp-protocol-version": PROTOCOL_VERSION,
-            "mcp-method": LISTING_METHOD,
+            PROTOCOL_HEADER: PROTOCOL_VERSION,
+            METHOD_HEADER: LISTING_METHOD,
         }
         connection = self._connect(deadline)
         try:

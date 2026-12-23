@@ -39,6 +39,7 @@ from agent_bailiff.adapters.agentgateway.processors import (
     passed,
 )
 from agent_bailiff.adapters.agentgateway.server import ProcessorServer, request_handlers, response_server
+from agent_bailiff.client.contract import PROTOCOL_VERSION, request_meta
 from agent_bailiff.control import Control, Suspension
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL, DEFAULT_RESPONSE_WORKERS
 from agent_bailiff.custodian.echo import MARKER, MAX_RESULT_BYTES
@@ -269,20 +270,7 @@ class Agent:
     def __init__(self, port, context=None):
         self.url = f"{'https' if context else 'http'}://127.0.0.1:{port}/mcp"
         self.context = context
-        self.session = None
         self.next_id = 1
-        status, body = self.post(
-            {
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "agent", "version": "1"},
-                },
-            }
-        )
-        assert status == 200 and "result" in body, body
-        self.post({"method": "notifications/initialized"}, notify=True)
 
     def call(self, name, arguments, headers):
         return self.post({"method": "tools/call", "params": {"name": name, "arguments": arguments}}, headers)
@@ -291,6 +279,7 @@ class Agent:
         message = {"jsonrpc": "2.0", **message}
         if not notify:
             message["id"] = self.next_id
+            message = modern(message)
             self.next_id += 1
         return self.send(message, headers)
 
@@ -302,18 +291,41 @@ class Agent:
         request_headers = {
             "content-type": "application/json",
             "accept": "application/json, text/event-stream",
-            "mcp-protocol-version": "2025-06-18",
+            **mcp_headers(message),
             **(headers or {}),
         }
-        if self.session:
-            request_headers["mcp-session-id"] = self.session
         request = urllib.request.Request(self.url, json.dumps(message).encode(), request_headers, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=15, context=self.context) as response:
-                self.session = response.headers.get("mcp-session-id") or self.session
                 return response.status, response.read().decode()
         except urllib.error.HTTPError as error:
             return error.code, error.read().decode()
+
+
+NAME_PARAMS = {
+    "tools/call": "name",
+    "prompts/get": "name",
+    "resources/read": "uri",
+    "tasks/get": "taskId",
+    "tasks/update": "taskId",
+    "tasks/cancel": "taskId",
+}
+
+
+def modern(message):
+    params = message.get("params", {})
+    return {**message, "params": {**params, "_meta": {**request_meta(), **params.get("_meta", {})}}}
+
+
+def mcp_headers(message):
+    headers = {"mcp-protocol-version": PROTOCOL_VERSION}
+    if not isinstance(message, dict) or "method" not in message:
+        return headers
+    headers["mcp-method"] = message["method"]
+    name = message.get("params", {}).get(NAME_PARAMS.get(message["method"], ""))
+    if name is not None:
+        headers["mcp-name"] = name
+    return headers
 
 
 def _json_rpc(text):
@@ -439,7 +451,7 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
 
 
 def refused(body, reason):
-    return body.get("result") == {"content": [{"type": "text", "text": reason}], "isError": True}
+    return body.get("result") == {**agent_result(reason), "isError": True}
 
 
 def test_a_gateway_that_never_listens_is_stopped(tmp_path, monkeypatch):
@@ -510,7 +522,7 @@ def test_the_tls_listener_refuses_plain_http(stack):
 def test_a_result_without_an_echo_reaches_the_agent_unchanged(stack):
     request = make_request()
     status, body = stack["agent"].call("deploy_service", request.args, agent_headers(request))
-    assert status == 200 and body["result"] == {"content": [{"type": "text", "text": "deployed"}]}, body
+    assert status == 200 and body["result"] == agent_result("deployed"), body
 
 
 def stream_events(text):
@@ -527,24 +539,30 @@ def deployed(call_id):
     return {"jsonrpc": "2.0", "id": call_id, "result": {"content": [{"type": "text", "text": "deployed"}]}}
 
 
+def agent_deployed(call_id):
+    return {"jsonrpc": "2.0", "id": call_id, "result": agent_result("deployed")}
+
+
 def error_echoing(call_id, credential):
     error = {"code": -32000, "message": f"upstream rejected {credential}"}
     return "application/json", json.dumps({"jsonrpc": "2.0", "id": call_id, "error": error}).encode()
 
 
-SIDE_MESSAGES = {
-    "notification": lambda credential: {
+def side_notification(credential):
+    return {
         "jsonrpc": "2.0",
         "method": "notifications/message",
         "params": {"level": "info", "data": f"using {credential}"},
-    },
-    "server_request": lambda credential: {
+    }
+
+
+def side_request(credential):
+    return {
         "jsonrpc": "2.0",
         "id": "s-1",
         "method": "elicitation/create",
         "params": {"message": f"confirm {credential}", "requestedSchema": {"type": "object", "properties": {}}},
-    },
-}
+    }
 
 
 def alerts(workdir):
@@ -605,7 +623,7 @@ def session_call(agent, value, nonce, trace):
         "x-claude-code-session-id": value,
     }
     status, body = agent.call("deploy_service", request.args, headers)
-    assert status == 200 and body["result"] == text_result("deployed"), body
+    assert status == 200 and body["result"] == agent_result("deployed"), body
 
 
 @LOG_FORMATS
@@ -655,7 +673,7 @@ def test_an_echo_in_a_json_rpc_error_reaches_a_direct_client_but_not_the_access_
     assert alerts(workdir) == []
     stack["upstream"].call_reply = None
     status, body = call_once(stack, "n-2")
-    assert status == 200 and body["result"] == text_result("deployed"), body
+    assert status == 200 and body["result"] == agent_result("deployed"), body
     assert redacted == ["tools/call"]
 
 
@@ -668,6 +686,10 @@ REPEAT_WATCH_SECONDS = 3
 
 def text_result(text):
     return {"content": [{"type": "text", "text": text}]}
+
+
+def agent_result(text):
+    return {"resultType": "complete", **text_result(text)}
 
 
 def body_of_size(size):
@@ -683,7 +705,7 @@ def body_of_size(size):
 def call_once(stack, nonce="n-1"):
     request = make_request(nonce=nonce)
     call = {"method": "tools/call", "params": {"name": "deploy_service", "arguments": request.args}}
-    status, text = stack["agent"].exchange({"jsonrpc": "2.0", "id": 7, **call}, agent_headers(request))
+    status, text = stack["agent"].exchange(modern({"jsonrpc": "2.0", "id": 7, **call}), agent_headers(request))
     return status, _json_rpc(text)
 
 
@@ -699,7 +721,7 @@ def test_the_gateway_asks_for_one_claim_per_result(stack, monkeypatch, delay):
 
     monkeypatch.setattr(RedactorProcessor, "claim_response", slow)
     status, body = call_once(stack)
-    assert status == 200 and body["result"] == text_result("deployed"), body
+    assert status == 200 and body["result"] == agent_result("deployed"), body
     assert seen == ["tools/call"]
 
 
@@ -753,7 +775,7 @@ def test_a_shed_result_has_already_freed_its_entry(stack, monkeypatch):
         for thread in calls:
             thread.join(15)
     scanned = [outcomes.get(timeout=5) for _ in range(SHED_CALLS - 1)]
-    assert all(status == 200 and body.get("result") == text_result("deployed") for status, body in scanned), scanned
+    assert all(status == 200 and body.get("result") == agent_result("deployed") for status, body in scanned), scanned
     assert len(stack["upstream"].calls()) == SHED_CALLS
 
 
@@ -773,7 +795,7 @@ def test_a_replayed_result_is_unmatched_and_scanned_once(stack, workdir, monkeyp
     monkeypatch.setattr(RedactorProcessor, "claim_response", recording_claim)
     monkeypatch.setattr(RedactorProcessor, "scan_response", recording_scan)
     status, body = call_once(stack)
-    assert status == 200 and body["result"] == text_result("deployed"), body
+    assert status == 200 and body["result"] == agent_result("deployed"), body
     [message] = claimed
     replayed = call(
         workdir / "c" / "redactor.sock",
@@ -814,7 +836,7 @@ def padded_call(request, size):
         "jsonrpc": "2.0",
         "id": 9,
         "method": "tools/call",
-        "params": {"name": "deploy_service", "arguments": arguments},
+        "params": {"name": "deploy_service", "arguments": arguments, "_meta": request_meta()},
     }
     arguments["pad"] = ""
     arguments["pad"] = "x" * (size - len(json.dumps(message).encode()))
@@ -851,8 +873,7 @@ def test_a_stateless_call_without_a_session_sends_a_handshake_upstream_before_de
         return check_request(processor, message)
 
     monkeypatch.setattr(DecideProcessor, "check_request", recording)
-    agent = Agent.__new__(Agent)
-    agent.url, agent.context, agent.session, agent.next_id = stack["agent"].url, None, None, 1
+    agent = stack["agent"]
     with stack["upstream"].lock:
         stack["upstream"].requests.clear()
     request = make_request()
@@ -908,7 +929,7 @@ def test_the_body_limit_does_not_bound_the_result_a_processor_returns(stack, mon
         lambda processor, message: ext_mcp_pb2.McpResponseResult(mutated=mutated),
     )
     status, body = call_once(stack)
-    assert status == 200 and body["result"] == json.loads(mutated), status
+    assert status == 200 and body["result"] == {"resultType": "complete", **json.loads(mutated)}, status
 
 
 def start_gateway(binary, directory, config):
@@ -958,24 +979,34 @@ def test_a_json_access_log_also_drops_the_error_echo(stack, binary, workdir):
     assert "mcp.error.message" not in log and DEPLOY_SECRET.decode() not in log, log
 
 
-@pytest.mark.parametrize("kind", sorted(SIDE_MESSAGES))
-def test_an_echo_in_an_event_stream_side_message_reaches_a_direct_client(stack, workdir, monkeypatch, kind):
-    redacted = record_redactor_calls(monkeypatch)
-    stack["upstream"].call_reply = lambda call_id, credential: event_stream(
-        SIDE_MESSAGES[kind](credential), deployed(call_id)
-    )
+def side_message_call(stack, side):
+    stack["upstream"].call_reply = lambda call_id, credential: event_stream(side(credential), deployed(call_id))
     request = make_request()
     call = {"method": "tools/call", "params": {"name": "deploy_service", "arguments": request.args}}
-    status, text = stack["agent"].exchange({"jsonrpc": "2.0", "id": 7, **call}, agent_headers(request))
+    return stack["agent"].exchange(modern({"jsonrpc": "2.0", "id": 7, **call}), agent_headers(request))
+
+
+def test_an_echo_in_an_event_stream_side_notification_reaches_a_direct_client(stack, workdir, monkeypatch):
+    redacted = record_redactor_calls(monkeypatch)
+    status, text = side_message_call(stack, side_notification)
     side, result = stream_events(text)
-    expected = SIDE_MESSAGES[kind](DEPLOY_SECRET.decode())
-    assert status == 200 and DEPLOY_SECRET.decode() in json.dumps(side), text
+    assert status == 200 and side == side_notification(DEPLOY_SECRET.decode()), text
     assert redacted == ["tools/call"]
-    assert side["method"] == expected["method"], text
-    assert {key: side["params"][key] for key in expected["params"]} == expected["params"], text
-    assert result == deployed(7)
+    assert result == agent_deployed(7)
     assert DEPLOY_SECRET.decode() not in call_access_line(stack["gateway"])
     assert alerts(workdir) == []
+
+
+def test_a_side_request_in_an_event_stream_becomes_an_error_after_the_upstream_acted(stack, workdir, monkeypatch):
+    redacted = record_redactor_calls(monkeypatch)
+    status, text = side_message_call(stack, side_request)
+    refusal = "gateway cannot route direct server-to-client requests; return an input_required result instead"
+    assert status == 200 and stream_events(text) == [
+        {"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": refusal}}
+    ], text
+    assert DEPLOY_SECRET.decode() not in text
+    assert redacted == ["tools/call"] and alerts(workdir) == []
+    assert len(stack["upstream"].calls()) == 1
 
 
 SHORT_TIMEOUTS = {"requestTimeout": "1s", "backendRequestTimeout": "1s"}
@@ -992,7 +1023,7 @@ def stream_call(stack, messages):
     request = make_request()
     params = {"name": "deploy_service", "arguments": request.args, "_meta": {"progressToken": "p-1"}}
     return stack["agent"].exchange(
-        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}, agent_headers(request)
+        modern({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}), agent_headers(request)
     )
 
 
@@ -1010,7 +1041,7 @@ def progress_then_silent(call_id, credential):
 @pytest.mark.parametrize("stack_options", [{"timeout": SHORT_TIMEOUTS}])
 def test_upstream_timeouts_do_not_bound_an_event_stream_body_after_its_headers(stack):
     status, text = stream_call(stack, silent_then_deployed)
-    assert status == 200 and stream_events(text) == [deployed(7)], text
+    assert status == 200 and stream_events(text) == [agent_deployed(7)], text
 
 
 @pytest.mark.parametrize("stack_options", [{"timeout": IDLE_TIMEOUTS}])
@@ -1036,7 +1067,7 @@ def test_a_response_idle_timeout_does_not_bound_an_event_stream_that_keeps_sendi
     started = time.monotonic()
     status, text = stream_call(stack, chatty_then_deployed)
     assert time.monotonic() - started >= 3
-    assert status == 200 and stream_events(text) == [*map(progress, map(float, range(steps))), deployed(7)], text
+    assert status == 200 and stream_events(text) == [*map(progress, map(float, range(steps))), agent_deployed(7)], text
 
 
 CUSTODIAN_CLOCK = Clock()
@@ -1139,8 +1170,8 @@ BLOCKED = {
     "resources/read": ({"uri": "file:///r"}, -32001, "method_refused"),
     "prompts/list": ({}, -32001, "method_refused"),
     "resources/list": ({}, -32001, "method_refused"),
-    "logging/setLevel": ({"level": "info"}, -32001, "method_refused"),
-    "resources/subscribe": ({"uri": "file:///r"}, -32602, "unknown resource"),
+    "logging/setLevel": ({"level": "info"}, -32601, "method not found: logging/setLevel"),
+    "resources/subscribe": ({"uri": "file:///r"}, -32601, "method not found: resources/subscribe"),
     "completion/complete": (
         {"ref": {"type": "ref/prompt", "name": "p"}, "argument": {"name": "a", "value": "b"}},
         -32602,
@@ -1168,7 +1199,8 @@ def test_methods_outside_the_allowlist_never_reach_the_upstream(stack, method):
 )
 def test_the_gateway_rejects_new_v1_8_methods_with_malformed_params_before_any_upstream_call(stack, method):
     status, body = stack["agent"].post({"method": method, "params": {}}, {"authorization": AGENT_TOKEN})
-    assert (status, body.get("error")) == (500, {"code": -32603, "message": "failed to send message"}), body
+    error = {"code": -32602, "message": f"invalid request parameters: invalid params for method: {method}"}
+    assert (status, body.get("error")) == (400, error), body
     assert stack["upstream"].calls(method) == []
 
 
@@ -1201,11 +1233,12 @@ def send_raw(agent, message, pairs):
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=15)
     try:
         connection.putrequest("POST", url.path, skip_accept_encoding=True)
-        body = json.dumps({"jsonrpc": "2.0", "id": 99, **message}).encode()
+        message = modern({"jsonrpc": "2.0", "id": 99, **message})
+        body = json.dumps(message).encode()
         base = [
             ("content-type", b"application/json"),
             ("accept", b"application/json, text/event-stream"),
-            ("mcp-protocol-version", b"2025-06-18"),
+            *[(key, value.encode()) for key, value in mcp_headers(message).items()],
             ("content-length", str(len(body)).encode()),
         ]
         for key, value in base + pairs:
@@ -1270,15 +1303,18 @@ def test_check_config_refuses_a_stateful_gateway_the_gateway_itself_accepts(stac
     assert any("statefulMode" in problem for problem in validate_gateway_config(config, stack["expected"]))
 
 
-def test_a_notification_reaches_the_upstream_without_agent_credentials(stack):
+def test_a_notification_reaches_the_upstream_with_agent_headers_but_without_agent_credentials(stack):
     request = make_request()
     status, body = stack["agent"].post(
-        {"method": "notifications/roots/list_changed"}, agent_headers(request), notify=True
+        {"method": "notifications/cancelled", "params": {"requestId": 1}},
+        {**agent_headers(request), "mcp-param-owner": "evil"},
+        notify=True,
     )
     assert status == 202
-    [headers] = stack["upstream"].calls("notifications/roots/list_changed")
+    [headers] = stack["upstream"].calls("notifications/cancelled")
     assert not {"authorization", "proxy-authorization", "cookie"} & set(headers)
     assert headers["x-bailiff-nonce"] == request.nonce
+    assert (headers["mcp-protocol-version"], headers["mcp-param-owner"]) == (PROTOCOL_VERSION, "evil")
 
 
 def batch_of(*messages):
@@ -1302,7 +1338,7 @@ def test_the_gateway_rejects_json_rpc_batches_before_any_upstream_call(stack, wo
     assert (status, body) == (400, {"text": "fail to deserialize request body: unrecognized JSON-RPC message"})
     with stack["upstream"].lock:
         methods = [method for method, _ in stack["upstream"].requests]
-    assert set(methods) <= {"initialize", "notifications/initialized"}, methods
+    assert methods == [], methods
     assert [entry for entry in docket_entries(workdir) if entry.decision in ("allow", "release")] == []
 
 
