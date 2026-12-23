@@ -640,7 +640,7 @@ jobs:
           SHA256SUMS: ${{ needs.build.outputs.sha256sums }}
         working-directory: dist
         run: |
-          test "$(ls | sort)" = "$(printf '%s\n' "$SHA256SUMS" | awk '{print $2}' | sort)"
+          test "$(ls -A | sort)" = "$(printf '%s\n' "$SHA256SUMS" | awk '{print $2}' | sort)"
           printf '%s\n' "$SHA256SUMS" | sha256sum --check --strict
       - name: Check dist holds exactly this version's wheel and sdist
         env:
@@ -684,7 +684,7 @@ jobs:
           SHA256SUMS: ${{ needs.build.outputs.sha256sums }}
         working-directory: dist
         run: |
-          test "$(ls | sort)" = "$(printf '%s\n' "$SHA256SUMS" | awk '{print $2}' | sort)"
+          test "$(ls -A | sort)" = "$(printf '%s\n' "$SHA256SUMS" | awk '{print $2}' | sort)"
           printf '%s\n' "$SHA256SUMS" | sha256sum --check --strict
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
@@ -771,7 +771,7 @@ CHECK_BUILT_DIGESTS = """        env:
           SHA256SUMS: ${{ needs.build.outputs.sha256sums }}
         working-directory: dist
         run: |
-          test "$(ls | sort)" = "$(printf '%s\\n' "$SHA256SUMS" | awk '{print $2}' | sort)"
+          test "$(ls -A | sort)" = "$(printf '%s\\n' "$SHA256SUMS" | awk '{print $2}' | sort)"
           printf '%s\\n' "$SHA256SUMS" | sha256sum --check --strict
 """
 
