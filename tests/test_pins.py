@@ -339,6 +339,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -507,6 +511,10 @@ def test_pull_requests_check_new_pins_and_a_weekly_run_checks_every_pin_against_
 
 def test_release_publishes_only_from_the_pypi_environment_after_building_within_the_ci_lock():
     assert RELEASE.read_text() == RELEASE_YML
+
+
+def test_release_runs_one_at_a_time_and_never_cancels_a_running_one():
+    assert "\n\nconcurrency:\n  group: release\n  cancel-in-progress: false\n\njobs:\n" in RELEASE.read_text()
 
 
 def test_release_attests_the_build_and_verifies_it_before_it_publishes():
