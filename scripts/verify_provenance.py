@@ -126,24 +126,53 @@ UNREADABLE_FETCH = "cannot read this fetch; write one curl [-fsSL] -o <file> <ht
 CHECK_FORM = 'echo "${X_SHA256}  <file>" | sha256sum -c -'
 SUMS_TOOL = r"(?:sha256sum|shasum -a 256) -c -"
 CHECK_TARGET = r"[^\s\"]+"
-WRITERS = re.compile(
-    r"(?<![\w./$-])(?:cp|mv|install|ln|tee|dd|rsync|scp|gh|curl|wget|aria2c|python[0-9.]*|perl|ruby|node|git|docker"
-    r"|tar|unzip|sed|truncate|patch|touch|eval|exec|source|sh|bash|xargs)(?![\w./-])"
-)
-QUIET = re.compile(r" (?:2?>/dev/null|2>&1|>&2)(?= |$)")
-BACKGROUND = re.compile(r"(?<![&>|])&(?![&>])")
-FUNCTION = re.compile(r"\w\s*\(\)|(?<![\w-])(?:function|alias)\s")
-ERREXIT = re.compile(r"set -[a-z]*e[a-z]*(?: -o pipefail)?")
 RUN_BLOCK = re.compile(r"(\s*(?:- )?)run: \|[-+]?")
 WORKFLOW_ESCAPES = re.compile(r"\b(?:shell|continue-on-error):|GITHUB_ENV|GITHUB_PATH|BASH_ENV")
 DIGEST_BINDING = re.compile(
     r"""([A-Za-z_]\w*)=\$\(grep "  \$([A-Za-z_]\w*)\\\$" "\$([A-Za-z_]\w*)" \| cut -d' ' -f1\)"""
 )
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
-SHELL_VALUE = r"(?:[^\s\"'`()$;\\]|\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*)+"
+SHELL_NAME = r"[A-Za-z_]\w*+"
+SHELL_VARIABLE = rf"\$(?:{SHELL_NAME}|\{{{SHELL_NAME}\}})"
+PLAIN = r"[^\s\"'`$\\;&|<>()*?\[\]{}~#]"
+INNER_DEFAULT = rf"\$\{{{SHELL_NAME}:-(?:{PLAIN}|{SHELL_VARIABLE})*+\}}"
+SHELL_WORD = (
+    rf"(?:{PLAIN}|{SHELL_VARIABLE}|\$\{{{SHELL_NAME}:-(?:{PLAIN}|{SHELL_VARIABLE}|{INNER_DEFAULT})*+\}}"
+    rf"|\"(?:[^\"`$\\]|{SHELL_VARIABLE})*+\"|'[^']*+')++"
+)
+ARGUMENT = rf"(?!-){SHELL_WORD}"
+SHELL_VALUE = rf"(?:{PLAIN}|{SHELL_VARIABLE})+"
 SHELL_ASSIGNMENT = re.compile(rf"([A-Za-z_]\w*)=({SHELL_VALUE})")
 PINS_BINDING = re.compile(rf"""([A-Za-z_]\w*)=\$\(cd "\$\(dirname "\$0"\)/([\w./-]+)" && pwd\)/({SHELL_VALUE})""")
 CASE_ARM = re.compile(rf"\s*[^\s()]+\) ([A-Za-z_]\w*)=({SHELL_VALUE}) ;;")
+SET_ERREXIT = re.compile(r"set -eu?(?:o pipefail)?")
+FIXED_FORMS = re.compile(
+    "|".join(
+        f"(?:{form})"
+        for form in (
+            SET_ERREXIT.pattern,
+            re.escape('case "$(uname -s)-$(uname -m)" in'),
+            r"[A-Za-z0-9_.*-]++\)",
+            ";;",
+            "esac",
+            "fi",
+            rf'echo "(?:[^"`$\\]|{SHELL_VARIABLE}|\$\(uname -[sm]\))*+"(?: >&2)?',
+            r"exit [0-9]+",
+            rf"mkdir -p {ARGUMENT}",
+        )
+    )
+)
+ASSIGNMENT_FORMS = (
+    re.compile(rf"({SHELL_NAME})=(?:{SHELL_WORD})?"),
+    re.compile(rf"({SHELL_NAME})=\$\(mktemp {ARGUMENT}\)"),
+    re.compile(rf"[A-Za-z0-9_.*-]++\) ({SHELL_NAME})={SHELL_VALUE} ;;"),
+    PINS_BINDING,
+    DIGEST_BINDING,
+)
+PROTECTED_NAMES = re.compile(r"PATH|IFS|ENV|BASH_ENV|CDPATH|HOME|GLOBIGNORE|SHELLOPTS|BASHOPTS|(?:LD_|DYLD_|PERL)\w*")
+CHECKED_PATH = rf"(?:{PLAIN}|{SHELL_VARIABLE})++"
+UNREAD_LINE = "has a line outside the forms this check reads"
+EXPRESSIONS = {"RUNNER_TEMP": r"\$\{\{ *runner\.temp *\}\}"}
 ARM_PATTERN = re.compile(r"\s*[^\s()]+\)")
 ARM_EXIT = re.compile(r"exit [1-9][0-9]*")
 OPENERS = ("if", "case", "for", "while", "until")
@@ -411,56 +440,91 @@ def check_pattern(digest: str, target: str) -> str:
     return rf'echo "(?:\$\{{{digest}\}}|\${digest})  {target}" \| {SUMS_TOOL}'
 
 
-def allowed_write(line: str, target: str) -> bool:
-    if any(character in line for character in ";&|`") or "$(" in line:
-        return False
-    try:
-        words = shlex.split(line)
-    except ValueError:
-        return False
-    if any(word.startswith("-") for word in words[2:] if word != "-C"):
-        return False
-    if len(words) == 3 and words[:2] == ["mv", target]:
-        return True
-    return len(words) >= 6 and words[0] == "tar" and words[1] in ("-xf", "-xzf") and words[2:4] == [target, "-C"]
+def installed_path(word: str) -> str:
+    return VARIABLE.sub(lambda match: f"${{{match[1] or match[2]}}}", word.replace('"', ""))
 
 
-def scope_errors(scope: list[str], target: str) -> list[str]:
-    errors = []
-    trap = rf"""trap 'rm -f "{re.escape(target)}"' EXIT"""
-    for line in scope:
-        stripped = line.strip()
-        first = stripped.split()[0] if stripped else ""
-        if stripped.startswith("#"):
-            continue
-        if "<<" in stripped:
-            errors.append(f"has a here-document: {stripped}")
-        if FUNCTION.search(stripped):
-            errors.append(f"defines a function or alias: {stripped}")
-        if BACKGROUND.search(stripped):
-            errors.append(f"runs a command in the background: {stripped}")
-        if first == "set" and not ERREXIT.fullmatch(stripped):
-            errors.append(f"changes shell options other than with set -e: {stripped}")
-        if first == "trap" and not re.fullmatch(trap, stripped):
-            errors.append(f"has a trap other than trap 'rm -f \"{target}\"' EXIT: {stripped}")
-    return errors
+def target_spelling(target: str) -> str:
+    quoted = re.escape(f'"{target}"')
+    return f"(?:{quoted}|{re.escape(target)})" if re.fullmatch(f"{PLAIN}+", target) else quoted
 
 
-def guard_errors(scope: list[str], fetch: int, target: str, check: str, digest: str) -> list[str]:
+def assigns(line: str) -> str | None:
+    return next((match[1] for form in ASSIGNMENT_FORMS if (match := form.fullmatch(line))), None)
+
+
+class LineForms:
+    def __init__(self, target: str, digest: str, fetch: int, checked: int) -> None:
+        spelled = target_spelling(target)
+        anywhere = (
+            FIXED_FORMS.pattern,
+            rf"""trap 'rm -f "{re.escape(target)}"' EXIT""",
+            rf"rm -f {spelled}",
+            rf"if {check_pattern(digest, CHECKED_PATH)} >/dev/null 2>&1; then",
+        )
+        self.anywhere = re.compile("|".join(f"(?:{form})" for form in anywhere))
+        self.fetch_form = re.compile(rf"curl(?: {SHELL_WORD})++")
+        self.fetch_target = re.compile(rf" (?:-o|--output|-[fsSL]*o) {spelled}(?: |$)")
+        self.unpack = re.compile(rf"tar -xz?f {spelled} -C ({ARGUMENT})((?: {ARGUMENT})*+)")
+        self.move = re.compile(rf"mv {spelled} ({ARGUMENT})")
+        self.mode = re.compile(rf"chmod [0-7]{{3,4}} {spelled}")
+        self.use = re.compile(rf"({SHELL_WORD})(?: {SHELL_WORD})*+")
+        self.fetch = fetch
+        self.checked = checked
+        self.installed: set[str] = set()
+
+    def reads(self, index: int, line: str) -> bool:
+        if index == self.fetch:
+            return bool(self.fetch_form.fullmatch(line) and self.fetch_target.search(line))
+        if self.anywhere.fullmatch(line):
+            return True
+        name = assigns(line)
+        if name is not None:
+            return index < self.fetch and not PROTECTED_NAMES.fullmatch(name)
+        return index > self.checked and self.reads_after_check(line)
+
+    def reads_after_check(self, line: str) -> bool:
+        if self.mode.fullmatch(line):
+            return True
+        unpacked = self.unpack.fullmatch(line)
+        if unpacked:
+            members = re.findall(rf" ({ARGUMENT})", unpacked[2])
+            self.installed |= {installed_path(f"{unpacked[1]}/{member}") for member in members}
+            return True
+        moved = self.move.fullmatch(line)
+        if moved:
+            self.installed.add(installed_path(moved[1]))
+            return True
+        used = self.use.fullmatch(line)
+        return bool(used and installed_path(used[1]) in self.installed)
+
+
+def guard_errors(
+    scope: list[str], fetch: int, target: str, check: str, digest: str, shown: str
+) -> tuple[list[str], set[str]]:
     following = [index for index in range(fetch + 1, len(scope)) if scope[index].strip()]
     if not following or not re.fullmatch(check, scope[following[0]].strip()):
-        return [f"the fetched file {target} is not checked against {digest} on the next line, written as {CHECK_FORM}"]
+        return [
+            f"the fetched file {target} is not checked against {shown} on the next line, written as {CHECK_FORM}"
+        ], set()
     errors = ["has a comment on the fetch line"] if "#" in scope[fetch] else []
-    errors += scope_errors(scope, target)
-    for line in scope[following[0] + 1 :]:
+    forms = LineForms(target, digest, fetch, following[0])
+    for index, line in enumerate(scope):
         stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
-        if ">" in QUIET.sub("", stripped):
-            errors.append(f"writes with a redirect after the checksum check: {stripped}")
-        elif WRITERS.search(stripped) and not allowed_write(stripped, target):
-            errors.append(f"can write files after the checksum check: {stripped}")
-    return errors
+        if stripped and not stripped.startswith("#") and index != following[0] and not forms.reads(index, stripped):
+            errors.append(f"{UNREAD_LINE}: {stripped}")
+    return errors, forms.installed
+
+
+def path_pattern(path: str) -> re.Pattern[str]:
+    parts = re.split(r"\$\{([A-Za-z_]\w*)\}", path)
+    spelled = [
+        re.escape(part)
+        if position % 2 == 0
+        else rf"(?:\${part}(?!\w)|\$\{{{part}\}}" + (f"|{EXPRESSIONS[part]}" if part in EXPRESSIONS else "") + ")"
+        for position, part in enumerate(parts)
+    ]
+    return re.compile("".join(spelled) + r"(?![\w.-])")
 
 
 def run_blocks(lines: list[str]) -> list[int | None]:
@@ -481,6 +545,8 @@ def workflow_fetches(path: str, lines: list[str], sums: dict[str, str], errors: 
     variables = {f"${{{name}_VERSION}}": name for name in sums}
     owners = run_blocks(lines)
     urls: dict[str, set[str]] = {}
+    scopes: set[int] = set()
+    installed: set[str] = set()
     for index, line in enumerate(lines):
         if not FETCH.search(line):
             errors += [
@@ -506,10 +572,18 @@ def workflow_fetches(path: str, lines: list[str], sums: dict[str, str], errors: 
         digest = f"{names[0]}_SHA256"
         check = check_pattern(digest, re.escape(target))
         scope = [lines[number] for number in step]
-        errors += [
-            f"{path}: {names[0]}: {error}" for error in guard_errors(scope, step.index(index), target, check, digest)
-        ]
+        guards, paths = guard_errors(scope, step.index(index), target, check, digest, digest)
+        errors += [f"{path}: {names[0]}: {error}" for error in guards]
+        scopes.update(step)
+        installed |= paths
         urls.setdefault(names[0], set()).add(url)
+    for tool in sorted(installed):
+        pattern = path_pattern(tool)
+        errors += [
+            f"{path}: names {tool}, which a checked download installs, outside the step that checks it: {line.strip()}"
+            for number, line in enumerate(lines)
+            if number not in scopes and pattern.search(line)
+        ]
     return urls
 
 
@@ -741,9 +815,9 @@ def shell_downloads(path: str, text: str, sums: dict[str, list[str]], claimed: s
     except ValueError as error:
         return set(), [f"{path}: {error}"]
     check = check_pattern(digest, re.escape(target)) + "(?: >/dev/null)?"
-    guards = guard_errors(lines, fetches[0], target, check, f"${digest}") + check_line_errors(lines, digest)
+    guards = guard_errors(lines, fetches[0], target, check, digest, f"${digest}")[0] + check_line_errors(lines, digest)
     if not any(
-        ERREXIT.fullmatch(line.strip()) and depths[index] == 0 for index, line in enumerate(lines[: fetches[0]])
+        SET_ERREXIT.fullmatch(line.strip()) and depths[index] == 0 for index, line in enumerate(lines[: fetches[0]])
     ):
         guards.append("needs a top-level set -e before the fetch")
     if guards:

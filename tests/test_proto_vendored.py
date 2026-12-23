@@ -345,7 +345,7 @@ def test_the_image_scan_downloads_the_database_once_per_day():
     assert text.count(cached) == 2
     assert f"{cached}          key: ${{{{ steps.key.outputs.key }}}}\n" in text
     assert f"{cached}          key: ${{{{ needs.db.outputs.key }}}}\n          fail-on-cache-miss: true\n" in text
-    assert "--skip-db-update --skip-java-db-update\n" in text
+    assert "--skip-db-update --skip-java-db-update --severity" in text
 
 
 def test_the_image_scan_refuses_a_database_older_than_two_days():
@@ -483,7 +483,7 @@ DB_JOB = (
         with:
           path: ${{ runner.temp }}/trivy-cache/db
           key: ${{ steps.key.outputs.key }}
-      - name: Install trivy
+      - name: Download the vulnerability database
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           archive="$RUNNER_TEMP/trivy.tar.gz"
@@ -491,10 +491,8 @@ DB_JOB = (
     r"""v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           echo "${TRIVY_SHA256}  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
-      - name: Download the vulnerability database
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: '"$RUNNER_TEMP/trivy" image --config /dev/null --download-db-only --cache-dir"""
-    r""" "$RUNNER_TEMP/trivy-cache" --no-progress'
+          "$RUNNER_TEMP/trivy" image --config /dev/null --download-db-only --cache-dir"""
+    r""" "$RUNNER_TEMP/trivy-cache" --no-progress
       - name: Check the vulnerability database is fresh
         run: |
           metadata="$RUNNER_TEMP/trivy-cache/db/metadata.json"
@@ -534,13 +532,6 @@ SCAN_JOB = (
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install trivy
-        run: |
-          archive="$RUNNER_TEMP/trivy.tar.gz"
-          curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/"""
-    r"""v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  $archive" | sha256sum -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/trivy-cache/db
@@ -581,11 +572,16 @@ SCAN_JOB = (
             dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"
           done
       - name: Scan image
-        run: >-
+        run: |
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/"""
+    r"""v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
           "$RUNNER_TEMP/trivy" image --config /dev/null --secret-config "" --cache-dir"""
-    r""" "$RUNNER_TEMP/trivy-cache" --skip-db-update --skip-java-db-update
-          --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore.yaml --show-suppressed
-          --exit-code 1 --no-progress "$IMAGE"
+    r""" "$RUNNER_TEMP/trivy-cache" --skip-db-update --skip-java-db-update"""
+    r""" --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore.yaml --show-suppressed"""
+    r""" --exit-code 1 --no-progress "$IMAGE"
 """
 )
 AGGREGATOR_JOB = (
@@ -641,7 +637,7 @@ MUTATIONS = {
         (DB_LAST_LINE, '\\g<0>      - run: cp "$RUNNER_TEMP/old.db" "$RUNNER_TEMP/trivy-cache/db/trivy.db"\n')
     ],
     "db_install_unchecked": [
-        (r'^          echo "\$\{TRIVY_SHA256\}  \$archive" \| sha256sum -c -\n(?=.*\n      - name: Download)', "")
+        (r'^          echo "\$\{TRIVY_SHA256\}  \$archive" \| sha256sum -c -\n(?=.*\n.* --download-db-only )', "")
     ],
     "scan_job_if": [(SCAN_NEEDS, "\\g<0>    if: false\n")],
     "scan_job_defaults_shell": [(SCAN_NEEDS, "\\g<0>    defaults:\n      run:\n        shell: bash {0}\n")],
