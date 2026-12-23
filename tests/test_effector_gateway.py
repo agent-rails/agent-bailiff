@@ -95,6 +95,7 @@ def effector_server(transport, docket, suspension, rbac):
         suspension,
         docket,
         rbac,
+        lambda: NOW + 2,
     )
     server = EffectorServer(effector, 0, clock=lambda: NOW + 2)
     server.RequestHandlerClass = RecordingHandler
@@ -179,7 +180,12 @@ def build_stack(binary, workdir, private, make_decider, make_custodian, upstream
         "readinessAddr": f"127.0.0.1:{readiness}",
     }
     expected = GatewayExpectations(
-        sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset()
+        sockets["decide"],
+        sockets["custodian"],
+        sockets["redactor"],
+        ROUTES.services,
+        frozenset(),
+        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     assert validate_gateway_config(config, expected) == ()
     return servers, Gateway(binary, config, workdir)

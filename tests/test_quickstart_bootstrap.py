@@ -302,6 +302,8 @@ def test_the_quickstart_gateway_config_passes_check_config(name):
         redactor_socket=b.SOCKETS["redactor"],
         services=frozenset({upstream.target}),
         credential_headers=frozenset({upstream.credential_header}),
+        stack_hosts=b.UPSTREAM_HOSTS,
+        upstream_hosts=frozenset({"stub-upstream"}),
     )
     assert validate_gateway_config(b.gateway_document(upstream), expected) == ()
 

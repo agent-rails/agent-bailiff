@@ -1,0 +1,2609 @@
+{
+  "run": "https://github.com/agent-rails/agent-bailiff/actions/runs/49814320155",
+  "runner": "GitHub-hosted ubuntu-latest, one per arm",
+  "processes": "bench (pytest), docket sink, decide, custodian with redactor and scan workers, agentgateway, native upstream and native load client, each in its own process; the ledger file is created by the bench before any child starts and is not written by it during the phases",
+  "docket_on_call_path": "synchronous: decide appends the allow entry and custodian appends the release entry, each waiting for the sink's fsync and ack before the call continues",
+  "measured_at": "write_to_decide_submit: the native client's socket write finished to decide's gRPC server handing the call to its thread pool; end_to_end: client request start to response read, calls that returned a result; all_attempts: the same span over every call whatever its outcome; wall clock ns on one host",
+  "gates": {
+    "min_victim_results": 20,
+    "min_victim_success_rate": 0.5,
+    "clients_out_of_requests": 0,
+    "duplicate_executions": 0
+  },
+  "go": "go version go1.26.5 linux/amd64",
+  "agentgateway": "v1.8.1",
+  "decide_workers": 8,
+  "response_workers": 4,
+  "victim_clients": 2,
+  "arms": {
+    "64": {
+      "cpu_model": "AMD EPYC 7763 64-Core Processor",
+      "summary": {
+        "session": "20261216T140209",
+        "runs": 10,
+        "table": {
+          "solo": {
+            "success_rate": {
+              "runs": 10,
+              "median": 1.0,
+              "min": 1.0,
+              "max": 1.0
+            },
+            "end_to_end_p50_ms": {
+              "runs": 10,
+              "median": 20.91,
+              "min": 20.72,
+              "max": 21.17
+            },
+            "end_to_end_p99_ms": {
+              "runs": 10,
+              "median": 25.32,
+              "min": 24.95,
+              "max": 29.66
+            },
+            "all_attempts_p50_ms": {
+              "runs": 10,
+              "median": 20.91,
+              "min": 20.72,
+              "max": 21.17
+            },
+            "all_attempts_p99_ms": {
+              "runs": 10,
+              "median": 25.32,
+              "min": 24.95,
+              "max": 29.66
+            },
+            "write_to_decide_submit_p50_ms": {
+              "runs": 10,
+              "median": 1.29,
+              "min": 1.28,
+              "max": 1.33
+            },
+            "write_to_decide_submit_p99_ms": {
+              "runs": 10,
+              "median": 2.25,
+              "min": 1.84,
+              "max": 2.96
+            }
+          },
+          "contended": {
+            "success_rate": {
+              "runs": 10,
+              "median": 0.7,
+              "min": 0.4444,
+              "max": 0.8214
+            },
+            "end_to_end_p50_ms": {
+              "runs": 10,
+              "median": 3279.94,
+              "min": 2831.41,
+              "max": 3478.99
+            },
+            "end_to_end_p99_ms": {
+              "runs": 10,
+              "median": 7660.22,
+              "min": 5858.22,
+              "max": 9604.55
+            },
+            "all_attempts_p50_ms": {
+              "runs": 10,
+              "median": 2813.14,
+              "min": 1343.84,
+              "max": 3128.62
+            },
+            "all_attempts_p99_ms": {
+              "runs": 10,
+              "median": 7516.09,
+              "min": 5700.83,
+              "max": 9487.25
+            },
+            "write_to_decide_submit_p50_ms": {
+              "runs": 10,
+              "median": 154.84,
+              "min": 68.1,
+              "max": 222.28
+            },
+            "write_to_decide_submit_p99_ms": {
+              "runs": 10,
+              "median": 614.9,
+              "min": 300.18,
+              "max": 894.26
+            }
+          },
+          "victim_p50_times_solo": 156.9,
+          "victim_p50_bar_times_solo": 10,
+          "victim_p50_within_bar": false,
+          "victim_calls_without_result_per_run": [
+            10,
+            7,
+            7,
+            19,
+            25,
+            9,
+            5,
+            14,
+            16,
+            8
+          ]
+        }
+      },
+      "runs": [
+        {
+          "recorded_at": "2026-12-16T14:03:37+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              2.54,
+              0.87,
+              0.35
+            ]
+          },
+          "run": 1,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                2.54,
+                0.87,
+                0.35
+              ],
+              "load_average_after": [
+                1.88,
+                0.83,
+                0.35
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 405,
+                  "results": 405,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 405
+                  },
+                  "end_to_end_p50_ms": 21.01,
+                  "end_to_end_p99_ms": 29.66,
+                  "all_attempts_p50_ms": 21.01,
+                  "all_attempts_p99_ms": 29.66,
+                  "write_to_decide_submit_p50_ms": 1.3,
+                  "write_to_decide_submit_p99_ms": 2.96,
+                  "write_to_decide_submit_calls": 405,
+                  "write_to_decide_handler_p50_ms": 1.57,
+                  "write_to_decide_handler_p99_ms": 3.15,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                1.88,
+                0.83,
+                0.35
+              ],
+              "load_average_after": [
+                9.78,
+                3.03,
+                1.12
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 495
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 30,
+                  "results": 20,
+                  "success_rate": 0.6667,
+                  "outcomes": {
+                    "result": 20,
+                    "unknown:jsonrpc_error_-32603": 10
+                  },
+                  "end_to_end_p50_ms": 3478.99,
+                  "end_to_end_p99_ms": 7473.76,
+                  "all_attempts_p50_ms": 3124.37,
+                  "all_attempts_p99_ms": 7459.72,
+                  "write_to_decide_submit_p50_ms": 121.69,
+                  "write_to_decide_submit_p99_ms": 538.29,
+                  "write_to_decide_submit_calls": 20,
+                  "write_to_decide_handler_p50_ms": 229.2,
+                  "write_to_decide_handler_p99_ms": 548.41,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1539,
+                  "results": 325,
+                  "success_rate": 0.2112,
+                  "outcomes": {
+                    "refused:release_refused": 717,
+                    "result": 325,
+                    "unknown:jsonrpc_error_-32603": 497
+                  },
+                  "end_to_end_p50_ms": 4330.54,
+                  "end_to_end_p99_ms": 9372.27,
+                  "all_attempts_p50_ms": 1015.03,
+                  "all_attempts_p99_ms": 10017.55,
+                  "write_to_decide_submit_p50_ms": 201.03,
+                  "write_to_decide_submit_p99_ms": 714.3,
+                  "write_to_decide_submit_calls": 325,
+                  "write_to_decide_handler_p50_ms": 257.03,
+                  "write_to_decide_handler_p99_ms": 801.39,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:04:52+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              9.78,
+              3.03,
+              1.12
+            ]
+          },
+          "run": 2,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                9.78,
+                3.03,
+                1.12
+              ],
+              "load_average_after": [
+                7.97,
+                2.97,
+                1.13
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 410,
+                  "results": 410,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 410
+                  },
+                  "end_to_end_p50_ms": 21.13,
+                  "end_to_end_p99_ms": 24.95,
+                  "all_attempts_p50_ms": 21.13,
+                  "all_attempts_p99_ms": 24.95,
+                  "write_to_decide_submit_p50_ms": 1.29,
+                  "write_to_decide_submit_p99_ms": 2.74,
+                  "write_to_decide_submit_calls": 410,
+                  "write_to_decide_handler_p50_ms": 1.61,
+                  "write_to_decide_handler_p99_ms": 3.01,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                7.97,
+                2.97,
+                1.13
+              ],
+              "load_average_after": [
+                11.99,
+                4.83,
+                1.88
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 494
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 28,
+                  "results": 21,
+                  "success_rate": 0.75,
+                  "outcomes": {
+                    "result": 21,
+                    "unknown:jsonrpc_error_-32603": 7
+                  },
+                  "end_to_end_p50_ms": 3321.06,
+                  "end_to_end_p99_ms": 7846.68,
+                  "all_attempts_p50_ms": 3059.84,
+                  "all_attempts_p99_ms": 7828.98,
+                  "write_to_decide_submit_p50_ms": 68.1,
+                  "write_to_decide_submit_p99_ms": 586.2,
+                  "write_to_decide_submit_calls": 21,
+                  "write_to_decide_handler_p50_ms": 256.07,
+                  "write_to_decide_handler_p99_ms": 613.52,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1558,
+                  "results": 340,
+                  "success_rate": 0.2182,
+                  "outcomes": {
+                    "refused:release_refused": 718,
+                    "result": 340,
+                    "unknown:jsonrpc_error_-32603": 500
+                  },
+                  "end_to_end_p50_ms": 4246.26,
+                  "end_to_end_p99_ms": 10531.06,
+                  "all_attempts_p50_ms": 1018.86,
+                  "all_attempts_p99_ms": 10010.55,
+                  "write_to_decide_submit_p50_ms": 178.46,
+                  "write_to_decide_submit_p99_ms": 728.53,
+                  "write_to_decide_submit_calls": 340,
+                  "write_to_decide_handler_p50_ms": 245.05,
+                  "write_to_decide_handler_p99_ms": 743.18,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:06:07+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              11.99,
+              4.83,
+              1.88
+            ]
+          },
+          "run": 3,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                11.99,
+                4.83,
+                1.88
+              ],
+              "load_average_after": [
+                9.47,
+                4.63,
+                1.86
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 412,
+                  "results": 412,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 412
+                  },
+                  "end_to_end_p50_ms": 20.86,
+                  "end_to_end_p99_ms": 25.06,
+                  "all_attempts_p50_ms": 20.86,
+                  "all_attempts_p99_ms": 25.06,
+                  "write_to_decide_submit_p50_ms": 1.28,
+                  "write_to_decide_submit_p99_ms": 2.07,
+                  "write_to_decide_submit_calls": 412,
+                  "write_to_decide_handler_p50_ms": 1.59,
+                  "write_to_decide_handler_p99_ms": 2.55,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                9.47,
+                4.63,
+                1.86
+              ],
+              "load_average_after": [
+                10.23,
+                5.6,
+                2.36
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 493
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 29,
+                  "results": 22,
+                  "success_rate": 0.7586,
+                  "outcomes": {
+                    "result": 22,
+                    "unknown:jsonrpc_error_-32603": 7
+                  },
+                  "end_to_end_p50_ms": 3351.57,
+                  "end_to_end_p99_ms": 7080.41,
+                  "all_attempts_p50_ms": 3128.62,
+                  "all_attempts_p99_ms": 6997.37,
+                  "write_to_decide_submit_p50_ms": 207.3,
+                  "write_to_decide_submit_p99_ms": 668.34,
+                  "write_to_decide_submit_calls": 22,
+                  "write_to_decide_handler_p50_ms": 304.47,
+                  "write_to_decide_handler_p99_ms": 675.65,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1681,
+                  "results": 337,
+                  "success_rate": 0.2005,
+                  "outcomes": {
+                    "refused:release_refused": 850,
+                    "result": 337,
+                    "unknown:jsonrpc_error_-32603": 494
+                  },
+                  "end_to_end_p50_ms": 4084.67,
+                  "end_to_end_p99_ms": 10726.03,
+                  "all_attempts_p50_ms": 928.22,
+                  "all_attempts_p99_ms": 10212.58,
+                  "write_to_decide_submit_p50_ms": 170.0,
+                  "write_to_decide_submit_p99_ms": 584.57,
+                  "write_to_decide_submit_calls": 337,
+                  "write_to_decide_handler_p50_ms": 213.93,
+                  "write_to_decide_handler_p99_ms": 603.95,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:07:22+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              10.23,
+              5.6,
+              2.36
+            ]
+          },
+          "run": 4,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                10.23,
+                5.6,
+                2.36
+              ],
+              "load_average_after": [
+                8.2,
+                5.37,
+                2.34
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 414,
+                  "results": 414,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 414
+                  },
+                  "end_to_end_p50_ms": 20.75,
+                  "end_to_end_p99_ms": 25.09,
+                  "all_attempts_p50_ms": 20.75,
+                  "all_attempts_p99_ms": 25.09,
+                  "write_to_decide_submit_p50_ms": 1.29,
+                  "write_to_decide_submit_p99_ms": 2.74,
+                  "write_to_decide_submit_calls": 414,
+                  "write_to_decide_handler_p50_ms": 1.57,
+                  "write_to_decide_handler_p99_ms": 2.92,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                8.2,
+                5.37,
+                2.34
+              ],
+              "load_average_after": [
+                12.1,
+                6.78,
+                3.0
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 508
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 40,
+                  "results": 21,
+                  "success_rate": 0.525,
+                  "outcomes": {
+                    "result": 21,
+                    "unknown:jsonrpc_error_-32603": 19
+                  },
+                  "end_to_end_p50_ms": 3238.82,
+                  "end_to_end_p99_ms": 6892.1,
+                  "all_attempts_p50_ms": 1758.64,
+                  "all_attempts_p99_ms": 6237.79,
+                  "write_to_decide_submit_p50_ms": 178.95,
+                  "write_to_decide_submit_p99_ms": 894.26,
+                  "write_to_decide_submit_calls": 21,
+                  "write_to_decide_handler_p50_ms": 253.27,
+                  "write_to_decide_handler_p99_ms": 910.44,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1650,
+                  "results": 338,
+                  "success_rate": 0.2048,
+                  "outcomes": {
+                    "refused:release_refused": 819,
+                    "result": 338,
+                    "unknown:jsonrpc_error_-32603": 493
+                  },
+                  "end_to_end_p50_ms": 3972.92,
+                  "end_to_end_p99_ms": 9553.46,
+                  "all_attempts_p50_ms": 981.98,
+                  "all_attempts_p99_ms": 9831.07,
+                  "write_to_decide_submit_p50_ms": 208.35,
+                  "write_to_decide_submit_p99_ms": 856.72,
+                  "write_to_decide_submit_calls": 338,
+                  "write_to_decide_handler_p50_ms": 248.65,
+                  "write_to_decide_handler_p99_ms": 914.29,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:08:37+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              12.1,
+              6.78,
+              3.0
+            ]
+          },
+          "run": 5,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                12.1,
+                6.78,
+                3.0
+              ],
+              "load_average_after": [
+                9.71,
+                6.51,
+                2.97
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 412,
+                  "results": 412,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 412
+                  },
+                  "end_to_end_p50_ms": 20.72,
+                  "end_to_end_p99_ms": 25.01,
+                  "all_attempts_p50_ms": 20.72,
+                  "all_attempts_p99_ms": 25.01,
+                  "write_to_decide_submit_p50_ms": 1.29,
+                  "write_to_decide_submit_p99_ms": 2.36,
+                  "write_to_decide_submit_calls": 412,
+                  "write_to_decide_handler_p50_ms": 1.58,
+                  "write_to_decide_handler_p99_ms": 2.82,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                9.71,
+                6.51,
+                2.97
+              ],
+              "load_average_after": [
+                10.9,
+                7.24,
+                3.43
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 513
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 45,
+                  "results": 20,
+                  "success_rate": 0.4444,
+                  "outcomes": {
+                    "result": 20,
+                    "unknown:jsonrpc_error_-32603": 25
+                  },
+                  "end_to_end_p50_ms": 2915.56,
+                  "end_to_end_p99_ms": 6467.33,
+                  "all_attempts_p50_ms": 1343.84,
+                  "all_attempts_p99_ms": 5700.83,
+                  "write_to_decide_submit_p50_ms": 151.36,
+                  "write_to_decide_submit_p99_ms": 863.52,
+                  "write_to_decide_submit_calls": 20,
+                  "write_to_decide_handler_p50_ms": 266.91,
+                  "write_to_decide_handler_p99_ms": 875.68,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1658,
+                  "results": 334,
+                  "success_rate": 0.2014,
+                  "outcomes": {
+                    "refused:release_refused": 811,
+                    "result": 334,
+                    "unknown:jsonrpc_error_-32603": 513
+                  },
+                  "end_to_end_p50_ms": 3882.52,
+                  "end_to_end_p99_ms": 10515.14,
+                  "all_attempts_p50_ms": 1003.11,
+                  "all_attempts_p99_ms": 10521.83,
+                  "write_to_decide_submit_p50_ms": 190.0,
+                  "write_to_decide_submit_p99_ms": 872.35,
+                  "write_to_decide_submit_calls": 334,
+                  "write_to_decide_handler_p50_ms": 257.71,
+                  "write_to_decide_handler_p99_ms": 923.89,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:09:52+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              10.9,
+              7.24,
+              3.43
+            ]
+          },
+          "run": 6,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                10.9,
+                7.24,
+                3.43
+              ],
+              "load_average_after": [
+                8.7,
+                6.94,
+                3.39
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 414,
+                  "results": 414,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 414
+                  },
+                  "end_to_end_p50_ms": 20.72,
+                  "end_to_end_p99_ms": 25.17,
+                  "all_attempts_p50_ms": 20.72,
+                  "all_attempts_p99_ms": 25.17,
+                  "write_to_decide_submit_p50_ms": 1.28,
+                  "write_to_decide_submit_p99_ms": 2.07,
+                  "write_to_decide_submit_calls": 414,
+                  "write_to_decide_handler_p50_ms": 1.59,
+                  "write_to_decide_handler_p99_ms": 2.73,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                8.7,
+                6.94,
+                3.39
+              ],
+              "load_average_after": [
+                10.73,
+                7.65,
+                3.85
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 498
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 33,
+                  "results": 24,
+                  "success_rate": 0.7273,
+                  "outcomes": {
+                    "result": 24,
+                    "unknown:jsonrpc_error_-32603": 9
+                  },
+                  "end_to_end_p50_ms": 2831.41,
+                  "end_to_end_p99_ms": 8502.75,
+                  "all_attempts_p50_ms": 2724.61,
+                  "all_attempts_p99_ms": 8344.17,
+                  "write_to_decide_submit_p50_ms": 222.28,
+                  "write_to_decide_submit_p99_ms": 643.61,
+                  "write_to_decide_submit_calls": 24,
+                  "write_to_decide_handler_p50_ms": 355.23,
+                  "write_to_decide_handler_p99_ms": 718.81,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1755,
+                  "results": 326,
+                  "success_rate": 0.1858,
+                  "outcomes": {
+                    "refused:release_refused": 931,
+                    "result": 326,
+                    "unknown:jsonrpc_error_-32603": 498
+                  },
+                  "end_to_end_p50_ms": 3892.95,
+                  "end_to_end_p99_ms": 9201.62,
+                  "all_attempts_p50_ms": 949.47,
+                  "all_attempts_p99_ms": 9273.8,
+                  "write_to_decide_submit_p50_ms": 186.03,
+                  "write_to_decide_submit_p99_ms": 725.11,
+                  "write_to_decide_submit_calls": 326,
+                  "write_to_decide_handler_p50_ms": 231.38,
+                  "write_to_decide_handler_p99_ms": 735.26,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:11:07+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              10.73,
+              7.65,
+              3.85
+            ]
+          },
+          "run": 7,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                10.73,
+                7.65,
+                3.85
+              ],
+              "load_average_after": [
+                9.0,
+                7.42,
+                3.84
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 410,
+                  "results": 410,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 410
+                  },
+                  "end_to_end_p50_ms": 21.17,
+                  "end_to_end_p99_ms": 25.83,
+                  "all_attempts_p50_ms": 21.17,
+                  "all_attempts_p99_ms": 25.83,
+                  "write_to_decide_submit_p50_ms": 1.31,
+                  "write_to_decide_submit_p99_ms": 1.84,
+                  "write_to_decide_submit_calls": 410,
+                  "write_to_decide_handler_p50_ms": 1.6,
+                  "write_to_decide_handler_p99_ms": 2.51,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                9.0,
+                7.42,
+                3.84
+              ],
+              "load_average_after": [
+                11.35,
+                8.19,
+                4.31
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 492
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 28,
+                  "results": 23,
+                  "success_rate": 0.8214,
+                  "outcomes": {
+                    "result": 23,
+                    "unknown:jsonrpc_error_-32603": 5
+                  },
+                  "end_to_end_p50_ms": 3131.4,
+                  "end_to_end_p99_ms": 9604.55,
+                  "all_attempts_p50_ms": 2929.29,
+                  "all_attempts_p99_ms": 9487.25,
+                  "write_to_decide_submit_p50_ms": 98.44,
+                  "write_to_decide_submit_p99_ms": 422.36,
+                  "write_to_decide_submit_calls": 23,
+                  "write_to_decide_handler_p50_ms": 299.88,
+                  "write_to_decide_handler_p99_ms": 555.24,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1590,
+                  "results": 341,
+                  "success_rate": 0.2145,
+                  "outcomes": {
+                    "refused:release_refused": 750,
+                    "result": 341,
+                    "unknown:jsonrpc_error_-32603": 499
+                  },
+                  "end_to_end_p50_ms": 4068.05,
+                  "end_to_end_p99_ms": 10487.94,
+                  "all_attempts_p50_ms": 1014.67,
+                  "all_attempts_p99_ms": 10352.02,
+                  "write_to_decide_submit_p50_ms": 216.99,
+                  "write_to_decide_submit_p99_ms": 615.85,
+                  "write_to_decide_submit_calls": 341,
+                  "write_to_decide_handler_p50_ms": 286.16,
+                  "write_to_decide_handler_p99_ms": 661.98,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:12:22+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              11.35,
+              8.19,
+              4.31
+            ]
+          },
+          "run": 8,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                11.35,
+                8.19,
+                4.31
+              ],
+              "load_average_after": [
+                9.04,
+                7.84,
+                4.26
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 410,
+                  "results": 410,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 410
+                  },
+                  "end_to_end_p50_ms": 20.97,
+                  "end_to_end_p99_ms": 25.48,
+                  "all_attempts_p50_ms": 20.97,
+                  "all_attempts_p99_ms": 25.48,
+                  "write_to_decide_submit_p50_ms": 1.32,
+                  "write_to_decide_submit_p99_ms": 2.15,
+                  "write_to_decide_submit_calls": 410,
+                  "write_to_decide_handler_p50_ms": 1.61,
+                  "write_to_decide_handler_p99_ms": 2.97,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                9.04,
+                7.84,
+                4.26
+              ],
+              "load_average_after": [
+                10.27,
+                8.3,
+                4.64
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 502
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 35,
+                  "results": 21,
+                  "success_rate": 0.6,
+                  "outcomes": {
+                    "result": 21,
+                    "unknown:jsonrpc_error_-32603": 14
+                  },
+                  "end_to_end_p50_ms": 3324.33,
+                  "end_to_end_p99_ms": 8209.28,
+                  "all_attempts_p50_ms": 2387.89,
+                  "all_attempts_p99_ms": 7572.45,
+                  "write_to_decide_submit_p50_ms": 158.32,
+                  "write_to_decide_submit_p99_ms": 360.97,
+                  "write_to_decide_submit_calls": 21,
+                  "write_to_decide_handler_p50_ms": 232.76,
+                  "write_to_decide_handler_p99_ms": 580.46,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1698,
+                  "results": 339,
+                  "success_rate": 0.1996,
+                  "outcomes": {
+                    "refused:release_refused": 863,
+                    "result": 339,
+                    "unknown:jsonrpc_error_-32603": 496
+                  },
+                  "end_to_end_p50_ms": 3885.7,
+                  "end_to_end_p99_ms": 10426.76,
+                  "all_attempts_p50_ms": 970.22,
+                  "all_attempts_p99_ms": 10501.85,
+                  "write_to_decide_submit_p50_ms": 216.53,
+                  "write_to_decide_submit_p99_ms": 698.2,
+                  "write_to_decide_submit_calls": 339,
+                  "write_to_decide_handler_p50_ms": 290.96,
+                  "write_to_decide_handler_p99_ms": 723.39,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:13:36+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              10.27,
+              8.3,
+              4.64
+            ]
+          },
+          "run": 9,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                10.27,
+                8.3,
+                4.64
+              ],
+              "load_average_after": [
+                8.22,
+                7.94,
+                4.58
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 412,
+                  "results": 412,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 412
+                  },
+                  "end_to_end_p50_ms": 20.78,
+                  "end_to_end_p99_ms": 26.32,
+                  "all_attempts_p50_ms": 20.78,
+                  "all_attempts_p99_ms": 26.32,
+                  "write_to_decide_submit_p50_ms": 1.29,
+                  "write_to_decide_submit_p99_ms": 1.88,
+                  "write_to_decide_submit_calls": 412,
+                  "write_to_decide_handler_p50_ms": 1.58,
+                  "write_to_decide_handler_p99_ms": 2.65,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                8.22,
+                7.94,
+                4.58
+              ],
+              "load_average_after": [
+                10.25,
+                8.38,
+                4.93
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 504
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 38,
+                  "results": 22,
+                  "success_rate": 0.5789,
+                  "outcomes": {
+                    "result": 22,
+                    "unknown:jsonrpc_error_-32603": 16
+                  },
+                  "end_to_end_p50_ms": 3121.37,
+                  "end_to_end_p99_ms": 5858.22,
+                  "all_attempts_p50_ms": 2545.72,
+                  "all_attempts_p99_ms": 5745.53,
+                  "write_to_decide_submit_p50_ms": 130.83,
+                  "write_to_decide_submit_p99_ms": 649.04,
+                  "write_to_decide_submit_calls": 22,
+                  "write_to_decide_handler_p50_ms": 228.67,
+                  "write_to_decide_handler_p99_ms": 682.38,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1723,
+                  "results": 329,
+                  "success_rate": 0.1909,
+                  "outcomes": {
+                    "refused:release_refused": 900,
+                    "result": 329,
+                    "unknown:jsonrpc_error_-32603": 494
+                  },
+                  "end_to_end_p50_ms": 3915.99,
+                  "end_to_end_p99_ms": 9714.2,
+                  "all_attempts_p50_ms": 967.97,
+                  "all_attempts_p99_ms": 9726.22,
+                  "write_to_decide_submit_p50_ms": 214.31,
+                  "write_to_decide_submit_p99_ms": 604.26,
+                  "write_to_decide_submit_calls": 329,
+                  "write_to_decide_handler_p50_ms": 252.2,
+                  "write_to_decide_handler_p99_ms": 673.87,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:14:51+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              10.25,
+              8.38,
+              4.93
+            ]
+          },
+          "run": 10,
+          "noisy_clients": 64,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                10.25,
+                8.38,
+                4.93
+              ],
+              "load_average_after": [
+                8.2,
+                8.02,
+                4.87
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 410,
+                  "results": 410,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 410
+                  },
+                  "end_to_end_p50_ms": 21.08,
+                  "end_to_end_p99_ms": 25.53,
+                  "all_attempts_p50_ms": 21.08,
+                  "all_attempts_p99_ms": 25.53,
+                  "write_to_decide_submit_p50_ms": 1.33,
+                  "write_to_decide_submit_p99_ms": 2.66,
+                  "write_to_decide_submit_calls": 410,
+                  "write_to_decide_handler_p50_ms": 1.64,
+                  "write_to_decide_handler_p99_ms": 2.9,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                8.2,
+                8.02,
+                4.87
+              ],
+              "load_average_after": [
+                11.13,
+                8.76,
+                5.31
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 495
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 29,
+                  "results": 21,
+                  "success_rate": 0.7241,
+                  "outcomes": {
+                    "result": 21,
+                    "unknown:jsonrpc_error_-32603": 8
+                  },
+                  "end_to_end_p50_ms": 3347.11,
+                  "end_to_end_p99_ms": 8043.93,
+                  "all_attempts_p50_ms": 2901.68,
+                  "all_attempts_p99_ms": 7923.95,
+                  "write_to_decide_submit_p50_ms": 187.21,
+                  "write_to_decide_submit_p99_ms": 300.18,
+                  "write_to_decide_submit_calls": 21,
+                  "write_to_decide_handler_p50_ms": 295.08,
+                  "write_to_decide_handler_p99_ms": 484.03,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 1679,
+                  "results": 336,
+                  "success_rate": 0.2001,
+                  "outcomes": {
+                    "refused:release_refused": 851,
+                    "result": 336,
+                    "unknown:jsonrpc_error_-32603": 492
+                  },
+                  "end_to_end_p50_ms": 4131.44,
+                  "end_to_end_p99_ms": 10194.01,
+                  "all_attempts_p50_ms": 956.82,
+                  "all_attempts_p99_ms": 9716.09,
+                  "write_to_decide_submit_p50_ms": 195.92,
+                  "write_to_decide_submit_p99_ms": 834.01,
+                  "write_to_decide_submit_calls": 336,
+                  "write_to_decide_handler_p50_ms": 237.72,
+                  "write_to_decide_handler_p99_ms": 851.37,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "20": {
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "summary": {
+        "session": "20261216T140208",
+        "runs": 10,
+        "table": {
+          "solo": {
+            "success_rate": {
+              "runs": 10,
+              "median": 1.0,
+              "min": 1.0,
+              "max": 1.0
+            },
+            "end_to_end_p50_ms": {
+              "runs": 10,
+              "median": 20.62,
+              "min": 20.49,
+              "max": 21.04
+            },
+            "end_to_end_p99_ms": {
+              "runs": 10,
+              "median": 23.5,
+              "min": 22.89,
+              "max": 27.95
+            },
+            "all_attempts_p50_ms": {
+              "runs": 10,
+              "median": 20.62,
+              "min": 20.49,
+              "max": 21.04
+            },
+            "all_attempts_p99_ms": {
+              "runs": 10,
+              "median": 23.5,
+              "min": 22.89,
+              "max": 27.95
+            },
+            "write_to_decide_submit_p50_ms": {
+              "runs": 10,
+              "median": 1.42,
+              "min": 1.38,
+              "max": 1.48
+            },
+            "write_to_decide_submit_p99_ms": {
+              "runs": 10,
+              "median": 2.17,
+              "min": 1.92,
+              "max": 2.78
+            }
+          },
+          "contended": {
+            "success_rate": {
+              "runs": 10,
+              "median": 1.0,
+              "min": 0.9882,
+              "max": 1.0
+            },
+            "end_to_end_p50_ms": {
+              "runs": 10,
+              "median": 968.01,
+              "min": 933.23,
+              "max": 1010.67
+            },
+            "end_to_end_p99_ms": {
+              "runs": 10,
+              "median": 1778.4,
+              "min": 1602.18,
+              "max": 1909.15
+            },
+            "all_attempts_p50_ms": {
+              "runs": 10,
+              "median": 968.01,
+              "min": 933.23,
+              "max": 1010.42
+            },
+            "all_attempts_p99_ms": {
+              "runs": 10,
+              "median": 1778.4,
+              "min": 1602.18,
+              "max": 1909.15
+            },
+            "write_to_decide_submit_p50_ms": {
+              "runs": 10,
+              "median": 141.57,
+              "min": 111.3,
+              "max": 163.9
+            },
+            "write_to_decide_submit_p99_ms": {
+              "runs": 10,
+              "median": 431.88,
+              "min": 399.67,
+              "max": 513.85
+            }
+          },
+          "victim_p50_times_solo": 46.9,
+          "victim_p50_bar_times_solo": 10,
+          "victim_p50_within_bar": false,
+          "victim_calls_without_result_per_run": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0
+          ]
+        }
+      },
+      "runs": [
+        {
+          "recorded_at": "2026-12-16T14:03:28+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              1.68,
+              0.49,
+              0.17
+            ]
+          },
+          "run": 1,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                1.68,
+                0.49,
+                0.17
+              ],
+              "load_average_after": [
+                1.52,
+                0.52,
+                0.19
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 412,
+                  "results": 412,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 412
+                  },
+                  "end_to_end_p50_ms": 20.95,
+                  "end_to_end_p99_ms": 27.95,
+                  "all_attempts_p50_ms": 20.95,
+                  "all_attempts_p99_ms": 27.95,
+                  "write_to_decide_submit_p50_ms": 1.44,
+                  "write_to_decide_submit_p99_ms": 2.11,
+                  "write_to_decide_submit_calls": 412,
+                  "write_to_decide_handler_p50_ms": 1.75,
+                  "write_to_decide_handler_p99_ms": 2.86,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                1.52,
+                0.52,
+                0.19
+              ],
+              "load_average_after": [
+                7.2,
+                2.24,
+                0.79
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 88,
+                  "results": 88,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 88
+                  },
+                  "end_to_end_p50_ms": 971.54,
+                  "end_to_end_p99_ms": 1801.42,
+                  "all_attempts_p50_ms": 971.54,
+                  "all_attempts_p99_ms": 1801.42,
+                  "write_to_decide_submit_p50_ms": 127.04,
+                  "write_to_decide_submit_p99_ms": 455.93,
+                  "write_to_decide_submit_calls": 88,
+                  "write_to_decide_handler_p50_ms": 129.79,
+                  "write_to_decide_handler_p99_ms": 456.48,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 499,
+                  "results": 492,
+                  "success_rate": 0.986,
+                  "outcomes": {
+                    "result": 492,
+                    "unknown:jsonrpc_error_-32603": 7
+                  },
+                  "end_to_end_p50_ms": 1632.45,
+                  "end_to_end_p99_ms": 2507.61,
+                  "all_attempts_p50_ms": 1628.13,
+                  "all_attempts_p99_ms": 2505.76,
+                  "write_to_decide_submit_p50_ms": 106.66,
+                  "write_to_decide_submit_p99_ms": 464.62,
+                  "write_to_decide_submit_calls": 492,
+                  "write_to_decide_handler_p50_ms": 110.75,
+                  "write_to_decide_handler_p99_ms": 471.4,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:04:35+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              6.7,
+              2.22,
+              0.79
+            ]
+          },
+          "run": 2,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                6.7,
+                2.22,
+                0.79
+              ],
+              "load_average_after": [
+                5.29,
+                2.13,
+                0.79
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 412,
+                  "results": 412,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 412
+                  },
+                  "end_to_end_p50_ms": 21.04,
+                  "end_to_end_p99_ms": 24.67,
+                  "all_attempts_p50_ms": 21.04,
+                  "all_attempts_p99_ms": 24.67,
+                  "write_to_decide_submit_p50_ms": 1.42,
+                  "write_to_decide_submit_p99_ms": 1.98,
+                  "write_to_decide_submit_calls": 412,
+                  "write_to_decide_handler_p50_ms": 1.71,
+                  "write_to_decide_handler_p99_ms": 2.68,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                5.29,
+                2.13,
+                0.79
+              ],
+              "load_average_after": [
+                9.57,
+                3.67,
+                1.37
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 87,
+                  "results": 87,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 87
+                  },
+                  "end_to_end_p50_ms": 976.79,
+                  "end_to_end_p99_ms": 1750.4,
+                  "all_attempts_p50_ms": 976.79,
+                  "all_attempts_p99_ms": 1750.4,
+                  "write_to_decide_submit_p50_ms": 163.9,
+                  "write_to_decide_submit_p99_ms": 446.76,
+                  "write_to_decide_submit_calls": 87,
+                  "write_to_decide_handler_p50_ms": 170.23,
+                  "write_to_decide_handler_p99_ms": 451.81,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 507,
+                  "results": 504,
+                  "success_rate": 0.9941,
+                  "outcomes": {
+                    "result": 504,
+                    "unknown:jsonrpc_error_-32603": 3
+                  },
+                  "end_to_end_p50_ms": 1594.6,
+                  "end_to_end_p99_ms": 2330.67,
+                  "all_attempts_p50_ms": 1590.02,
+                  "all_attempts_p99_ms": 2330.57,
+                  "write_to_decide_submit_p50_ms": 119.93,
+                  "write_to_decide_submit_p99_ms": 413.63,
+                  "write_to_decide_submit_calls": 504,
+                  "write_to_decide_handler_p50_ms": 122.11,
+                  "write_to_decide_handler_p99_ms": 413.92,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:05:41+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              8.8,
+              3.61,
+              1.36
+            ]
+          },
+          "run": 3,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                8.8,
+                3.61,
+                1.36
+              ],
+              "load_average_after": [
+                7.15,
+                3.5,
+                1.36
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 414,
+                  "results": 414,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 414
+                  },
+                  "end_to_end_p50_ms": 20.66,
+                  "end_to_end_p99_ms": 23.55,
+                  "all_attempts_p50_ms": 20.66,
+                  "all_attempts_p99_ms": 23.55,
+                  "write_to_decide_submit_p50_ms": 1.42,
+                  "write_to_decide_submit_p99_ms": 2.37,
+                  "write_to_decide_submit_calls": 414,
+                  "write_to_decide_handler_p50_ms": 1.7,
+                  "write_to_decide_handler_p99_ms": 2.97,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                7.15,
+                3.5,
+                1.36
+              ],
+              "load_average_after": [
+                9.68,
+                4.69,
+                1.88
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 86,
+                  "results": 86,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 86
+                  },
+                  "end_to_end_p50_ms": 968.96,
+                  "end_to_end_p99_ms": 1755.38,
+                  "all_attempts_p50_ms": 968.96,
+                  "all_attempts_p99_ms": 1755.38,
+                  "write_to_decide_submit_p50_ms": 136.76,
+                  "write_to_decide_submit_p99_ms": 464.36,
+                  "write_to_decide_submit_calls": 86,
+                  "write_to_decide_handler_p50_ms": 157.68,
+                  "write_to_decide_handler_p99_ms": 469.13,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 512,
+                  "results": 508,
+                  "success_rate": 0.9922,
+                  "outcomes": {
+                    "result": 508,
+                    "unknown:jsonrpc_error_-32603": 4
+                  },
+                  "end_to_end_p50_ms": 1574.49,
+                  "end_to_end_p99_ms": 2443.07,
+                  "all_attempts_p50_ms": 1571.57,
+                  "all_attempts_p99_ms": 2442.59,
+                  "write_to_decide_submit_p50_ms": 128.13,
+                  "write_to_decide_submit_p99_ms": 441.34,
+                  "write_to_decide_submit_calls": 508,
+                  "write_to_decide_handler_p50_ms": 131.81,
+                  "write_to_decide_handler_p99_ms": 454.38,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:06:48+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              9.68,
+              4.69,
+              1.88
+            ]
+          },
+          "run": 4,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                9.68,
+                4.69,
+                1.88
+              ],
+              "load_average_after": [
+                7.85,
+                4.52,
+                1.87
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 414,
+                  "results": 414,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 414
+                  },
+                  "end_to_end_p50_ms": 20.84,
+                  "end_to_end_p99_ms": 23.33,
+                  "all_attempts_p50_ms": 20.84,
+                  "all_attempts_p99_ms": 23.33,
+                  "write_to_decide_submit_p50_ms": 1.48,
+                  "write_to_decide_submit_p99_ms": 2.78,
+                  "write_to_decide_submit_calls": 414,
+                  "write_to_decide_handler_p50_ms": 1.81,
+                  "write_to_decide_handler_p99_ms": 2.95,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                7.85,
+                4.52,
+                1.87
+              ],
+              "load_average_after": [
+                10.92,
+                5.81,
+                2.44
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 84,
+                  "results": 84,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 84
+                  },
+                  "end_to_end_p50_ms": 966.34,
+                  "end_to_end_p99_ms": 1865.46,
+                  "all_attempts_p50_ms": 966.34,
+                  "all_attempts_p99_ms": 1865.46,
+                  "write_to_decide_submit_p50_ms": 163.17,
+                  "write_to_decide_submit_p99_ms": 513.85,
+                  "write_to_decide_submit_calls": 84,
+                  "write_to_decide_handler_p50_ms": 163.38,
+                  "write_to_decide_handler_p99_ms": 514.7,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 508,
+                  "results": 504,
+                  "success_rate": 0.9921,
+                  "outcomes": {
+                    "result": 504,
+                    "unknown:jsonrpc_error_-32603": 4
+                  },
+                  "end_to_end_p50_ms": 1610.39,
+                  "end_to_end_p99_ms": 2262.37,
+                  "all_attempts_p50_ms": 1607.82,
+                  "all_attempts_p99_ms": 2262.23,
+                  "write_to_decide_submit_p50_ms": 119.41,
+                  "write_to_decide_submit_p99_ms": 464.91,
+                  "write_to_decide_submit_calls": 504,
+                  "write_to_decide_handler_p50_ms": 123.72,
+                  "write_to_decide_handler_p99_ms": 466.05,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:07:55+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              10.12,
+              5.73,
+              2.43
+            ]
+          },
+          "run": 5,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                10.12,
+                5.73,
+                2.43
+              ],
+              "load_average_after": [
+                8.1,
+                5.49,
+                2.41
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 414,
+                  "results": 414,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 414
+                  },
+                  "end_to_end_p50_ms": 20.51,
+                  "end_to_end_p99_ms": 23.45,
+                  "all_attempts_p50_ms": 20.51,
+                  "all_attempts_p99_ms": 23.45,
+                  "write_to_decide_submit_p50_ms": 1.42,
+                  "write_to_decide_submit_p99_ms": 2.01,
+                  "write_to_decide_submit_calls": 414,
+                  "write_to_decide_handler_p50_ms": 1.71,
+                  "write_to_decide_handler_p99_ms": 2.59,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                8.1,
+                5.49,
+                2.41
+              ],
+              "load_average_after": [
+                9.74,
+                6.3,
+                2.83
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 87,
+                  "results": 87,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 87
+                  },
+                  "end_to_end_p50_ms": 953.36,
+                  "end_to_end_p99_ms": 1602.18,
+                  "all_attempts_p50_ms": 953.36,
+                  "all_attempts_p99_ms": 1602.18,
+                  "write_to_decide_submit_p50_ms": 147.59,
+                  "write_to_decide_submit_p99_ms": 416.99,
+                  "write_to_decide_submit_calls": 87,
+                  "write_to_decide_handler_p50_ms": 153.64,
+                  "write_to_decide_handler_p99_ms": 418.38,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 510,
+                  "results": 509,
+                  "success_rate": 0.998,
+                  "outcomes": {
+                    "result": 509,
+                    "unknown:jsonrpc_error_-32603": 1
+                  },
+                  "end_to_end_p50_ms": 1570.26,
+                  "end_to_end_p99_ms": 2332.12,
+                  "all_attempts_p50_ms": 1570.14,
+                  "all_attempts_p99_ms": 2332.12,
+                  "write_to_decide_submit_p50_ms": 118.92,
+                  "write_to_decide_submit_p99_ms": 448.38,
+                  "write_to_decide_submit_calls": 509,
+                  "write_to_decide_handler_p50_ms": 125.53,
+                  "write_to_decide_handler_p99_ms": 453.57,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:09:01+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              9.04,
+              6.21,
+              2.82
+            ]
+          },
+          "run": 6,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                9.04,
+                6.21,
+                2.82
+              ],
+              "load_average_after": [
+                7.04,
+                5.9,
+                2.77
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 414,
+                  "results": 414,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 414
+                  },
+                  "end_to_end_p50_ms": 20.54,
+                  "end_to_end_p99_ms": 22.89,
+                  "all_attempts_p50_ms": 20.54,
+                  "all_attempts_p99_ms": 22.89,
+                  "write_to_decide_submit_p50_ms": 1.4,
+                  "write_to_decide_submit_p99_ms": 2.28,
+                  "write_to_decide_submit_calls": 414,
+                  "write_to_decide_handler_p50_ms": 1.68,
+                  "write_to_decide_handler_p99_ms": 2.79,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                7.04,
+                5.9,
+                2.77
+              ],
+              "load_average_after": [
+                9.66,
+                6.79,
+                3.24
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 83,
+                  "results": 83,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 83
+                  },
+                  "end_to_end_p50_ms": 1003.28,
+                  "end_to_end_p99_ms": 1909.15,
+                  "all_attempts_p50_ms": 1003.28,
+                  "all_attempts_p99_ms": 1909.15,
+                  "write_to_decide_submit_p50_ms": 150.84,
+                  "write_to_decide_submit_p99_ms": 407.05,
+                  "write_to_decide_submit_calls": 83,
+                  "write_to_decide_handler_p50_ms": 157.62,
+                  "write_to_decide_handler_p99_ms": 407.59,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 511,
+                  "results": 507,
+                  "success_rate": 0.9922,
+                  "outcomes": {
+                    "result": 507,
+                    "unknown:jsonrpc_error_-32603": 4
+                  },
+                  "end_to_end_p50_ms": 1580.24,
+                  "end_to_end_p99_ms": 2531.86,
+                  "all_attempts_p50_ms": 1579.62,
+                  "all_attempts_p99_ms": 2530.4,
+                  "write_to_decide_submit_p50_ms": 119.38,
+                  "write_to_decide_submit_p99_ms": 388.3,
+                  "write_to_decide_submit_calls": 507,
+                  "write_to_decide_handler_p50_ms": 122.2,
+                  "write_to_decide_handler_p99_ms": 408.0,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:10:08+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              9.66,
+              6.79,
+              3.24
+            ]
+          },
+          "run": 7,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                9.66,
+                6.79,
+                3.24
+              ],
+              "load_average_after": [
+                7.68,
+                6.49,
+                3.2
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 412,
+                  "results": 412,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 412
+                  },
+                  "end_to_end_p50_ms": 21.0,
+                  "end_to_end_p99_ms": 23.19,
+                  "all_attempts_p50_ms": 21.0,
+                  "all_attempts_p99_ms": 23.19,
+                  "write_to_decide_submit_p50_ms": 1.45,
+                  "write_to_decide_submit_p99_ms": 2.08,
+                  "write_to_decide_submit_calls": 412,
+                  "write_to_decide_handler_p50_ms": 1.78,
+                  "write_to_decide_handler_p99_ms": 2.56,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                7.68,
+                6.49,
+                3.2
+              ],
+              "load_average_after": [
+                9.73,
+                7.22,
+                3.62
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 84,
+                  "results": 84,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 84
+                  },
+                  "end_to_end_p50_ms": 958.32,
+                  "end_to_end_p99_ms": 1853.64,
+                  "all_attempts_p50_ms": 958.32,
+                  "all_attempts_p99_ms": 1853.64,
+                  "write_to_decide_submit_p50_ms": 140.05,
+                  "write_to_decide_submit_p99_ms": 399.67,
+                  "write_to_decide_submit_calls": 84,
+                  "write_to_decide_handler_p50_ms": 147.44,
+                  "write_to_decide_handler_p99_ms": 402.67,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 509,
+                  "results": 506,
+                  "success_rate": 0.9941,
+                  "outcomes": {
+                    "result": 506,
+                    "unknown:jsonrpc_error_-32603": 3
+                  },
+                  "end_to_end_p50_ms": 1599.13,
+                  "end_to_end_p99_ms": 2505.58,
+                  "all_attempts_p50_ms": 1597.63,
+                  "all_attempts_p99_ms": 2503.01,
+                  "write_to_decide_submit_p50_ms": 118.8,
+                  "write_to_decide_submit_p99_ms": 386.83,
+                  "write_to_decide_submit_calls": 506,
+                  "write_to_decide_handler_p50_ms": 121.75,
+                  "write_to_decide_handler_p99_ms": 387.89,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:11:14+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              9.73,
+              7.22,
+              3.62
+            ]
+          },
+          "run": 8,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                9.73,
+                7.22,
+                3.62
+              ],
+              "load_average_after": [
+                7.58,
+                6.86,
+                3.56
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 415,
+                  "results": 415,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 415
+                  },
+                  "end_to_end_p50_ms": 20.58,
+                  "end_to_end_p99_ms": 23.68,
+                  "all_attempts_p50_ms": 20.58,
+                  "all_attempts_p99_ms": 23.68,
+                  "write_to_decide_submit_p50_ms": 1.38,
+                  "write_to_decide_submit_p99_ms": 1.92,
+                  "write_to_decide_submit_calls": 415,
+                  "write_to_decide_handler_p50_ms": 1.7,
+                  "write_to_decide_handler_p99_ms": 2.79,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                7.58,
+                6.86,
+                3.56
+              ],
+              "load_average_after": [
+                10.31,
+                7.68,
+                4.01
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 88,
+                  "results": 88,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 88
+                  },
+                  "end_to_end_p50_ms": 933.23,
+                  "end_to_end_p99_ms": 1681.33,
+                  "all_attempts_p50_ms": 933.23,
+                  "all_attempts_p99_ms": 1681.33,
+                  "write_to_decide_submit_p50_ms": 139.51,
+                  "write_to_decide_submit_p99_ms": 487.2,
+                  "write_to_decide_submit_calls": 88,
+                  "write_to_decide_handler_p50_ms": 147.01,
+                  "write_to_decide_handler_p99_ms": 494.05,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 509,
+                  "results": 505,
+                  "success_rate": 0.9921,
+                  "outcomes": {
+                    "result": 505,
+                    "unknown:jsonrpc_error_-32603": 4
+                  },
+                  "end_to_end_p50_ms": 1588.28,
+                  "end_to_end_p99_ms": 2322.3,
+                  "all_attempts_p50_ms": 1587.41,
+                  "all_attempts_p99_ms": 2321.37,
+                  "write_to_decide_submit_p50_ms": 131.67,
+                  "write_to_decide_submit_p99_ms": 451.6,
+                  "write_to_decide_submit_calls": 505,
+                  "write_to_decide_handler_p50_ms": 132.89,
+                  "write_to_decide_handler_p99_ms": 456.93,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:12:21+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              9.56,
+              7.57,
+              3.99
+            ]
+          },
+          "run": 9,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                9.56,
+                7.57,
+                3.99
+              ],
+              "load_average_after": [
+                7.51,
+                7.22,
+                3.93
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 414,
+                  "results": 414,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 414
+                  },
+                  "end_to_end_p50_ms": 20.49,
+                  "end_to_end_p99_ms": 23.59,
+                  "all_attempts_p50_ms": 20.49,
+                  "all_attempts_p99_ms": 23.59,
+                  "write_to_decide_submit_p50_ms": 1.39,
+                  "write_to_decide_submit_p99_ms": 2.39,
+                  "write_to_decide_submit_calls": 414,
+                  "write_to_decide_handler_p50_ms": 1.7,
+                  "write_to_decide_handler_p99_ms": 2.96,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                7.51,
+                7.22,
+                3.93
+              ],
+              "load_average_after": [
+                9.88,
+                7.87,
+                4.33
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 85,
+                  "results": 84,
+                  "success_rate": 0.9882,
+                  "outcomes": {
+                    "result": 84,
+                    "unknown:jsonrpc_error_-32603": 1
+                  },
+                  "end_to_end_p50_ms": 1010.67,
+                  "end_to_end_p99_ms": 1720.06,
+                  "all_attempts_p50_ms": 1010.42,
+                  "all_attempts_p99_ms": 1718.58,
+                  "write_to_decide_submit_p50_ms": 111.3,
+                  "write_to_decide_submit_p99_ms": 412.93,
+                  "write_to_decide_submit_calls": 84,
+                  "write_to_decide_handler_p50_ms": 117.43,
+                  "write_to_decide_handler_p99_ms": 414.8,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 510,
+                  "results": 507,
+                  "success_rate": 0.9941,
+                  "outcomes": {
+                    "result": 507,
+                    "unknown:jsonrpc_error_-32603": 3
+                  },
+                  "end_to_end_p50_ms": 1592.43,
+                  "end_to_end_p99_ms": 2465.62,
+                  "all_attempts_p50_ms": 1590.82,
+                  "all_attempts_p99_ms": 2461.8,
+                  "write_to_decide_submit_p50_ms": 98.06,
+                  "write_to_decide_submit_p99_ms": 424.14,
+                  "write_to_decide_submit_calls": 507,
+                  "write_to_decide_handler_p50_ms": 102.07,
+                  "write_to_decide_handler_p99_ms": 427.59,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        },
+        {
+          "recorded_at": "2026-12-16T14:13:27+00:00",
+          "host": {
+            "machine": "x86_64",
+            "system": "Linux",
+            "release": "7.0.0-1020-azure",
+            "cpu": null,
+            "cpus": 4,
+            "python": "3.13.18",
+            "grpcio": "1.86.0",
+            "protobuf": "7.37.0",
+            "load_average_at_start": [
+              9.88,
+              7.87,
+              4.33
+            ]
+          },
+          "run": 10,
+          "noisy_clients": 20,
+          "phases": {
+            "solo": {
+              "seconds": 15.0,
+              "load_average_before": [
+                9.88,
+                7.87,
+                4.33
+              ],
+              "load_average_after": [
+                7.99,
+                7.55,
+                4.28
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 416,
+                  "results": 416,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 416
+                  },
+                  "end_to_end_p50_ms": 20.53,
+                  "end_to_end_p99_ms": 23.34,
+                  "all_attempts_p50_ms": 20.53,
+                  "all_attempts_p99_ms": 23.34,
+                  "write_to_decide_submit_p50_ms": 1.41,
+                  "write_to_decide_submit_p99_ms": 2.22,
+                  "write_to_decide_submit_calls": 416,
+                  "write_to_decide_handler_p50_ms": 1.72,
+                  "write_to_decide_handler_p99_ms": 2.78,
+                  "clients_out_of_requests": 0
+                }
+              }
+            },
+            "contended": {
+              "seconds": 45.0,
+              "load_average_before": [
+                7.99,
+                7.55,
+                4.28
+              ],
+              "load_average_after": [
+                9.55,
+                7.99,
+                4.6
+              ],
+              "duplicate_executions": 0,
+              "custodian_after_drain": {
+                "scans_active": 0,
+                "inflight": 0
+              },
+              "tenants": {
+                "victim": {
+                  "calls": 86,
+                  "results": 86,
+                  "success_rate": 1.0,
+                  "outcomes": {
+                    "result": 86
+                  },
+                  "end_to_end_p50_ms": 967.07,
+                  "end_to_end_p99_ms": 1805.24,
+                  "all_attempts_p50_ms": 967.07,
+                  "all_attempts_p99_ms": 1805.24,
+                  "write_to_decide_submit_p50_ms": 143.1,
+                  "write_to_decide_submit_p99_ms": 406.7,
+                  "write_to_decide_submit_calls": 86,
+                  "write_to_decide_handler_p50_ms": 148.82,
+                  "write_to_decide_handler_p99_ms": 409.89,
+                  "clients_out_of_requests": 0
+                },
+                "noisy": {
+                  "calls": 508,
+                  "results": 505,
+                  "success_rate": 0.9941,
+                  "outcomes": {
+                    "result": 505,
+                    "unknown:jsonrpc_error_-32603": 3
+                  },
+                  "end_to_end_p50_ms": 1589.46,
+                  "end_to_end_p99_ms": 2364.51,
+                  "all_attempts_p50_ms": 1581.03,
+                  "all_attempts_p99_ms": 2364.01,
+                  "write_to_decide_submit_p50_ms": 115.6,
+                  "write_to_decide_submit_p99_ms": 453.25,
+                  "write_to_decide_submit_calls": 505,
+                  "write_to_decide_handler_p50_ms": 119.96,
+                  "write_to_decide_handler_p99_ms": 457.93,
+                  "clients_out_of_requests": 0
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
