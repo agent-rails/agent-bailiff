@@ -704,6 +704,7 @@ gRPC's 32-call limit refuses a call before the handler, tenant-blind and unlogge
 
 - Latency. A victim call can wait for one stalled scan, up to 5 s, before it gets a slot, since a slot is not taken back from a running scan.
 - Isolation at `response_workers` 1, where the share is all 16 places; the start warning says so.
+- Order among tenants that hold no scan slot, beyond the grant record. A tenant's most recent grant is kept only while it holds or waits for a slot, so a tenant that sends one call at a time has none on record, and a tenant with none goes before one with a grant. A tenant with two or more calls at once, one granted while another waited, can have the waiting call passed by every waiting tenant with no grant on record. In a deterministic probe of `admission.FairSlots` on 2026-12-23, such a call went after 8 tenants that arrived after it, and `response_workers` + 1 tenants that each sent one call at a time, rotating through the slots, kept it waiting through 50 freed slots. The call waits until its caller leaves, at the gateway's 10 s timeout. This takes `response_workers` + 1 tenants in the bindings, 5 at the default. A tenant that sends one call at a time is not passed this way: ties among tenants with no grant go by arrival. No aging is added.
 - A promise beyond the arithmetic: a tenant within its share keeps it against two other tenants when one borrows, and against 16 // K - 1 others when none borrows. With a borrower and two tenants within their share at 8 workers the victim lost half its calls, and with `response_workers` or more noisy tenants (eight at 4 workers) it lost nearly all.
 - Loss before the handler: in agentgateway, the relay and gRPC's queue (#287).
 - A distinct signal for a shed. The agent sees the same `-32603` for every shed (#92); the warnings are the operator's signal.
@@ -715,7 +716,7 @@ Weighted fair queuing or deficit round robin in front of admission (a queue hold
 
 ### Revisit when
 
-The victim loses calls in the stall arms with places and least-held slots in place (weighted queuing); a victim's first call waits near the gateway's 10 s timeout for a slot (a per-tenant cap on scan slots); a crashing tenant harms the victim (a restart charge); gRPC's limit loses victim calls before the handler (raise it, within the custodian's `pids_limit` and memory limit).
+The victim loses calls in the stall arms with places and least-held slots in place (weighted queuing); a victim's first call waits near the gateway's 10 s timeout for a slot (a per-tenant cap on scan slots); a victim call waits for a slot behind tenants with no grant on record (order the tie by the waiting call's arrival instead of the tenant's last grant); a crashing tenant harms the victim (a restart charge); gRPC's limit loses victim calls before the handler (raise it, within the custodian's `pids_limit` and memory limit).
 
 ## Deferred
 
