@@ -357,8 +357,10 @@ def upstream(url: str) -> tuple[str, str]:
     if not URL_TEXT.fullmatch(url):
         raise ValueError(BAD_SEGMENT)
     parts = urlsplit(url)
-    if parts.scheme != "https" or parts.query or parts.fragment or parts.netloc != parts.hostname:
+    if parts.scheme != "https" or parts.query or parts.fragment or parts.netloc.lower() != parts.hostname:
         raise ValueError("must be an https URL with no port, user, query or fragment")
+    if parts.netloc != parts.hostname:
+        raise ValueError("must write its host in lowercase")
     if not HOST_NAME_PATTERN.fullmatch(parts.netloc):
         raise ValueError("must name its host as dot-separated DNS labels with no trailing dot")
     segments = parts.path.split("/")[1:]

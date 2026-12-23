@@ -901,6 +901,16 @@ def test_a_url_whose_host_is_not_dot_separated_dns_labels_is_refused(url):
     assert str(raised.value) == "must name its host as dot-separated DNS labels with no trailing dot"
 
 
+@pytest.mark.parametrize(
+    "url",
+    ["https://GitHub.com/a/b/releases/download/v1.0/x", "https://dl.K8S.io/release/v1.37.3/kubectl"],
+)
+def test_a_url_whose_host_has_an_uppercase_letter_is_refused_for_that_reason(url):
+    with pytest.raises(ValueError) as raised:
+        verify_provenance.upstream(url)
+    assert str(raised.value) == "must write its host in lowercase"
+
+
 def test_a_url_segment_may_use_letters_digits_and_dot_underscore_plus_and_dash():
     url = "https://example.com/r/v1.0/tool_1.0+build-2.tar.gz"
     assert verify_provenance.upstream(url) == ("example.com/r", "v1.0")
