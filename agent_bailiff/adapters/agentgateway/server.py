@@ -43,6 +43,7 @@ SCAN_WAIT_POLL_SECONDS = 0.1
 SHED_LOG_INTERVAL_SECONDS = 10.0
 SHED_LOG_TENANTS = 5
 SHED_COUNT_TENANTS = 16
+SHED_LOG_NAME_CHARS = 64
 ACCEPT_BACKOFF_SECONDS = 0.05
 ACCEPT_BACKOFF_CAP_SECONDS = 1.0
 ACCEPT_RETRY_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
@@ -125,7 +126,7 @@ class ResponseAdmission:
             counts.total() + others,
             self._limit,
             total,
-            ", ".join(f"{name!r}={count}" for name, count in named),
+            ", ".join(f"{name[:SHED_LOG_NAME_CHARS]!r}={count}" for name, count in named),
             f" and {more} more tenants" if more else "",
             f" and {others} shed of tenants past the first {SHED_COUNT_TENANTS} counted by name" if others else "",
         )

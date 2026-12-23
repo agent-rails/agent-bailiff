@@ -609,6 +609,21 @@ def test_tenant_shed_report_counts_tenants_past_the_named_ones_together(caplog, 
     )
 
 
+def test_tenant_shed_report_cuts_each_tenant_name_to_64_characters(caplog):
+    tenant = "t" * 63 + "\u00e9" + "x" * 300
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=4, limit=RESPONSE_MAX_CONCURRENT_RPCS)
+    held = [AdmissionCall(admission, tenant=tenant) for _ in range(8)]
+    for call in held:
+        assert call.context.asked.wait(5)
+    shed(admission, tenant)
+    redactor.release.set()
+    for call in held:
+        call.join()
+    [message] = [record.getMessage() for record in caplog.records]
+    assert message.endswith("; per tenant: " + repr("t" * 63 + "\u00e9") + "=1")
+
+
 class LeavingAtGrant(FakeContext):
     def __init__(self, admission, tenant):
         super().__init__()
