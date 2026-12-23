@@ -2,8 +2,8 @@
 set -eu
 floors=$1
 test -s "$floors"
-test -z "$(tail -c 1 "$floors")"
-test "$(LC_ALL=C grep -c '[^ -~]' "$floors")" -eq 0
+test "$(tail -c 1 "$floors" | wc -l)" -eq 1
+test "$(LC_ALL=C tr -d '\n -~' < "$floors" | wc -c)" -eq 0
 apt-get update
 apt-get install --yes --no-install-recommends --only-upgrade $(cut -d ' ' -f 1 "$floors")
 rows=0

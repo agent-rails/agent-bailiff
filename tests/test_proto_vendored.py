@@ -403,6 +403,8 @@ MALFORMED_TABLES = {
     "vertical_tab": lambda data: join_the_last_two_rows(data, b"\x0b"),
     "line_separator": lambda data: join_the_last_two_rows(data, " ".encode()),
     "crlf": lambda data: data.replace(b"\n", b"\r\n"),
+    "nul_join": lambda data: join_the_last_two_rows(data, b"\x00"),
+    "nul_last": lambda data: data[:-1] + b"\x00",
 }
 
 
@@ -539,7 +541,7 @@ def test_the_debian_upgrade_fails_on_a_malformed_table(tmp_path, name):
     versions = {package: floor for package, floor, *_ in floor_rows()}
     returncode, log = run_upgrade(tmp_path, versions, malformed_table(tmp_path, name))
     assert returncode != 0
-    assert "dist-clean" not in log
+    assert log == []
 
 
 @needs_dpkg
@@ -692,8 +694,8 @@ SCAN_JOB = (
           mkdir "$RUNNER_TEMP/dpkg"
           tar -xOf "$RUNNER_TEMP/dpkg.tar" status > "$RUNNER_TEMP/dpkg/status"
           test -s deploy/debian/floors.txt
-          test -z "$(tail -c 1 deploy/debian/floors.txt)"
-          test "$(LC_ALL=C grep -c '[^ -~]' deploy/debian/floors.txt)" -eq 0
+          test "$(tail -c 1 deploy/debian/floors.txt | wc -l)" -eq 1
+          test "$(LC_ALL=C tr -d '\n -~' < deploy/debian/floors.txt | wc -c)" -eq 0
           rows=0
           while read -r package floor _; do
             status="$(dpkg-query --admindir "$RUNNER_TEMP/dpkg" --show"""
