@@ -1281,6 +1281,50 @@ def test_a_workflow_that_can_change_its_checked_download_outside_the_step_is_an_
     assert any(found.startswith(error) for found in errors), errors
 
 
+OTHER_JOB = (
+    '  b:\n    steps:\n      - shell: bash\n        continue-on-error: true\n        run: echo x >> "$GITHUB_PATH"\n'
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        TOOL_STEP + OTHER_JOB,
+        TOOL_STEP.replace("jobs:\n", "jobs:\n" + OTHER_JOB),
+        TOOL_STEP.replace("      - run: |\n", "      # writes GITHUB_ENV, GITHUB_PATH and BASH_ENV\n      - run: |\n"),
+        TOOL_STEP.replace("jobs:\n", "# shell: bash\njobs:\n"),
+    ],
+)
+def test_an_escape_in_another_job_or_a_comment_leaves_a_checked_download_alone(text):
+    downloads, errors = verify_provenance.workflow_downloads("w.yml", text)
+    assert errors == []
+    assert len(downloads) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        (
+            TOOL_STEP.replace("  a:\n", "  a:\n    continue-on-error: true\n") + OTHER_JOB,
+            "w.yml: continue-on-error: can change how a checked download runs",
+        ),
+        (
+            TOOL_STEP.replace("jobs:\n", "defaults:\n  run:\n    shell: bash {0}\njobs:\n") + OTHER_JOB,
+            "w.yml: shell: can change how a checked download runs",
+        ),
+        (
+            TOOL_STEP.replace("jobs:\n", "jobs:\n" + OTHER_JOB).replace(
+                "      - run: |\n", '      - run: echo x >> "$GITHUB_PATH"  # GITHUB_PATH\n      - run: |\n'
+            ),
+            "w.yml: GITHUB_PATH can change how a checked download runs",
+        ),
+    ],
+)
+def test_an_escape_in_the_job_or_top_level_of_a_checked_download_is_an_error(text, error):
+    _, errors = verify_provenance.workflow_downloads("w.yml", text)
+    assert error in errors, errors
+
+
 GATEWAY_SUMS = "adapters/agentgateway/agentgateway-v1.8.1.sha256"
 FETCH_GATEWAY = "adapters/agentgateway/scripts/fetch_gateway.sh"
 

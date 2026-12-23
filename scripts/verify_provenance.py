@@ -587,8 +587,40 @@ def workflow_fetches(path: str, lines: list[str], sums: dict[str, str], errors: 
     return urls
 
 
+def job_owners(lines: list[str]) -> list[int | None]:
+    owners: list[int | None] = [None] * len(lines)
+    top = next((index for index, line in enumerate(lines) if line.rstrip() == "jobs:"), len(lines))
+    column: int | None = None
+    job: int | None = None
+    for index in range(top + 1, len(lines)):
+        line = lines[index]
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if stripped and not stripped.startswith("#"):
+            if indent == 0:
+                break
+            column = indent if column is None else column
+            job = index if indent <= column else job
+        owners[index] = job
+    return owners
+
+
+def escape_lines(lines: list[str]) -> list[str]:
+    owners = job_owners(lines)
+    fetching = {owners[index] for index, line in enumerate(lines) if FETCH.search(line)}
+    return [
+        line
+        for index, line in enumerate(lines)
+        if (owners[index] is None or owners[index] in fetching) and not line.strip().startswith("#")
+    ]
+
+
 def digest_use_errors(path: str, text: str, sums: dict[str, str]) -> list[str]:
-    errors = [f"{path}: {match[0]} can change how a checked download runs" for match in WORKFLOW_ESCAPES.finditer(text)]
+    errors = [
+        f"{path}: {match[0]} can change how a checked download runs"
+        for line in escape_lines(text.splitlines())
+        for match in WORKFLOW_ESCAPES.finditer(line)
+    ]
     for name in sorted(sums):
         digest = f"{name}_SHA256"
         uses = len(re.findall(rf"(?<!\w){digest}(?!\w)", text))
