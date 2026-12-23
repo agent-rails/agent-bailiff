@@ -23,10 +23,12 @@ OPENSSL_FLOOR = "3.5.10-1~deb13u1"
 OPENSSL_PACKAGES = "libssl3t64 openssl openssl-provider-legacy"
 GLIBC_FLOOR = "2.41-12+deb13u6"
 GLIBC_PACKAGES = "libc6 libc-bin"
+SHADOW_FLOOR = "1:4.17.5-0+deb13u1"
+SHADOW_PACKAGES = "login.defs passwd"
 DEBIAN_UPGRADE = (
     "RUN apt-get update \\\n"
     "    && apt-get install --yes --no-install-recommends --only-upgrade "
-    f"libzstd1 {OPENSSL_PACKAGES} {GLIBC_PACKAGES} \\\n"
+    f"libzstd1 {OPENSSL_PACKAGES} {GLIBC_PACKAGES} {SHADOW_PACKAGES} \\\n"
     "    && dpkg --compare-versions \"$(dpkg-query --show --showformat='${Version}' libzstd1)\" "
     f"ge {LIBZSTD_FLOOR} \\\n"
     f"    && for package in {OPENSSL_PACKAGES}; do \\\n"
@@ -36,6 +38,10 @@ DEBIAN_UPGRADE = (
     f"    && for package in {GLIBC_PACKAGES}; do \\\n"
     '        dpkg --compare-versions "$(dpkg-query --show --showformat=\'${Version}\' "$package")" '
     f"ge {GLIBC_FLOOR} || exit 1; \\\n"
+    "    done \\\n"
+    f"    && for package in {SHADOW_PACKAGES}; do \\\n"
+    '        dpkg --compare-versions "$(dpkg-query --show --showformat=\'${Version}\' "$package")" '
+    f"ge {SHADOW_FLOOR} || exit 1; \\\n"
     "    done \\\n"
     "    && apt-get dist-clean\n"
 )
@@ -145,6 +151,24 @@ def test_every_image_scan_exception_is_scoped_explained_and_expiring():
         expires = datetime.strptime(entry["expired_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
         now = datetime.now(UTC)
         assert now < expires <= now + timedelta(days=MAX_IGNORE_DAYS), entry
+
+
+def written_paths(image_file):
+    text = re.sub(r"\\\n\s*", " ", (ROOT / image_file).read_text())
+    return {args.split()[-1].lstrip("/") for args in re.findall(r"^(?:COPY|ADD)\s+(.+)$", text, re.MULTILINE)}
+
+
+def test_every_image_scan_exception_names_a_literal_path_an_image_writes():
+    written = {path for image_file in tracked_image_files() for path in written_paths(image_file)}
+    for entry in json.loads(SCAN_IGNORES.read_text())["vulnerabilities"]:
+        for path in entry["paths"]:
+            assert not re.search(r"[*?\[\]{}]", path), entry
+            assert path in written, entry
+
+
+def test_only_the_live_run_image_writes_kubectl():
+    writers = [path for path in tracked_image_files() if "usr/local/bin/kubectl" in written_paths(path)]
+    assert writers == ["examples/live-run/Dockerfile"]
 
 
 def test_the_image_scan_applies_and_reports_the_exceptions():
@@ -404,6 +428,21 @@ def test_the_image_scan_checks_glibc_in_the_built_image():
     ) in text
 
 
+def test_the_image_scan_checks_shadow_in_the_built_image():
+    text = IMAGE_SCAN.read_text()
+    assert f"SHADOW_FLOOR: {SHADOW_FLOOR}\n" in text
+    assert (
+        f"          for package in {SHADOW_PACKAGES}; do\n"
+        '            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show '
+        '--showformat=\'${db:Status-Abbrev} ${Version}\\n\' "$package")"\n'
+        '            echo "$package $status"\n'
+        '            test "$(wc -l <<< "$status")" -eq 1\n'
+        '            test "${status:0:4}" = "ii  "\n'
+        '            dpkg --compare-versions "${status:4}" ge "$SHADOW_FLOOR"\n'
+        "          done\n"
+    ) in text
+
+
 def test_every_python_stage_installs_the_fixed_debian_packages():
     tracked = tracked_image_files()
     stages = [
@@ -417,7 +456,7 @@ def test_every_python_stage_installs_the_fixed_debian_packages():
         assert re.search(r"^FROM \S.*\n\n" + re.escape(DEBIAN_UPGRADE), stage, re.MULTILINE), stage
 
 
-CHECK_STEPS = ["Check libzstd1", "Check openssl", "Check glibc"]
+CHECK_STEPS = ["Check libzstd1", "Check openssl", "Check glibc", "Check shadow"]
 WORKFLOW_HEADER = r"""name: image-scan
 
 on:
@@ -528,6 +567,7 @@ SCAN_JOB = (
       LIBZSTD_FLOOR: 1.5.7+dfsg-1+deb13u1
       OPENSSL_FLOOR: 3.5.10-1~deb13u1
       GLIBC_FLOOR: 2.41-12+deb13u6
+      SHADOW_FLOOR: 1:4.17.5-0+deb13u1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -570,6 +610,16 @@ SCAN_JOB = (
             test "$(wc -l <<< "$status")" -eq 1
             test "${status:0:4}" = "ii  "
             dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"
+          done
+      - name: Check shadow
+        run: |
+          for package in login.defs passwd; do
+            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
+    r""" --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
+            echo "$package $status"
+            test "$(wc -l <<< "$status")" -eq 1
+            test "${status:0:4}" = "ii  "
+            dpkg --compare-versions "${status:4}" ge "$SHADOW_FLOOR"
           done
       - name: Scan image
         run: |
