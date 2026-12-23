@@ -452,7 +452,10 @@ def started(stack):
     host = Path(tempfile.mkdtemp(prefix="bailiff-ca-"))
     try:
         os.chmod(host, 0o755)
-        stack.compose("up", "--build", "--detach", "--wait", timeout=UP_TIMEOUT_SECONDS)
+        up = stack.run_result("up", "--build", "--detach", "--wait", timeout=UP_TIMEOUT_SECONDS)
+        if up.returncode != 0:
+            check = stack.run_result("logs", "--no-color", "upstream-check")
+            pytest.fail(f"up failed:\n{up.stdout}\n{up.stderr}\nupstream-check logs:\n{check.stdout}\n{check.stderr}")
         stack.gateway_ca = host / "ca.pem"
         stack.compose("cp", f"cert-watch:{b.INSTALL_CA}", str(stack.gateway_ca))
         yield stack
