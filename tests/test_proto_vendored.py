@@ -23,9 +23,11 @@ MAX_IGNORE_DAYS = 31
 DEBIAN = ROOT / "deploy" / "debian"
 FLOORS = DEBIAN / "floors.txt"
 UPGRADE = DEBIAN / "upgrade.sh"
-FLOOR_ROW = re.compile(
-    r"([a-z0-9][a-z0-9.+-]+) ((?:[0-9]+:)?[0-9][A-Za-z0-9.+~-]*) (CVE-\d{4}-\d+(?:,CVE-\d{4}-\d+)*) (\d{4}-\d{2}-\d{2})"
+FLOOR_ROW_ERE = (
+    "^[a-z0-9][a-z0-9.+-]+ ([0-9]+:)?[0-9][A-Za-z0-9.+~-]*"
+    " CVE-[0-9]{4}-[0-9]+(,CVE-[0-9]{4}-[0-9]+)* [0-9]{4}-[0-9]{2}-[0-9]{2}$"
 )
+FLOOR_ROW = re.compile(FLOOR_ROW_ERE)
 DEBIAN_UPGRADE = (
     "COPY deploy/debian/upgrade.sh deploy/debian/floors.txt /tmp/debian/\n"
     "RUN sh /tmp/debian/upgrade.sh /tmp/debian/floors.txt && rm -r /tmp/debian\n"
@@ -381,9 +383,9 @@ def floor_rows(path=FLOORS):
     data = path.read_bytes()
     assert data.endswith(b"\n"), data
     assert re.fullmatch(rb"[ -~\n]+", data), data
-    rows = [FLOOR_ROW.fullmatch(line) for line in data.decode("ascii").split("\n")[:-1]]
-    assert all(rows), data
-    return [row.groups() for row in rows if row]
+    rows = data.decode("ascii").split("\n")[:-1]
+    assert all(FLOOR_ROW.fullmatch(row) for row in rows), data
+    return [tuple(row.split(" ")) for row in rows]
 
 
 FLOOR_PACKAGES = [package for package, *_ in floor_rows()]
@@ -392,6 +394,11 @@ FLOOR_PACKAGES = [package for package, *_ in floor_rows()]
 def join_the_last_two_rows(data, separator):
     split = data.rstrip(b"\n").rfind(b"\n")
     return data[:split] + separator + data[split + 1 :]
+
+
+def edit_the_last_row(data, edit):
+    split = data.rstrip(b"\n").rfind(b"\n") + 1
+    return data[:split] + edit(data[split:-1]) + b"\n"
 
 
 MALFORMED_TABLES = {
@@ -405,6 +412,10 @@ MALFORMED_TABLES = {
     "crlf": lambda data: data.replace(b"\n", b"\r\n"),
     "nul_join": lambda data: join_the_last_two_rows(data, b"\x00"),
     "nul_last": lambda data: data[:-1] + b"\x00",
+    "two_fields": lambda data: edit_the_last_row(data, lambda row: b" ".join(row.split(b" ")[:2])),
+    "extra_field": lambda data: edit_the_last_row(data, lambda row: row + b" extra"),
+    "trailing_space": lambda data: edit_the_last_row(data, lambda row: row + b" "),
+    "blank_last_line": lambda data: data + b"\n",
 }
 
 
@@ -418,6 +429,12 @@ def malformed_table(tmp_path, name):
 def test_the_floor_table_check_refuses_a_malformed_table(tmp_path, name):
     with pytest.raises(AssertionError):
         floor_rows(malformed_table(tmp_path, name))
+
+
+def test_the_shell_floor_readers_check_each_row_with_the_parser_pattern():
+    check = f"grep -cvE '{FLOOR_ROW_ERE}'"
+    assert check in UPGRADE.read_text()
+    assert check in IMAGE_SCAN.read_text()
 
 
 def test_every_debian_floor_names_its_advisories_and_a_recheck_date():
@@ -696,6 +713,8 @@ SCAN_JOB = (
           test -s deploy/debian/floors.txt
           test "$(tail -c 1 deploy/debian/floors.txt | wc -l)" -eq 1
           test "$(LC_ALL=C tr -d '\n -~' < deploy/debian/floors.txt | wc -c)" -eq 0
+          test "$(LC_ALL=C grep -cvE '^[a-z0-9][a-z0-9.+-]+ ([0-9]+:)?[0-9][A-Za-z0-9.+~-]*"""
+    r""" CVE-[0-9]{4}-[0-9]+(,CVE-[0-9]{4}-[0-9]+)* [0-9]{4}-[0-9]{2}-[0-9]{2}$' deploy/debian/floors.txt)" -eq 0
           rows=0
           while read -r package floor _; do
             status="$(dpkg-query --admindir "$RUNNER_TEMP/dpkg" --show"""
