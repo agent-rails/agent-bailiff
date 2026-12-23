@@ -170,6 +170,7 @@ ASSIGNMENT_FORMS = (
     DIGEST_BINDING,
 )
 PROTECTED_NAMES = re.compile(r"PATH|IFS|ENV|BASH_ENV|CDPATH|HOME|GLOBIGNORE|SHELLOPTS|BASHOPTS|(?:LD_|DYLD_|PERL)\w*")
+ENVIRONMENT_KEY = re.compile(rf"\s*(?:- )?([\"']?)({PROTECTED_NAMES.pattern})\1\s*:")
 CHECKED_PATH = rf"(?:{PLAIN}|{SHELL_VARIABLE})++"
 UNREAD_LINE = "has a line outside the forms this check reads"
 EXPRESSIONS = {"RUNNER_TEMP": r"\$\{\{ *runner\.temp *\}\}"}
@@ -616,10 +617,16 @@ def escape_lines(lines: list[str]) -> list[str]:
 
 
 def digest_use_errors(path: str, text: str, sums: dict[str, str]) -> list[str]:
+    lines = escape_lines(text.splitlines())
     errors = [
         f"{path}: {match[0]} can change how a checked download runs"
-        for line in escape_lines(text.splitlines())
+        for line in lines
         for match in WORKFLOW_ESCAPES.finditer(line)
+    ]
+    errors += [
+        f"{path}: {match[2]}: can change how a checked download runs"
+        for match in map(ENVIRONMENT_KEY.match, lines)
+        if match
     ]
     for name in sorted(sums):
         digest = f"{name}_SHA256"

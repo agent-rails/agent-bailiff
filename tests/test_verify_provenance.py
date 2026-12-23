@@ -1325,6 +1325,31 @@ def test_an_escape_in_the_job_or_top_level_of_a_checked_download_is_an_error(tex
     assert error in errors, errors
 
 
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        (
+            TOOL_STEP.replace("  TOOL_VERSION", '  PATH: "${{ github.workspace }}/bin:/usr/bin:/bin"\n  TOOL_VERSION'),
+            "PATH",
+        ),
+        (TOOL_STEP.replace("    steps:\n", "    env:\n      LD_PRELOAD: ./evil.so\n    steps:\n"), "LD_PRELOAD"),
+        (
+            TOOL_STEP.replace("      - run: |\n", '      - env:\n          "BASH_ENV": ./x\n        run: |\n'),
+            "BASH_ENV",
+        ),
+        (TOOL_STEP.replace("      - run: |\n", "      - env:\n          IFS: /\n        run: |\n"), "IFS"),
+    ],
+)
+def test_a_workflow_env_key_that_sets_a_shell_name_in_a_checked_download_job_is_an_error(text, name):
+    _, errors = verify_provenance.workflow_downloads("w.yml", text)
+    assert f"w.yml: {name}: can change how a checked download runs" in errors, errors
+
+
+def test_a_workflow_env_key_that_sets_a_shell_name_in_another_job_is_allowed():
+    text = TOOL_STEP + "  b:\n    env:\n      PATH: /opt/bin:/usr/bin\n    steps:\n      - run: true\n"
+    assert verify_provenance.workflow_downloads("w.yml", text)[1] == []
+
+
 GATEWAY_SUMS = "adapters/agentgateway/agentgateway-v1.8.1.sha256"
 FETCH_GATEWAY = "adapters/agentgateway/scripts/fetch_gateway.sh"
 
