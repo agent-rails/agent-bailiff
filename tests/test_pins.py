@@ -103,7 +103,7 @@ def yaml_entries(text):
     """Read each mapping key's path and value from the YAML subset the workflows use.
 
     Any line outside that subset (flow mappings, quoted or explicit keys, anchors, aliases,
-    tags, a space before a key's colon, tabs, documents) fails, as does a repeated key, so
+    tags, a space before a key's colon, tabs, documents) fails, as does a key repeated in any case, so
     no YAML form can set a key this reader does not see.
     """
     assert text.isascii()
@@ -132,8 +132,8 @@ def yaml_entries(text):
         rest = found["rest"].strip()
         key = found.groupdict().get("key")
         if key is not None:
-            assert key not in seen.setdefault(path, set()), f"repeated key: {line}"
-            seen[path].add(key)
+            assert key.lower() not in seen.setdefault(path, set()), f"repeated key: {line}"
+            seen[path].add(key.lower())
         if key is not None and (not rest or rest.startswith("#")):
             entries.append((path, key, None))
             stack.append((column, key))
@@ -268,6 +268,13 @@ def test_a_widened_token_is_read(old, new, grants):
         (BUILD_JOB, f"{BUILD_JOB}    run: |2\n      x\n", "    run: |2"),
         (TOP_GRANT, f"{TOP_GRANT}---\n", "---"),
         (TOP_GRANT, f"{TOP_GRANT}permissions: write-all\n", "repeated key: permissions: write-all"),
+        (TOP_GRANT, f"{TOP_GRANT}Permissions: write-all\n", "repeated key: Permissions: write-all"),
+        (TOP_GRANT, f"Permissions: write-all\n{TOP_GRANT}", "repeated key: permissions:"),
+        (
+            BUILD_JOB,
+            f"{BUILD_JOB}    Permissions: write-all\n    permissions:\n      contents: read\n",
+            "repeated key:     permissions:",
+        ),
         (BUILD_JOB, f"{BUILD_JOB}  build:\n    permissions: write-all\n", "repeated key:   build:"),
         (
             BUILD_JOB,
@@ -292,6 +299,9 @@ def test_a_widened_token_is_read(old, new, grants):
         "block-indentation-indicator",
         "second-document",
         "repeated-top-level-permissions",
+        "case-variant-permissions-after",
+        "case-variant-permissions-before",
+        "case-variant-job-permissions",
         "repeated-job-id",
         "permissions-under-another-key",
     ],
