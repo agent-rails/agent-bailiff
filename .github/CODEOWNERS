@@ -13,3 +13,9 @@
 /tests/test_proto_vendored.py @voltagebots
 /tests/test_verify_pins.py @voltagebots
 /tests/fixtures/pins/ @voltagebots
+/.github/upstream-signers.toml @voltagebots
+/scripts/verify_provenance.py @voltagebots
+/tests/test_verify_provenance.py @voltagebots
+/adapters/agentgateway/agentgateway-v*.sha256 @voltagebots
+/adapters/agentgateway/scripts/fetch_gateway.sh @voltagebots
+/examples/live-run/package-lock.json @voltagebots

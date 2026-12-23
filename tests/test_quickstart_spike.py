@@ -104,7 +104,12 @@ def stack(binary, workdir, private, state, token, make_decider, make_custodian):
         "readinessAddr": f"127.0.0.1:{readiness}",
     }
     expected = GatewayExpectations(
-        sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+        sockets["decide"],
+        sockets["custodian"],
+        sockets["redactor"],
+        ROUTES.services,
+        frozenset({"Authorization"}),
+        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     assert validate_gateway_config(config, expected) == ()
     gateway = Gateway(binary, config, workdir)

@@ -12,6 +12,7 @@
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
 - [Echo breaker](#echo-breaker)
+- [Upstream hosts](#upstream-hosts)
 
 ## Result size caps
 
@@ -300,3 +301,17 @@ The custodian now refuses releases of a credential after one of its results echo
 ### Rollback
 
 The earlier release ignores the `echo_trips` and `echoed_secrets` tables, so installing it turns enforcement off: a tripped credential is released again and its upstream can reflect it again. Stop the bindings `check-credentials` lists before downgrading, or accept that gap. No data migration is needed. After upgrading again, a trip whose stored secret changed meanwhile clears at the next release; a trip of the same secret stays, and every echoed-secret record still refuses its secret.
+
+## Upstream hosts
+
+check-config now refuses a gateway-bound target whose host no `--upstream-host HOST` or `--stack-host` names, with `gateway-bound service '<name>' targets '<host>', which no --upstream-host or --stack-host names`. Before, a target to any `https` host passed, and the custodian would release the service's credential to it. A catalog service needs neither flag.
+
+- Add `--upstream-host HOST` to every check-config call, once for each host a gateway-bound service targets that `--stack-host` does not name. Use `127.0.0.1` or `::1` for a loopback upstream. With no `--upstream-host` and no `--stack-host`, every gateway-bound target is refused.
+- Each named host must be an ASCII DNS host name or an IP address, such as `mcp.example.com`, `10.0.0.5`, `::1` or `[::1]`, without a scheme, port or path; write an internationalized name in its `xn--` form. check-config exits 1 with `--upstream-host '<name>' must be an ASCII DNS host name or an IP address` for any other value, such as `https://mcp.example.com`, `mcp.example.com:443`, `*` or `127.1`. A label may hold letters, digits, hyphens and underscores, so a Docker service name such as `mcp_server` passes. A name whose last label is all digits or `0x` with hex digits, such as `0x7f000001` or `a.0x1f`, is refused, as is a target to such a host, because a URL parser reads it as an IPv4 address or refuses it; name the address itself, such as `127.0.0.1`.
+- In the quickstart, `gateway-check` passes `--upstream-host ${BAILIFF_UPSTREAM_HOST:-stub-upstream}`. With the bundled stub nothing changes. For any other upstream, set `BAILIFF_UPSTREAM_HOST` in `.env` to the host in the upstream config's `url` before upgrading, such as `BAILIFF_UPSTREAM_HOST=notes.example.com`; otherwise `gateway-check` fails and the gateway does not start. `examples/live-run` passes `--upstream-host 127.0.0.1`.
+
+check-config compares the host only. It does not check the port or the path, and it does not bind a service to its own host: a service may target any host a flag names.
+
+### Rollback
+
+An earlier release refuses `--upstream-host` as an unrecognized argument and exits 2. Drop every `--upstream-host` from check-config calls before rolling back. In the quickstart, the earlier `compose.yaml` does not pass it, and `BAILIFF_UPSTREAM_HOST` in `.env` is then unused.

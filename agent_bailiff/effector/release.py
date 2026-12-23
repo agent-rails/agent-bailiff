@@ -60,6 +60,8 @@ class ReleaseCheck:
                 raise ReleaseRefused("release_replayed")
 
     def claim(self, checked: CheckedCall, now: int) -> None:
+        if now >= checked.release.exp:
+            raise ReleaseRefused("release_expired")
         self.unclaimed(checked, now)
         self._claim(checked.release, now)
 

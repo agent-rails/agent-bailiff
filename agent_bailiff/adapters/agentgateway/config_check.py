@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import urllib.parse
@@ -51,6 +52,12 @@ REMOVE_PATH = "$.mcp.policies.requestHeaderModifier.remove"
 CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
 SESSION_LOG_FIELD = "agentgateway.session"
+HOST_LABEL = re.compile(r"(?!-)[a-z0-9_-]{1,63}(?<!-)")
+NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
+MAX_HOST_NAME = 253
+APPROVED_HOST_FLAGS = {"stack_hosts": "--stack-host", "upstream_hosts": "--upstream-host"}
+MAX_LISTED_KEYS = 10
+MAX_SHOWN_CHARS = 128
 
 REFUSAL_SHAPE = (
     "has(mcp.result.isError) && mcp.result.isError == true"
@@ -79,6 +86,7 @@ class GatewayExpectations:
     credential_headers: frozenset[str]
     effector_services: frozenset[str] = frozenset()
     stack_hosts: frozenset[str] = frozenset()
+    upstream_hosts: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         sockets = (self.decide_socket, self.custodian_socket, self.redactor_socket)
@@ -91,8 +99,8 @@ class GatewayExpectations:
             raise ValueError("services must be a non-empty set of non-empty str")
         if not all(isinstance(item, str) and HEADER_NAME.fullmatch(item) for item in self.credential_headers):
             raise ValueError("credential_headers must be HTTP field names")
-        if not all(isinstance(item, str) and item for item in self.stack_hosts):
-            raise ValueError("stack_hosts must be a set of non-empty str")
+        for field, flag in APPROVED_HOST_FLAGS.items():
+            object.__setattr__(self, field, frozenset(_approved_host(name, flag) for name in getattr(self, field)))
 
 
 def validate_gateway_config(document: object, expected: GatewayExpectations) -> tuple[str, ...]:
@@ -247,6 +255,7 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
     if not isinstance(targets, list):
         problems.append("mcp.targets must be a list")
         return
+    approved_hosts = expected.stack_hosts | expected.upstream_hosts
     seen: dict[str, Mapping[str, Any]] = {}
     for index, target in enumerate(targets):
         if not isinstance(target, dict) or not isinstance(target.get("name"), str):
@@ -254,66 +263,71 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
             continue
         name = target["name"]
         if name in seen:
-            problems.append(f"mcp target {name!r} is defined more than once")
+            problems.append(f"mcp target {_shown(name)} is defined more than once")
         seen[name] = target
-        _only_keys(problems, f"mcp target {name!r}", target, TARGET_KEYS)
+        _only_keys(problems, f"mcp target {_shown(name)}", target, TARGET_KEYS)
         policies = target.get("policies", {})
         if not isinstance(policies, dict):
-            problems.append(f"mcp target {name!r} policies must be an object")
+            problems.append(f"mcp target {_shown(name)} policies must be an object")
         else:
-            _only_keys(problems, f"mcp target {name!r} policies", policies, TARGET_POLICY_KEYS)
+            _only_keys(problems, f"mcp target {_shown(name)} policies", policies, TARGET_POLICY_KEYS)
             if "backendTLS" in policies:
                 _check_backend_tls(problems, name, policies["backendTLS"])
     for name in sorted(set(seen) - expected.services):
         problems.append(
-            f"mcp target {name!r} is not a gateway-bound service; check-config validates the transport "
+            f"mcp target {_shown(name)} is not a gateway-bound service; check-config validates the transport "
             "only of services the routes name, so this target's transport is not checked"
         )
     for service in sorted(expected.services):
         target = seen.get(service)
         if target is None:
-            problems.append(f"gateway-bound service {service!r} has no mcp target")
+            problems.append(f"gateway-bound service {_shown(service)} has no mcp target")
             continue
         transport = [key for key in ("mcp", "sse", "stdio", "openapi") if key in target]
         if transport != ["mcp"] or not isinstance(target["mcp"], dict):
             problems.append(
-                f"gateway-bound service {service!r} must be an HTTP mcp target; "
+                f"gateway-bound service {_shown(service)} must be an HTTP mcp target; "
                 "stdio, sse and openapi upstreams cannot carry the released header"
             )
             continue
-        _only_keys(problems, f"mcp target {service!r} mcp", target["mcp"], HTTP_TARGET_KEYS)
+        _only_keys(problems, f"mcp target {_shown(service)} mcp", target["mcp"], HTTP_TARGET_KEYS)
         try:
             url = _parse_target_host(target["mcp"])
         except ValueError as exc:
-            problems.append(f"mcp target {service!r} is malformed: {exc}")
+            problems.append(f"mcp target {_shown(service)} is malformed: {exc}")
             continue
         host = url.hostname or ""
         if service in expected.effector_services:
             if url.scheme != "http" or host not in LOOPBACK_HOSTS:
                 problems.append(
-                    f"catalog service {service!r} must target the effector over http on {PLAIN_HTTP_HOSTS}; "
+                    f"catalog service {_shown(service)} must target the effector over http on {PLAIN_HTTP_HOSTS}; "
                     "releases and clearances must not leave the host"
                 )
         elif url.scheme != "https" and not allows_plain_http(host):
             problems.append(
-                f"gateway-bound service {service!r} must target https, or http only on {PLAIN_HTTP_HOSTS}; "
+                f"gateway-bound service {_shown(service)} must target https, or http only on {PLAIN_HTTP_HOSTS}; "
                 "a host without a scheme is http, and the released credential must not cross the network in cleartext"
             )
-        elif _is_stack_host(host, expected.stack_hosts) and not _has_backend_root(target):
+        elif _names_host(host, expected.stack_hosts) and not _has_backend_root(target):
             problems.append(
-                f"gateway-bound service {service!r} targets a host in the stack over https and must set "
+                f"gateway-bound service {_shown(service)} targets a host in the stack over https and must set "
                 "policies.backendTLS.root; with the system roots any public CA can vouch for that name"
+            )
+        elif not _names_host(host, approved_hosts):
+            problems.append(
+                f"gateway-bound service {_shown(service)} targets {_shown(host)}, which no --upstream-host or "
+                "--stack-host names; the custodian would release the service's credential to that host"
             )
 
 
 def _check_backend_tls(problems: list[str], name: str, backend_tls: object) -> None:
     if not isinstance(backend_tls, dict):
-        problems.append(f"mcp target {name!r} policies.backendTLS must be an object with a root")
+        problems.append(f"mcp target {_shown(name)} policies.backendTLS must be an object with a root")
         return
-    _only_keys(problems, f"mcp target {name!r} policies.backendTLS", backend_tls, TARGET_TLS_KEYS)
+    _only_keys(problems, f"mcp target {_shown(name)} policies.backendTLS", backend_tls, TARGET_TLS_KEYS)
     root = backend_tls.get("root")
     if not isinstance(root, str) or not root:
-        problems.append(f"mcp target {name!r} policies.backendTLS root must be a non-empty string")
+        problems.append(f"mcp target {_shown(name)} policies.backendTLS root must be a non-empty string")
 
 
 def _parse_target_host(target: Mapping[str, Any]) -> urllib.parse.SplitResult:
@@ -338,8 +352,42 @@ def _is_valid_target_path(path: object) -> bool:
     return isinstance(path, str) and TARGET_PATH.fullmatch(path) is not None
 
 
-def _is_stack_host(host: str, stack_hosts: frozenset[str]) -> bool:
-    return host.rstrip(".") in {name.lower().rstrip(".") for name in stack_hosts}
+def _names_host(host: str, names: frozenset[str]) -> bool:
+    canonical = _canonical_host(host)
+    return canonical is not None and canonical in names
+
+
+def _approved_host(name: object, flag: str) -> str:
+    host = _canonical_host(name) if isinstance(name, str) else None
+    if host is None:
+        raise ValueError(
+            f"{flag} {_shown(name)} must be an ASCII DNS host name or an IP address, without a scheme, port or path; "
+            "write an internationalized host in its IDNA form"
+        )
+    return host
+
+
+def _canonical_host(text: str) -> str | None:
+    if not text.isascii():
+        return None
+    bracketed = text.startswith("[") and text.endswith("]")
+    host = text[1:-1] if bracketed else text.lower().removesuffix(".")
+    try:
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
+        return None
+    if bracketed:
+        return str(address) if isinstance(address, ipaddress.IPv6Address) else None
+    if address is not None:
+        return str(address)
+    labels = host.split(".")
+    if len(host) > MAX_HOST_NAME or not all(HOST_LABEL.fullmatch(label) for label in labels):
+        return None
+    if NUMERIC_LABEL.fullmatch(labels[-1]):
+        return None
+    return host
 
 
 def _has_backend_root(target: Mapping[str, Any]) -> bool:
@@ -486,9 +534,9 @@ def _check_header_filter(problems: list[str], label: str, header_filter: object)
         return
     _only_keys(problems, f"the {label} processor requestHeaders", header_filter, HEADER_FILTER_KEYS)
     names = {name.lower() for name in allowed}
-    extra = sorted(name for name in allowed if name.lower() not in CALL_HEADERS)
+    extra = [name for name in allowed if name.lower() not in CALL_HEADERS]
     if extra:
-        problems.append(f"the {label} processor allowlist forwards headers it must not see: {', '.join(extra)}")
+        problems.append(f"the {label} processor allowlist forwards headers it must not see: {_listed(extra)}")
     missing = sorted(REQUIRED_HEADERS - names)
     if missing:
         problems.append(f"the {label} processor allowlist is missing {', '.join(missing)}")
@@ -496,9 +544,9 @@ def _check_header_filter(problems: list[str], label: str, header_filter: object)
     if not isinstance(disallowed, list) or not all(isinstance(name, str) for name in disallowed):
         problems.append(f"the {label} processor requestHeaders disallowed must be a list of names")
         return
-    dropped = sorted(name for name in disallowed if name.lower() in CALL_HEADERS)
+    dropped = [name for name in disallowed if name.lower() in CALL_HEADERS]
     if dropped:
-        problems.append(f"the {label} processor disallowed list drops chain headers: {', '.join(dropped)}")
+        problems.append(f"the {label} processor disallowed list drops chain headers: {_listed(dropped)}")
 
 
 def _check_header_modifier(problems: list[str], modifier: object, credential_headers: frozenset[str]) -> None:
@@ -511,19 +559,19 @@ def _check_header_modifier(problems: list[str], modifier: object, credential_hea
     ):
         problems.append('mcp.policies.requestHeaderModifier must be exactly {"remove": [header names]}')
         return
-    invalid = sorted(repr(name) for name in remove if not HEADER_NAME.fullmatch(name))
+    invalid = [name for name in remove if not HEADER_NAME.fullmatch(name)]
     if invalid:
         problems.append(
-            f"mcp.policies.requestHeaderModifier remove has entries that are not field names: {', '.join(invalid)}"
+            f"mcp.policies.requestHeaderModifier remove has entries that are not field names: {_listed(invalid)}"
         )
     names = {name.lower() for name in remove}
     required = AGENT_CREDENTIAL_HEADERS | {name.lower() for name in credential_headers}
     missing = sorted(required - names)
     if missing:
         problems.append(f"mcp.policies.requestHeaderModifier remove is missing {', '.join(missing)}")
-    chain = sorted(name for name in names if name.startswith(CHAIN_HEADER_PREFIX) or name == TRACEPARENT_HEADER)
+    chain = [name for name in names if name.startswith(CHAIN_HEADER_PREFIX) or name == TRACEPARENT_HEADER]
     if chain:
-        problems.append(f"mcp.policies.requestHeaderModifier must not remove chain headers: {', '.join(chain)}")
+        problems.append(f"mcp.policies.requestHeaderModifier must not remove chain headers: {_listed(chain)}")
 
 
 def _check_credential_headers(problems: list[str], document: object, headers: frozenset[str]) -> None:
@@ -536,22 +584,34 @@ def _check_credential_headers(problems: list[str], document: object, headers: fr
             continue
         for header, pattern in patterns.items():
             if pattern.search(text):
-                problems.append(f"credential header {header} appears in the gateway config at {path}")
+                problems.append(f"credential header {_shown(header)} appears in the gateway config at {_shown(path)}")
 
 
-def _strings(value: object, path: str) -> Iterator[tuple[str, str]]:
-    if isinstance(value, str):
-        yield path, value
-    elif isinstance(value, dict):
-        for key, inner in value.items():
-            yield path, str(key)
-            yield from _strings(inner, f"{path}.{key}")
-    elif isinstance(value, list):
-        for index, inner in enumerate(value):
-            yield from _strings(inner, f"{path}[{index}]")
+def _strings(document: object, root: str) -> Iterator[tuple[str, str]]:
+    pending: list[tuple[object, str]] = [(document, root)]
+    while pending:
+        value, path = pending.pop()
+        if isinstance(value, str):
+            yield path, value
+        elif isinstance(value, dict):
+            children = [entry for key, inner in value.items() for entry in ((str(key), path), (inner, f"{path}.{key}"))]
+            pending.extend(reversed(children))
+        elif isinstance(value, list):
+            pending.extend(reversed([(inner, f"{path}[{index}]") for index, inner in enumerate(value)]))
 
 
 def _only_keys(problems: list[str], label: str, mapping: Mapping[str, Any], allowed: frozenset[str]) -> None:
-    unknown = sorted(str(key) for key in mapping if key not in allowed)
+    unknown = [str(key) for key in mapping if key not in allowed]
     if unknown:
-        problems.append(f"{label} has keys check-config does not validate: {', '.join(unknown)}")
+        problems.append(f"{label} has keys check-config does not validate: {_listed(unknown)}")
+
+
+def _listed(names: list[str]) -> str:
+    shown = sorted(_shown(name) for name in names)
+    more = f" and {len(shown) - MAX_LISTED_KEYS} more" if len(shown) > MAX_LISTED_KEYS else ""
+    return ", ".join(shown[:MAX_LISTED_KEYS]) + more
+
+
+def _shown(value: object) -> str:
+    text = repr(value)
+    return text if len(text) <= MAX_SHOWN_CHARS else f"{text[:MAX_SHOWN_CHARS]}..."
