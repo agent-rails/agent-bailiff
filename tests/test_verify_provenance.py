@@ -911,6 +911,35 @@ def test_a_url_whose_host_has_an_uppercase_letter_is_refused_for_that_reason(url
     assert str(raised.value) == "must write its host in lowercase"
 
 
+def test_a_url_query_fragment_or_user_never_reaches_the_output(repository, cosign, capsys):
+    step = TOOL_STEP.replace("/tool\n", "/tool?token=SECRET1#SECRET2\n")
+    commit(
+        repository,
+        {
+            ".github/workflows/w.yml": step
+            + '          echo "https://x.example/y?k=SECRET3" "https://SECRET4@x.example"\n',
+            "Dockerfile": f"ADD --checksum=sha256:{NODE} https://u:SECRET5@x.example/r/v1.0/a /a\n",
+            "s.sh": (
+                "set -e\ncurl -o out https://x.example/r/v1.0/a\n"
+                'echo "$SUM  out" | shasum -a 256 -c -\n# https://x.example/d?SECRET6\n'
+            ),
+        },
+    )
+    assert verify_provenance.main(["--root", str(repository), "--mode", "pr", "--base", "HEAD^1"]) == 1
+    output = capsys.readouterr()
+    workflow = UNREAD.replace("w.yml", ".github/workflows/w.yml")
+    assert output.err.splitlines() == [
+        ".github/workflows/w.yml: TOOL: has a comment on the fetch line",
+        f"{workflow}: curl -fsSL -o tool https://github.com/good/repo/releases/download/v${{TOOL_VERSION}}/tool",
+        f'{workflow}: echo "https://x.example/y" "https://<user>@x.example"',
+        ".github/workflows/w.yml: https://github.com/good/repo/releases/download/v1.0/tool: must be an https URL"
+        " with no port, user, query or fragment",
+        "Dockerfile: https://<user>@x.example/r/v1.0/a: must be an https URL with no port, user, query or fragment",
+        "s.sh: an https URL outside the fetch command: https://x.example/d",
+    ]
+    assert "SECRET" not in output.out + output.err
+
+
 def test_a_url_segment_may_use_letters_digits_and_dot_underscore_plus_and_dash():
     url = "https://example.com/r/v1.0/tool_1.0+build-2.tar.gz"
     assert verify_provenance.upstream(url) == ("example.com/r", "v1.0")

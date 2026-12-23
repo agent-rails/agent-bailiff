@@ -196,6 +196,9 @@ BAD_IMAGE_NAME = "cannot read this image name; write a lowercase path under a ho
 ANY_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}", re.IGNORECASE)
 ANY_DIGEST_PATTERN = "@[sS][hH][aA]256:[0-9a-fA-F]{64}"
 ISSUERS = ("https://token.actions.githubusercontent.com", "https://accounts.google.com")
+URL_PARTS = re.compile(
+    r"""(https?://)([^\s/?#"'<>]*@)?([^\s?#"'<>]*)(?:[?#][^\s"'<>]*?(?=:?(?:[\s"'<>]|$)))?""", re.IGNORECASE
+)
 GITHUB_OWNER = r"(?=[A-Za-z0-9-]{1,39}/)[A-Za-z0-9](?:-?[A-Za-z0-9])*"
 GITHUB_REPOSITORY = r"(?!\.+/)(?=[A-Za-z0-9_.-]{1,100}/)[A-Za-z0-9_.-]+"
 WORKFLOW_IDENTITY = re.compile(
@@ -1273,7 +1276,15 @@ def same_checkout(root: Path) -> bool:
     return checker.is_relative_to(target) or target.is_relative_to(checker)
 
 
+def redacted(problem: str) -> str:
+    return URL_PARTS.sub(lambda match: f"{match[1]}{'<user>@' if match[2] else ''}{match[3]}", problem)
+
+
 def verify(root: Path, mode: str, base: str | None, epoch_week: int) -> list[str]:
+    return [redacted(problem) for problem in mode_errors(root, mode, base, epoch_week)]
+
+
+def mode_errors(root: Path, mode: str, base: str | None, epoch_week: int) -> list[str]:
     if mode == "pr" and same_checkout(root):
         return [SAME_CHECKOUT]
     deadline = time.monotonic() + LOOKUP_DEADLINE_SECONDS
