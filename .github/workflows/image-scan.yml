@@ -61,17 +61,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/trivy-cache/db
           key: ${{ steps.key.outputs.key }}
-      - name: Install trivy
+      - name: Download the vulnerability database
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           archive="$RUNNER_TEMP/trivy.tar.gz"
           curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          printf '%s  %s\n' "$TRIVY_SHA256" "$archive" > "$RUNNER_TEMP/trivy.sha256"
-          sha256sum --check --strict "$RUNNER_TEMP/trivy.sha256"
+          echo "${TRIVY_SHA256}  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
-      - name: Download the vulnerability database
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: '"$RUNNER_TEMP/trivy" image --config /dev/null --download-db-only --cache-dir "$RUNNER_TEMP/trivy-cache" --no-progress'
+          "$RUNNER_TEMP/trivy" image --config /dev/null --download-db-only --cache-dir "$RUNNER_TEMP/trivy-cache" --no-progress
       - name: Check the vulnerability database is fresh
         run: |
           metadata="$RUNNER_TEMP/trivy-cache/db/metadata.json"
@@ -109,13 +106,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install trivy
-        run: |
-          archive="$RUNNER_TEMP/trivy.tar.gz"
-          curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          printf '%s  %s\n' "$TRIVY_SHA256" "$archive" > "$RUNNER_TEMP/trivy.sha256"
-          sha256sum --check --strict "$RUNNER_TEMP/trivy.sha256"
-          tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/trivy-cache/db
@@ -162,10 +152,12 @@ jobs:
             dpkg --compare-versions "${status:4}" ge "$SHADOW_FLOOR"
           done
       - name: Scan image
-        run: >-
-          "$RUNNER_TEMP/trivy" image --config /dev/null --secret-config "" --cache-dir "$RUNNER_TEMP/trivy-cache" --skip-db-update --skip-java-db-update
-          --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore.yaml --show-suppressed
-          --exit-code 1 --no-progress "$IMAGE"
+        run: |
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" trivy
+          "$RUNNER_TEMP/trivy" image --config /dev/null --secret-config "" --cache-dir "$RUNNER_TEMP/trivy-cache" --skip-db-update --skip-java-db-update --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore.yaml --show-suppressed --exit-code 1 --no-progress "$IMAGE"
 
   image-scan:
     if: always()
