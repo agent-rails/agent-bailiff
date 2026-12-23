@@ -79,7 +79,7 @@ $ export UPSTREAM=gitea COMPOSE_PROFILES=gitea
 | `agent` | 10006 | Scripted agent on the internal `edge` network only; trusts the install CA for `https://gateway:8080` |
 | `gitea-mcp-spike` | image default | `spike` profile: a second gitea-mcp with a host port and no `upstream` network, for the spike test only |
 | `baseline` | 10003 | `load` profile: calls the upstream directly over https with the credential's header value, read on stdin, for the load test's baseline; it mounts no store |
-| `upstream-check` | 10018 | One-shot before the gateway: sends the configured upstream an uncredentialed MCP 2026-07-28 `tools/list` and checks each route's `headers` against the tools' `x-mcp-header` annotations, as `agent-bailiff routes probe` does; the gateway does not start when it fails |
+| `upstream-check` | 10018 | One-shot before the gateway: sends the configured upstream an uncredentialed MCP 2026-07-28 `tools/list` and checks each route's `headers` against the tools' `x-mcp-header` annotations, as `agent-bailiff routes probe` does; the gateway does not start when it fails; joins the gateway's `upstream` and `egress` networks so it reaches the same upstream |
 | `*-init`, `gateway-init` | per component | One-shot setup; `gateway-init` writes the gateway config with the upstream config's target |
 | `gitea-secret`, `gitea-admin`, `bootstrap`, `credential-put`, `agent-key`, `gitea-task` | per component | `gitea` profile: seed Gitea, check and store its token, issue the walkthrough task |
 | `task-issuer` | 10007 | `operator` profile: `agent-bailiff task issue` into the bind-mounted `BAILIFF_TASK_DIR` (default `./tasks`), which must exist, owned by uid 10007 and not group or other writable |
@@ -124,6 +124,7 @@ Solid lines are networks; dotted lines are a shared namespace, a Unix socket or 
 
 - The upstream MCP servers, `cert-watch`, `baseline` and `gateway` have a network beyond `edge`: `upstream`, which is internal too.
 - The gateway and, on the `github` profile, `github-mcp-tls` also join `egress`, a routable network with no destination filter. github-mcp shares the sidecar's network namespace and needs `egress` to call the GitHub API. For the gateway: Docker publishes a port only for a container on a routable network, and an `https://` upstream needs it.
+- `upstream-check` joins `upstream` and `egress` too, so it reaches any upstream the gateway can. It holds no credential and sends one `tools/list`.
 
 gitea-mcp has no network of its own: it joins `gitea-mcp-tls`'s network namespace and binds `127.0.0.1`, so the other containers on `upstream` reach it only through the sidecar's TLS port. If the sidecar restarts, gitea-mcp is left in the old namespace; recover with `docker compose restart gitea-mcp-tls`, which restarts gitea-mcp after it.
 

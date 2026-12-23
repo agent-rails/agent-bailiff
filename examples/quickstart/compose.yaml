@@ -554,7 +554,7 @@ services:
     <<: [*bailiff, *once]
     user: "10018:10018"
     command: ["/app/quickstart/bootstrap.py", "upstream"]
-    networks: [upstream]
+    networks: [upstream, egress]
     volumes:
       - *upstreams
       - certs-public:/var/lib/bailiff/certs/public:ro

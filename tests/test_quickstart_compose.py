@@ -21,6 +21,7 @@ EGRESS = {
     "gitea-mcp-spike": {"spike"},
     "gateway": {"egress"},
     "github-mcp-tls": {"egress"},
+    "upstream-check": {"egress"},
 }
 PUBLISHED = {"jaeger", "gitea-mcp-spike", "gateway"}
 GATEWAY_IMAGE = re.compile(r"ghcr\.io/agentgateway/agentgateway(:[^@/]+)?(@[^@/]+)?")
@@ -69,7 +70,7 @@ def config():
     return json.loads(result.stdout)
 
 
-def test_only_jaeger_the_spike_the_gateway_and_the_github_sidecar_reach_a_routable_network(config):
+def test_only_jaeger_the_spike_the_gateway_the_upstream_check_and_the_github_sidecar_reach_a_routable_network(config):
     internal = {name for name, network in config["networks"].items() if network.get("internal")}
     routable = {
         name: set(service.get("networks", {})) - internal
@@ -136,13 +137,14 @@ def test_the_gateway_requires_the_upstream_check(config):
     }
 
 
-def test_the_upstream_check_probes_the_configured_upstream_once_on_the_upstream_network(config):
+def test_the_upstream_check_probes_the_configured_upstream_once_on_the_gateway_upstream_networks(config):
     service = config["services"]["upstream-check"]
     assert "profiles" not in service
     assert service["restart"] == "no"
     assert service["command"] == ["/app/quickstart/bootstrap.py", "upstream"]
     assert service["environment"] == config["services"]["decide-init"]["environment"]
-    assert service["networks"].keys() == {"upstream"}
+    assert service["networks"].keys() == {"upstream", "egress"}
+    assert set(service["networks"]) == set(config["services"]["gateway"]["networks"]) - {"edge"}
     assert {(volume["target"], volume["read_only"]) for volume in service["volumes"]} == {
         ("/etc/bailiff/upstreams", True),
         (f"{CERTS}/public", True),
