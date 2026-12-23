@@ -128,14 +128,36 @@ def test_admission_derives_share_and_reserve_from_workers(workers, share, reserv
 
 def test_tenant_counts_report_per_tenant_counts_since_the_last_report():
     now = [100.0]
-    counts = TenantCounts(lambda: now[0], 10.0)
-    assert counts.add("a") == ({"a": 1}, 1)
+    counts = TenantCounts(lambda: now[0], 10.0, 16)
+    assert counts.add("a") == ({"a": 1}, 0, 1)
     now[0] = 101.0
     assert [counts.add(tenant) for tenant in "aba"] == [None, None, None]
     now[0] = 110.0
-    assert counts.add("c") == ({"a": 2, "b": 1, "c": 1}, 5)
+    assert counts.add("c") == ({"a": 2, "b": 1, "c": 1}, 0, 5)
     now[0] = 120.0
-    assert counts.add("b") == ({"b": 1}, 6)
+    assert counts.add("b") == ({"b": 1}, 0, 6)
+
+
+def test_tenant_counts_name_at_least_one_tenant():
+    with pytest.raises(ValueError):
+        TenantCounts(lambda: 0.0, 10.0, 0)
+
+
+def test_tenant_counts_name_at_most_the_first_tenants_and_count_the_rest():
+    now = [100.0]
+    counts = TenantCounts(lambda: now[0], 10.0, 16)
+    counts.add("first")
+    now[0] = 101.0
+    for number in range(10000):
+        assert counts.add(f"tenant-{number}") is None
+        assert len(counts._unreported) <= 16
+    assert counts.add("tenant-3") is None
+    now[0] = 111.0
+    named, others, total = counts.add("tenant-9999")
+    assert named == {f"tenant-{number}": 2 if number == 3 else 1 for number in range(16)}
+    assert (others, total) == (10000 - 16 + 1, 10003)
+    now[0] = 121.0
+    assert counts.add("late") == ({"late": 1}, 0, 10004)
 
 
 POLL = 0.05

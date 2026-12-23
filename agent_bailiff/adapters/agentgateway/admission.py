@@ -44,23 +44,31 @@ class TenantPlaces:
 
 
 class TenantCounts:
-    def __init__(self, clock: Callable[[], float], interval: float) -> None:
+    def __init__(self, clock: Callable[[], float], interval: float, names: int) -> None:
+        if names < 1:
+            raise ValueError(f"names must be at least 1, got {names}")
         self._clock = clock
         self._interval = interval
+        self._names = names
         self._lock = threading.Lock()
         self._total = 0
         self._unreported: Counter[str] = Counter()
+        self._others = 0
         self._reported_at: float | None = None
 
-    def add(self, tenant: str) -> tuple[Counter[str], int] | None:
+    def add(self, tenant: str) -> tuple[Counter[str], int, int] | None:
         with self._lock:
             now = self._clock()
             self._total += 1
-            self._unreported[tenant] += 1
+            if tenant in self._unreported or len(self._unreported) < self._names:
+                self._unreported[tenant] += 1
+            else:
+                self._others += 1
             if self._reported_at is not None and now - self._reported_at < self._interval:
                 return None
-            due = self._unreported, self._total
+            due = self._unreported, self._others, self._total
             self._unreported = Counter()
+            self._others = 0
             self._reported_at = now
         return due
 

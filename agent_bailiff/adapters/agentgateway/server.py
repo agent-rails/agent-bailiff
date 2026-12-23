@@ -42,6 +42,7 @@ ACCEPT_POLL_SECONDS = 0.2
 SCAN_WAIT_POLL_SECONDS = 0.1
 SHED_LOG_INTERVAL_SECONDS = 10.0
 SHED_LOG_TENANTS = 5
+SHED_COUNT_TENANTS = 16
 ACCEPT_BACKOFF_SECONDS = 0.05
 ACCEPT_BACKOFF_CAP_SECONDS = 1.0
 ACCEPT_RETRY_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
@@ -83,7 +84,7 @@ class ResponseAdmission:
         self._places = TenantPlaces(limit, share, min(2 * share, limit))
         self._slots = FairSlots(workers, SCAN_WAIT_POLL_SECONDS)
         self._shed = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
-        self._tenant_shed = TenantCounts(clock, SHED_LOG_INTERVAL_SECONDS)
+        self._tenant_shed = TenantCounts(clock, SHED_LOG_INTERVAL_SECONDS, SHED_COUNT_TENANTS)
         self._abandoned = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
 
     def check_response(self, message: ext_mcp_pb2.McpResponse, context: Any) -> ext_mcp_pb2.McpResponseResult:
@@ -115,17 +116,18 @@ class ResponseAdmission:
         due = self._tenant_shed.add(tenant)
         if due is None:
             return
-        counts, total = due
+        counts, others, total = due
         named = counts.most_common(SHED_LOG_TENANTS)
         more = len(counts) - len(named)
         logger.warning(
             "shed %d response checks of tenants over their share of the %d concurrent check limit after the"
-            " upstream acted since the last report (%d shed since start); per tenant: %s%s",
-            counts.total(),
+            " upstream acted since the last report (%d shed since start); per tenant: %s%s%s",
+            counts.total() + others,
             self._limit,
             total,
             ", ".join(f"{name!r}={count}" for name, count in named),
             f" and {more} more tenants" if more else "",
+            f" and {others} shed of tenants past the first {SHED_COUNT_TENANTS} counted by name" if others else "",
         )
 
     def _record_shed(self) -> None:

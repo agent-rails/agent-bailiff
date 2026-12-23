@@ -588,6 +588,27 @@ def test_tenant_shed_report_counts_per_tenant(caplog):
     ]
 
 
+def test_tenant_shed_report_counts_tenants_past_the_named_ones_together(caplog, monkeypatch):
+    monkeypatch.setattr(server_module, "SHED_COUNT_TENANTS", 3)
+    now = [100.0]
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=16, limit=16, clock=lambda: now[0])
+    held = [AdmissionCall(admission, tenant=tenant) for tenant in "abcdefg" for _ in range(2)]
+    for call in held:
+        assert call.context.asked.wait(5)
+    for at, tenant in [(0, "a"), (1, "a"), (1, "b"), (1, "a"), (2, "c"), (2, "d"), (2, "e"), (2, "f"), (10, "g")]:
+        now[0] = 100.0 + at
+        shed(admission, tenant)
+    redactor.release.set()
+    for call in held:
+        call.join()
+    assert caplog.records[-1].getMessage() == (
+        "shed 8 response checks of tenants over their share of the 16 concurrent check limit after the upstream"
+        " acted since the last report (9 shed since start); per tenant: 'a'=2, 'b'=1, 'c'=1"
+        " and 4 shed of tenants past the first 3 counted by name"
+    )
+
+
 class LeavingAtGrant(FakeContext):
     def __init__(self, admission, tenant):
         super().__init__()
