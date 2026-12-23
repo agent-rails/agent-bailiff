@@ -495,12 +495,13 @@ def test_a_literal_identity_is_passed_unchanged(repository, cosign):
 
 
 def test_a_head_identity_that_looks_like_a_flag_stays_inside_its_flag_value(repository, cosign):
-    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(GATEWAY_IDENTITY, "--output-file@x.example")})
+    signed_python = f'[image."{PYTHON_IMAGE}"]\nissuer = "{ACTIONS}"\nidentity = "--output-file@x.example"\n'
+    commit(
+        repository,
+        {verify_provenance.POLICY: SIGNED_IMAGE + PAUSE + signed_python + UNSIGNED.replace(f'"{PYTHON_IMAGE}", ', "")},
+    )
     assert pull_request(repository) == []
-    assert cosign.argv() == [
-        verify_argv(GATEWAY_V181, ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
-        verify_argv("--output-file@x.example", ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
-    ]
+    assert cosign.argv() == [verify_argv("--output-file@x.example", ACTIONS, f"python@sha256:{NODE}")]
 
 
 def test_cosign_sees_only_path_and_home(repository, cosign, monkeypatch):
@@ -564,16 +565,44 @@ def test_unchanged_pins_under_an_unchanged_policy_make_no_cosign_call(repository
     assert cosign.calls() == []
 
 
-def test_a_renamed_signer_identity_in_head_is_checked_against_both_identities(repository, cosign):
-    renamed = GATEWAY_IDENTITY.replace("release.yml", "renamed.yml")
-    cosign.install({"renamed.yml": 12})
-    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(GATEWAY_IDENTITY, renamed)})
-    head = renamed.replace("{tag}", "v1.8.1")
-    assert pull_request(repository) == [f"{GATEWAY_PIN}: no signature by {head} ({ACTIONS}): cosign exit 12"]
-    assert cosign.argv() == [
-        verify_argv(GATEWAY_V181, ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
-        verify_argv(head, ACTIONS, f"{GATEWAY}@sha256:{NODE}"),
-    ]
+SIGNER_CHANGES = [
+    (GATEWAY_IDENTITY, GATEWAY_IDENTITY.replace("release.yml", "renamed.yml")),
+    (
+        f'issuer = "{ACTIONS}"\nidentity = "{GATEWAY_IDENTITY}"',
+        f'issuer = "{GOOGLE}"\nidentity = "{GATEWAY_IDENTITY}"',
+    ),
+]
+SIGNER_CHANGED = "a signed upstream cannot change its issuer or identity in a pull request; owner bypass"
+FLIPPED = "a signed upstream cannot become unsigned in a pull request; owner bypass"
+GATEWAY_UNSIGNED = PAUSE + UNSIGNED.replace(BUSYBOX, f'{BUSYBOX}, "{GATEWAY}"')
+
+
+@pytest.mark.parametrize("change", SIGNER_CHANGES)
+def test_a_changed_signer_in_head_is_refused_without_a_cosign_call(repository, cosign, change):
+    commit(repository, {verify_provenance.POLICY: POLICY_TEXT.replace(*change)})
+    assert pull_request(repository) == [f"{GATEWAY_PIN}: {SIGNER_CHANGED}"]
+    assert cosign.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("policy", "problem"),
+    [
+        (GATEWAY_UNSIGNED, FLIPPED),
+        (POLICY_TEXT.replace(*SIGNER_CHANGES[0]), SIGNER_CHANGED),
+        (POLICY_TEXT.replace(*SIGNER_CHANGES[1]), SIGNER_CHANGED),
+    ],
+)
+def test_a_signed_entry_with_no_pin_cannot_be_loosened_in_a_pull_request(repository, cosign, policy, problem):
+    commit(repository, {"compose.yaml": "services: {}\n"})
+    commit(repository, {verify_provenance.POLICY: policy})
+    assert pull_request(repository) == [f"image {GATEWAY}: {problem}"]
+    assert cosign.calls() == []
+
+
+def test_a_signed_entry_with_no_pin_can_be_removed_in_a_pull_request(repository, cosign):
+    commit(repository, {"compose.yaml": "services: {}\n"})
+    commit(repository, {verify_provenance.POLICY: PAUSE + UNSIGNED})
+    assert pull_request(repository) == []
 
 
 def test_an_unsigned_upstream_that_head_marks_signed_is_checked_against_the_head_identity(repository, cosign):
@@ -591,13 +620,11 @@ def test_a_signed_image_marked_unsigned_in_head_fails_without_a_probe(repository
     commit(
         repository,
         {
-            verify_provenance.POLICY: PAUSE + UNSIGNED.replace(BUSYBOX, f'{BUSYBOX}, "{GATEWAY}"'),
+            verify_provenance.POLICY: GATEWAY_UNSIGNED,
             "compose.yaml": f"services:\n  gateway:\n    image: {GATEWAY}:v1.8.1@sha256:{ARBITRARY}\n",
         },
     )
-    assert pull_request(repository) == [
-        f"{GATEWAY}:v1.8.1@sha256:{ARBITRARY}: a signed upstream cannot become unsigned in a pull request; owner bypass"
-    ]
+    assert pull_request(repository) == [f"{GATEWAY}:v1.8.1@sha256:{ARBITRARY}: {FLIPPED}"]
     assert cosign.calls() == []
 
 

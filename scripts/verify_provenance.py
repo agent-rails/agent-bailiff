@@ -1113,8 +1113,14 @@ def blob_errors(download: Download, entry: Signed, deadline: float) -> list[str]
         return signature_errors(str(download), identity, entry.issuer, code, stderr)
 
 
-def flip_errors(item: Item) -> list[str]:
-    return [f"{item}: a signed upstream cannot become unsigned in a pull request; owner bypass"]
+def entry_change(base: Entry | None, head: Entry | None) -> str | None:
+    if not isinstance(base, Signed):
+        return None
+    if isinstance(head, Unsigned):
+        return "a signed upstream cannot become unsigned in a pull request; owner bypass"
+    if isinstance(head, Signed) and (head.issuer, head.identity) != (base.issuer, base.identity):
+        return "a signed upstream cannot change its issuer or identity in a pull request; owner bypass"
+    return None
 
 
 def check(item: Item, entry: Entry, deadline: float) -> list[str]:
@@ -1132,8 +1138,8 @@ def pull_request_errors(item: Item, base: Entry | None, head: Entry | None, dead
         return [f"{item}: no entry in the {'base' if base is None else 'head'} signer policy"]
     if base == head:
         return check(item, base, deadline)
-    if isinstance(base, Signed) and isinstance(head, Unsigned):
-        return flip_errors(item)
+    if change := entry_change(base, head):
+        return [f"{item}: {change}"]
     return check(item, base, deadline) + check(item, head, deadline)
 
 
@@ -1152,6 +1158,12 @@ def dropped_errors(base_found: Found, found: Found, policy: Policy) -> list[str]
         for kind, name in dropped
         if isinstance(policy.get((kind, name)), Signed)
     ]
+
+
+def policy_errors(found: Found, base: Policy, head: Policy) -> list[str]:
+    pinned = {key(item) for _, item in found}
+    changes = ((name, entry_change(entry, head.get(name))) for name, entry in sorted(base.items()))
+    return [f"{kind} {name}: {change}" for (kind, name), change in changes if change and (kind, name) not in pinned]
 
 
 def run_checks(jobs: list[Job]) -> list[str]:
@@ -1175,7 +1187,7 @@ def pull_request_mode_errors(root: Path, base: str, found: Found, policy: Policy
         (key(item)[0], partial(pull_request_errors, item, policy.get(key(item)), head.get(key(item)), deadline))
         for item in targets(found, base_found, policy, head)
     ]
-    return run_checks(jobs) + dropped_errors(base_found, found, policy)
+    return run_checks(jobs) + dropped_errors(base_found, found, policy) + policy_errors(found, policy, head)
 
 
 def rotation(images: list[Pin], epoch_week: int) -> list[Pin]:
