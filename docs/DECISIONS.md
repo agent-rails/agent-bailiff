@@ -42,6 +42,8 @@ Contents:
 | D26 | [A bounded wait on the credential store](#d26-a-bounded-wait-on-the-credential-store) |
 | D27 | [Response admission: claim, then size, then slot](#d27-response-admission-claim-then-size-then-slot) |
 | D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
+| D29 | [Scan call results in worker processes](#d29-scan-call-results-in-worker-processes) |
+| D30 | [Per-tenant response admission and in-flight byte share](#d30-per-tenant-response-admission-and-in-flight-byte-share) |
 
 ## Credits
 
@@ -555,7 +557,7 @@ Results beyond the 16 slots are shed after the upstream acted; each has already 
 
 ### Not goals
 
-- Fairness between tenants. Admission is one budget of 16 for all tenants, so one tenant's slow scans can shed another tenant's results. A per-tenant share was planned and dropped: in the planning bench of 2026-11-29, with real scans, the noisy tenant never held more than one slot at a time, so the share did not bind, and the victim's refusals came from gRPC's concurrent-call limit before the handler ran. A bench through agentgateway on 2026-12-02 timed each stage of a call ([AGENTGATEWAY.md](AGENTGATEWAY.md#credential-echo-redaction)): as deployed, the victim's delay lay between the upstream writing its answer and the redactor's handler starting, the last mark recorded for each lost victim call was the upstream's write, and the handler's 16-slot limit shed nothing, so a share of 4 or more of those slots would not have bound. Where the results were lost was not traced. With the relay bypassed the noisy tenant filled all 16 slots in one of three runs, so a per-tenant share is not ruled out there; it stays open on #150.
+- Fairness between tenants, superseded by D30. A per-tenant share was first planned and dropped: in the planning bench of 2026-11-29, with real scans, the noisy tenant never held more than one slot at a time, so the share did not bind, and the victim's refusals came from gRPC's concurrent-call limit before the handler ran. A bench through agentgateway on 2026-12-02 timed each stage of a call ([AGENTGATEWAY.md](AGENTGATEWAY.md#credential-echo-redaction)): as deployed, the victim's delay lay between the upstream writing its answer and the redactor's handler starting, the last mark recorded for each lost victim call was the upstream's write, and the handler's 16-slot limit shed nothing, so a share of 4 or more of those slots would not have bound. Where the results were lost was not traced. With the relay bypassed the noisy tenant filled all 16 slots in one of three runs, so a per-tenant share was not ruled out there. Later arms whose noisy results stall or crash the scan worker showed one tenant's results shedding another's at the 16 places (D30), which adds the share.
 - A docket record for a shed or abandoned result. The entry is freed, the shed and abandon counts are logged at most once every 10 seconds, and the docket gets no entry naming the operation. The client reports `OutcomeUnknown`.
 - A docket record for every unmatched result. The record is best-effort: a result refused while 4 records are being written leaves no entry naming its operation, and because a clean result writes no entry either, the docket cannot show which released calls were refused this way. The count line and the client's `OutcomeUnknown` are the only traces.
 - Bounding a hung docket sink. A refusal's append runs on the calling thread before the refusal returns. A sink that does not answer holds up to 4 unmatched records, up to 32 input `response_oversize` records, which are appended before admission, and every scan-path refusal, and with them the scan workers. The docket client's timeout (5 seconds by default) applies to each blocking socket call and is not a deadline for an append: an append connects, sends and reads in a loop, fetches the head first when it has none and again after a chain refusal, and waits for one client lock with no timeout. A sink that keeps answering slowly, and the queue on the lock, therefore have no overall bound.
@@ -644,13 +646,13 @@ What a lying worker can do: given a truthful first reply, a lying table can only
 
 In the two-tenant bench with the credential echoed in every noisy result (macOS, 2026-12-09, 4 workers, through the relay, 6 runs per arm, 3 of them interleaved), the victim's release p99 was 123 to 746 ms after against 723 to 1,540 ms before, and lower after in each interleaved pair; the noisy tenant completed 83 to 419 results per run after against 30 to 159 before. The noisy scan p50 did not move consistently (176 to 1,219 ms after, 384 to 1,300 ms before). The host load average was 13 to 123, so these runs are not comparable with the tables above, and no arm met the bar.
 
-At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted (#150). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load; a per-binding breaker is #259.
+At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted, the echoing tenant's first once it is past its share (D30). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load; a per-binding breaker is #259.
 
 The splice does work for each string it replaces, so a result where every string holds an echo costs more than one echo among many strings. On a 2 MiB array of 74,898 strings (macOS, 2026-12-09, host load average 12 to 13, best of 7, 3 runs each), the splice took 194 to 196 ms with an echo in every string against 93 ms for the earlier rewrite, and 36 ms with one echo against 67 to 68 ms. Profiling showed most of the first spent searching each echoed string again for every form after the count had found it. The splice now searches the joined strings once and marks each string from those matches, which brought it to 150 to 151 ms with an echo in every string, still slower than the earlier rewrite's 94 ms, and 57 ms with one echo, against 71 ms, after the scan for the opening quote. Its heap peak with an echo in every string rose from 36 to 40 MiB. No bound or cutoff is set for the number of echoed strings; that is the owner's decision. These figures are from macOS only; Docker was not answering on the host, so there is no Linux measurement.
 
 ### Not goals
 
-- Fairness between tenants (#150).
+- Fairness between tenants beyond the shares in D30.
 - A per-binding echo circuit breaker (#259); it changes D20's contract.
 
 ### Rejected
@@ -660,6 +662,60 @@ More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2
 ### Revisit when
 
 A sandbox or separate uid for the workers is available in the deployment targets (#260).
+
+## D30. Per-tenant response admission and in-flight byte share
+
+### Decision
+
+Decided 2026-12-16 under owner delegation (#272).
+
+Response admission keeps D27's order and its 16 places, and shares the places by the tenant of the in-flight entry the result claimed (`admission.TenantPlaces`). Each tenant has a share K = 16 // `response_workers` (4 at the default 4). A tenant holding fewer than K places is admitted while any place is free; a tenant at or above K is admitted only while that leaves a reserve of min(2K, 16) places free. A call the share refuses is shed with `RESOURCE_EXHAUSTED` and the detail `response check limit for the tenant reached`, and counted in its own warning, at most once every 10 seconds, naming up to five tenants with their counts. The count map holds at most 16 tenants.
+
+A freed scan slot goes to the waiting call whose tenant holds the fewest slots, ties broken by the tenant's most recent grant (a tenant with none goes first), then by arrival (`admission.FairSlots`). A call checks that its caller still waits before each wait and again at the grant; one whose caller has gone gives the slot back and is aborted `CANCELLED` without a scan. Waiters are woken on each release and poll every 0.1 s.
+
+Each tenant also has a share of `inflight_max_bytes`: `inflight_max_bytes` x `inflight_per_tenant` // `inflight_max`, 1 MiB at the defaults. A release over it is refused as `inflight_full` before the upstream acts. `put-credential` refuses a credential longer than the share, `check-credentials` reports a stored one, and `CredentialStore.put` refuses a secret over 64 KiB. The custodian warns at start when the share is 0 or not below `inflight_max_bytes`.
+
+No config key is added. gRPC's limit of 32 concurrent calls on the redactor stays (see Why). Upgrade and rollback are in [UPGRADE.md](UPGRADE.md#per-tenant-response-admission).
+
+### Why
+
+With one budget, a tenant whose results stall or crash the scan worker held every place and scan slot, and other tenants' results were shed after their upstreams acted. Measured 2026-12-23 through agentgateway (`tests/test_redactor_gateway_load_bench.py`, tenant arms), one run per arm on macOS arm64 with 10 cores while other work held the host's load average between 14 and 270, so these are observations, not bounds. The victim ran 2 clients with 64 KiB results; each noisy tenant ran 20 clients whose results stall a scan worker until its 5 s deadline, unless named otherwise. Victim calls: ok of all, shed, and p99.
+
+| Arm | One budget | Places (K and reserve) | Places and least-held slots |
+|---|---|---|---|
+| one stalling tenant | 5 of 615, 607 shed, 9.8 s | 11 of 13, 0 shed, 10.1 s | 21 of 21, 0 shed, 5.1 s |
+| two stalling tenants | 1 of 321, 318 shed | 14 of 14, 0 shed, 10.1 s | 16 of 16, 0 shed, 6.7 s |
+| three stalling tenants | 1 of 144, 140 shed | 9 of 12, 0 shed, 10.1 s | 30 of 30, 0 shed, 5.6 s |
+| eight stalling tenants | 1 of 78, 77 shed | 1 of 79, 78 shed | 3 of 81, 78 shed |
+| one crashing tenant | 16 of 25, 8 shed, 8.3 s | 242 of 242, 0.84 s | 255 of 255, 0.93 s |
+| 4 workers, borrower and one within its share | 4 of 622, 616 shed | 11 of 14, 0 shed, 10.2 s | 19 of 19, 0 shed, 5.2 s |
+| 8 workers, borrower and one within its share | 12 of 409, 396 shed | 22 of 22, 0 shed | 38 of 38, 0 shed, 5.9 s |
+| 8 workers, borrower and two within their share | 10 of 702, 692 shed | 21 of 82, 61 shed | 37 of 74, 37 shed |
+
+The calls missing from "ok" with 0 shed were abandoned by the gateway at its 10 s timeout while they waited for a scan slot; least-held hand-off removed them. Normal load with 4 tenants of 4 clients and 8 of 2, and one tenant of 8 to 32 clients at 4 and 16 workers, shed nothing.
+
+The share is fixed by `response_workers`, not by the number of active tenants: a share of 16 // (active + 1) shed 69% of attempts at normal load in a model with places idle. Borrowing keeps a lone tenant's throughput: without it a lone tenant lost 76% of its calls at 8 workers and 92% at 16 in a scaled-time harness. The reserve is two shares because one borrower plus one tenant within its share then still leave a victim its whole share; a reserve of one share lost 83 of 97 victim calls at 8 workers in the same harness.
+
+The byte share follows the sizing in [ADOPT.md](ADOPT.md#sizing-the-in-flight-bounds): a config with `inflight_max_bytes` at least `inflight_max` x the largest header value never meets it before the entry count. Before, one tenant with 16 KiB header values filled the 8 MiB map with 512 entries and refused every tenant.
+
+gRPC's 32-call limit refuses a call before the handler, tenant-blind and unlogged, and such a call keeps its in-flight entry until `inflight_ttl`. Raising it to 64 was planned only if 32 lost victim calls there, and only within half the quickstart custodian's limits (`pids_limit` 128, memory 768 MiB). With the handler at 16, in a fresh container per arm (`test_redactor_grpc_core_limit_apart_from_admission`, 2026-12-23, one run per arm, same loaded host), no victim call that ran upstream lacked a handler mark at 32, 64 or 128, beside 64 noisy clients with results just under 2 MiB or 20 stalling clients. At 32 the custodian container peaked at 61 pids and 296 MiB, so the limit stays at 32.
+
+### Not goals
+
+- Latency. A victim call can wait for one stalled scan, up to 5 s, before it gets a slot, since a slot is not taken back from a running scan.
+- Isolation at `response_workers` 1, where the share is all 16 places; the start warning says so.
+- A promise beyond the arithmetic: a tenant within its share keeps it against two other tenants when one borrows, and against 16 // K - 1 others when none borrows. With a borrower and two tenants within their share at 8 workers the victim lost half its calls, and with `response_workers` or more noisy tenants (eight at 4 workers) it lost nearly all.
+- Loss before the handler: in agentgateway, the relay and gRPC's queue (#287).
+- A distinct signal for a shed. The agent sees the same `-32603` for every shed (#92); the warnings are the operator's signal.
+- A per-tenant charge for scan worker restarts. A crashing tenant's restarts are bounded by its places and slots; a per-pool restart budget measured worse (#228).
+
+### Rejected
+
+Weighted fair queuing or deficit round robin in front of admission (a queue holds gRPC threads, and no measurement showed the counts insufficient); a semaphore per tenant (a registry with unbounded keys); a fixed share without borrowing, a reserve of one share, and an adaptive share (Why); a new config key for the share or the reserve (every existing config would fail to load); refusing at start a byte share under 64 KiB (refuses configs that follow ADOPT.md and work); a distinct JSON-RPC code for a shed (an upstream can forge it, #92).
+
+### Revisit when
+
+The victim loses calls in the stall arms with places and least-held slots in place (weighted queuing); a victim's first call waits near the gateway's 10 s timeout for a slot (a per-tenant cap on scan slots); a crashing tenant harms the victim (a restart charge); gRPC's limit loses victim calls before the handler (raise it, within the custodian's `pids_limit` and memory limit).
 
 ## Deferred
 
