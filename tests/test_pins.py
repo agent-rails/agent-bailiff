@@ -90,6 +90,59 @@ def test_workflow_token_is_read_only_and_credentials_are_not_persisted(workflow)
     assert text.count("persist-credentials: false") == text.count("actions/checkout@")
 
 
+JOB_GRANTS = {
+    ("release.yml", "attest"): ["contents: read", "id-token: write", "attestations: write"],
+    ("release.yml", "verify"): ["contents: read", "attestations: read"],
+    ("release.yml", "publish"): ["id-token: write"],
+}
+
+
+def job_grants(name, text):
+    grants = {}
+    job = None
+    lines = text.split("\njobs:\n", 1)[1].splitlines()
+    for index, line in enumerate(lines):
+        if re.fullmatch(r"  [a-z][a-z0-9-]*:", line):
+            job = line.strip().removesuffix(":")
+        found = re.fullmatch(r"( +)permissions:(.*)", line)
+        if not found:
+            continue
+        depth = len(found.group(1))
+        block = [found.group(2).strip()] if found.group(2).strip() else []
+        for following in lines[index + 1 :]:
+            if len(following) - len(following.lstrip()) <= depth:
+                break
+            block.append(following.strip())
+        grants[(name, job)] = block
+    return grants
+
+
+def test_only_the_release_attest_verify_and_publish_jobs_widen_the_token():
+    grants = {key: value for path in WORKFLOWS for key, value in job_grants(path.name, path.read_text()).items()}
+    assert grants == JOB_GRANTS
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        "    permissions:\n      id-token: write\n",
+        "    permissions: write-all\n",
+        "    permissions:\n      contents: write\n",
+    ],
+)
+def test_a_widened_token_in_any_other_job_is_found(job):
+    text = f"permissions:\n  contents: read\n\njobs:\n  release-build:\n    runs-on: ubuntu-latest\n{job}    steps:\n"
+    assert list(job_grants("ci.yml", text)) == [("ci.yml", "release-build")]
+
+
+def test_only_the_release_workflow_signs_or_publishes():
+    for path in WORKFLOWS:
+        text = path.read_text()
+        assert "uv publish" not in text and "twine" not in text, path.name
+        if path != RELEASE:
+            assert "pypa/gh-action-pypi-publish" not in text and "actions/attest" not in text, path.name
+
+
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
 def test_every_setup_uv_requires_a_checksum(workflow):
     text = workflow.read_text()
