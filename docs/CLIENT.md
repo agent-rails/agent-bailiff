@@ -1,4 +1,4 @@
-# Agent-side client (contract v1)
+# Agent-side client (contract v2)
 
 `agent_bailiff.client.BailiffClient` signs and sends an agent's `tools/call` through agentgateway. It holds the agent's key and chain, never a service credential. It imports neither the gateway adapter, gRPC nor protobuf.
 
@@ -14,7 +14,7 @@ outcome = client.call("gitea", "get_me", {})
 - Gateway url: `https` to any host, or `http` only to `127.0.0.1` or `[::1]`. The client raises `ValueError` for any other `http` host and for a url with a non-ASCII character, user info, a query, a fragment, whitespace, a control character, a backslash, or an empty, zero or out-of-range port. The stdio proxy applies the same check at startup. A service name such as `gateway` is refused over `http`: an absent name falls through to the host resolver, so the name does not fix the peer. `localhost` is refused over `http` too, since the client resolves it after the check.
 - `cafile`: a CA file the gateway's certificate must chain to, used instead of the system roots. `proxy tools` and `proxy run` take it as `--gateway-ca`. It needs an `https` url, and a missing or unreadable file raises at construction. A certificate it does not verify, such as one from another CA, for another name or expired, raises `ssl.SSLCertVerificationError` on the first request, before any proof header is sent, and is not retried. The quickstart gateway serves TLS with its install CA; copy `ca.pem` out with `docker compose cp` (see the quickstart README, Certificates).
 - Routes are the same `agent_bailiff.routes.ToolRoutes` the gateway adapter reads. `prepare(service, name, arguments)` maps the call to its scope `tool` and `resource`, and raises `ValueError` before signing for an unrouted tool, or for arguments the route refuses: outside the schema of a catalog route, or schema arguments of a route document that are missing or not identifiers.
-- A route document (`ToolRoutes.from_document`) lists routes with exactly `service`, `name`, `tool` and `resource`, and optionally `schema`: a list of `{"name": ..., "kind": "identifier"}` items naming each `{placeholder}` in `resource` once; each placeholder must be a whole `/`-separated segment. An identifier is `[A-Za-z0-9_][A-Za-z0-9._-]{0,99}`, so it cannot be `.`, `..` or contain `/`, and the filled resource must be a valid scope entry (at most 128 characters). The client raises `ValueError` for a call that fails these checks; the gateway refuses it with `malformed_request`. Only schema arguments are checked; any other argument passes to the upstream unchecked. A document route cannot route a `k8s.*` tool; those come from the effector catalog, whose routes refuse any argument outside their schema.
+- A route document (`ToolRoutes.from_document`) lists routes with exactly `service`, `name`, `tool` and `resource`, and optionally `schema` and `headers`. `schema` is a list of `{"name": ..., "kind": "identifier"}` items naming each `{placeholder}` in `resource` once; each placeholder must be a whole `/`-separated segment. An identifier is `[A-Za-z0-9_][A-Za-z0-9._-]{0,99}`, so it cannot be `.`, `..` or contain `/`, and the filled resource must be a valid scope entry (at most 128 characters). The client raises `ValueError` for a call that fails these checks; the gateway refuses it with `malformed_request`. Only schema arguments are checked; any other argument passes to the upstream unchecked. `headers` maps schema arguments to header names (`[A-Za-z0-9-]{1,64}`, each once ignoring case); the custodian sets `mcp-param-<header>` from those arguments on a released call, and the client sends none of them. A document route cannot route a `k8s.*` tool; those come from the effector catalog, whose routes refuse any argument outside their schema.
 
   ```json
   {"service": "gitea", "name": "list_issues", "tool": "gitea.issues.list",
@@ -26,11 +26,11 @@ outcome = client.call("gitea", "get_me", {})
 - Scope resource grants must be exact or end at `/*`, and tool grants exact or end at `.*`. Decide refuses a call whose root or any link scope holds any other pattern, such as `gitea/repos/acme-*` or `gitea.issues_*`, with `unbounded_scope`, even when the leaf is exact; the custodian refuses such a chain on release, `task issue` refuses such a scope, and the custodian refuses to load a binding with such a resource. `/*` covers every resource below that segment; resources compare byte for byte, so `Demo` is not `demo`. `.*` is a string prefix, not a segment: `x.*` covers every valid tool id after `x.`, including `x.a_b`, `x.a/b`, `x.a-b`, `x.a:b` and `x.a.b`.
 - Nonce: 16 random bytes, hex. Each `prepare` makes a new nonce, so each prepared call is a new operation.
 - Leaf proof: signed by the holder key over the last record in the chain, with `audience` set to the decider id, `iat` from the client clock, and `request_digest` = `request_digest(tool, resource, arguments, nonce)` (`agent_bailiff/decide/identity.py`).
-- Headers: `x-bailiff-task-root`, `x-bailiff-leaf-proof`, `x-bailiff-nonce`, `traceparent`, and `x-bailiff-links` (comma-joined) when the holder is a delegate.
+- Headers: `mcp-protocol-version: 2026-07-28`, `mcp-method: tools/call`, `mcp-name` set to the tool name, `x-bailiff-task-root`, `x-bailiff-leaf-proof`, `x-bailiff-nonce`, `traceparent`, and `x-bailiff-links` (comma-joined) when the holder is a delegate.
 - `traceparent`: W3C version `00`, generated with random non-zero trace and parent ids, or supplied by the caller and validated. The gateway adapter treats an all-zero id as absent.
-- Body: one JSON-RPC `tools/call` request, compact JSON with sorted keys.
+- Body: one JSON-RPC `tools/call` request, compact JSON with sorted keys. `params._meta` carries `io.modelcontextprotocol/protocolVersion` (`2026-07-28`), `io.modelcontextprotocol/clientCapabilities` (`{}`) and `io.modelcontextprotocol/clientInfo` (`agent-bailiff-client`, version `1`).
 - `Holder` rejects a key that is not the subject of the last record in the chain.
-- Golden vectors: `tests/vectors/client-v1.json` (root holder and delegated holder). `tests/test_client.py` checks that the client produces them and that the gateway adapter reads them back to the same tool, resource, arguments, links, trace id and request digest.
+- Golden vectors: `tests/vectors/client-v2.json` (root holder and delegated holder). `tests/test_client.py` checks that the client produces them and that the gateway adapter reads them back to the same tool, resource, arguments, links, trace id and request digest.
 
 ## Delegating to a sub-agent
 
@@ -46,12 +46,12 @@ sub_agent = BailiffClient(url, Holder(task_root, links, sub_agent_key, decider_i
 - `issued_at` comes from the client clock. Decide refuses a link issued more than 5 s (`CLOCK_SKEW_SECONDS`) ahead of its own clock, so keep the client clock within that of decide's.
 - Every link travels in one request header, about 690 characters per link with a one-permission scope; a larger scope makes each link larger. One link passed through agentgateway v1.7.0 and v1.8.1 in the Kubernetes live run ([results](../examples/live-run/README.md#delegation), 2026-12-09). Depth 2 and above was not tested through the gateway, and proxy header limits on the path were not checked.
 
-## Session
+## Protocol
 
-- MCP Streamable HTTP. `initialize` offers `2025-11-25` and accepts `2025-11-25` or `2025-06-18`; any other version fails with `GatewayError`. agentgateway v1.7.0 and v1.8.1 (rmcp 3.9) negotiate `2025-11-25`.
-- After `initialize` the client sends `notifications/initialized`, then sends `MCP-Protocol-Version` on every request, and `Mcp-Session-Id` when the gateway returned one.
-- HTTP 404 on a request that carried a session id ends the session. The next use initializes again after a jittered delay. A `tools/call` that got the 404 returns `OutcomeUnknown("session_expired")` and is not resent; `tools/list` initializes again and retries once.
-- `initialize`, `notifications/initialized` and `tools/list` retry up to 3 attempts with full-jitter backoff (0.2 s base, 2 s cap) on a transport error or HTTP 429, 502, 503 or 504. `tools/call` is never retried.
+- MCP Streamable HTTP at protocol `2026-07-28`, which has no `initialize` and no session. The client sends no `initialize`, `notifications/initialized` or `Mcp-Session-Id`. Every request is a POST carrying `mcp-protocol-version: 2026-07-28`, an `mcp-method` header naming its method and the `_meta` keys above; a `tools/call` also carries `mcp-name`.
+- A gateway running a checked config answers a request without exactly one `mcp-protocol-version: 2026-07-28` header with 403 before decide or the upstream sees it (see [AGENTGATEWAY.md](AGENTGATEWAY.md#mcp-protocol-version)). An older client therefore cannot reach the upstream through it.
+- If `tools/list` gets JSON-RPC error `-32022` (unsupported protocol version), `GatewayError` names the versions the error's `data.supported` lists. A `tools/call` answered that way is `OutcomeUnknown`: `http_<status>` on a non-200 status, `jsonrpc_error_-32022` on 200.
+- `tools/list` retries up to 3 attempts with full-jitter backoff (0.2 s base, 2 s cap) on a transport error or HTTP 429, 502, 503 or 504. It follows `nextCursor` for at most 10 pages and 4 MiB in total, and raises `GatewayError` on a repeated or empty cursor, a duplicate tool name or a page without a tool list. `tools/call` is never retried; a transport failure on it is `OutcomeUnknown("transport: <error type>")`.
 - One keep-alive connection. A client is used only by the thread that created it.
 
 ## Outcomes of `send` and `call`
@@ -61,7 +61,7 @@ sub_agent = BailiffClient(url, Holder(task_root, links, sub_agent_key, decider_i
 | `Result(result)` | The upstream answered. `is_error` is the MCP tool-error flag. Where the upstream echoed the released credential, the result holds `[redacted by agent-bailiff]` instead. |
 | `Refused(reason)` | The gateway refused the call (`REFUSAL_REASONS`) and did not forward it upstream. |
 | `NeedsApproval()` | The gateway refused the call with `needs_approval`: the policy requires a human. The call was not forwarded upstream. |
-| `OutcomeUnknown(detail)` | Timeout, dropped connection, oversized or non-UTF-8 response, response id not matching the request, non-200 status, JSON-RPC error (including an upstream answer the refusal guard rejected and a result the redactor refused with a `response_*` reason) or expired session. The credential may have been released and the target may have acted. |
+| `OutcomeUnknown(detail)` | Timeout, dropped connection, oversized or non-UTF-8 response, response id not matching the request, non-200 status, JSON-RPC error (including an upstream answer the refusal guard rejected and a result the redactor refused with a `response_*` reason) or a result whose `resultType` is `input_required` or unknown. The credential may have been released and the target may have acted. |
 
 - `Refused` and `NeedsApproval` carry `action` and `retryable`, fixed per reason by `refusal_action`, so an agent knows what to do next without parsing the reason:
   - `retry_later` (`retryable` true): `docket_unavailable`, `ledger_unavailable`, `internal_error`. A component was unavailable and the gateway did not forward the call; a later call may pass. Budget for the refused attempt may already be spent: decide refuses with `docket_unavailable` after it reserved and issued the operation, and its `ledger_unavailable` does not say how far the reservation got. A retry is a new operation with a new nonce and spends budget again, so bound retries and back off.
@@ -79,11 +79,11 @@ sub_agent = BailiffClient(url, Holder(task_root, links, sub_agent_key, decider_i
 - A non-200 status after the gateway forwarded the call, such as an upstream rejecting the released credential, is `OutcomeUnknown`.
 - An `OutcomeUnknown` from a `response_*` refusal means the upstream ran the call and may have acted; only its result was withheld. The custodian tries to record the refusal in the docket; some cases are only logged (see AGENTGATEWAY.md). Reconcile against the target before going on, and do not retry a call that is not idempotent.
 - After `OutcomeUnknown`, do not assume the call failed. Preparing the call again is a new operation with a new nonce and spends budget again.
-- `GatewayError` is raised only by session setup and `tools/list`.
+- `GatewayError` is raised only by `tools/list`.
 
 ## Limits
 
 - Responses are capped at 4 MiB. `timeout` (default 30 s) bounds each socket operation while connecting, sending, and reading headers or a JSON body. An event-stream response must deliver its result within `timeout` after its headers arrive.
 - Event streams: empty-data events (such as a priming event) and messages for other ids are skipped. A stream that ends before the result is `OutcomeUnknown`; the client does not resume with `GET` and `Last-Event-ID`.
 - A `PreparedCall` is sent at most once. Its `headers` and `body` stay readable, which is how the quickstart's replay scenario captures and resends a call.
-- Not in v1: event-stream resumption, tool-name prefixes from a multi-target gateway, approval resubmission, outcome reconciliation by op_id.
+- Not in v2: event-stream resumption, tool-name prefixes from a multi-target gateway, approval resubmission, outcome reconciliation by op_id.
