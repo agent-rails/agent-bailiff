@@ -22,6 +22,7 @@ MAX_PAGES = 10
 READ_CHUNK_BYTES = 64 * 1024
 RETRY_START = 0.1
 RETRY_CAP = 2.0
+NOT_READY_REASONS = frozenset({"http_502", "http_503", "http_504"})
 DEFAULT_PROBE_SECONDS = 30.0
 MAX_PROBE_SECONDS = 600.0
 
@@ -56,7 +57,7 @@ def list_tools_modern(url: str, cafile: str | None, deadline: float) -> list[dic
     params: dict[str, Any] = {}
     received = 0
     for page_number in range(1, MAX_PAGES + 1):
-        result, size = target.list_page(page_number, params, deadline, MAX_TOOLS_BYTES - received)
+        result, size = list_page_when_ready(target, page_number, params, deadline, MAX_TOOLS_BYTES - received)
         received += size
         page = result.get("tools")
         if not isinstance(page, list) or not all(isinstance(tool, dict) for tool in page):
@@ -146,6 +147,26 @@ class Target:
         if self._context is not None:
             return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._context)
         return http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+
+
+def list_page_when_ready(
+    target: Target, request_id: int, params: dict[str, Any], deadline: float, limit: int
+) -> tuple[dict[str, Any], int]:
+    delay = RETRY_START
+    while True:
+        try:
+            return target.list_page(request_id, params, deadline, limit)
+        except UpstreamProbeFailed as failure:
+            if failure.reason not in NOT_READY_REASONS:
+                raise
+            last = failure
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise last
+        time.sleep(min(delay, remaining))
+        if time.monotonic() >= deadline:
+            raise last
+        delay = min(delay * 2, RETRY_CAP)
 
 
 def set_remaining(sock: socket.socket | None, deadline: float) -> None:
