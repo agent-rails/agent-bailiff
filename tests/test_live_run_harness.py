@@ -141,6 +141,7 @@ def test_the_gateway_document_passes_check_config_with_the_body_limit(tmp_path):
         redactor_socket=deployment.sockets["redactor"],
         services=frozenset({"ops"}),
         credential_headers=frozenset({run.CREDENTIAL_HEADER}),
+        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     assert validate_gateway_config(document, expected) == ()
 
