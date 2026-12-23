@@ -81,7 +81,7 @@ from agent_bailiff.adapters.agentgateway.server import (
     response_server,
 )
 from agent_bailiff.client import Holder
-from agent_bailiff.client.contract import prepare_call
+from agent_bailiff.client.contract import METHOD_HEADER, NAME_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION, prepare_call
 from agent_bailiff.custodian import (
     BindingTable,
     ClaimsStore,
@@ -121,6 +121,12 @@ DISK_RESERVE_BYTES = 1024**3
 PLAN_BYTES_MARGIN = 1.1
 FD_RESERVE = 64
 FDS_PER_CLIENT = 2
+LEGACY_PROTOCOL = "2025-11-25"
+PROTOCOLS = (LEGACY_PROTOCOL, PROTOCOL_VERSION)
+MODERN_HEADERS = frozenset({PROTOCOL_HEADER, METHOD_HEADER, NAME_HEADER})
+PROTOCOL = os.environ.get("AGENT_BAILIFF_PREDECIDE_PROTOCOL", LEGACY_PROTOCOL)
+if PROTOCOL not in PROTOCOLS:
+    raise ValueError(f"AGENT_BAILIFF_PREDECIDE_PROTOCOL must be one of {PROTOCOLS}, not {PROTOCOL!r}")
 
 bench = pytest.mark.skipif(
     os.environ.get("AGENT_BAILIFF_TEST_PREDECIDE_BENCH") != "1"
@@ -527,7 +533,14 @@ def client_holder(group, name):
     return Holder(root.encode(), (), AGENT_KEY, DECIDER_ID)
 
 
-def request_line(holder, name, number):
+def legacy_request(headers, body):
+    message = json.loads(body)
+    del message["params"]["_meta"]
+    legacy_headers = {key: value for key, value in headers.items() if key not in MODERN_HEADERS}
+    return legacy_headers, json.dumps(message, separators=(",", ":"), sort_keys=True)
+
+
+def request_line(holder, name, number, protocol):
     ticket = f"{name}-{number}"
     prepared = prepare_call(
         holder,
@@ -539,15 +552,18 @@ def request_line(holder, name, number):
         now=NOW,
         token_bytes=os.urandom,
     )
-    request = {"ticket": ticket, "headers": dict(prepared.headers), "body": prepared.body.decode()}
+    headers, body = dict(prepared.headers), prepared.body.decode()
+    if protocol == LEGACY_PROTOCOL:
+        headers, body = legacy_request(headers, body)
+    request = {"ticket": ticket, "headers": headers, "body": body}
     return json.dumps(request) + "\n"
 
 
-def write_client_requests(path, group, name, count):
+def write_client_requests(path, group, name, count, protocol):
     holder = client_holder(group, name)
     with path.open("w") as requests:
         for number in range(count):
-            requests.write(request_line(holder, name, number))
+            requests.write(request_line(holder, name, number, protocol))
 
 
 def free_disk(directory):
@@ -558,8 +574,8 @@ def descriptor_limit():
     return resource.getrlimit(resource.RLIMIT_NOFILE)[1]
 
 
-def check_plan_fits(directory, seconds, groups):
-    line_bytes = len(request_line(client_holder(groups[0], "sample"), "sample", 0).encode())
+def check_plan_fits(directory, seconds, groups, protocol):
+    line_bytes = len(request_line(client_holder(groups[0], "sample"), "sample", 0, protocol).encode())
     clients = sum(group["clients"] for group in groups)
     requests = sum(group["clients"] * requests_per_client(group, seconds) for group in groups)
     plan_bytes = math.ceil(requests * line_bytes * PLAN_BYTES_MARGIN)
@@ -578,8 +594,8 @@ def check_plan_fits(directory, seconds, groups):
     )
 
 
-def write_plan(directory, url, tag, seconds, groups):
-    check_plan_fits(directory, seconds, groups)
+def write_plan(directory, url, tag, seconds, groups, protocol):
+    check_plan_fits(directory, seconds, groups, protocol)
     plan = {"url": url, "seconds": seconds, "groups": []}
     for group in groups:
         count = requests_per_client(group, seconds)
@@ -587,7 +603,7 @@ def write_plan(directory, url, tag, seconds, groups):
         for index in range(group["clients"]):
             name = f"{group['name']}-{tag}-{index}"
             path = directory / f"{name}.jsonl"
-            write_client_requests(path, group, name, count)
+            write_client_requests(path, group, name, count, protocol)
             paths.append(str(path))
         plan["groups"].append({"name": group["name"], "pause_s": group["pause"], "clients": paths})
     plan_path = directory / "plan.json"
@@ -595,13 +611,13 @@ def write_plan(directory, url, tag, seconds, groups):
     return plan_path
 
 
-def run_native(native, directory, url, tag, seconds, groups, pgid):
+def run_native(native, directory, url, tag, seconds, groups, pgid, protocol):
     plan_directory = directory / f"plan-{tag}"
     plan_directory.mkdir(mode=0o700)
     out_path = directory / f"out-{tag}.json"
-    plan_path = write_plan(plan_directory, url, tag, seconds, groups)
+    plan_path = write_plan(plan_directory, url, tag, seconds, groups, protocol)
     subprocess.run(
-        [native, "load", "-plan", plan_path, "-out", out_path],
+        [native, "load", "-plan", plan_path, "-out", out_path, "-protocol", protocol],
         check=True,
         timeout=seconds + LOAD_GRACE_SECONDS,
         process_group=pgid,
@@ -634,6 +650,7 @@ def summarize_group(group, out, marks):
         for value in (span_ms(out["client"][ticket][1], marks.get(ticket, {}).get("decide_in")) for ticket in answered)
         if value is not None
     ]
+    response_bytes = [out["bytes"][ticket] for ticket in answered]
     outcomes = Counter(label for _ticket, label, _elapsed in calls)
     return {
         "calls": len(calls),
@@ -649,6 +666,8 @@ def summarize_group(group, out, marks):
         "write_to_decide_submit_calls": len(to_submit),
         "write_to_decide_handler_p50_ms": percentile(to_handler, 50),
         "write_to_decide_handler_p99_ms": percentile(to_handler, 99),
+        "response_bytes_p50": percentile(response_bytes, 50),
+        "response_bytes_p99": percentile(response_bytes, 99),
         "clients_out_of_requests": out["exhausted"].get(group["name"], 0),
     }
 
@@ -717,7 +736,7 @@ def write_session_summary():
     records = [
         json.loads(path.read_text()) for path in sorted(BENCHMARKS.glob(f"predecide-bench-{SESSION}-run-*.local.json"))
     ]
-    summary = {"session": SESSION, "runs": len(records), "table": summarize_session(records)}
+    summary = {"session": SESSION, "protocol": PROTOCOL, "runs": len(records), "table": summarize_session(records)}
     (BENCHMARKS / f"predecide-bench-{SESSION}-summary.local.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
@@ -794,7 +813,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
             decide.send("take")
             receive(decide, decide_process, CHILD_REPLY_SECONDS)
             load_before = os.getloadavg()
-            out = run_native(native, workdir, url, f"{phase}{run}", seconds, groups, group.pgid)
+            out = run_native(native, workdir, url, f"{phase}{run}", seconds, groups, group.pgid, PROTOCOL)
             executions = upstream.take()
             custodian.send("drain")
             drained = receive(custodian, custodian_process, CHILD_REPLY_SECONDS)
@@ -830,6 +849,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
         "go": go_version(),
         "agentgateway": test_agentgateway_e2e.VERSION,
         "run": run,
+        "protocol": PROTOCOL,
         "decide_workers": server_module.DEFAULT_WORKERS,
         "response_workers": DEFAULT_RESPONSE_WORKERS,
         "noisy_clients": NOISY_CLIENTS,

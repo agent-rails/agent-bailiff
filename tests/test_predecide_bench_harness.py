@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections import namedtuple
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import predecide_bench_janitor
@@ -17,6 +18,7 @@ import pytest
 import test_predecide_bench
 from test_predecide_bench import (
     GO_DIRECTORY,
+    LEGACY_PROTOCOL,
     MAX_PLAN_BYTES,
     MIN_CALL_SECONDS,
     MIN_VICTIM_RESULTS,
@@ -36,6 +38,7 @@ from test_predecide_bench import (
 from test_redactor_gateway_load_bench import NOISY, VICTIM
 
 from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_config
+from agent_bailiff.client.contract import PROTOCOL_VERSION, request_meta
 from agent_bailiff.custodian import scan_workers as scan_workers_module
 from agent_bailiff.custodian.scan_workers import ScanWorkers
 
@@ -233,7 +236,12 @@ def test_the_summary_reports_success_rate_and_latency_over_every_attempt():
         ["victim-a-0-2", "result", 20.0],
         ["victim-a-0-3", "unknown:transport", 60000.0],
     ]
-    out = {"calls": {"victim": calls}, "client": {ticket: [1, 2, 3] for ticket, _, _ in calls}, "exhausted": {}}
+    out = {
+        "calls": {"victim": calls},
+        "client": {ticket: [1, 2, 3] for ticket, _, _ in calls},
+        "bytes": {ticket: size for (ticket, _, _), size in zip(calls, [100, 0, 300, 0], strict=True)},
+        "exhausted": {},
+    }
 
     summary = summarize_group(VICTIM, out, {})
 
@@ -242,6 +250,7 @@ def test_the_summary_reports_success_rate_and_latency_over_every_attempt():
     assert summary["success_rate"] == 0.5
     assert summary["end_to_end_p50_ms"] == 15.0
     assert summary["all_attempts_p50_ms"] == 510.0
+    assert summary["response_bytes_p50"] == 200.0
 
 
 def test_a_phase_that_meets_every_gate_has_none_unmet():
@@ -274,7 +283,7 @@ def test_each_client_gets_more_requests_than_it_can_send_in_the_phase(seconds):
 def test_the_plan_streams_each_client_s_requests_one_per_line(tmp_path):
     victim = dict(VICTIM, pause=0.05)
 
-    plan = json.loads(write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [victim]).read_text())
+    plan = json.loads(write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [victim], LEGACY_PROTOCOL).read_text())
 
     assert plan["seconds"] == 0.2
     [group] = plan["groups"]
@@ -287,6 +296,34 @@ def test_the_plan_streams_each_client_s_requests_one_per_line(tmp_path):
         assert all(set(request) == {"ticket", "headers", "body"} for request in requests)
         tickets += [request["ticket"] for request in requests]
     assert len(set(tickets)) == len(tickets)
+
+
+def plan_requests(tmp_path, protocol):
+    plan = json.loads(
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, pause=0.05)], protocol).read_text()
+    )
+    return [json.loads(line) for path in plan["groups"][0]["clients"] for line in Path(path).read_text().splitlines()]
+
+
+def test_the_legacy_plan_sends_no_modern_meta_or_headers(tmp_path):
+    requests = plan_requests(tmp_path, LEGACY_PROTOCOL)
+
+    for request in requests:
+        assert not {"mcp-protocol-version", "mcp-method", "mcp-name"} & set(request["headers"])
+        assert set(json.loads(request["body"])["params"]) == {"name", "arguments"}
+
+
+def test_the_modern_plan_sends_the_protocol_meta_and_mcp_headers(tmp_path):
+    requests = plan_requests(tmp_path, PROTOCOL_VERSION)
+
+    for request in requests:
+        headers = request["headers"]
+        assert (headers["mcp-protocol-version"], headers["mcp-method"], headers["mcp-name"]) == (
+            PROTOCOL_VERSION,
+            "tools/call",
+            "create_ticket",
+        )
+        assert json.loads(request["body"])["params"]["_meta"] == request_meta()
 
 
 @pytest.mark.parametrize("output", ["", "PORT 12", "PORT " + "9" * 200])
@@ -663,7 +700,7 @@ def test_a_plan_over_the_byte_cap_is_refused_before_any_file_is_written(tmp_path
     monkeypatch.setattr(test_predecide_bench, "MAX_PLAN_BYTES", 1024)
 
     with pytest.raises(AssertionError, match="byte cap"):
-        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, pause=0.05)])
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, pause=0.05)], LEGACY_PROTOCOL)
 
     assert list(tmp_path.iterdir()) == []
 
@@ -672,7 +709,7 @@ def test_a_plan_the_disk_cannot_hold_is_refused_before_any_file_is_written(tmp_p
     monkeypatch.setattr(test_predecide_bench, "free_disk", lambda directory: 1)
 
     with pytest.raises(AssertionError, match="must stay free"):
-        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, pause=0.05)])
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, pause=0.05)], LEGACY_PROTOCOL)
 
     assert list(tmp_path.iterdir()) == []
 
@@ -682,7 +719,7 @@ def test_a_plan_with_more_clients_than_descriptors_is_refused_before_any_file_is
     noisy = dict(NOISY, pause=0, clients=64)
 
     with pytest.raises(AssertionError, match="descriptors"):
-        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [noisy])
+        write_plan(tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [noisy], LEGACY_PROTOCOL)
 
     assert list(tmp_path.iterdir()) == []
 
@@ -693,9 +730,10 @@ def test_the_bench_s_own_load_fits_and_ten_times_the_clients_and_seconds_does_no
     victim = dict(VICTIM, pause=0.05)
     noisy = dict(NOISY, pause=0)
 
-    check_plan_fits(tmp_path, 45, [victim, noisy])
-    with pytest.raises(AssertionError, match="byte cap"):
-        check_plan_fits(tmp_path, 450, [dict(victim, clients=20), dict(noisy, clients=640)])
+    for protocol in (LEGACY_PROTOCOL, PROTOCOL_VERSION):
+        check_plan_fits(tmp_path, 45, [victim, noisy], protocol)
+        with pytest.raises(AssertionError, match="byte cap"):
+            check_plan_fits(tmp_path, 450, [dict(victim, clients=20), dict(noisy, clients=640)], protocol)
 
     assert MAX_PLAN_BYTES == 1024**3
 
@@ -717,10 +755,118 @@ def native(tmp_path_factory):
     return build_native(tmp_path_factory.mktemp("nativeload"))
 
 
-@pytest.mark.skipif(
+needs_go = pytest.mark.skipif(
     os.environ.get("AGENT_BAILIFF_TEST_GO") != "1" and not go_satisfies_the_module(),
     reason="needs a Go toolchain that satisfies benchmarks/nativeload/go.mod, or AGENT_BAILIFF_TEST_GO=1 to require it",
 )
+
+
+class RecordingUpstream(BaseHTTPRequestHandler):
+    def do_POST(self):
+        message = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.received.append((message, {key.lower(): value for key, value in self.headers.items()}))
+        if "id" not in message:
+            self.send_response(202)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        result = {"content": [{"type": "text", "text": "done"}]}
+        if message["method"] == "initialize":
+            result = {
+                "protocolVersion": LEGACY_PROTOCOL,
+                "capabilities": {},
+                "serverInfo": {"name": "t", "version": "1"},
+            }
+        body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        if message["method"] == "initialize":
+            self.send_header("mcp-session-id", "session-1")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+def run_load(native, tmp_path, protocol):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RecordingUpstream)
+    server.received = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/mcp"
+        plan = write_plan(tmp_path, url, "t", 0.3, [dict(VICTIM, clients=1, pause=0.05)], protocol)
+        out_path = tmp_path / "out.json"
+        subprocess.run(
+            [native, "load", "-plan", plan, "-out", out_path, "-protocol", protocol], check=True, timeout=EXIT_SECONDS
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    return server.received, json.loads(out_path.read_text())
+
+
+def answered_bytes(out):
+    done = {"jsonrpc": "2.0", "id": 0, "result": {"content": [{"type": "text", "text": "done"}]}}
+    return {ticket: size - len(json.dumps(done)) for ticket, size in out["bytes"].items()}
+
+
+@needs_go
+def test_the_legacy_load_client_opens_a_session_before_its_calls(native, tmp_path):
+    received, out = run_load(native, tmp_path, LEGACY_PROTOCOL)
+
+    methods = [message["method"] for message, _headers in received]
+    assert methods[:3] == ["initialize", "notifications/initialized", "tools/list"]
+    assert set(methods[3:]) == {"tools/call"}
+    for message, headers in received[3:]:
+        assert (headers["mcp-protocol-version"], headers["mcp-session-id"]) == (LEGACY_PROTOCOL, "session-1")
+        assert "mcp-method" not in headers
+        assert "_meta" not in message["params"]
+    assert out["failures"] == []
+    assert {label for _ticket, label, _elapsed in out["calls"]["victim"]} == {"result"}
+    assert set(out["bytes"]) == {ticket for ticket, _label, _elapsed in out["calls"]["victim"]}
+    assert all(0 <= extra < 10 for extra in answered_bytes(out).values())
+
+
+@needs_go
+def test_the_modern_load_client_sends_no_initialize_and_no_session(native, tmp_path):
+    received, out = run_load(native, tmp_path, PROTOCOL_VERSION)
+
+    methods = [message["method"] for message, _headers in received]
+    assert methods[0] == "tools/list"
+    assert set(methods[1:]) == {"tools/call"}
+    for message, headers in received:
+        assert headers["mcp-protocol-version"] == PROTOCOL_VERSION
+        assert headers["mcp-method"] == message["method"]
+        assert "mcp-session-id" not in headers
+        assert message["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == PROTOCOL_VERSION
+    assert out["failures"] == []
+    assert {label for _ticket, label, _elapsed in out["calls"]["victim"]} == {"result"}
+    assert all(0 <= extra < 10 for extra in answered_bytes(out).values())
+
+
+@needs_go
+def test_the_load_client_refuses_an_unknown_protocol(native, tmp_path):
+    plan = write_plan(
+        tmp_path, "http://127.0.0.1:1/mcp", "t", 0.2, [dict(VICTIM, clients=1, pause=0.05)], LEGACY_PROTOCOL
+    )
+
+    exited = subprocess.run(
+        [native, "load", "-plan", plan, "-out", tmp_path / "out.json", "-protocol", "2025-06-18"],
+        capture_output=True,
+        text=True,
+        timeout=EXIT_SECONDS,
+    )
+
+    assert exited.returncode == 2
+    assert "-protocol must be 2025-11-25 or 2026-07-28" in exited.stderr
+    assert not (tmp_path / "out.json").exists()
+
+
+@needs_go
 def test_the_upstream_drops_a_client_that_stops_reading_its_response(native, tmp_path):
     size = 32 * MIB
     (tmp_path / "victim.json").write_text(json.dumps({"x": "a" * size}))
