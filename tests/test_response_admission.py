@@ -139,17 +139,33 @@ def test_tenant_counts_report_per_tenant_counts_since_the_last_report():
 
 
 POLL = 0.05
+WAITER_SECONDS = 5
+started_waiters = []
+
+
+@pytest.fixture(autouse=True)
+def waiters_exit():
+    started_waiters.clear()
+    yield
+    for waiter in started_waiters:
+        waiter.thread.join(WAITER_SECONDS + 1)
+    stuck = [waiter.tenant for waiter in started_waiters if waiter.thread.is_alive()]
+    started_waiters.clear()
+    assert stuck == []
 
 
 class Waiter:
     def __init__(self, slots, tenant, wanted=None):
         self.slots = slots
         self.tenant = tenant
-        self.wanted = wanted or (lambda: True)
+        deadline = time.monotonic() + WAITER_SECONDS
+        chosen = wanted or (lambda: True)
+        self.wanted = lambda: time.monotonic() < deadline and chosen()
         self.result = None
         self.error = None
         self.done = threading.Event()
-        self.thread = threading.Thread(target=self._run)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        started_waiters.append(self)
         self.thread.start()
 
     def _run(self):
