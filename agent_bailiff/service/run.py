@@ -268,8 +268,22 @@ def _recheck_the_stored_secret(
 ) -> None:
     try:
         _refuse_an_echoed_secret(settings, store, key[0], value)
-    except BaseException:
-        removed = store.delete_generation(*key, generation)
+    except BaseException as error:
+        try:
+            removed = store.delete_generation(*key, generation)
+        except Exception as failure:
+            logger.error(
+                "the secret put-credential stored for tenant %r credential %r target %r was echoed while it was stored "
+                "or could not be checked after (%s), and removing it failed (%s); it may still be stored",
+                *key,
+                _describe_error(error),
+                _describe_error(failure),
+            )
+            raise EchoedSecret(
+                f"the secret was echoed while it was stored or could not be checked after ({_describe_error(error)}), "
+                f"and removing it failed ({_describe_error(failure)}); it may still be stored as credential "
+                f"{key[1]!r} for target {key[2]!r}, so rotate it at the provider and delete it by hand"
+            ) from failure
         logger.error(
             "the secret put-credential stored for tenant %r credential %r target %r was echoed while it was stored "
             "or could not be checked after; %s",
@@ -277,6 +291,10 @@ def _recheck_the_stored_secret(
             "it was removed and nothing is stored for it now" if removed else "another secret has replaced it",
         )
         raise
+
+
+def _describe_error(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
 
 
 def _refuse_an_echoed_secret(settings: CustodianSettings, store: CredentialStore, tenant: str, value: str) -> None:

@@ -1554,6 +1554,39 @@ def test_put_credential_removes_a_secret_echoed_while_it_was_stored(
     ) in [record.getMessage() for record in caplog.records]
 
 
+def test_put_credential_reports_a_secret_echoed_while_it_was_stored_that_it_could_not_remove(
+    deployment, capsys, caplog, monkeypatch
+):
+    store_bound(deployment, SECRET)
+    real = CredentialStore.put
+
+    def put_then_race(store, *args, **options):
+        generation = real(store, *args, **options)
+        burn_racing(deployment)
+        return generation
+
+    def delete_generation(store, *args):
+        raise OSError("disk I/O error")
+
+    monkeypatch.setattr(CredentialStore, "put", put_then_race)
+    monkeypatch.setattr(CredentialStore, "delete_generation", delete_generation)
+    with caplog.at_level(logging.ERROR, logger=run.__name__):
+        assert put_bound_credential(deployment, RACING_SECRET, "deploy-api") == cli.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (
+        "put-credential refused: the secret was echoed while it was stored or could not be checked after "
+        "(EchoedSecret: the secret was echoed by an upstream (entry alert-1) and is retired; rotate it at the "
+        "provider and store a new secret), and removing it failed (OSError: disk I/O error); it may still be "
+        "stored as credential 'deploy-api' for target 't', so rotate it at the provider and delete it by hand"
+    ) in captured.err
+    assert RACING_SECRET.decode() not in captured.err + caplog.text
+    assert stored_ids(deployment) == ["deploy-api", "deploy-api"]
+    [message] = [record.getMessage() for record in caplog.records if "removing it failed" in record.getMessage()]
+    assert "EchoedSecret: the secret was echoed by an upstream" in message
+    assert "OSError: disk I/O error" in message
+
+
 def test_put_credential_keeps_a_secret_another_put_replaced_before_the_recheck(deployment, capsys, monkeypatch):
     store_bound(deployment, SECRET)
     real = CredentialStore.put
