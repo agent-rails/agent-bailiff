@@ -602,10 +602,15 @@ def pin_check_repository(tmp_path, *parents):
     return tip, merge
 
 
+CHECKOUT_COMMIT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 FAKE_GH = """import os, subprocess, sys
 args = sys.argv[1:]
 with open(os.environ["GH_FAKE_LOG"], "a") as log:
     print(*args, file=log)
+if args[:2] == ["api", "--include"]:
+    assert args[2:] == ["repos/actions/checkout/git/ref/tags/v7.0.1"], args
+    print('HTTP/2.0 200 OK\\n\\n{"object": {"type": "commit", "sha": "3d3c42e5aac5ba805825da76410c181273ba90b1"}}')
+    sys.exit(0)
 prefix = "repos/agent-rails/agent-bailiff/compare/"
 assert args[0] == "api" and args[1].startswith(prefix) and args[2:] == ["--jq", ".status"], args
 base, head = args[1].removeprefix(prefix).split("...")
@@ -757,6 +762,37 @@ def test_a_depth_2_checkout_asks_github_whether_the_first_parent_is_on_main(tmp_
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
     assert gh_calls(tmp_path) == [f"api repos/agent-rails/agent-bailiff/compare/{tip}...refs/heads/main --jq .status"]
+
+
+def commit_checkout_pin(repo, verifier, sha, message):
+    (repo / "scripts").mkdir(exist_ok=True)
+    (repo / "scripts" / "verify_pins.py").write_text(verifier)
+    workflows = repo / ".github" / "workflows"
+    workflows.mkdir(parents=True, exist_ok=True)
+    (workflows / "ci.yml").write_text(
+        f"on: push\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@{sha} # v7.0.1\n"
+    )
+    pin_check_git(repo, "add", "--all")
+    pin_check_git(repo, "commit", "--quiet", "--no-gpg-sign", "--message", message)
+    return pin_check_git(repo, "rev-parse", "HEAD")
+
+
+def test_a_pull_request_that_makes_its_own_verifier_pass_still_fails_on_a_wrong_pin(tmp_path):
+    repo = tmp_path / "pr"
+    repo.mkdir()
+    pin_check_git(repo, "init", "--quiet", "--initial-branch", "main")
+    verifier = (ROOT / "scripts" / "verify_pins.py").read_text()
+    tip = commit_checkout_pin(repo, verifier, CHECKOUT_COMMIT, "main")
+    pin_check_git(repo, "checkout", "--quiet", "-b", "feature")
+    wrong = "a" * 40
+    head = commit_checkout_pin(repo, "import sys\nsys.exit(0)\n", wrong, "always pass")
+    tree = pin_check_git(repo, "rev-parse", f"{head}^{{tree}}")
+    merge = pin_check_git(repo, "commit-tree", tree, "-p", tip, "-p", head, "-m", "merge")
+    pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
+    result = run_pin_check(tmp_path, "pull_request", repo)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"actions/checkout@{wrong} # v7.0.1: v7.0.1 resolves to {CHECKOUT_COMMIT}" in result.stderr
+    assert "api --include repos/actions/checkout/git/ref/tags/v7.0.1" in gh_calls(tmp_path)
 
 
 CODEOWNERS = ROOT / ".github" / "CODEOWNERS"
