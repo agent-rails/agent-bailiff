@@ -1300,22 +1300,29 @@ def test_a_retry_after_that_would_pass_the_deadline_fails_the_audit_at_once():
 
 
 class TimeoutRecordingApi(FakeApi):
-    def __init__(self, manifests):
+    def __init__(self, manifests, throttled=0):
         super().__init__(manifests)
+        self.throttled = throttled
         self.timeouts = []
-        self.ends = []
+        self.calls = 0
+
+    def monotonic(self):
+        return 1000.0 + self.calls / 1000
 
     def request(self, method, path, headers, body, timeout=None, deadline=None):
         self.timeouts.append(timeout)
-        self.ends.append(time.monotonic() + timeout)
-        time.sleep(0.001)
+        self.calls += 1
+        if method == "POST" and self.throttled:
+            self.throttled -= 1
+            raise Throttled(None)
         return super().request(method, path, headers, body)
 
 
-def test_every_request_gets_the_time_left_as_its_socket_timeout():
+@pytest.mark.parametrize("throttled", [0, 3])
+def test_every_request_gets_the_time_left_as_its_socket_timeout(monkeypatch, fast_retries, throttled):
     manifests = manifests_in("webhook-ns")
-    api = TimeoutRecordingApi(manifests)
-    started = time.monotonic()
+    api = TimeoutRecordingApi(manifests, throttled)
+    monkeypatch.setattr(audit_module, "time", types.SimpleNamespace(monotonic=api.monotonic))
     WebhookAudit(
         api,
         AUDIT_TOKEN,
@@ -1329,11 +1336,8 @@ def test_every_request_gets_the_time_left_as_its_socket_timeout():
         clock=lambda: NOW,
     ).check()
     assert len(api.timeouts) > 100
-    assert time.monotonic() - started > 0.1
-    assert all(0 < timeout <= 2.0 for timeout in api.timeouts)
-    assert api.timeouts == sorted(api.timeouts, reverse=True)
-    assert max(api.ends) - min(api.ends) < 0.05
-    assert started + 2.0 <= min(api.ends) and max(api.ends) < started + 2.05
+    assert api.throttled == 0
+    assert api.timeouts == pytest.approx([2.0 - call / 1000 for call in range(len(api.timeouts))])
 
 
 class EndlessNodes(FakeApi):
