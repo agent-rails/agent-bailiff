@@ -673,7 +673,7 @@ The echo also burns the secret for the tenant. The custodian writes an echoed-se
 
 On an echo the custodian:
 
-1. Holds the echoed value in memory for the tenant (see below), then seals a trip for the echoed credential and, unless a record of the tenant already covers every form of the value, an echoed-secret record (see Seal format below). It writes both to the claims database in one transaction, and drops the hold when that transaction commits.
+1. Holds the echoed value in memory for the tenant (see below), then seals a trip for the echoed credential and, unless a record of the tenant already covers every form of the value, an echoed-secret record (see Seal format below). If a record of the tenant cannot be verified, or the tenant already has 1,024 records, it writes neither and keeps the hold. It writes both to the claims database in one transaction, and drops the hold when that transaction commits.
 2. Only after that commit, reads the tenant's other stored credentials in batches of 1,000 rows, ordered by credential id and target. It seals a trip for each one that holds the same secret and writes each batch's trips in one transaction.
 3. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry for the echo, however many credentials it tripped, whose `parent_entry` is that echo alert.
 4. Logs one ERROR for the echo, naming the tenant, the credential id and target of at most 10 tripped credentials, and the count of the rest.
@@ -720,7 +720,7 @@ Seal version 1. Each trip has its own random 32-byte key.
 
 An `echo_trips` row holds the generation, seal version, wrapped key, `macs`, the trip time and the trip alert's entry id. It holds no plaintext and no unkeyed hash, so a copy of the claims database without the key encryption key gives no offline guessing oracle.
 
-An echoed-secret record uses the same seal with its own random key, wrapped under the context `{purpose: "echoed-secret", seal_version, macs_sha256, tenant}`, which names no credential and cannot equal a trip's or a credential's context. An `echoed_secrets` row holds the tenant, seal version, wrapped key, `macs`, the echo time and the echo alert's entry id, and the same no-oracle property holds. A release or `put-credential` matches a record when any MAC of the value's forms equals a stored MAC. An echo adds no record when a record of the tenant already holds a MAC for every form of the value, so the records of a tenant are at most the distinct echoed secrets; a record that cannot be verified does not count, and the echo adds one.
+An echoed-secret record uses the same seal with its own random key, wrapped under the context `{purpose: "echoed-secret", seal_version, macs_sha256, tenant}`, which names no credential and cannot equal a trip's or a credential's context. An `echoed_secrets` row holds the tenant, seal version, wrapped key, `macs`, the echo time and the echo alert's entry id, and the same no-oracle property holds. A release or `put-credential` matches a record when any MAC of the value's forms equals a stored MAC. An echo adds no record when a record of the tenant already holds a MAC for every form of the value, so the records of a tenant are at most the distinct echoed secrets. While any record of the tenant cannot be verified, the echo adds no record: its commit fails, the hold stays and the secret stays refused. A tenant holds at most 1,024 records; an echo that would add one past them is not committed, logged with `echoed-secret records; a new echoed secret was not recorded`, and its hold stays.
 
 ### Why
 
@@ -770,7 +770,7 @@ Matching is exact because a provider compares a secret byte for byte. Normalizin
 
 Every echo state is bounded, each row or entry at most 128 bytes of MACs and one wrapped key:
 
-- Echoed-secret records: at most the distinct secrets ever echoed in the tenant, since an echo whose forms a record already covers adds none.
+- Echoed-secret records: at most 1,024 per tenant, and at most the distinct secrets ever echoed in the tenant, since an echo whose forms a record already covers adds none. An echo past the cap, or while a record cannot be verified, adds none and is held.
 - Trip rows: at most 4 generations per stored credential. Writing a fifth deletes the oldest by insertion order; the record keeps refusing the secret they held.
 - Trips and records held pending for the claims database: at most 4,096 across tenants; past that the tenant is refused, not held.
 - Holds: at most 256 values per tenant; past that the tenant is refused until a restart.

@@ -686,6 +686,67 @@ def test_an_echoed_secret_record_that_cannot_be_verified_refuses_the_tenant(
     ) in test_custodian_echo.custodian_messages(caplog)
 
 
+def rotated_releases(custodian, issue, count):
+    tokens = []
+    for index in range(2, 2 + count):
+        request, token = issue(make_root(task_id=f"task-{index}"), nonce=f"n-{index}")
+        result = custodian.release(token, request, NOW + 3)
+        assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
+        tokens.append(token)
+    return tokens
+
+
+def echo_rotated_token(custodian, token):
+    rotated = test_custodian_echo.call_result(f"got {ROTATED_SECRET.decode()}")
+    checked = test_custodian_echo.check_response(custodian, token, rotated, NOW + 4)
+    assert checked.result is not None
+
+
+def failing_unwraps(monkeypatch, custodian):
+    real = custodian._store._backend.unwrap
+
+    def unwrap(wrapped, context):
+        if b"echoed-secret" in context:
+            raise BackendError("kek backend down")
+        return real(wrapped, context)
+
+    monkeypatch.setattr(custodian._store._backend, "unwrap", unwrap)
+
+
+def test_an_echo_while_a_record_cannot_be_verified_adds_no_record_and_keeps_its_secret_refused(
+    make_custodian, issue, state, monkeypatch
+):
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    tokens = rotated_releases(custodian, issue, 4)
+    with monkeypatch.context() as patched:
+        failing_unwraps(patched, custodian)
+        rows = []
+        for token in tokens:
+            echo_rotated_token(custodian, token)
+            rows.append(len(test_custodian_echo.echoed_secrets(state)))
+        assert rows == [1, 1, 1, 1]
+        assert release_next(custodian, issue, "n-9", now=NOW + 5, task_id="task-9") == Refused("echo_breaker_open")
+    assert release_next(custodian, issue, "n-10", now=NOW + 6, task_id="task-10") == Refused("echo_breaker_open")
+    assert len(test_custodian_echo.echoed_secrets(state)) == 2
+    assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
+
+
+def test_an_echo_past_the_tenant_record_cap_is_held_and_logged(make_custodian, issue, state, monkeypatch, caplog):
+    monkeypatch.setattr(custodian_module, "MAX_ECHOED_SECRETS_PER_TENANT", 1)
+    custodian = tripped_custodian(make_custodian, issue)
+    test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
+    [token] = rotated_releases(custodian, issue, 1)
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        echo_rotated_token(custodian, token)
+        assert release_next(custodian, issue, "n-9", now=NOW + 5, task_id="task-9") == Refused("echo_breaker_open")
+    assert len(test_custodian_echo.echoed_secrets(state)) == 1
+    assert (
+        f"tenant {TENANT!r} has 1 echoed-secret records; a new echoed secret was not recorded, so it stays held and "
+        "its releases are refused"
+    ) in test_custodian_echo.custodian_messages(caplog)
+
+
 def test_a_reset_the_docket_did_not_take_keeps_the_trip_and_refuses(make_custodian, issue, state, workdir, monkeypatch):
     custodian = tripped_custodian(make_custodian, issue)
     test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)

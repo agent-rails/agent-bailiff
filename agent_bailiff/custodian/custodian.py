@@ -80,6 +80,7 @@ UNMATCHED_RECORD_LIMIT = 4
 UNMATCHED_LOG_INTERVAL_NS = 10_000_000_000
 TRIP_LOG_IDS = 10
 MAX_HOLDS_PER_TENANT = 256
+MAX_ECHOED_SECRETS_PER_TENANT = 1024
 REFUSAL_ENTRY = "docket entry for custodian refusal (tenant %r, task %r, op %r, reason %s)"
 
 logger = logging.getLogger(__name__)
@@ -171,6 +172,10 @@ class _ChainRefused(_Refusal):
         self.clearance = clearance
         self.token = token
         self.library_reason = library_reason
+
+
+class _EchoedSecretsFull(Exception):
+    pass
 
 
 class _UnacknowledgedRelease(_Refusal):
@@ -501,12 +506,18 @@ class Custodian:
             raise _Refusal("echo_breaker_open")
 
     def _new_echoed_secret(self, tenant: str, value: str, alert_id: str, now: int) -> EchoedSecretRecord | None:
-        for record in self._claims.echoed_secrets(tenant):
-            try:
-                if self._store.covers_secret(tenant, value, record.seal):
-                    return None
-            except (BackendError, TripSealInvalid):
-                continue
+        records = self._claims.echoed_secrets(tenant)
+        for record in records:
+            if self._store.covers_secret(tenant, value, record.seal):
+                return None
+        if len(records) >= MAX_ECHOED_SECRETS_PER_TENANT:
+            logger.error(
+                "tenant %r has %d echoed-secret records; a new echoed secret was not recorded, so it stays held and "
+                "its releases are refused",
+                tenant,
+                len(records),
+            )
+            raise _EchoedSecretsFull(tenant)
         return EchoedSecretRecord(tenant, self._store.seal_secret(tenant, value), now, alert_id)
 
     def _tenant_lock(self, tenant: str) -> threading.Lock:
