@@ -77,7 +77,12 @@ def running(workdir, private_dir):
         server.close()
 
 
-CLAIMED = object()
+class Claimed:
+    def __init__(self, tenant):
+        self.tenant = tenant
+
+
+CLAIMED = Claimed("tenant-a")
 
 
 class RecordingRedactor:
@@ -335,8 +340,9 @@ def test_response_checks_run_one_at_a_time_and_shed_past_the_limit(responding, w
 
 
 class Aborted(Exception):
-    def __init__(self, code):
+    def __init__(self, code, details):
         self.code = code
+        self.details = details
 
 
 class FakeContext:
@@ -348,13 +354,13 @@ class FakeContext:
         self.asked.set()
         return self.active
 
-    def abort(self, code, _details):
-        raise Aborted(code)
+    def abort(self, code, details):
+        raise Aborted(code, details)
 
 
 class GatedRedactor:
     def __init__(self):
-        self.claim = CLAIMED
+        self.claim = None
         self.claims = []
         self.messages = []
         self.error = None
@@ -363,10 +369,10 @@ class GatedRedactor:
 
     def claim_response(self, message):
         self.claims.append(message)
-        return self.claim
+        return Claimed(message.mcp_response.decode()) if self.claim is None else self.claim
 
     def scan_response(self, claimed, message):
-        assert claimed is CLAIMED
+        assert isinstance(claimed, Claimed)
         self.messages.append(message)
         self.entered.release()
         assert self.release.wait(10)
@@ -375,16 +381,20 @@ class GatedRedactor:
         return passed()
 
 
+def tenant_response(tenant="tenant-a"):
+    return ext_mcp_pb2.McpResponse(method="tools/call", mcp_response=tenant.encode())
+
+
 class AdmissionCall:
-    def __init__(self, admission, context=None):
+    def __init__(self, admission, context=None, tenant="tenant-a"):
         self.context = context or FakeContext()
         self.code = None
-        self.thread = threading.Thread(target=self._run, args=(admission,))
+        self.thread = threading.Thread(target=self._run, args=(admission, tenant))
         self.thread.start()
 
-    def _run(self, admission):
+    def _run(self, admission, tenant):
         try:
-            admission.check_response(ext_mcp_pb2.McpResponse(method="tools/call"), self.context)
+            admission.check_response(tenant_response(tenant), self.context)
         except Aborted as aborted:
             self.code = aborted.code
 
@@ -393,10 +403,14 @@ class AdmissionCall:
         assert not self.thread.is_alive()
 
 
-def shed_code(admission):
+def shed(admission, tenant="tenant-a"):
     with pytest.raises(Aborted) as caught:
-        admission.check_response(ext_mcp_pb2.McpResponse(method="tools/call"), FakeContext())
-    return caught.value.code
+        admission.check_response(tenant_response(tenant), FakeContext())
+    return caught.value
+
+
+def shed_code(admission, tenant="tenant-a"):
+    return shed(admission, tenant).code
 
 
 def test_a_response_check_abandoned_while_queued_frees_its_slot_unscanned():
@@ -439,9 +453,8 @@ def test_a_final_claim_result_takes_no_slot():
     held = AdmissionCall(admission)
     assert redactor.entered.acquire(timeout=5)
     redactor.claim = refuse_response("response_unmatched")
-    message = ext_mcp_pb2.McpResponse(method="tools/call")
     for _ in range(3):
-        assert admission.check_response(message, FakeContext()).error.reason == "response_unmatched"
+        assert admission.check_response(tenant_response(), FakeContext()).error.reason == "response_unmatched"
     redactor.release.set()
     held.join()
     assert (held.code, len(redactor.messages)) == (None, 1)
@@ -452,7 +465,7 @@ def test_a_scan_that_raises_returns_both_slots():
     redactor.release.set()
     redactor.error = RuntimeError("boom")
     admission = ResponseAdmission(redactor, workers=1, limit=1)
-    message = ext_mcp_pb2.McpResponse(method="tools/call")
+    message = tenant_response()
     for _ in range(2):
         with pytest.raises(RuntimeError):
             admission.check_response(message, FakeContext())
@@ -463,7 +476,7 @@ def test_a_scan_that_raises_returns_both_slots():
 def test_a_shed_response_check_frees_no_slot_it_did_not_take():
     redactor = GatedRedactor()
     admission = ResponseAdmission(redactor, workers=2, limit=2)
-    held = [AdmissionCall(admission) for _ in range(2)]
+    held = [AdmissionCall(admission, tenant=tenant) for tenant in ("tenant-a", "tenant-b")]
     for _ in held:
         assert redactor.entered.acquire(timeout=5)
     assert [shed_code(admission) for _ in range(3)] == [grpc.StatusCode.RESOURCE_EXHAUSTED] * 3
@@ -498,7 +511,7 @@ def test_a_client_gone_while_queued_is_counted_as_an_abandon(caplog):
         " since the last report (3 abandoned since start)",
     ]
     for _ in range(4):
-        assert admission.check_response(ext_mcp_pb2.McpResponse(method="tools/call"), FakeContext()) == passed()
+        assert admission.check_response(tenant_response(), FakeContext()) == passed()
 
 
 def test_sheds_are_logged_at_most_once_per_interval_with_the_count_since_the_last_line(caplog):
@@ -517,6 +530,58 @@ def test_sheds_are_logged_at_most_once_per_interval_with_the_count_since_the_las
         " since the last report (1 shed since start)",
         "shed 4 response checks over the 1 concurrent check limit after the upstream acted"
         " since the last report (5 shed since start)",
+    ]
+
+
+def test_a_tenant_over_its_share_is_shed_with_its_own_detail_while_another_tenant_is_admitted(caplog):
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=4, limit=RESPONSE_MAX_CONCURRENT_RPCS)
+    held = [AdmissionCall(admission) for _ in range(8)]
+    for call in held:
+        assert call.context.asked.wait(5)
+    refused = shed(admission)
+    assert (refused.code, refused.details) == (
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        "response check limit for the tenant reached",
+    )
+    assert len(redactor.claims) == 9
+    other = AdmissionCall(admission, tenant="tenant-b")
+    assert other.context.asked.wait(5)
+    redactor.release.set()
+    for call in (*held, other):
+        call.join()
+    assert [call.code for call in (*held, other)] == [None] * 9
+    assert len(redactor.messages) == 9
+    assert [record.getMessage() for record in caplog.records] == [
+        "shed 1 response checks of tenants over their share of the 16 concurrent check limit after the upstream"
+        " acted since the last report (1 shed since start); per tenant: 'tenant-a'=1"
+    ]
+
+
+def test_tenant_shed_report_counts_per_tenant(caplog):
+    now = [100.0]
+    redactor = GatedRedactor()
+    admission = ResponseAdmission(redactor, workers=16, limit=16, clock=lambda: now[0])
+    tenants = "abcdefg"
+    held = [AdmissionCall(admission, tenant=tenant) for tenant in tenants for _ in range(2)]
+    for call in held:
+        assert call.context.asked.wait(5)
+    for at, tenant in [(0, "a"), (1, "a"), (1, "b"), (1, "a"), (2, "c"), (2, "d"), (2, "e"), (2, "f"), (10, "g")]:
+        now[0] = 100.0 + at
+        assert shed(admission, tenant).details == "response check limit for the tenant reached"
+    now[0] = 120.0
+    shed(admission, "b")
+    redactor.release.set()
+    for call in held:
+        call.join()
+    prefix = (
+        "response checks of tenants over their share of the 16 concurrent check limit after the upstream acted"
+        " since the last report"
+    )
+    assert [record.getMessage() for record in caplog.records] == [
+        f"shed 1 {prefix} (1 shed since start); per tenant: 'a'=1",
+        f"shed 8 {prefix} (9 shed since start); per tenant: 'a'=2, 'b'=1, 'c'=1, 'd'=1, 'e'=1 and 2 more tenants",
+        f"shed 1 {prefix} (10 shed since start); per tenant: 'b'=1",
     ]
 
 

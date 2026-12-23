@@ -15,6 +15,7 @@ from typing import Any, Protocol
 import grpc
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
+from agent_bailiff.adapters.agentgateway.admission import Refusal, TenantCounts, TenantPlaces
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS, MAX_RESPONSE_WORKERS
 from agent_bailiff.custodian.inflight import InflightRelease
 from agent_bailiff.docket.peer import PeerCredentialsUnavailable, peer_uid
@@ -40,6 +41,7 @@ RESPONSE_GRPC_THREADS = 2 * RESPONSE_MAX_CONCURRENT_RPCS
 ACCEPT_POLL_SECONDS = 0.2
 SCAN_WAIT_POLL_SECONDS = 0.1
 SHED_LOG_INTERVAL_SECONDS = 10.0
+SHED_LOG_TENANTS = 5
 ACCEPT_BACKOFF_SECONDS = 0.05
 ACCEPT_BACKOFF_CAP_SECONDS = 1.0
 ACCEPT_RETRY_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
@@ -77,18 +79,20 @@ class ResponseAdmission:
     ) -> None:
         self._processor = processor
         self._limit = limit
-        self._admitted = threading.BoundedSemaphore(limit)
+        share = limit // workers
+        self._places = TenantPlaces(limit, share, min(2 * share, limit))
         self._scanning = threading.BoundedSemaphore(workers)
         self._shed = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
+        self._tenant_shed = TenantCounts(clock, SHED_LOG_INTERVAL_SECONDS)
         self._abandoned = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
 
     def check_response(self, message: ext_mcp_pb2.McpResponse, context: Any) -> ext_mcp_pb2.McpResponseResult:
         claim = self._processor.claim_response(message)
         if isinstance(claim, ext_mcp_pb2.McpResponseResult):
             return claim
-        if not self._admitted.acquire(blocking=False):
-            self._record_shed()
-            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit reached")
+        refusal = self._places.take(claim.tenant)
+        if refusal is not None:
+            self._refuse_place(refusal, claim.tenant, context)
         try:
             if not self._wait_to_scan(context):
                 self._record_abandon()
@@ -98,7 +102,7 @@ class ResponseAdmission:
             finally:
                 self._scanning.release()
         finally:
-            self._admitted.release()
+            self._places.give(claim.tenant)
 
     def _wait_to_scan(self, context: Any) -> bool:
         while context.is_active():
@@ -108,6 +112,30 @@ class ResponseAdmission:
                 self._scanning.release()
                 return False
         return False
+
+    def _refuse_place(self, refusal: Refusal, tenant: str, context: Any) -> None:
+        if refusal == "limit":
+            self._record_shed()
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit reached")
+        self._record_tenant_shed(tenant)
+        context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit for the tenant reached")
+
+    def _record_tenant_shed(self, tenant: str) -> None:
+        due = self._tenant_shed.add(tenant)
+        if due is None:
+            return
+        counts, total = due
+        named = counts.most_common(SHED_LOG_TENANTS)
+        more = len(counts) - len(named)
+        logger.warning(
+            "shed %d response checks of tenants over their share of the %d concurrent check limit after the"
+            " upstream acted since the last report (%d shed since start); per tenant: %s%s",
+            counts.total(),
+            self._limit,
+            total,
+            ", ".join(f"{name!r}={count}" for name, count in named),
+            f" and {more} more tenants" if more else "",
+        )
 
     def _record_shed(self) -> None:
         due = self._shed.add()

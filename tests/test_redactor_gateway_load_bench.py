@@ -638,6 +638,26 @@ class Gate:
         self.inner.release()
 
 
+class CountedPlaces:
+    def __init__(self, inner, taken, given, refused):
+        self.inner = inner
+        self.taken = taken
+        self.given = given
+        self.refused = refused
+
+    def take(self, tenant):
+        refusal = self.inner.take(tenant)
+        if refusal is None:
+            self.taken()
+        else:
+            self.refused()
+        return refusal
+
+    def give(self, tenant):
+        self.given()
+        self.inner.give(tenant)
+
+
 class TenantAdmission(ResponseAdmission):
     def __init__(self, processor, workers, limit, tenant_of, timeline):
         super().__init__(processor, workers, limit)
@@ -646,7 +666,7 @@ class TenantAdmission(ResponseAdmission):
         self.calling = threading.local()
         self.lock = threading.Lock()
         self.held = Counter()
-        self._admitted = Gate(self._admitted, self.took_place, self.gave_place, self.refused_place)
+        self._places = CountedPlaces(self._places, self.took_place, self.gave_place, self.refused_place)
         self._scanning = Gate(self._scanning, self.took_slot, lambda: None, lambda: None)
         self.reset()
 

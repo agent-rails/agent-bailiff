@@ -12,6 +12,7 @@
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
 - [In-flight byte share](#in-flight-byte-share)
+- [Per-tenant response admission](#per-tenant-response-admission)
 
 ## Result size caps
 
@@ -306,3 +307,25 @@ Before upgrading, run `agent-bailiff custodian check-credentials` with the new r
 ### Rollback
 
 An earlier release has no per-tenant byte share and applies only the global `inflight_max_bytes`. The config needs no change either way.
+
+## Per-tenant response admission
+
+The redactor's 16 admission places are now shared by tenant. Each tenant has a share of 16 // `response_workers` places and may hold more only while a reserve of two shares stays free ([AGENTGATEWAY.md](AGENTGATEWAY.md#processor-sockets)). No config key is added or renamed.
+
+| `response_workers` | share | reserve | most places one tenant holds |
+| --- | --- | --- | --- |
+| 1 | 16 | 16 | 16 |
+| 2 | 8 | 16 | 8 |
+| 4 (default) | 4 | 8 | 8 |
+| 5 | 3 | 6 | 10 |
+| 8 | 2 | 4 | 12 |
+| 16 | 1 | 2 | 14 |
+
+- Before, one tenant could hold all 16 places. Now a tenant past its limit is refused with `RESOURCE_EXHAUSTED` and the detail `response check limit for the tenant reached` while other places are free, after the upstream acted. The agent sees the same JSON-RPC `-32603` as for any other shed, and the client reports `OutcomeUnknown`.
+- A deployment with one tenant that runs more than the last column's checks at once now sheds them. Raise `response_workers` to raise the limit, within the memory budget in [Scan worker processes](AGENTGATEWAY.md#scan-worker-processes).
+- The custodian logs these sheds in a new warning, at most once every 10 seconds, that starts `shed N response checks of tenants over their share` and names up to five tenants with their counts. The warning for a full limit is unchanged.
+- At `response_workers` 1 nothing changes, and the start warning now says tenants are not isolated.
+
+### Rollback
+
+An earlier release shares the 16 places among all tenants. Nothing on disk or in the config changes.

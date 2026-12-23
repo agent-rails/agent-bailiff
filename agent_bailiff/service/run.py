@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agent_bailiff.adapters.agentgateway.processors import CustodianProcessor, DecideProcessor, RedactorProcessor
 from agent_bailiff.adapters.agentgateway.server import (
+    RESPONSE_MAX_CONCURRENT_RPCS,
     ExtMcpProcessor,
     ProcessorServer,
     request_handlers,
@@ -176,8 +177,10 @@ def start_custodian(settings: CustodianSettings, stop: threading.Event) -> Runni
         opened.append(docket)
         if settings.response_workers == 1:
             logger.warning(
-                "response_workers is 1: one large call result holds every other result until its scan ends; "
-                "raise response_workers in the custodian config"
+                "response_workers is 1: one large call result holds every other result until its scan ends, "
+                "and one tenant can hold all %d response admission places, so tenants are not isolated; "
+                "raise response_workers in the custodian config",
+                RESPONSE_MAX_CONCURRENT_RPCS,
             )
         _warn_byte_share(settings)
         scan_workers = ScanWorkers(settings.response_workers)

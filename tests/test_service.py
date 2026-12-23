@@ -738,6 +738,7 @@ def test_one_response_worker_is_warned_at_start(stack, deployment, caplog, worke
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
         stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
     assert ("response_workers is 1" in caplog.text) is warned
+    assert ("tenants are not isolated" in caplog.text) is warned
 
 
 @pytest.mark.parametrize(
