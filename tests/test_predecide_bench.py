@@ -20,7 +20,7 @@ import test_agentgateway_e2e
 from agent_warrant.ledger import TaskLedger
 from agent_warrant.resolver import PinnedResolver
 from agent_warrant.trust import IssuerAllowance, IssuerTrustPolicy, TenantAllowance
-from predecide_bench_janitor import started_at
+from predecide_bench_janitor import MAX_WORKER_RECORDS, WORKER_RECORD, started_at
 from test_agentgateway_config import gateway_config
 from test_agentgateway_e2e import CREDENTIAL_HEADERS, Gateway, free_ports
 from test_custodian import (
@@ -198,6 +198,23 @@ class StampingDecide:
         return marks
 
 
+JANITOR_PIPES = set()
+
+
+def release_janitor_pipes():
+    pipes = [pipe for pipe in JANITOR_PIPES if not pipe.closed]
+    JANITOR_PIPES.clear()
+    if not pipes:
+        return
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    for pipe in pipes:
+        os.dup2(devnull, pipe.fileno(), inheritable=False)
+    os.close(devnull)
+
+
+os.register_at_fork(after_in_child=release_janitor_pipes)
+
+
 class ProcessGroup:
     def __init__(self, workdir):
         self.workdir = workdir
@@ -210,6 +227,7 @@ class ProcessGroup:
             stdout=subprocess.PIPE,
             process_group=0,
         )
+        JANITOR_PIPES.add(self.janitor.stdin)
         try:
             self.pgid = self.read_group()
         except BaseException:
@@ -228,7 +246,11 @@ class ProcessGroup:
         self.children.append(process)
 
     def record_workers(self, workers):
-        self.janitor.stdin.write("".join(f"worker {pid} {started}\n" for pid, started in workers).encode())
+        records = [f"worker {pid} {started}\n".encode() for pid, started in workers]
+        malformed = [record for record in records if not WORKER_RECORD.fullmatch(record)]
+        assert not malformed, f"malformed scan worker records {malformed}"
+        assert len(records) <= MAX_WORKER_RECORDS, f"more than {MAX_WORKER_RECORDS} scan worker records"
+        self.janitor.stdin.write(b"".join(records))
         self.janitor.stdin.flush()
 
     def terminated(self, signum, frame):
@@ -268,6 +290,7 @@ class ProcessGroup:
         signal.signal(signal.SIGTERM, self.previous)
         self.janitor.stdin.write(b"done\n")
         self.janitor.stdin.close()
+        JANITOR_PIPES.discard(self.janitor.stdin)
         self.janitor.wait(GROUP_EXIT_SECONDS)
         self.janitor.stdout.close()
 
@@ -496,7 +519,12 @@ def bench_gateway(sockets, upstream_url):
         sockets["decide"], sockets["custodian"], upstream_url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
     )
     expected = GatewayExpectations(
-        sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+        sockets["decide"],
+        sockets["custodian"],
+        sockets["redactor"],
+        ROUTES.services,
+        frozenset({"Authorization"}),
+        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     return config, expected
 
