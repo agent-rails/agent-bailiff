@@ -1512,7 +1512,12 @@ def start_tenant_gateway(binary, sockets, upstream_url, workdir):
         "readinessAddr": f"127.0.0.1:{readiness}",
     }
     expected = GatewayExpectations(
-        sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+        sockets["decide"],
+        sockets["custodian"],
+        sockets["redactor"],
+        ROUTES.services,
+        frozenset({"Authorization"}),
+        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     assert validate_gateway_config(config, expected) == ()
     return Gateway(binary, config, workdir)
