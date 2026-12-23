@@ -24,7 +24,7 @@ DEBIAN = ROOT / "deploy" / "debian"
 FLOORS = DEBIAN / "floors.txt"
 UPGRADE = DEBIAN / "upgrade.sh"
 FLOOR_ROW = re.compile(
-    r"([a-z0-9][a-z0-9.+-]+) ([0-9][A-Za-z0-9.+~-]*) (CVE-\d{4}-\d+(?:,CVE-\d{4}-\d+)*) (\d{4}-\d{2}-\d{2})"
+    r"([a-z0-9][a-z0-9.+-]+) ((?:[0-9]+:)?[0-9][A-Za-z0-9.+~-]*) (CVE-\d{4}-\d+(?:,CVE-\d{4}-\d+)*) (\d{4}-\d{2}-\d{2})"
 )
 DEBIAN_UPGRADE = (
     "COPY deploy/debian/ /tmp/debian/\nRUN sh /tmp/debian/upgrade.sh /tmp/debian/floors.txt && rm -r /tmp/debian\n"
@@ -135,6 +135,24 @@ def test_every_image_scan_exception_is_scoped_explained_and_expiring():
         expires = datetime.strptime(entry["expired_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
         now = datetime.now(UTC)
         assert now < expires <= now + timedelta(days=MAX_IGNORE_DAYS), entry
+
+
+def written_paths(image_file):
+    text = re.sub(r"\\\n\s*", " ", (ROOT / image_file).read_text())
+    return {args.split()[-1].lstrip("/") for args in re.findall(r"^(?:COPY|ADD)\s+(.+)$", text, re.MULTILINE)}
+
+
+def test_every_image_scan_exception_names_a_literal_path_an_image_writes():
+    written = {path for image_file in tracked_image_files() for path in written_paths(image_file)}
+    for entry in json.loads(SCAN_IGNORES.read_text())["vulnerabilities"]:
+        for path in entry["paths"]:
+            assert not re.search(r"[*?\[\]{}]", path), entry
+            assert path in written, entry
+
+
+def test_only_the_live_run_image_writes_kubectl():
+    writers = [path for path in tracked_image_files() if "usr/local/bin/kubectl" in written_paths(path)]
+    assert writers == ["examples/live-run/Dockerfile"]
 
 
 def test_the_image_scan_applies_and_reports_the_exceptions():
@@ -448,10 +466,10 @@ def test_the_debian_upgrade_raises_every_package_in_the_table_and_passes_at_the_
 
 
 @needs_dpkg
-@pytest.mark.parametrize("index", range(6))
+@pytest.mark.parametrize("index", range(8))
 def test_the_debian_upgrade_fails_when_a_package_stays_below_its_floor(tmp_path, index):
     rows = floor_rows()
-    assert len(rows) == 6
+    assert len(rows) == 8
     versions = {package: floor for package, floor, *_ in rows}
     package, floor, *_ = rows[index]
     versions[package] = floor.replace("deb13u", "deb12u")
@@ -935,7 +953,7 @@ def test_the_floor_check_passes_an_image_at_every_floor(tmp_path):
 
 
 @needs_dpkg
-@pytest.mark.parametrize("index", range(6))
+@pytest.mark.parametrize("index", range(8))
 def test_the_floor_check_fails_an_image_below_a_floor(tmp_path, index):
     installed = at_the_floors()
     package, (state, floor) = list(installed.items())[index]

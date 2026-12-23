@@ -36,7 +36,7 @@ Contents:
 | D20 | [Credential echo redaction at the custodian](#d20-credential-echo-redaction-at-the-custodian) |
 | D21 | [Scopes pair tools with resources](#d21-scopes-pair-tools-with-resources) |
 | D22 | [Credential checks at provisioning](#d22-credential-checks-at-provisioning) |
-| D23 | [Python images raise libzstd1, OpenSSL and glibc to a floor](#d23-python-images-raise-libzstd1-openssl-and-glibc-to-a-floor) |
+| D23 | [Python images raise libzstd1, OpenSSL, glibc and shadow to a floor](#d23-python-images-raise-libzstd1-openssl-glibc-and-shadow-to-a-floor) |
 | D24 | [Channel authentication on the single host](#d24-channel-authentication-on-the-single-host) |
 | D25 | [Provider privilege check before a credential is stored](#d25-provider-privilege-check-before-a-credential-is-stored) |
 | D26 | [A bounded wait on the credential store](#d26-a-bounded-wait-on-the-credential-store) |
@@ -358,11 +358,11 @@ Binding the exception into the encryption context means a write to the store fil
 
 Tokens of other schemes stay opaque: the redactor knows no structure in them, so a short field inside a longer token is neither matched nor checked. See [UPGRADE.md](UPGRADE.md) for stores written by an earlier release.
 
-## D23. Python images raise libzstd1, OpenSSL and glibc to a floor
+## D23. Python images raise libzstd1, OpenSSL, glibc and shadow to a floor
 
 ### Decision
 
-The floors live in one table, `deploy/debian/floors.txt`: one row per package with its floor, the advisories it fixes and a recheck date. Every python image stage first runs `deploy/debian/upgrade.sh` on that table, which runs `apt-get install --only-upgrade` for every package in it and fails the build unless each is at least its floor: `libzstd1` at `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), `libssl3t64`, `openssl` and `openssl-provider-legacy` at `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709), and `libc6` and `libc-bin` at `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1). It then runs `apt-get dist-clean` as the base does.
+The floors live in one table, `deploy/debian/floors.txt`: one row per package with its floor, the advisories it fixes and a recheck date. Every python image stage first runs `deploy/debian/upgrade.sh` on that table, which runs `apt-get install --only-upgrade` for every package in it and fails the build unless each is at least its floor: `libzstd1` at `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), `libssl3t64`, `openssl` and `openssl-provider-legacy` at `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709), `libc6` and `libc-bin` at `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1), and `login.defs` and `passwd` at `1:4.17.5-0+deb13u1` (CVE-2026-150246, DSA-6714-1). It then runs `apt-get dist-clean` as the base does.
 
 A test requires the step directly after each python `FROM` and refuses a floor written into an image file. The image scan copies `/var/lib/dpkg/status` out of each built image without running it, reads each package in the table from that file with the runner's `dpkg-query`, and fails below a floor, on a package that is missing or not fully installed, or when the file is a link. The image still writes that file itself, as it does for trivy; the control on what an image file may do is code-owner review of `**/Dockerfile*`, and of `/deploy/debian/` for the table.
 
@@ -370,13 +370,15 @@ A test fails once a row's recheck date has passed or is more than 31 days away, 
 
 No image carries a JAR today. The scan runs with `--skip-java-db-update`, which makes trivy fail if one appears; then add the Java DB download to the database job (about 1 GB per cache entry, measured in run 45931977588).
 
-The step upgrades only packages the image scan flags at HIGH or above; other pending Debian security updates in the base (for example `passwd` and `login.defs` as of 2026-12-06) are left to the base image.
+The step upgrades only packages the image scan flags at HIGH or above; other pending Debian security updates in the base are left to the base image.
 
 Remove a package from the step once every python stage pins a base digest whose installed version of it is at or above its floor, checked in the built image.
 
+The `purls` in a `.trivyignore.yaml` entry do not narrow it for a finding without a PURL: trivy 0.76.2 matches such a finding regardless of `purls` (`pkg/result/ignore.go` lines 118 to 120), so only the literal path scopes it, and on 2026-12-17 every Go finding in the live-run image's kubectl carries a PURL.
+
 ### Why
 
-The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. On 2026-12-09 the tag still resolves to that digest, which ships glibc `2.41-12+deb13u5`. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
+The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. On 2026-12-09 the tag still resolves to that digest, which ships glibc `2.41-12+deb13u5`. On 2026-12-17 it still does, and ships `login.defs` and `passwd` `1:4.17.4-2`. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
 
 It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway` binaries carry their own zstd, which this does not change.
 
