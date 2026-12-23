@@ -550,6 +550,32 @@ services:
       gateway-init:
         condition: service_completed_successfully
 
+  upstream-check:
+    <<: [*bailiff, *once]
+    user: "10018:10018"
+    command: ["/app/quickstart/bootstrap.py", "upstream"]
+    networks: [upstream]
+    volumes:
+      - *upstreams
+      - certs-public:/var/lib/bailiff/certs/public:ro
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+      stub-upstream:
+        condition: service_started
+      gitea-mcp-tls:
+        condition: service_started
+        required: false
+      gitea-mcp:
+        condition: service_started
+        required: false
+      github-mcp-tls:
+        condition: service_started
+        required: false
+      github-mcp:
+        condition: service_started
+        required: false
+
   gateway:
     image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
     user: "10004:10004"
@@ -573,6 +599,8 @@ services:
       certs:
         condition: service_completed_successfully
       gateway-check:
+        condition: service_completed_successfully
+      upstream-check:
         condition: service_completed_successfully
       decide:
         condition: service_healthy

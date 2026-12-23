@@ -45,6 +45,7 @@ from agent_bailiff.custodian.store import CredentialStore
 from agent_bailiff.docket.client import DocketError
 from agent_bailiff.keys import load_signing_key
 from agent_bailiff.routes import ToolRoutes
+from agent_bailiff.upstream_probe import UpstreamProbeFailed
 
 
 def test_a_probe_that_returns_ok_is_allowed():
@@ -339,6 +340,33 @@ def test_init_gateway_creates_keeps_and_updates_the_config(tmp_path, monkeypatch
     assert b.init_gateway() == "updated"
     written = json.loads((tmp_path / "gateway.json").read_text())
     assert written["mcp"]["targets"][0]["mcp"]["host"] == "https://gitea-mcp-tls:8443/mcp"
+
+
+def test_the_upstream_check_probes_the_upstream_url_with_the_install_ca_and_its_routes(monkeypatch):
+    probes = []
+    monkeypatch.setattr(b, "UPSTREAM_FILE", GITEA_UPSTREAM)
+    monkeypatch.setattr(b, "probe_upstream", lambda *arguments: probes.append((*arguments, time.monotonic())))
+    assert b.main(["upstream"]) == 0
+    upstream = b.load_upstream(GITEA_UPSTREAM)
+    [(url, cafile, routes, service, deadline, now)] = probes
+    assert (url, cafile, service) == (upstream.url, str(b.INSTALL_CA), upstream.service)
+    assert {route.name for route in routes} == {route["name"] for route in upstream.routes}
+    assert now < deadline <= now + b.UPSTREAM_CHECK_SECONDS
+
+
+def test_a_failed_upstream_check_refuses_with_the_escaped_problems(monkeypatch, capsys):
+    def fail(*_):
+        raise UpstreamProbeFailed("annotation_mismatch", ("tool 'issue_read' argument 'owner' lacks x-mcp-header",))
+
+    monkeypatch.setattr(b, "UPSTREAM_FILE", GITEA_UPSTREAM)
+    monkeypatch.setattr(b, "probe_upstream", fail)
+    assert b.main(["upstream"]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == (
+        "bootstrap upstream refused: https://gitea-mcp-tls:8443/mcp failed the 2026-07-28 tools/list check: "
+        "annotation_mismatch; tool 'issue_read' argument 'owner' lacks x-mcp-header\n"
+    )
 
 
 @pytest.mark.parametrize(

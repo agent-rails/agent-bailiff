@@ -40,6 +40,7 @@ CERT_VOLUMES = {
 CERT_MOUNTS = {
     "certs": {(volume, False) for volume in CERT_VOLUMES},
     "cert-watch": {("certs-public", True)},
+    "upstream-check": {("certs-public", True)},
     "gateway-init": {("certs-public", True)},
     "gateway": {("certs-gateway", True)},
     "agent": {("certs-public", True)},
@@ -48,7 +49,7 @@ CERT_MOUNTS = {
     "github-mcp-tls": {("certs-github-mcp-tls", True)},
     "baseline": {("certs-public", True)},
 }
-OWN_UIDS = ("certs", "cert-watch", "gitea-mcp-tls", "gitea-mcp", "github-mcp-tls", "github-mcp")
+OWN_UIDS = ("certs", "cert-watch", "upstream-check", "gitea-mcp-tls", "gitea-mcp", "github-mcp-tls", "github-mcp")
 KEY_GIDS = {f"certs-{leaf}": str(settings.gid) for leaf, settings in certs_module.SERVICES.items()}
 STUB_LEAF = f"{CERTS}/stub-upstream/current/stub-upstream"
 SIDECAR_LEAF = f"{CERTS}/gitea-mcp-tls/current/gitea-mcp-tls"
@@ -126,6 +127,36 @@ def test_the_gateway_depends_on_a_profile_upstream_only_when_its_profile_runs(co
         name: {"condition": "service_completed_successfully", "required": False}
         for name in ("bootstrap", "credential-put")
     }
+
+
+def test_the_gateway_requires_the_upstream_check(config):
+    assert config["services"]["gateway"]["depends_on"]["upstream-check"] == {
+        "condition": "service_completed_successfully",
+        "required": True,
+    }
+
+
+def test_the_upstream_check_probes_the_configured_upstream_once_on_the_upstream_network(config):
+    service = config["services"]["upstream-check"]
+    assert "profiles" not in service
+    assert service["restart"] == "no"
+    assert service["command"] == ["/app/quickstart/bootstrap.py", "upstream"]
+    assert service["environment"] == config["services"]["decide-init"]["environment"]
+    assert service["networks"].keys() == {"upstream"}
+    assert {(volume["target"], volume["read_only"]) for volume in service["volumes"]} == {
+        ("/etc/bailiff/upstreams", True),
+        (f"{CERTS}/public", True),
+    }
+
+
+def test_the_upstream_check_waits_for_a_profile_sidecar_only_when_its_profile_runs(config):
+    depends = config["services"]["upstream-check"]["depends_on"]
+    assert depends["certs"] == {"condition": "service_completed_successfully", "required": True}
+    assert depends["stub-upstream"] == {"condition": "service_started", "required": True}
+    assert {name: depends[name] for name in (*GITEA_ONLY[1:3], *GITHUB_ONLY)} == {
+        name: {"condition": "service_started", "required": False} for name in (*GITEA_ONLY[1:3], *GITHUB_ONLY)
+    }
+    assert depends.keys() == {"certs", "stub-upstream", *GITEA_ONLY[1:3], *GITHUB_ONLY}
 
 
 HANDOFF = "/run/bailiff/credential-handoff"

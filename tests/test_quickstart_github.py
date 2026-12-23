@@ -49,6 +49,11 @@ def answering(stack):
     pytest.fail("github-mcp did not answer initialize through its sidecar")
 
 
+def test_the_upstream_check_passes_against_the_github_sidecar(stack):
+    logs = stack.compose("logs", "--no-color", "--no-log-prefix", "upstream-check").strip().splitlines()
+    assert logs == ["upstream: https://github-mcp-tls:8443/mcp lists every github route over 2026-07-28"]
+
+
 def test_the_sidecar_answers_the_session_methods_without_a_credential(stack):
     assert [answers(stack, method, "")[0][0] for method in ("initialize", "tools/list", "ping")] == [200, 200, 200]
 
