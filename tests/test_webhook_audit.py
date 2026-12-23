@@ -1303,15 +1303,19 @@ class TimeoutRecordingApi(FakeApi):
     def __init__(self, manifests):
         super().__init__(manifests)
         self.timeouts = []
+        self.ends = []
 
     def request(self, method, path, headers, body, timeout=None, deadline=None):
         self.timeouts.append(timeout)
+        self.ends.append(time.monotonic() + timeout)
+        time.sleep(0.001)
         return super().request(method, path, headers, body)
 
 
 def test_every_request_gets_the_time_left_as_its_socket_timeout():
     manifests = manifests_in("webhook-ns")
     api = TimeoutRecordingApi(manifests)
+    started = time.monotonic()
     WebhookAudit(
         api,
         AUDIT_TOKEN,
@@ -1325,8 +1329,11 @@ def test_every_request_gets_the_time_left_as_its_socket_timeout():
         clock=lambda: NOW,
     ).check()
     assert len(api.timeouts) > 100
-    assert all(timeout is not None and 0 < timeout <= 2.0 for timeout in api.timeouts)
+    assert time.monotonic() - started > 0.1
+    assert all(0 < timeout <= 2.0 for timeout in api.timeouts)
     assert api.timeouts == sorted(api.timeouts, reverse=True)
+    assert max(api.ends) - min(api.ends) < 0.05
+    assert started + 2.0 <= min(api.ends) and max(api.ends) < started + 2.05
 
 
 class EndlessNodes(FakeApi):
