@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import socket
@@ -39,6 +40,9 @@ RESPONSE_GRPC_THREADS = 2 * RESPONSE_MAX_CONCURRENT_RPCS
 ACCEPT_POLL_SECONDS = 0.2
 SCAN_WAIT_POLL_SECONDS = 0.1
 SHED_LOG_INTERVAL_SECONDS = 10.0
+ACCEPT_BACKOFF_SECONDS = 0.05
+ACCEPT_BACKOFF_CAP_SECONDS = 1.0
+ACCEPT_RETRY_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 CHUNK_BYTES = 65536
 
 logger = logging.getLogger(__name__)
@@ -141,6 +145,7 @@ class ProcessorServer:
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         max_concurrent_rpcs: int = DEFAULT_MAX_CONCURRENT_RPCS,
         grpc_socket_name: str = GRPC_SOCKET_NAME,
+        stop: threading.Event | None = None,
     ) -> None:
         if isinstance(gateway_uid, bool) or not isinstance(gateway_uid, int) or gateway_uid < 0:
             raise ValueError("gateway_uid must be a non-negative integer")
@@ -161,6 +166,11 @@ class ProcessorServer:
         self._stopping = threading.Event()
         self._relays: set[tuple[socket.socket, socket.socket]] = set()
         self._relays_lock = threading.Lock()
+        self._stop = stop
+        self._accept_errors = ReportedCount(time.monotonic, SHED_LOG_INTERVAL_SECONDS)
+        self._relay_refused = ReportedCount(time.monotonic, SHED_LOG_INTERVAL_SECONDS)
+        self.failed = threading.Event()
+        self.failure: str | None = None
 
     def start(self) -> None:
         try:
@@ -218,17 +228,45 @@ class ProcessorServer:
         listener = self._listener
         if listener is None:
             return
+        backoff = ACCEPT_BACKOFF_SECONDS
         while not self._stopping.is_set():
             try:
                 connection, _ = listener.accept()
             except TimeoutError:
                 continue
-            except OSError:
-                if not self._stopping.is_set():
+            except OSError as exc:
+                if self._stopping.is_set():
+                    return
+                if exc.errno == errno.ECONNABORTED:
+                    continue
+                if exc.errno not in ACCEPT_RETRY_ERRNOS:
                     logger.exception("processor socket stopped accepting connections")
-                return
+                    self._fail(f"the processor socket {self._socket_path} stopped accepting connections: {exc}")
+                    return
+                self._record_accept_error(exc)
+                self._stopping.wait(backoff)
+                backoff = min(2 * backoff, ACCEPT_BACKOFF_CAP_SECONDS)
+                continue
+            backoff = ACCEPT_BACKOFF_SECONDS
             connection.settimeout(None)
             self._admit(connection)
+
+    def _fail(self, failure: str) -> None:
+        self.failure = failure
+        self.failed.set()
+        if self._stop is not None:
+            self._stop.set()
+
+    def _record_accept_error(self, exc: OSError) -> None:
+        due = self._accept_errors.add()
+        if due is None:
+            return
+        logger.warning(
+            "could not take %d processor connections since the last report (%d since start): %s; retrying",
+            due[0],
+            due[1],
+            exc,
+        )
 
     def _admit(self, connection: socket.socket) -> None:
         try:
@@ -247,7 +285,12 @@ class ProcessorServer:
             logger.warning("refused a processor connection over the %d connection limit", self._max_connections)
             connection.close()
             return
-        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError as exc:
+            self._record_accept_error(exc)
+            connection.close()
+            return
         try:
             upstream.connect(str(self._grpc_path))
         except OSError:
@@ -281,8 +324,35 @@ class ProcessorServer:
                 if done:
                     self._forget(pair)
 
-        for source, target in ((downstream, upstream), (upstream, downstream)):
-            threading.Thread(target=pump, args=(source, target), name="ext-mcp-relay", daemon=True).start()
+        for started, (source, target) in enumerate(((downstream, upstream), (upstream, downstream))):
+            try:
+                threading.Thread(target=pump, args=(source, target), name="ext-mcp-relay", daemon=True).start()
+            except RuntimeError:
+                self._refuse_relay(pair, started, remaining, remaining_lock)
+                return
+
+    def _refuse_relay(
+        self,
+        pair: tuple[socket.socket, socket.socket],
+        started: int,
+        remaining: list[int],
+        remaining_lock: threading.Lock,
+    ) -> None:
+        for connection in pair:
+            _shutdown(connection)
+        with remaining_lock:
+            remaining[0] -= 2 - started
+            done = remaining[0] == 0
+        if done:
+            self._forget(pair)
+        due = self._relay_refused.add()
+        if due is None:
+            return
+        logger.warning(
+            "refused %d processor connections whose relay thread could not start since the last report"
+            " (%d since start)",
+            *due,
+        )
 
     def _forget(self, pair: tuple[socket.socket, socket.socket]) -> None:
         with self._relays_lock:
@@ -319,6 +389,7 @@ def response_server(
     gateway_uid: int,
     socket_gid: int | None = None,
     workers: int = DEFAULT_RESPONSE_WORKERS,
+    stop: threading.Event | None = None,
 ) -> ProcessorServer:
     if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= MAX_RESPONSE_WORKERS:
         raise ValueError(f"response workers must be an integer between 1 and {MAX_RESPONSE_WORKERS}")
@@ -331,6 +402,7 @@ def response_server(
         workers=RESPONSE_GRPC_THREADS,
         max_concurrent_rpcs=RESPONSE_GRPC_THREADS,
         grpc_socket_name=RESPONSE_GRPC_SOCKET_NAME,
+        stop=stop,
     )
 
 

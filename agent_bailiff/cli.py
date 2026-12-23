@@ -661,28 +661,28 @@ def _run_decide(args: argparse.Namespace) -> int:
     stop = _stop_on_signals()
     try:
         turn_off_dumping()
-        service = run.start_decide(load_decide(args.config))
+        service = run.start_decide(load_decide(args.config), stop)
     except STARTUP_ERRORS as exc:
         return _refused("decide", exc)
     try:
         service.serve(stop)
     finally:
         service.close()
-    return 0
+    return _served("decide", service.failure())
 
 
 def _run_custodian(args: argparse.Namespace) -> int:
     stop = _stop_on_signals()
     try:
         turn_off_dumping()
-        service = run.start_custodian(load_custodian(args.config))
+        service = run.start_custodian(load_custodian(args.config), stop)
     except STARTUP_ERRORS as exc:
         return _refused("custodian", exc)
     try:
         stop.wait()
     finally:
         service.close()
-    return 0
+    return _served("custodian", service.failure())
 
 
 def _run_effector(args: argparse.Namespace) -> int:
@@ -1296,6 +1296,13 @@ def _stop_on_signals() -> threading.Event:
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda _signum, _frame: stop.set())
     return stop
+
+
+def _served(command: str, failure: str | None) -> int:
+    if failure is None:
+        return 0
+    print(f"{PROG} {command} failed: {failure}", file=sys.stderr)
+    return 1
 
 
 def _refused(command: str, exc: BaseException | str) -> int:

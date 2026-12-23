@@ -583,10 +583,10 @@ class Stack:
     def __init__(self, deployment):
         self.deployment = deployment
         create_writer(deployment.ledger, GID).close()
-        self.decide = run.start_decide(load_decide(deployment.paths["decide"]))
+        self.decide = run.start_decide(load_decide(deployment.paths["decide"]), threading.Event())
         stdin = io.TextIOWrapper(io.BytesIO(SECRET + b"\n"))
         self.put(stdin)
-        self.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+        self.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
 
     def put(self, stdin):
         directory = self.deployment.custodian
@@ -712,7 +712,7 @@ def test_the_custodian_runs_response_workers_scan_workers_and_closing_ends_them(
     before = len(scan_worker_children())
     stack.custodian.close()
     assert before - len(scan_worker_children()) == 2
-    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
 
 
 def test_a_custodian_that_fails_to_start_leaves_no_scan_worker(stack, deployment, monkeypatch):
@@ -725,9 +725,9 @@ def test_a_custodian_that_fails_to_start_leaves_no_scan_worker(stack, deployment
     with monkeypatch.context() as patched:
         patched.setattr(run, "response_server", explode)
         with pytest.raises(RuntimeError, match="no redactor"):
-            run.start_custodian(load_custodian(deployment.paths["custodian"]))
+            run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
     assert len(scan_worker_children()) == before
-    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
 
 
 @pytest.mark.parametrize(("workers", "warned"), [(1, True), (2, False)])
@@ -736,7 +736,7 @@ def test_one_response_worker_is_warned_at_start(stack, deployment, caplog, worke
     document = mutate(deployment.documents["custodian"], lambda doc: doc.update(response_workers=workers))
     write_owned(deployment.paths["custodian"], document)
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
-        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
     assert ("response_workers is 1" in caplog.text) is warned
 
 
@@ -753,7 +753,7 @@ def test_a_byte_share_of_zero_or_the_whole_cap_is_warned_at_start(stack, deploym
     document = mutate(deployment.documents["custodian"], lambda doc: doc.update(inflight))
     write_owned(deployment.paths["custodian"], document)
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
-        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
     shares = [record.getMessage() for record in caplog.records if "in-flight byte share" in record.getMessage()]
     assert [any(text in share for share in shares) for text in warned] == [True] * len(warned)
     assert len(shares) == len(warned)
@@ -764,7 +764,7 @@ def test_closing_the_custodian_removes_its_response_socket(stack, deployment):
     stack.custodian.close()
     assert not deployment.sockets["redactor"].exists()
     assert not deployment.sockets["custodian"].exists()
-    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
     assert deployment.sockets["redactor"].exists()
 
 
@@ -1207,6 +1207,40 @@ def test_a_service_that_cannot_turn_off_dumping_is_refused_before_it_starts(comp
     assert cli.main([component, "run", "--config", "/nonexistent"]) == cli.EXIT_REFUSED
     assert "PR_SET_DUMPABLE" in capsys.readouterr().err
     assert started == []
+
+
+class FailedService:
+    def __init__(self, failure):
+        self._failure = failure
+        self.closed = False
+
+    def serve(self, stop):
+        stop.wait()
+
+    def close(self):
+        self.closed = True
+
+    def failure(self):
+        return self._failure
+
+
+@pytest.mark.parametrize("component", ["decide", "custodian"])
+@pytest.mark.parametrize(("failure", "code"), [("the processor socket stopped accepting connections", 1), (None, 0)])
+def test_a_service_whose_processor_server_failed_exits_non_zero(component, failure, code, monkeypatch, capsys):
+    services = []
+
+    def start(settings, stop):
+        services.append(FailedService(failure))
+        stop.set()
+        return services[-1]
+
+    monkeypatch.setattr(cli, "turn_off_dumping", lambda: None)
+    monkeypatch.setattr(cli, f"load_{component}", lambda path: path)
+    monkeypatch.setattr(run, f"start_{component}", start)
+    assert cli.main([component, "run", "--config", "/nonexistent"]) == code
+    assert services[0].closed
+    err = capsys.readouterr().err
+    assert (f"{component} failed: {failure}" in err) is (failure is not None)
 
 
 def test_a_service_with_a_bad_config_exits_refused(deployment, capsys):

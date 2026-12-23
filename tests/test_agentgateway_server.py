@@ -1,5 +1,8 @@
+import errno
+import logging
 import os
 import shutil
+import socket
 import stat
 import tempfile
 import threading
@@ -525,6 +528,115 @@ def test_sixteen_response_workers_are_accepted(responding):
 def test_response_workers_are_one_to_sixteen(responding, workers):
     with pytest.raises(ValueError):
         responding(RecordingRedactor(), workers=workers)
+
+
+def accept_failing(failures):
+    original = socket.socket.accept
+
+    def accept(self):
+        if failures:
+            raise failures.pop(0)
+        return original(self)
+
+    return accept
+
+
+def connection_closed_by_server(path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(5)
+        client.connect(str(path))
+        return client.recv(1) == b""
+
+
+def relays_drained(server):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with server._relays_lock:
+            if not server._relays:
+                return True
+        time.sleep(0.01)
+    return False
+
+
+def warnings(caplog, text):
+    return [record.getMessage() for record in caplog.records if text in record.getMessage()]
+
+
+def test_accept_survives_emfile(running, workdir, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING)
+    failures = [OSError(errno.EMFILE, "Too many open files") for _ in range(3)]
+    monkeypatch.setattr(socket.socket, "accept", accept_failing(failures))
+    server = running(RecordingProcessor())
+    assert call(workdir / "s" / "decide.sock").error.reason == "out_of_scope"
+    assert failures == []
+    assert server._accepting.is_alive() and not server.failed.is_set()
+    assert warnings(caplog, "could not take") == [
+        "could not take 1 processor connections since the last report (1 since start):"
+        " [Errno 24] Too many open files; retrying"
+    ]
+
+
+@pytest.mark.parametrize("refused", [0, 1], ids=["first_pump", "second_pump"])
+def test_relay_thread_start_failure_closes_connection(running, workdir, monkeypatch, caplog, refused):
+    caplog.set_level(logging.WARNING)
+    original = threading.Thread.start
+    relay_starts = []
+
+    def start(self):
+        if self.name == "ext-mcp-relay":
+            relay_starts.append(self)
+            if len(relay_starts) == refused + 1:
+                raise RuntimeError("can't start new thread")
+        original(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    server = running(RecordingProcessor())
+    assert connection_closed_by_server(workdir / "s" / "decide.sock")
+    assert relays_drained(server)
+    assert call(workdir / "s" / "decide.sock").error.reason == "out_of_scope"
+    assert server._accepting.is_alive() and not server.failed.is_set()
+    assert warnings(caplog, "relay thread") == [
+        "refused 1 processor connections whose relay thread could not start since the last report (1 since start)"
+    ]
+
+
+def test_an_upstream_socket_that_cannot_open_refuses_only_that_connection(running, workdir, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING)
+    original = socket.socket.__init__
+    failures = [OSError(errno.EMFILE, "Too many open files")]
+
+    def init(self, *args, **kwargs):
+        if threading.current_thread().name == "ext-mcp-accept" and "fileno" not in kwargs and failures:
+            raise failures.pop(0)
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "__init__", init)
+    server = running(RecordingProcessor())
+    assert connection_closed_by_server(workdir / "s" / "decide.sock")
+    assert call(workdir / "s" / "decide.sock").error.reason == "out_of_scope"
+    assert server._accepting.is_alive() and not server.failed.is_set()
+    assert len(warnings(caplog, "could not take")) == 1
+
+
+def test_unrecoverable_accept_error_marks_failed(running, workdir, monkeypatch):
+    monkeypatch.setattr(socket.socket, "accept", accept_failing([OSError(errno.EBADF, "Bad file descriptor")]))
+    stop = threading.Event()
+    server = running(RecordingProcessor(), stop=stop)
+    assert stop.wait(5)
+    assert server.failed.is_set()
+    assert server.failure == (
+        f"the processor socket {workdir / 's' / 'decide.sock'} stopped accepting connections:"
+        " [Errno 9] Bad file descriptor"
+    )
+
+
+@pytest.mark.parametrize("errno_value", [errno.ECONNABORTED, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM])
+def test_transient_accept_errors_do_not_stop_the_socket(running, workdir, monkeypatch, errno_value):
+    failures = [OSError(errno_value, os.strerror(errno_value))]
+    monkeypatch.setattr(socket.socket, "accept", accept_failing(failures))
+    server = running(RecordingProcessor())
+    assert call(workdir / "s" / "decide.sock").error.reason == "out_of_scope"
+    assert failures == [] and not server.failed.is_set()
 
 
 def _ignore_errors(function):

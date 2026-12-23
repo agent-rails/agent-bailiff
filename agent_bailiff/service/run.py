@@ -77,16 +77,23 @@ class RunningDecide:
         self.server.close()
         _close_all(self._close)
 
+    def failure(self) -> str | None:
+        return self.server.failure
+
 
 @dataclass
 class RunningCustodian:
     custodian: Custodian
     server: ProcessorServer
+    redactor: ProcessorServer
     _close: tuple[Closeable, ...]
 
     def close(self) -> None:
         self.server.close()
         _close_all(self._close)
+
+    def failure(self) -> str | None:
+        return self.server.failure or self.redactor.failure
 
 
 def load_routes(path: Path) -> ToolRoutes:
@@ -107,17 +114,18 @@ def docket_client(settings: DocketClientSettings, writer: str, key: Ed25519Priva
     )
 
 
-def processor_server(processor: ExtMcpProcessor, settings: GatewaySettings) -> ProcessorServer:
+def processor_server(processor: ExtMcpProcessor, settings: GatewaySettings, stop: threading.Event) -> ProcessorServer:
     return ProcessorServer(
         request_handlers(processor),
         settings.socket,
         settings.private_dir,
         gateway_uid=settings.uid,
         socket_gid=settings.socket_group,
+        stop=stop,
     )
 
 
-def start_decide(settings: DecideSettings) -> RunningDecide:
+def start_decide(settings: DecideSettings, stop: threading.Event) -> RunningDecide:
     key = load_signing_key(settings.key)
     routes = load_routes(settings.routes)
     ledger = open_writer(settings.ledger.path, settings.ledger.group)
@@ -144,7 +152,7 @@ def start_decide(settings: DecideSettings) -> RunningDecide:
             signing_key=key,
             costs=settings.costs,
         )
-        server = processor_server(DecideProcessor(decider, routes), settings.gateway)
+        server = processor_server(DecideProcessor(decider, routes), settings.gateway, stop)
         server.start()
     except BaseException:
         _close_all(tuple(opened))
@@ -152,7 +160,7 @@ def start_decide(settings: DecideSettings) -> RunningDecide:
     return RunningDecide(decider, server, settings.reconcile_seconds, tuple(opened))
 
 
-def start_custodian(settings: CustodianSettings) -> RunningCustodian:
+def start_custodian(settings: CustodianSettings, stop: threading.Event) -> RunningCustodian:
     key = load_signing_key(settings.key)
     routes = load_routes(settings.routes)
     bindings = BindingTable.load(settings.bindings)
@@ -210,16 +218,17 @@ def start_custodian(settings: CustodianSettings) -> RunningCustodian:
             gateway_uid=settings.gateway.uid,
             socket_gid=settings.gateway.socket_group,
             workers=settings.response_workers,
+            stop=stop,
         )
         redactor.start()
         opened.append(redactor)
         headers = frozenset(binding.header_name for binding in bindings.credential_bindings)
-        server = processor_server(CustodianProcessor(custodian, routes, headers), settings.gateway)
+        server = processor_server(CustodianProcessor(custodian, routes, headers), settings.gateway, stop)
         server.start()
     except BaseException:
         _close_all(tuple(opened))
         raise
-    return RunningCustodian(custodian, server, tuple(opened))
+    return RunningCustodian(custodian, server, redactor, tuple(opened))
 
 
 def _byte_share(settings: CustodianSettings) -> int:
