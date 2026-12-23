@@ -1313,7 +1313,16 @@ def test_every_request_gets_the_time_left_as_its_socket_timeout():
     manifests = manifests_in("webhook-ns")
     api = TimeoutRecordingApi(manifests)
     WebhookAudit(
-        api, AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], deadline=2.0, clock=lambda: NOW
+        api,
+        AUDIT_TOKEN,
+        manifests,
+        "bailiff-system",
+        "effector",
+        [],
+        ["staging"],
+        deadline=2.0,
+        review_workers=1,
+        clock=lambda: NOW,
     ).check()
     assert len(api.timeouts) > 100
     assert all(timeout is not None and 0 < timeout <= 2.0 for timeout in api.timeouts)
