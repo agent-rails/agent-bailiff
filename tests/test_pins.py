@@ -347,6 +347,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256sums: ${{ steps.hash.outputs.sha256sums }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -369,7 +372,16 @@ jobs:
           test "$TAG" = "v$version"
           grep -Eq "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md
       - run: uv build --no-python-downloads --build-constraints requirements-ci.txt --require-hashes --out-dir dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: hash
+        working-directory: dist
+        run: |
+          {
+            echo "sha256sums<<SHA256SUMS"
+            sha256sum -- *
+            echo SHA256SUMS
+          } >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
@@ -386,14 +398,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: dist/
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/*
 
   verify:
-    needs: attest
+    needs: [build, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -408,8 +420,15 @@ jobs:
           python-version: "3.13"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: dist/
+      - name: Check dist holds exactly the files the build job hashed, with the same bytes
+        env:
+          SHA256SUMS: ${{ needs.build.outputs.sha256sums }}
+        working-directory: dist
+        run: |
+          test "$(ls | sort)" = "$(printf '%s\n' "$SHA256SUMS" | awk '{print $2}' | sort)"
+          printf '%s\n' "$SHA256SUMS" | sha256sum --check --strict
       - name: Check dist holds exactly this version's wheel and sdist
         env:
           TAG: ${{ github.ref_name }}
@@ -434,7 +453,7 @@ jobs:
           "$RUNNER_TEMP/release/bin/agent-bailiff-webhook" --help
 
   publish:
-    needs: verify
+    needs: [build, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -445,8 +464,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: dist/
+      - name: Check dist holds exactly the files the build job hashed, with the same bytes
+        env:
+          SHA256SUMS: ${{ needs.build.outputs.sha256sums }}
+        working-directory: dist
+        run: |
+          test "$(ls | sort)" = "$(printf '%s\n' "$SHA256SUMS" | awk '{print $2}' | sort)"
+          printf '%s\n' "$SHA256SUMS" | sha256sum --check --strict
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           attestations: true
@@ -519,8 +545,42 @@ def test_release_runs_one_at_a_time_and_never_cancels_a_running_one():
 
 def test_release_attests_the_build_and_verifies_it_before_it_publishes():
     body = RELEASE.read_text().split("\njobs:\n", 1)[1]
-    jobs = re.findall(r"^  ([a-z-]+):\n(?:    needs: (\S+)\n)?", body, re.MULTILINE)
-    assert jobs == [("build", ""), ("attest", "build"), ("verify", "attest"), ("publish", "verify")]
+    jobs = re.findall(r"^  ([a-z-]+):\n(?:    needs: (.+)\n)?", body, re.MULTILINE)
+    assert jobs == [("build", ""), ("attest", "build"), ("verify", "[build, attest]"), ("publish", "[build, verify]")]
+
+
+DOWNLOAD_BUILT_DIST = """      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: dist/
+"""
+CHECK_BUILT_DIGESTS = """        env:
+          SHA256SUMS: ${{ needs.build.outputs.sha256sums }}
+        working-directory: dist
+        run: |
+          test "$(ls | sort)" = "$(printf '%s\\n' "$SHA256SUMS" | awk '{print $2}' | sort)"
+          printf '%s\\n' "$SHA256SUMS" | sha256sum --check --strict
+"""
+
+
+def release_jobs():
+    body = RELEASE.read_text().split("\njobs:\n", 1)[1]
+    return dict(re.findall(r"^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)", body, re.MULTILINE | re.DOTALL))
+
+
+def test_release_attests_verifies_and_publishes_only_the_bytes_the_build_job_hashed():
+    jobs = release_jobs()
+    build = jobs["build"]
+    assert "      artifact-id: ${{ steps.upload.outputs.artifact-id }}\n" in build
+    assert "      sha256sums: ${{ steps.hash.outputs.sha256sums }}\n" in build
+    assert build.index("            sha256sum -- *\n") < build.index("      - id: upload\n")
+    assert RELEASE.read_text().count("name: dist\n") == 1
+    for name in ("attest", "verify", "publish"):
+        assert jobs[name].count("actions/download-artifact@") == jobs[name].count(DOWNLOAD_BUILT_DIST) == 1, name
+    for name, after in (("verify", "gh attestation verify"), ("publish", "pypa/gh-action-pypi-publish@")):
+        job = jobs[name]
+        assert job.count(CHECK_BUILT_DIGESTS) == 1, name
+        assert job.index(DOWNLOAD_BUILT_DIST) < job.index(CHECK_BUILT_DIGESTS) < job.index(after), name
 
 
 def test_the_readme_verifies_a_release_against_the_workflow_that_attests_it():
