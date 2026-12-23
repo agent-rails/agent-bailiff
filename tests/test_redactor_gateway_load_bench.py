@@ -936,6 +936,11 @@ def summarize_tenant(group, calls, executions, admission, marks):
         "upstream_executions": executed,
         "reached_handler": reached,
         "not_reached_handler": executed - reached,
+        "executed_without_handler_mark": sum(
+            1
+            for ticket in executions
+            if ticket.startswith(group["name"] + "-") and "handler_in" not in marks.get(ticket, {})
+        ),
         "handler_aborts": admission["aborted"].get(tenant, {}),
         "peak_inside_handler": admission["peak_inside"].get(tenant, 0),
         "peak_places_held": admission["peak_held"].get(tenant, 0),
@@ -1350,6 +1355,220 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
     ]
 
 
+class TenantProcessors:
+    def __init__(
+        self, setting, workdir, private, state, make_decider, make_custodian, started_scan_workers, monkeypatch
+    ):
+        groups = setting["groups"]
+        others = sorted({group["tenant"] for group in groups} - {TENANT})
+        allowance = IssuerAllowance(
+            tenants={tenant: TenantAllowance(principals={PRINCIPAL}) for tenant in (TENANT, *others)},
+            max_budget=TENANT_BUDGET,
+            max_depth=4,
+        )
+        monkeypatch.setattr(test_custodian, "trust_policy", lambda: IssuerTrustPolicy({ISSUER_ID: allowance}))
+        store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
+        for tenant in others:
+            store.put(tenant, "deploy-api", "deploy.example", DEPLOY_SECRET)
+        store.close()
+        self.starts = WorkerStarts()
+        monkeypatch.setattr(scan_workers_module, "ScanWorker", self.starts.worker())
+        result_strings = started_scan_workers(
+            setting["workers"], failing_worker_command() if setting["failing"] else None
+        )
+        self.custodian = make_custodian(
+            result_strings=result_strings,
+            rate_limit=TENANT_BUDGET,
+            bindings=(
+                *CUSTODIAN_BINDINGS,
+                *(
+                    CredentialBinding(
+                        tenant,
+                        "deploy.service",
+                        "env/staging/*",
+                        "deploy-api",
+                        "deploy.example",
+                        "Authorization",
+                        False,
+                    )
+                    for tenant in others
+                ),
+            ),
+        )
+        decider = make_decider(
+            bindings=(
+                *DECIDE_BINDINGS,
+                *(
+                    TargetBinding(
+                        tenant, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID
+                    )
+                    for tenant in others
+                ),
+            )
+        )
+        self.timeline = Timeline()
+        admissions = []
+
+        def admit(processor, workers, limit):
+            admissions.append(TenantAdmission(processor, workers, limit, self.tenant_of, self.timeline))
+            return admissions[0]
+
+        monkeypatch.setattr(server_module, "ResponseAdmission", admit)
+        decide = StagedProcessor(DecideProcessor(decider, ROUTES, clock=lambda: NOW), self.timeline, "decide")
+        self.releases = TimedProcessor(
+            StagedProcessor(
+                CustodianProcessor(self.custodian, ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW + 1),
+                self.timeline,
+                "custodian",
+            )
+        )
+        self.redactor = CountingRedactor(RedactorProcessor(self.custodian, clock=lambda: NOW + 2))
+        self.sockets = {name: workdir / name[0] / f"{name}.sock" for name in ("decide", "custodian", "redactor")}
+        uid = os.geteuid()
+        self.servers = [
+            ProcessorServer(request_handlers(decide), self.sockets["decide"], private("decide-grpc"), gateway_uid=uid),
+            ProcessorServer(
+                request_handlers(self.releases), self.sockets["custodian"], private("custodian-grpc"), gateway_uid=uid
+            ),
+            response_server(
+                self.redactor,
+                self.sockets["redactor"],
+                private("redactor-grpc"),
+                gateway_uid=uid,
+                workers=setting["workers"],
+            ),
+        ]
+        (self.admission,) = admissions
+
+    def tenant_of(self, message):
+        if message.method != TOOLS_CALL:
+            return None
+        value = message.metadata_context.fields.get(CLEARANCE_KEY)
+        slot = self.custodian._inflight._slots.get(token_hash(value.string_value)) if value is not None else None
+        return "unmatched" if slot is None else slot.reservation.tenant
+
+    def start(self):
+        for server in self.servers:
+            server.start()
+
+    def close(self):
+        for server in self.servers:
+            server.close()
+
+    def begin(self):
+        self.releases.take()
+        self.admission.take()
+        self.timeline.take()
+        self.starts.take()
+
+    def finish(self):
+        wait_drained(self.redactor)
+        return {
+            "counted": self.admission.take(),
+            "timed": self.releases.take(),
+            "marks": self.timeline.take(),
+            "inflight_left": len(self.custodian._inflight._slots),
+        }
+
+
+def start_tenant_gateway(binary, sockets, upstream_url, workdir):
+    config = gateway_config(
+        sockets["decide"], sockets["custodian"], upstream_url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
+    )
+    admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
+    config["config"] = {
+        "adminAddr": f"127.0.0.1:{admin}",
+        "statsAddr": f"127.0.0.1:{stats}",
+        "readinessAddr": f"127.0.0.1:{readiness}",
+    }
+    expected = GatewayExpectations(
+        sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
+    )
+    assert validate_gateway_config(config, expected) == ()
+    return Gateway(binary, config, workdir)
+
+
+def summarize_tenant_phase(seconds, groups, measured, processed):
+    marks = processed["marks"]
+    for ticket, (began, ended) in measured["client"].items():
+        marks.setdefault(ticket, {}).update(client_sent=began, client_done=ended)
+    for ticket, (received, written) in measured["upstream"].items():
+        marks.setdefault(ticket, {}).update(upstream_received=received, upstream_written=written)
+    counted = processed["counted"]
+    return {
+        "seconds": seconds,
+        "duplicate_executions": sum(count - 1 for count in measured["executions"].values()),
+        "release_p50_ms": percentile(processed["timed"], 50),
+        "release_p99_ms": percentile(processed["timed"], 99),
+        "inflight_left": processed["inflight_left"],
+        "unmatched_reached_handler": counted["reached"].get("unmatched", 0),
+        "tenants": {
+            group["name"]: summarize_tenant(
+                group, measured["calls"][group["name"]], measured["executions"], counted, marks
+            )
+            for group in groups
+        },
+    }
+
+
+TENANT_FIELDS = {
+    "reached_handler": "CheckResponse calls for the tenant that entered the redactor's admission handler",
+    "not_reached_handler": (
+        "upstream executions minus reached_handler: results refused or lost before the handler ran, "
+        "by the gRPC server's concurrent call limit or by the gateway; the two are not told apart"
+    ),
+    "executed_without_handler_mark": (
+        "tickets the upstream executed whose CheckResponse never entered the admission handler; with the gateway "
+        "body limit far above the result size, these are calls the gRPC server refused at its concurrent call limit "
+        "or the gateway dropped before the redactor"
+    ),
+    "handler_aborts": "calls the admission handler aborted, by status and detail; the shed is RESOURCE_EXHAUSTED",
+    "peak_inside_handler": "most calls of the tenant inside the admission handler at once, queued or scanning",
+    "peak_places_held": "most admission places the tenant held at once",
+    "shed_holdings": (
+        "each shed by its abort and by the places the tenant and all tenants held when it was refused, "
+        "with how many sheds saw that holding; the held counts include places of calls still leaving"
+    ),
+    "stages": (
+        "for calls that returned a result, the time between two marks of the same call; claim ends when the call "
+        "holds an admission place; scan_queue is the wait for a scan slot; scan ends when the handler returns"
+    ),
+    "failed_last_mark": "for calls that returned no result, the last mark before client_done that was recorded",
+}
+
+
+def record_tenants(name, fields, phases):
+    now = datetime.now(UTC)
+    baseline = {"recorded_at": now.isoformat(timespec="seconds"), **fields, **TENANT_FIELDS, "phases": phases}
+    recorded_text = json.dumps(baseline, indent=2) + "\n"
+    assert not [form for form in needles(SECRET) if form in recorded_text]
+    BENCHMARKS.mkdir(exist_ok=True)
+    (BENCHMARKS / f"{name}-{now:%Y-%m-%d}.local.json").write_text(recorded_text)
+    assert not [phase for phase in phases.values() if phase["duplicate_executions"]]
+    assert not [
+        tenant
+        for phase in phases.values()
+        for tenant in phase["tenants"].values()
+        if "result_wrong" in tenant["outcomes"]
+    ]
+
+
+def described_groups(groups):
+    return {
+        "groups": [{key: value for key, value in group.items() if key != "trigger"} for group in groups],
+        "stalling_or_crashing": {group["name"]: group["trigger"].decode() for group in groups if group["trigger"]},
+    }
+
+
+def scan_worker_text(setting):
+    if setting["failing"]:
+        return (
+            "the production scan worker with a hook that kills the worker on the crash marker and sleeps past the "
+            "scan deadline on the stall marker"
+        )
+    return "the production scan worker"
+
+
 @bench
 @pytest.mark.parametrize("run", [1, 2, 3])
 @pytest.mark.parametrize("arm", sorted(TENANT_ARMS))
@@ -1367,134 +1586,27 @@ def test_tenants_through_agentgateway(
 ):
     setting = TENANT_ARMS[arm]
     groups = setting["groups"]
-    worker_count = setting["workers"]
-    others = sorted({group["tenant"] for group in groups} - {TENANT})
-    allowance = IssuerAllowance(
-        tenants={tenant: TenantAllowance(principals={PRINCIPAL}) for tenant in (TENANT, *others)},
-        max_budget=TENANT_BUDGET,
-        max_depth=4,
+    processors = TenantProcessors(
+        setting, workdir, private, state, make_decider, make_custodian, started_scan_workers, monkeypatch
     )
-    monkeypatch.setattr(test_custodian, "trust_policy", lambda: IssuerTrustPolicy({ISSUER_ID: allowance}))
-    store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
-    for tenant in others:
-        store.put(tenant, "deploy-api", "deploy.example", DEPLOY_SECRET)
-    store.close()
-    starts = WorkerStarts()
-    monkeypatch.setattr(scan_workers_module, "ScanWorker", starts.worker())
-    result_strings = started_scan_workers(worker_count, failing_worker_command() if setting["failing"] else None)
-    custodian = make_custodian(
-        result_strings=result_strings,
-        rate_limit=TENANT_BUDGET,
-        bindings=(
-            *CUSTODIAN_BINDINGS,
-            *(
-                CredentialBinding(
-                    tenant, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", "Authorization", False
-                )
-                for tenant in others
-            ),
-        ),
-    )
-    decider = make_decider(
-        bindings=(
-            *DECIDE_BINDINGS,
-            *(
-                TargetBinding(tenant, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID)
-                for tenant in others
-            ),
-        )
-    )
-
-    def tenant_of(message):
-        if message.method != TOOLS_CALL:
-            return None
-        value = message.metadata_context.fields.get(CLEARANCE_KEY)
-        slot = custodian._inflight._slots.get(token_hash(value.string_value)) if value is not None else None
-        return "unmatched" if slot is None else slot.reservation.tenant
-
-    admissions = []
-
-    def admit(processor, workers, limit):
-        admissions.append(TenantAdmission(processor, workers, limit, tenant_of, timeline))
-        return admissions[0]
-
-    timeline = Timeline()
-    monkeypatch.setattr(server_module, "ResponseAdmission", admit)
-    decide = StagedProcessor(DecideProcessor(decider, ROUTES, clock=lambda: NOW), timeline, "decide")
-    releases = TimedProcessor(
-        StagedProcessor(
-            CustodianProcessor(custodian, ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW + 1), timeline, "custodian"
-        )
-    )
-    redactor = CountingRedactor(RedactorProcessor(custodian, clock=lambda: NOW + 2))
-    sockets = {name: workdir / name[0] / f"{name}.sock" for name in ("decide", "custodian", "redactor")}
-    servers = [
-        ProcessorServer(request_handlers(decide), sockets["decide"], private("decide-grpc"), gateway_uid=os.geteuid()),
-        ProcessorServer(
-            request_handlers(releases), sockets["custodian"], private("custodian-grpc"), gateway_uid=os.geteuid()
-        ),
-        response_server(
-            redactor, sockets["redactor"], private("redactor-grpc"), gateway_uid=os.geteuid(), workers=worker_count
-        ),
-    ]
-    (admission,) = admissions
     connection = driver = gateway = None
     phases = {}
     try:
-        for server in servers:
-            server.start()
+        processors.start()
         recorded = host()
         connection, driver = start_driver(drive_tenants)
         upstream_url = receive(connection, driver, DRIVER_REPLY_SECONDS)
-        config = gateway_config(
-            sockets["decide"], sockets["custodian"], upstream_url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
-        )
-        admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
-        config["config"] = {
-            "adminAddr": f"127.0.0.1:{admin}",
-            "statsAddr": f"127.0.0.1:{stats}",
-            "readinessAddr": f"127.0.0.1:{readiness}",
-        }
-        expected = GatewayExpectations(
-            sockets["decide"], sockets["custodian"], sockets["redactor"], ROUTES.services, frozenset({"Authorization"})
-        )
-        assert validate_gateway_config(config, expected) == ()
-        gateway = Gateway(binary, config, workdir)
+        gateway = start_tenant_gateway(binary, processors.sockets, upstream_url, workdir)
         url = f"http://127.0.0.1:{gateway.port}/mcp"
         gateway_log = GatewayLog(gateway.log_path)
         schedule = [("solo", SOLO_SECONDS, groups[:1])] if setting["solo"] else []
         for phase, seconds, phase_groups in (*schedule, ("contended", CONTENDED_SECONDS, groups)):
-            releases.take()
-            admission.take()
-            timeline.take()
+            processors.begin()
             gateway_log.take()
-            starts.take()
             connection.send({"url": url, "tag": f"{phase}{run}", "seconds": seconds, "groups": phase_groups})
             measured = receive(connection, driver, DRIVER_REPLY_SECONDS)
-            wait_drained(redactor)
-            counted = admission.take()
-            timed = releases.take()
-            marks = timeline.take()
-            for ticket, (began, ended) in measured["client"].items():
-                marks.setdefault(ticket, {}).update(client_sent=began, client_done=ended)
-            for ticket, (received, written) in measured["upstream"].items():
-                marks.setdefault(ticket, {}).update(upstream_received=received, upstream_written=written)
-            phases[phase] = {
-                "seconds": seconds,
-                "duplicate_executions": sum(count - 1 for count in measured["executions"].values()),
-                "release_p50_ms": percentile(timed, 50),
-                "release_p99_ms": percentile(timed, 99),
-                "inflight_left": len(custodian._inflight._slots),
-                "unmatched_reached_handler": counted["reached"].get("unmatched", 0),
-                **starts.take(),
-                "gateway_log": gateway_log.take(),
-                "tenants": {
-                    group["name"]: summarize_tenant(
-                        group, measured["calls"][group["name"]], measured["executions"], counted, marks
-                    )
-                    for group in phase_groups
-                },
-            }
+            summary = summarize_tenant_phase(seconds, phase_groups, measured, processors.finish())
+            phases[phase] = {**summary, **processors.starts.take(), "gateway_log": gateway_log.take()}
         connection.send(None)
         driver.join(DRIVER_EXIT_SECONDS)
         assert driver.exitcode == 0
@@ -1503,11 +1615,8 @@ def test_tenants_through_agentgateway(
             stop_driver(connection, driver)
         if gateway is not None:
             gateway.stop()
-        for server in servers:
-            server.close()
-    now = datetime.now(UTC)
-    baseline = {
-        "recorded_at": now.isoformat(timespec="seconds"),
+        processors.close()
+    fields = {
         "host": recorded,
         "measured_at": (
             "tenants calling a non-idempotent create_ticket tool through agentgateway v1.8.1 at the same time; "
@@ -1516,15 +1625,9 @@ def test_tenants_through_agentgateway(
         ),
         "arm": arm,
         "run": run,
-        "groups": [{key: value for key, value in group.items() if key != "trigger"} for group in groups],
-        "stalling_or_crashing": {group["name"]: group["trigger"].decode() for group in groups if group["trigger"]},
-        "scan_workers": (
-            "the production scan worker with a hook that kills the worker on the crash marker and sleeps past the "
-            "scan deadline on the stall marker"
-            if setting["failing"]
-            else "the production scan worker"
-        ),
-        "workers": worker_count,
+        **described_groups(groups),
+        "scan_workers": scan_worker_text(setting),
+        "workers": setting["workers"],
         "admission_limit": RESPONSE_MAX_CONCURRENT_RPCS,
         "grpc_threads": RESPONSE_GRPC_THREADS,
         "client_timeout_s": CLIENT_TIMEOUT_SECONDS,
@@ -1534,34 +1637,245 @@ def test_tenants_through_agentgateway(
             "over the same span, divided by the span; reaped_children_cpu_cores is the same for child processes "
             "reaped in the span; processor_rss_mib is that process's resident set when the phase drained"
         ),
-        "reached_handler": "CheckResponse calls for the tenant that entered the redactor's admission handler",
-        "not_reached_handler": (
-            "upstream executions minus reached_handler: results refused or lost before the handler ran, "
-            "by the gRPC server's concurrent call limit or by the gateway; the two are not told apart"
-        ),
-        "handler_aborts": "calls the admission handler aborted, by status and detail; the shed is RESOURCE_EXHAUSTED",
-        "peak_inside_handler": "most calls of the tenant inside the admission handler at once, queued or scanning",
-        "peak_places_held": "most admission places the tenant held at once",
-        "shed_holdings": (
-            "each shed by its abort and by the places the tenant and all tenants held when it was refused, "
-            "with how many sheds saw that holding"
-        ),
-        "stages": (
-            "for calls that returned a result, the time between two marks of the same call; claim ends when the call "
-            "holds an admission place; scan_queue is the wait for a scan slot; scan ends when the handler returns"
-        ),
-        "failed_last_mark": "for calls that returned no result, the last mark before client_done that was recorded",
-        "phases": phases,
     }
-    recorded_text = json.dumps(baseline, indent=2) + "\n"
-    assert not [form for form in needles(SECRET) if form in recorded_text]
-    BENCHMARKS.mkdir(exist_ok=True)
-    path = BENCHMARKS / f"redactor-gateway-tenants-{arm}-run-{run}-{now:%Y-%m-%d}.local.json"
-    path.write_text(recorded_text)
-    assert not [phase for phase in phases.values() if phase["duplicate_executions"]]
-    assert not [
-        tenant
-        for phase in phases.values()
-        for tenant in phase["tenants"].values()
-        if "result_wrong" in tenant["outcomes"]
-    ]
+    record_tenants(f"redactor-gateway-tenants-{arm}-run-{run}", fields, phases)
+
+
+CORE_LIMIT_IMAGE = os.environ.get("AGENT_BAILIFF_TEST_CORE_LIMIT_IMAGE")
+CORE_LIMIT_ROLE = os.environ.get("AGENT_BAILIFF_TEST_CORE_LIMIT_ROLE")
+CORE_LIMIT_THREADS = (32, 64, 128)
+CORE_LIMIT_VICTIM = tenant_group("victim", TENANT, VICTIM["clients"])
+CORE_LIMIT_LOADS = {
+    "noisy64": tenant_arm(4, [CORE_LIMIT_VICTIM, {**NOISY, "pause": 0, "trigger": b""}], False),
+    "stall20": tenant_arm(4, [CORE_LIMIT_VICTIM, tenant_group("noisy", NOISY_TENANT, STALLING_CLIENTS, "stall")], True),
+}
+CORE_LIMIT_PIDS = 128
+CORE_LIMIT_MEMORY = "768m"
+CORE_LIMIT_UID = "65532:65532"
+CORE_LIMIT_EXCHANGE = Path("/exchange")
+CORE_LIMIT_WAIT_SECONDS = 600
+CGROUP = Path("/sys/fs/cgroup")
+MIB = 1024 * 1024
+ROOT = Path(__file__).resolve().parent.parent
+
+core_limit = pytest.mark.skipif(
+    CORE_LIMIT_IMAGE is None or CORE_LIMIT_ROLE is not None or test_agentgateway_e2e.BINARY is None,
+    reason=(
+        "set AGENT_BAILIFF_TEST_CORE_LIMIT_IMAGE to an image with the runtime dependencies and pytest, and cache "
+        "agentgateway v1.8.1 for the container's linux platform beside the host binary"
+    ),
+)
+
+
+def core_limit_role(role):
+    return pytest.mark.skipif(CORE_LIMIT_ROLE != role, reason=f"runs inside the {role} container of the core arm")
+
+
+def write_exchange(name, value):
+    path = CORE_LIMIT_EXCHANGE / name
+    written = path.with_name(f".{name}")
+    written.write_text(json.dumps(value))
+    written.rename(path)
+
+
+def read_exchange(name):
+    path = CORE_LIMIT_EXCHANGE / name
+    deadline = time.monotonic() + CORE_LIMIT_WAIT_SECONDS
+    while not path.exists():
+        assert time.monotonic() < deadline, f"no {name} within {CORE_LIMIT_WAIT_SECONDS} s"
+        time.sleep(0.1)
+    return json.loads(path.read_text())
+
+
+def cgroup_peaks():
+    return {
+        "pids_peak": int((CGROUP / "pids.peak").read_text()),
+        "pids_max": (CGROUP / "pids.max").read_text().strip(),
+        "memory_peak_mib": round(int((CGROUP / "memory.peak").read_text()) / MIB, 1),
+        "memory_max_mib": round(int((CGROUP / "memory.max").read_text()) / MIB, 1),
+    }
+
+
+def docker(*args, timeout=CORE_LIMIT_WAIT_SECONDS):
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=True, timeout=timeout).stdout
+
+
+@core_limit_role("processors")
+def test_core_limit_processors(
+    workdir, private, state, make_decider, make_custodian, started_scan_workers, monkeypatch
+):
+    setting = CORE_LIMIT_LOADS[os.environ["AGENT_BAILIFF_TEST_CORE_LIMIT_LOAD"]]
+    monkeypatch.setattr(
+        server_module, "RESPONSE_GRPC_THREADS", int(os.environ["AGENT_BAILIFF_TEST_CORE_LIMIT_THREADS"])
+    )
+    processors = TenantProcessors(
+        setting, workdir, private, state, make_decider, make_custodian, started_scan_workers, monkeypatch
+    )
+    try:
+        processors.start()
+        write_exchange("processors.json", {name: str(path) for name, path in processors.sockets.items()})
+        read_exchange("measured.json")
+        write_exchange("processed.json", {**processors.finish(), "container": cgroup_peaks()})
+    finally:
+        processors.close()
+
+
+@core_limit_role("driver")
+def test_core_limit_driver(binary, workdir):
+    groups = CORE_LIMIT_LOADS[os.environ["AGENT_BAILIFF_TEST_CORE_LIMIT_LOAD"]]["groups"]
+    sockets = {name: Path(path) for name, path in read_exchange("processors.json").items()}
+    connection = driver = gateway = None
+    try:
+        connection, driver = start_driver(drive_tenants)
+        upstream_url = receive(connection, driver, DRIVER_REPLY_SECONDS)
+        gateway = start_tenant_gateway(binary, sockets, upstream_url, workdir)
+        gateway_log = GatewayLog(gateway.log_path)
+        url = f"http://127.0.0.1:{gateway.port}/mcp"
+        connection.send({"url": url, "tag": "core", "seconds": CONTENDED_SECONDS, "groups": groups})
+        measured = receive(connection, driver, DRIVER_REPLY_SECONDS)
+        write_exchange("measured.json", True)
+        processed = read_exchange("processed.json")
+        summary = summarize_tenant_phase(CONTENDED_SECONDS, groups, measured, processed)
+        write_exchange(
+            "phase.json", {**summary, "processor_container": processed["container"], "gateway_log": gateway_log.take()}
+        )
+        connection.send(None)
+        driver.join(DRIVER_EXIT_SECONDS)
+        assert driver.exitcode == 0
+    finally:
+        if driver is not None:
+            stop_driver(connection, driver)
+        if gateway is not None:
+            gateway.stop()
+
+
+def core_limit_container(name, exchange, volume, role, load, threads, *options):
+    test = f"tests/{Path(__file__).name}::test_core_limit_{role}"
+    docker(
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--user",
+        CORE_LIMIT_UID,
+        "--network",
+        "none",
+        "-v",
+        f"{volume}:/tmp",
+        "-v",
+        f"{ROOT}:/src:ro",
+        "-v",
+        f"{exchange}:{CORE_LIMIT_EXCHANGE}",
+        "-w",
+        "/src",
+        "-e",
+        "PYTHONPATH=/src",
+        "-e",
+        f"AGENT_BAILIFF_TEST_CORE_LIMIT_ROLE={role}",
+        "-e",
+        f"AGENT_BAILIFF_TEST_CORE_LIMIT_LOAD={load}",
+        "-e",
+        f"AGENT_BAILIFF_TEST_CORE_LIMIT_THREADS={threads}",
+        *options,
+        "--entrypoint",
+        "python",
+        CORE_LIMIT_IMAGE,
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        test,
+    )
+
+
+def finished_container(name):
+    code = int(docker("wait", name).strip())
+    assert code == 0, f"{name} exited {code}\n{docker('logs', '--tail', '80', name)}"
+
+
+@core_limit
+@pytest.mark.parametrize("run", [1, 2])
+@pytest.mark.parametrize("threads", CORE_LIMIT_THREADS)
+@pytest.mark.parametrize("load", sorted(CORE_LIMIT_LOADS))
+def test_redactor_grpc_core_limit_apart_from_admission(tmp_path, load, threads, run):
+    setting = CORE_LIMIT_LOADS[load]
+    name = f"bailiff-core-limit-{os.getpid()}-{load}-{threads}-{run}"
+    exchange = tmp_path / "exchange"
+    exchange.mkdir()
+    exchange.chmod(0o777)
+    volume = f"{name}-tmp"
+    containers = (f"{name}-processors", f"{name}-driver")
+    recorded = host()
+    try:
+        docker("volume", "create", volume)
+        docker(
+            "run",
+            "--rm",
+            "--user",
+            "0",
+            "--entrypoint",
+            "chmod",
+            "-v",
+            f"{volume}:/tmp",
+            CORE_LIMIT_IMAGE,
+            "1777",
+            "/tmp",
+        )
+        core_limit_container(
+            containers[0],
+            exchange,
+            volume,
+            "processors",
+            load,
+            threads,
+            "--pids-limit",
+            str(CORE_LIMIT_PIDS),
+            "--memory",
+            CORE_LIMIT_MEMORY,
+            "--memory-swap",
+            CORE_LIMIT_MEMORY,
+        )
+        core_limit_container(
+            containers[1],
+            exchange,
+            volume,
+            "driver",
+            load,
+            threads,
+            "-v",
+            f"{test_agentgateway_e2e.BINARY.parents[2]}:/cache:ro",
+            "-e",
+            "AGENT_BAILIFF_CACHE=/cache",
+            "-e",
+            "AGENT_BAILIFF_TEST_REDACTOR_BENCH=1",
+        )
+        for container in containers:
+            finished_container(container)
+        phase = json.loads((exchange / "phase.json").read_text())
+    finally:
+        subprocess.run(["docker", "rm", "-f", *containers], capture_output=True, check=False)
+        subprocess.run(["docker", "volume", "rm", "-f", volume], capture_output=True, check=False)
+    fields = {
+        "host": recorded,
+        "image": docker("image", "inspect", "--format", "{{.Id}}", CORE_LIMIT_IMAGE).strip(),
+        "measured_at": (
+            "two tenants calling a non-idempotent create_ticket tool through agentgateway v1.8.1; decide, custodian, "
+            "redactor and the docket sink share one process in a fresh container per run, limited to "
+            f"{CORE_LIMIT_PIDS} pids and {CORE_LIMIT_MEMORY} of memory like the quickstart custodian; the gateway, "
+            "the upstream and the clients run in a second container"
+        ),
+        "load": load,
+        "run": run,
+        **described_groups(setting["groups"]),
+        "scan_workers": scan_worker_text(setting),
+        "workers": setting["workers"],
+        "admission_limit": RESPONSE_MAX_CONCURRENT_RPCS,
+        "grpc_threads": threads,
+        "client_timeout_s": CLIENT_TIMEOUT_SECONDS,
+        "processor_container": (
+            "cgroup v2 pids.peak and memory.peak of the processor container read when the load drained; they count "
+            "the test process, its scan workers and the container's start, and are never reset"
+        ),
+    }
+    record_tenants(f"redactor-grpc-core-limit-{load}-threads-{threads}-run-{run}", fields, {"contended": phase})
