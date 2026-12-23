@@ -130,13 +130,19 @@ jobs:
           docker rm "$created"
           mkdir "$RUNNER_TEMP/dpkg"
           tar -xOf "$RUNNER_TEMP/dpkg.tar" status > "$RUNNER_TEMP/dpkg/status"
+          test -s deploy/debian/floors.txt
+          test -z "$(tail -c 1 deploy/debian/floors.txt)"
+          test "$(LC_ALL=C grep -c '[^ -~]' deploy/debian/floors.txt)" -eq 0
+          rows=0
           while read -r package floor _; do
             status="$(dpkg-query --admindir "$RUNNER_TEMP/dpkg" --show --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
             echo "$package $status"
             test "$(wc -l <<< "$status")" -eq 1
             test "${status:0:4}" = "ii  "
             dpkg --compare-versions "${status:4}" ge "$floor"
+            rows=$((rows + 1))
           done < deploy/debian/floors.txt
+          test "$rows" -eq "$(wc -l < deploy/debian/floors.txt)"
       - name: Scan image
         run: >-
           "$RUNNER_TEMP/trivy" image --config /dev/null --secret-config "" --cache-dir "$RUNNER_TEMP/trivy-cache" --skip-db-update --skip-java-db-update

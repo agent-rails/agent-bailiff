@@ -376,12 +376,42 @@ def test_the_image_scan_reads_the_floors_from_the_table():
     assert not any(floor in text for _, floor, *_ in floor_rows())
 
 
-def floor_rows():
-    text = FLOORS.read_text()
-    assert text.endswith("\n")
-    rows = [FLOOR_ROW.fullmatch(line) for line in text.splitlines()]
-    assert rows and all(rows), text
+def floor_rows(path=FLOORS):
+    data = path.read_bytes()
+    assert data.endswith(b"\n"), data
+    assert re.fullmatch(rb"[ -~\n]+", data), data
+    rows = [FLOOR_ROW.fullmatch(line) for line in data.decode("ascii").split("\n")[:-1]]
+    assert all(rows), data
     return [row.groups() for row in rows if row]
+
+
+def join_the_last_two_rows(data, separator):
+    split = data.rstrip(b"\n").rfind(b"\n")
+    return data[:split] + separator + data[split + 1 :]
+
+
+MALFORMED_TABLES = {
+    "empty": lambda data: b"",
+    "cut_mid_row": lambda data: data[:-10],
+    "no_final_newline": lambda data: data[:-1],
+    "lone_cr": lambda data: join_the_last_two_rows(data, b"\r"),
+    "form_feed": lambda data: join_the_last_two_rows(data, b"\x0c"),
+    "vertical_tab": lambda data: join_the_last_two_rows(data, b"\x0b"),
+    "line_separator": lambda data: join_the_last_two_rows(data, " ".encode()),
+    "crlf": lambda data: data.replace(b"\n", b"\r\n"),
+}
+
+
+def malformed_table(tmp_path, name):
+    table = tmp_path / "floors.txt"
+    table.write_bytes(MALFORMED_TABLES[name](FLOORS.read_bytes()))
+    return table
+
+
+@pytest.mark.parametrize("name", MALFORMED_TABLES)
+def test_the_floor_table_check_refuses_a_malformed_table(tmp_path, name):
+    with pytest.raises(AssertionError):
+        floor_rows(malformed_table(tmp_path, name))
 
 
 def test_every_debian_floor_names_its_advisories_and_a_recheck_date():
@@ -427,7 +457,7 @@ def stub(directory, name, body):
     path.chmod(0o755)
 
 
-def run_upgrade(tmp_path, versions):
+def run_upgrade(tmp_path, versions, floors=FLOORS):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stub(bin_dir, "apt-get", 'echo "$*" >> "$APT_LOG"\n')
@@ -438,7 +468,7 @@ def run_upgrade(tmp_path, versions):
     )
     (tmp_path / "versions").write_text("".join(f"{package} {version}\n" for package, version in versions.items()))
     result = subprocess.run(
-        ["sh", str(UPGRADE), str(FLOORS)],
+        ["sh", str(UPGRADE), str(floors)],
         env={
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "APT_LOG": str(tmp_path / "apt.log"),
@@ -498,6 +528,15 @@ def test_the_debian_upgrade_fails_when_a_package_stays_below_its_floor(tmp_path,
     package, floor, *_ = rows[index]
     versions[package] = floor.replace("deb13u", "deb12u")
     returncode, log = run_upgrade(tmp_path, versions)
+    assert returncode != 0
+    assert "dist-clean" not in log
+
+
+@needs_dpkg
+@pytest.mark.parametrize("name", MALFORMED_TABLES)
+def test_the_debian_upgrade_fails_on_a_malformed_table(tmp_path, name):
+    versions = {package: floor for package, floor, *_ in floor_rows()}
+    returncode, log = run_upgrade(tmp_path, versions, malformed_table(tmp_path, name))
     assert returncode != 0
     assert "dist-clean" not in log
 
@@ -651,6 +690,10 @@ SCAN_JOB = (
           docker rm "$created"
           mkdir "$RUNNER_TEMP/dpkg"
           tar -xOf "$RUNNER_TEMP/dpkg.tar" status > "$RUNNER_TEMP/dpkg/status"
+          test -s deploy/debian/floors.txt
+          test -z "$(tail -c 1 deploy/debian/floors.txt)"
+          test "$(LC_ALL=C grep -c '[^ -~]' deploy/debian/floors.txt)" -eq 0
+          rows=0
           while read -r package floor _; do
             status="$(dpkg-query --admindir "$RUNNER_TEMP/dpkg" --show"""
     r""" --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
@@ -658,7 +701,9 @@ SCAN_JOB = (
             test "$(wc -l <<< "$status")" -eq 1
             test "${status:0:4}" = "ii  "
             dpkg --compare-versions "${status:4}" ge "$floor"
+            rows=$((rows + 1))
           done < deploy/debian/floors.txt
+          test "$rows" -eq "$(wc -l < deploy/debian/floors.txt)"
       - name: Scan image
         run: >-
           "$RUNNER_TEMP/trivy" image --config /dev/null --secret-config "" --cache-dir"""
@@ -927,7 +972,7 @@ def status_archive(tmp_path, versions, symlink=False):
     return archive
 
 
-def run_floor_check(tmp_path, installed, claimed=None, symlink=False):
+def run_floor_check(tmp_path, installed, claimed=None, symlink=False, floors=FLOORS):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stub(
@@ -946,7 +991,7 @@ def run_floor_check(tmp_path, installed, claimed=None, symlink=False):
     (tmp_path / "claimed").write_text("".join(f"{package} {version}\n" for package, (_, version) in claims.items()))
     workspace = tmp_path / "workspace"
     (workspace / "deploy" / "debian").mkdir(parents=True)
-    shutil.copy(FLOORS, workspace / "deploy" / "debian")
+    shutil.copyfile(floors, workspace / "deploy" / "debian" / "floors.txt")
     runner_temp = tmp_path / "runner"
     runner_temp.mkdir()
     return subprocess.run(
@@ -983,6 +1028,13 @@ def test_the_floor_check_fails_an_image_below_a_floor(tmp_path, index):
     package, (state, floor) = list(installed.items())[index]
     installed[package] = (state, floor.replace("deb13u", "deb12u"))
     assert run_floor_check(tmp_path, installed).returncode != 0
+
+
+@needs_dpkg
+@pytest.mark.parametrize("name", MALFORMED_TABLES)
+def test_the_floor_check_fails_on_a_malformed_table(tmp_path, name):
+    floors = malformed_table(tmp_path, name)
+    assert run_floor_check(tmp_path, at_the_floors(), floors=floors).returncode != 0
 
 
 @needs_dpkg
