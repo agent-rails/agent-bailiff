@@ -1331,13 +1331,13 @@ def test_every_request_gets_the_time_left_as_its_socket_timeout(monkeypatch, fas
         "effector",
         [],
         ["staging"],
-        deadline=2.0,
+        deadline=9.0,
         review_workers=1,
         clock=lambda: NOW,
     ).check()
     assert len(api.timeouts) > 100
     assert api.throttled == 0
-    assert api.timeouts == pytest.approx([2.0 - call / 1000 for call in range(len(api.timeouts))])
+    assert api.timeouts == pytest.approx([9.0 - call / 1000 for call in range(len(api.timeouts))], rel=0, abs=1e-9)
 
 
 class EndlessNodes(FakeApi):
