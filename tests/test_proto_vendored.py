@@ -5,11 +5,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import textwrap
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_pins import CI_YML, PIN_CHECK_YML, RELEASE_YML
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "adapters" / "agentgateway" / "scripts" / "generate_proto.sh"
@@ -18,32 +20,17 @@ STUBS = ROOT / "agent_bailiff" / "adapters" / "agentgateway" / "_proto"
 SCAN_IGNORES = ROOT / ".trivyignore.yaml"
 IMAGE_SCAN = ROOT / ".github" / "workflows" / "image-scan.yml"
 MAX_IGNORE_DAYS = 31
-LIBZSTD_FLOOR = "1.5.7+dfsg-1+deb13u1"
-OPENSSL_FLOOR = "3.5.10-1~deb13u1"
-OPENSSL_PACKAGES = "libssl3t64 openssl openssl-provider-legacy"
-GLIBC_FLOOR = "2.41-12+deb13u6"
-GLIBC_PACKAGES = "libc6 libc-bin"
-SHADOW_FLOOR = "1:4.17.5-0+deb13u1"
-SHADOW_PACKAGES = "login.defs passwd"
+DEBIAN = ROOT / "deploy" / "debian"
+FLOORS = DEBIAN / "floors.txt"
+UPGRADE = DEBIAN / "upgrade.sh"
+FLOOR_ROW_ERE = (
+    "^[a-z0-9][a-z0-9.+-]*[a-z0-9] ([0-9]+:)?[0-9][A-Za-z0-9.+~-]*"
+    " CVE-[0-9]{4}-[0-9]+(,CVE-[0-9]{4}-[0-9]+)* [0-9]{4}-[0-9]{2}-[0-9]{2}$"
+)
+FLOOR_ROW = re.compile(FLOOR_ROW_ERE)
 DEBIAN_UPGRADE = (
-    "RUN apt-get update \\\n"
-    "    && apt-get install --yes --no-install-recommends --only-upgrade "
-    f"libzstd1 {OPENSSL_PACKAGES} {GLIBC_PACKAGES} {SHADOW_PACKAGES} \\\n"
-    "    && dpkg --compare-versions \"$(dpkg-query --show --showformat='${Version}' libzstd1)\" "
-    f"ge {LIBZSTD_FLOOR} \\\n"
-    f"    && for package in {OPENSSL_PACKAGES}; do \\\n"
-    '        dpkg --compare-versions "$(dpkg-query --show --showformat=\'${Version}\' "$package")" '
-    f"ge {OPENSSL_FLOOR} || exit 1; \\\n"
-    "    done \\\n"
-    f"    && for package in {GLIBC_PACKAGES}; do \\\n"
-    '        dpkg --compare-versions "$(dpkg-query --show --showformat=\'${Version}\' "$package")" '
-    f"ge {GLIBC_FLOOR} || exit 1; \\\n"
-    "    done \\\n"
-    f"    && for package in {SHADOW_PACKAGES}; do \\\n"
-    '        dpkg --compare-versions "$(dpkg-query --show --showformat=\'${Version}\' "$package")" '
-    f"ge {SHADOW_FLOOR} || exit 1; \\\n"
-    "    done \\\n"
-    "    && apt-get dist-clean\n"
+    "COPY deploy/debian/upgrade.sh deploy/debian/floors.txt /tmp/debian/\n"
+    "RUN sh /tmp/debian/upgrade.sh /tmp/debian/floors.txt && rm -r /tmp/debian\n"
 )
 PYTHON_STAGES = 4
 
@@ -386,61 +373,93 @@ def test_the_image_scan_refuses_a_database_older_than_two_days():
     ) in text
 
 
-def test_the_image_scan_checks_libzstd_in_the_built_image():
+def test_the_image_scan_reads_the_floors_from_the_table():
     text = IMAGE_SCAN.read_text()
-    assert f"LIBZSTD_FLOOR: {LIBZSTD_FLOOR}\n" in text
-    assert (
-        '--entrypoint dpkg-query "$IMAGE" --show --showformat=\'${db:Status-Abbrev} ${Version}\\n\' libzstd1)"\n'
-        '          echo "libzstd1 $status"\n'
-        '          test "$(wc -l <<< "$status")" -eq 1\n'
-        '          test "${status:0:4}" = "ii  "\n'
-        '          dpkg --compare-versions "${status:4}" ge "$LIBZSTD_FLOOR"\n'
-    ) in text
+    assert "          done < deploy/debian/floors.txt\n" in text
+    assert not any(floor in text for _, floor, *_ in floor_rows())
 
 
-def test_the_image_scan_checks_openssl_in_the_built_image():
-    text = IMAGE_SCAN.read_text()
-    assert f"OPENSSL_FLOOR: {OPENSSL_FLOOR}\n" in text
-    assert (
-        f"          for package in {OPENSSL_PACKAGES}; do\n"
-        '            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show '
-        '--showformat=\'${db:Status-Abbrev} ${Version}\\n\' "$package")"\n'
-        '            echo "$package $status"\n'
-        '            test "$(wc -l <<< "$status")" -eq 1\n'
-        '            test "${status:0:4}" = "ii  "\n'
-        '            dpkg --compare-versions "${status:4}" ge "$OPENSSL_FLOOR"\n'
-        "          done\n"
-    ) in text
+def floor_rows(path=FLOORS):
+    data = path.read_bytes()
+    assert data.endswith(b"\n"), data
+    assert re.fullmatch(rb"[ -~\n]+", data), data
+    rows = data.decode("ascii").split("\n")[:-1]
+    assert all(FLOOR_ROW.fullmatch(row) for row in rows), data
+    return [tuple(row.split(" ")) for row in rows]
 
 
-def test_the_image_scan_checks_glibc_in_the_built_image():
-    text = IMAGE_SCAN.read_text()
-    assert f"GLIBC_FLOOR: {GLIBC_FLOOR}\n" in text
-    assert (
-        f"          for package in {GLIBC_PACKAGES}; do\n"
-        '            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show '
-        '--showformat=\'${db:Status-Abbrev} ${Version}\\n\' "$package")"\n'
-        '            echo "$package $status"\n'
-        '            test "$(wc -l <<< "$status")" -eq 1\n'
-        '            test "${status:0:4}" = "ii  "\n'
-        '            dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"\n'
-        "          done\n"
-    ) in text
+FLOOR_PACKAGES = [package for package, *_ in floor_rows()]
 
 
-def test_the_image_scan_checks_shadow_in_the_built_image():
-    text = IMAGE_SCAN.read_text()
-    assert f"SHADOW_FLOOR: {SHADOW_FLOOR}\n" in text
-    assert (
-        f"          for package in {SHADOW_PACKAGES}; do\n"
-        '            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show '
-        '--showformat=\'${db:Status-Abbrev} ${Version}\\n\' "$package")"\n'
-        '            echo "$package $status"\n'
-        '            test "$(wc -l <<< "$status")" -eq 1\n'
-        '            test "${status:0:4}" = "ii  "\n'
-        '            dpkg --compare-versions "${status:4}" ge "$SHADOW_FLOOR"\n'
-        "          done\n"
-    ) in text
+def join_the_last_two_rows(data, separator):
+    split = data.rstrip(b"\n").rfind(b"\n")
+    return data[:split] + separator + data[split + 1 :]
+
+
+def edit_the_last_row(data, edit):
+    split = data.rstrip(b"\n").rfind(b"\n") + 1
+    return data[:split] + edit(data[split:-1]) + b"\n"
+
+
+MALFORMED_TABLES = {
+    "empty": lambda data: b"",
+    "cut_mid_row": lambda data: data[:-10],
+    "no_final_newline": lambda data: data[:-1],
+    "lone_cr": lambda data: join_the_last_two_rows(data, b"\r"),
+    "form_feed": lambda data: join_the_last_two_rows(data, b"\x0c"),
+    "vertical_tab": lambda data: join_the_last_two_rows(data, b"\x0b"),
+    "line_separator": lambda data: join_the_last_two_rows(data, " ".encode()),
+    "crlf": lambda data: data.replace(b"\n", b"\r\n"),
+    "nul_join": lambda data: join_the_last_two_rows(data, b"\x00"),
+    "nul_last": lambda data: data[:-1] + b"\x00",
+    "two_fields": lambda data: edit_the_last_row(data, lambda row: b" ".join(row.split(b" ")[:2])),
+    "extra_field": lambda data: edit_the_last_row(data, lambda row: row + b" extra"),
+    "trailing_space": lambda data: edit_the_last_row(data, lambda row: row + b" "),
+    "blank_last_line": lambda data: data + b"\n",
+}
+
+
+def malformed_table(tmp_path, name):
+    table = tmp_path / "floors.txt"
+    table.write_bytes(MALFORMED_TABLES[name](FLOORS.read_bytes()))
+    return table
+
+
+APT_ACTION_SUFFIXES = ["-", "+"]
+
+
+def table_with_a_package_ending_in(tmp_path, suffix):
+    table = tmp_path / "floors.txt"
+    table.write_bytes(FLOORS.read_bytes().replace(b" ", suffix.encode() + b" ", 1))
+    return table
+
+
+@pytest.mark.parametrize("name", MALFORMED_TABLES)
+def test_the_floor_table_check_refuses_a_malformed_table(tmp_path, name):
+    with pytest.raises(AssertionError):
+        floor_rows(malformed_table(tmp_path, name))
+
+
+def test_the_shell_floor_readers_check_each_row_with_the_parser_pattern():
+    check = f"grep -cvE '{FLOOR_ROW_ERE}'"
+    assert check in UPGRADE.read_text()
+    assert check in IMAGE_SCAN.read_text()
+
+
+@pytest.mark.parametrize("suffix", APT_ACTION_SUFFIXES)
+def test_the_floor_table_check_refuses_a_package_name_apt_reads_as_an_action(tmp_path, suffix):
+    with pytest.raises(AssertionError):
+        floor_rows(table_with_a_package_ending_in(tmp_path, suffix))
+
+
+def test_every_debian_floor_names_its_advisories_and_a_recheck_date():
+    rows = floor_rows()
+    packages = [package for package, *_ in rows]
+    assert len(packages) == len(set(packages))
+    now = datetime.now(UTC)
+    for row in rows:
+        recheck = datetime.strptime(row[3], "%Y-%m-%d").replace(tzinfo=UTC)
+        assert now < recheck <= now + timedelta(days=MAX_IGNORE_DAYS), row
 
 
 def test_every_python_stage_installs_the_fixed_debian_packages():
@@ -456,7 +475,126 @@ def test_every_python_stage_installs_the_fixed_debian_packages():
         assert re.search(r"^FROM \S.*\n\n" + re.escape(DEBIAN_UPGRADE), stage, re.MULTILINE), stage
 
 
-CHECK_STEPS = ["Check libzstd1", "Check openssl", "Check glibc", "Check shadow"]
+def test_no_image_file_carries_its_own_debian_floor():
+    for path in tracked_image_files():
+        text = (ROOT / path).read_text()
+        assert "dpkg" not in text, path
+        assert not any(floor in text for _, floor, *_ in floor_rows()), path
+
+
+def test_the_floor_table_and_everything_that_reads_it_need_the_owner():
+    entries = [line.split() for line in (ROOT / ".github" / "CODEOWNERS").read_text().splitlines() if line]
+    owners = {pattern: rest for pattern, *rest in entries}
+    for pattern in ["/deploy/debian/", "**/Dockerfile*", "/.github/workflows/", "/tests/test_proto_vendored.py"]:
+        assert owners.get(pattern) == ["@voltagebots"], pattern
+
+
+def stub(directory, name, body):
+    path = directory / name
+    path.write_text(f"#!/bin/sh\n{body}")
+    path.chmod(0o755)
+
+
+def run_upgrade(tmp_path, versions, floors=FLOORS):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub(bin_dir, "apt-get", 'echo "$*" >> "$APT_LOG"\n')
+    stub(
+        bin_dir,
+        "dpkg-query",
+        'awk -v package="$3" \'$1 == package { print $2; found = 1 } END { exit !found }\' "$VERSIONS"\n',
+    )
+    (tmp_path / "versions").write_text("".join(f"{package} {version}\n" for package, version in versions.items()))
+    result = subprocess.run(
+        ["sh", str(UPGRADE), str(floors)],
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "APT_LOG": str(tmp_path / "apt.log"),
+            "VERSIONS": str(tmp_path / "versions"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    log = tmp_path / "apt.log"
+    return result.returncode, log.read_text().splitlines() if log.exists() else []
+
+
+needs_dpkg = pytest.mark.skipif(shutil.which("dpkg") is None, reason="dpkg compares Debian versions")
+LOWEST_FLOORS = {
+    "libzstd1": "1.5.7+dfsg-1+deb13u1",
+    "libssl3t64": "3.5.10-1~deb13u1",
+    "openssl": "3.5.10-1~deb13u1",
+    "openssl-provider-legacy": "3.5.10-1~deb13u1",
+    "libc6": "2.41-12+deb13u6",
+    "libc-bin": "2.41-12+deb13u6",
+    "login.defs": "1:4.17.5-0+deb13u1",
+    "passwd": "1:4.17.5-0+deb13u1",
+}
+
+
+def test_the_floor_table_keeps_every_package_that_has_a_lowest_floor():
+    assert set(LOWEST_FLOORS) <= {package for package, *_ in floor_rows()}
+
+
+@needs_dpkg
+@pytest.mark.parametrize("package", LOWEST_FLOORS)
+def test_no_debian_floor_is_below_its_lowest_floor(package):
+    floor = {name: floor for name, floor, *_ in floor_rows()}[package]
+    result = subprocess.run(
+        ["dpkg", "--compare-versions", floor, "ge", LOWEST_FLOORS[package]], timeout=30, check=False
+    )
+    assert result.returncode == 0, (package, floor)
+
+
+@needs_dpkg
+def test_the_debian_upgrade_raises_every_package_in_the_table_and_passes_at_the_floor(tmp_path):
+    rows = floor_rows()
+    returncode, log = run_upgrade(tmp_path, {package: floor for package, floor, *_ in rows})
+    assert returncode == 0
+    packages = " ".join(package for package, *_ in rows)
+    assert log == ["update", f"install --yes --no-install-recommends --only-upgrade {packages}", "dist-clean"]
+
+
+@needs_dpkg
+@pytest.mark.parametrize("package", FLOOR_PACKAGES)
+def test_the_debian_upgrade_fails_when_a_package_stays_below_its_floor(tmp_path, package):
+    versions = {name: floor for name, floor, *_ in floor_rows()}
+    versions[package] += "~"
+    returncode, log = run_upgrade(tmp_path, versions)
+    assert returncode != 0
+    assert "dist-clean" not in log
+
+
+@needs_dpkg
+@pytest.mark.parametrize("name", MALFORMED_TABLES)
+def test_the_debian_upgrade_fails_on_a_malformed_table(tmp_path, name):
+    versions = {package: floor for package, floor, *_ in floor_rows()}
+    returncode, log = run_upgrade(tmp_path, versions, malformed_table(tmp_path, name))
+    assert returncode != 0
+    assert log == []
+
+
+@needs_dpkg
+@pytest.mark.parametrize("suffix", APT_ACTION_SUFFIXES)
+def test_the_debian_upgrade_refuses_a_package_name_apt_reads_as_an_action(tmp_path, suffix):
+    versions = {package: floor for package, floor, *_ in floor_rows()}
+    versions[FLOOR_PACKAGES[0] + suffix] = versions[FLOOR_PACKAGES[0]]
+    returncode, log = run_upgrade(tmp_path, versions, table_with_a_package_ending_in(tmp_path, suffix))
+    assert returncode != 0
+    assert log == []
+
+
+@needs_dpkg
+def test_the_debian_upgrade_fails_when_a_package_is_not_installed(tmp_path):
+    rows = floor_rows()
+    returncode, log = run_upgrade(tmp_path, {package: floor for package, floor, *_ in rows[1:]})
+    assert returncode != 0
+    assert "dist-clean" not in log
+
+
+CHECK_STEPS = ["Check Debian package floors"]
 WORKFLOW_HEADER = r"""name: image-scan
 
 on:
@@ -564,10 +702,6 @@ SCAN_JOB = (
             build: --file examples/live-run/Dockerfile
     env:
       IMAGE: agent-bailiff-${{ matrix.image }}:scan
-      LIBZSTD_FLOOR: 1.5.7+dfsg-1+deb13u1
-      OPENSSL_FLOOR: 3.5.10-1~deb13u1
-      GLIBC_FLOOR: 2.41-12+deb13u6
-      SHADOW_FLOOR: 1:4.17.5-0+deb13u1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -583,44 +717,29 @@ SCAN_JOB = (
         run: |
           read -ra build <<< "$BUILD"
           docker build "${build[@]}" --tag "$IMAGE" .
-      - name: Check libzstd1
+      - name: Check Debian package floors
         run: |
-          status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
-    r""" --showformat='${db:Status-Abbrev} ${Version}\n' libzstd1)"
-          echo "libzstd1 $status"
-          test "$(wc -l <<< "$status")" -eq 1
-          test "${status:0:4}" = "ii  "
-          dpkg --compare-versions "${status:4}" ge "$LIBZSTD_FLOOR"
-      - name: Check openssl
-        run: |
-          for package in libssl3t64 openssl openssl-provider-legacy; do
-            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
+          created="$(docker create "$IMAGE")"
+          docker cp "$created:/var/lib/dpkg/status" - > "$RUNNER_TEMP/dpkg.tar"
+          docker rm "$created"
+          mkdir "$RUNNER_TEMP/dpkg"
+          tar -xOf "$RUNNER_TEMP/dpkg.tar" status > "$RUNNER_TEMP/dpkg/status"
+          test -s deploy/debian/floors.txt
+          test "$(tail -c 1 deploy/debian/floors.txt | wc -l)" -eq 1
+          test "$(LC_ALL=C tr -d '\n -~' < deploy/debian/floors.txt | wc -c)" -eq 0
+          test "$(LC_ALL=C grep -cvE '^[a-z0-9][a-z0-9.+-]*[a-z0-9] ([0-9]+:)?[0-9][A-Za-z0-9.+~-]*"""
+    r""" CVE-[0-9]{4}-[0-9]+(,CVE-[0-9]{4}-[0-9]+)* [0-9]{4}-[0-9]{2}-[0-9]{2}$' deploy/debian/floors.txt)" -eq 0
+          rows=0
+          while read -r package floor _; do
+            status="$(dpkg-query --admindir "$RUNNER_TEMP/dpkg" --show"""
     r""" --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
             echo "$package $status"
             test "$(wc -l <<< "$status")" -eq 1
             test "${status:0:4}" = "ii  "
-            dpkg --compare-versions "${status:4}" ge "$OPENSSL_FLOOR"
-          done
-      - name: Check glibc
-        run: |
-          for package in libc6 libc-bin; do
-            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
-    r""" --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
-            echo "$package $status"
-            test "$(wc -l <<< "$status")" -eq 1
-            test "${status:0:4}" = "ii  "
-            dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"
-          done
-      - name: Check shadow
-        run: |
-          for package in login.defs passwd; do
-            status="$(docker run --rm --entrypoint dpkg-query "$IMAGE" --show"""
-    r""" --showformat='${db:Status-Abbrev} ${Version}\n' "$package")"
-            echo "$package $status"
-            test "$(wc -l <<< "$status")" -eq 1
-            test "${status:0:4}" = "ii  "
-            dpkg --compare-versions "${status:4}" ge "$SHADOW_FLOOR"
-          done
+            dpkg --compare-versions "${status:4}" ge "$floor"
+            rows=$((rows + 1))
+          done < deploy/debian/floors.txt
+          test "$rows" -eq "$(wc -l < deploy/debian/floors.txt)"
       - name: Scan image
         run: |
           archive="$RUNNER_TEMP/trivy.tar.gz"
@@ -648,8 +767,9 @@ AGGREGATOR_JOB = (
     r""" ${{ needs.scan.result }}
 """
 )
-GLIBC = r"^      - name: Check glibc\n        run: \|\n"
-GLIBC_COMPARISON = r'^            dpkg --compare-versions "\$\{status:4\}" ge "\$GLIBC_FLOOR"$'
+FLOORS_STEP = r"^      - name: Check Debian package floors\n        run: \|\n"
+FLOOR_COMPARISON = r'^            dpkg --compare-versions "\$\{status:4\}" ge "\$floor"$'
+FLOOR_TABLE = r"^          done < deploy/debian/floors\.txt$"
 BUILD = r'^          docker build "\$\{build\[@\]\}" --tag "\$IMAGE" \.\n'
 SCAN_NEEDS = r"^  scan:\n    needs: db\n"
 DB_LAST_LINE = r"^          DB_MAX_AGE_SECONDS: 172800\n"
@@ -691,7 +811,19 @@ MUTATIONS = {
     ],
     "scan_job_if": [(SCAN_NEEDS, "\\g<0>    if: false\n")],
     "scan_job_defaults_shell": [(SCAN_NEEDS, "\\g<0>    defaults:\n      run:\n        shell: bash {0}\n")],
-    "scan_env_second_floor": [(r"^      GLIBC_FLOOR: .*\n", '\\g<0>      GLIBC_FLOOR: "0"\n')],
+    "scan_env_bash_env": [(r"^      IMAGE: .*\n", "\\g<0>      BASH_ENV: deploy/debian/floors.txt\n")],
+    "floors_from_another_table": [(FLOOR_TABLE, "          done < .github/floors.txt")],
+    "floors_from_no_table": [(FLOOR_TABLE, "          done < /dev/null")],
+    "floors_first_row_only": [(FLOOR_TABLE, "          done < <(head -n 1 deploy/debian/floors.txt)")],
+    "floors_status_from_the_image": [
+        (
+            r'"\$\(dpkg-query --admindir "\$RUNNER_TEMP/dpkg" ',
+            '"$(docker run --rm --entrypoint dpkg-query "$IMAGE" ',
+        )
+    ],
+    "floors_status_from_the_runner": [
+        (r"^          tar -xOf .*\n", '          cp /var/lib/dpkg/status "$RUNNER_TEMP/dpkg/status"\n')
+    ],
     "matrix_drops_an_image": [(r"^          - image: live-run\n            build: .*\n", "")],
     "matrix_builds_another_file": [(r"Dockerfile\.minter$", "Dockerfile.webhook")],
     "build_quoted_if": [(r"^      - name: Build image\n", '\\g<0>        "if": false\n')],
@@ -702,32 +834,34 @@ MUTATIONS = {
             '          echo "BASH_ENV=$RUNNER_TEMP/e" >> "$GITHUB_ENV"\n',
         )
     ],
-    "build_writes_floor": [(BUILD, '\\g<0>          echo "GLIBC_FLOOR=0" >> "$GITHUB_ENV"\n')],
+    "build_lowers_a_floor": [
+        (BUILD, "\\g<0>          echo 'libc6 0 CVE-2026-1 2027-01-15' > deploy/debian/floors.txt\n")
+    ],
     "build_writes_image": [(BUILD, '\\g<0>          echo "IMAGE=debian:trixie" >> "$GITHUB_ENV"\n')],
     "build_writes_path": [(BUILD, '\\g<0>          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"\n')],
-    "check_if_false": [(GLIBC, "      - name: Check glibc\n        if: false\n        run: |\n")],
+    "check_if_false": [(FLOORS_STEP, "      - name: Check Debian package floors\n        if: false\n        run: |\n")],
     "check_continue_on_error": [
-        (GLIBC, "      - name: Check glibc\n        continue-on-error: true\n        run: |\n")
+        (FLOORS_STEP, "      - name: Check Debian package floors\n        continue-on-error: true\n        run: |\n")
     ],
-    "check_shell_no_e": [(GLIBC, "      - name: Check glibc\n        shell: bash {0}\n        run: |\n")],
-    "check_or_true": [(GLIBC_COMPARISON, "\\g<0> || true")],
-    "check_pipe_cat": [(GLIBC_COMPARISON, "\\g<0> | cat")],
-    "check_background": [(GLIBC_COMPARISON, "\\g<0> &")],
-    "check_leading_comment": [
-        (GLIBC_COMPARISON, '            # dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"')
+    "check_shell_no_e": [
+        (FLOORS_STEP, "      - name: Check Debian package floors\n        shell: bash {0}\n        run: |\n")
     ],
+    "check_or_true": [(FLOOR_COMPARISON, "\\g<0> || true")],
+    "check_pipe_cat": [(FLOOR_COMPARISON, "\\g<0> | cat")],
+    "check_background": [(FLOOR_COMPARISON, "\\g<0> &")],
+    "check_leading_comment": [(FLOOR_COMPARISON, '            # dpkg --compare-versions "${status:4}" ge "$floor"')],
     "check_trailing_comment": [
-        (GLIBC_COMPARISON, '            echo checked # dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"')
+        (FLOOR_COMPARISON, '            echo checked # dpkg --compare-versions "${status:4}" ge "$floor"')
     ],
     "check_until": [
-        (GLIBC_COMPARISON, '            until dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR"; do break; done')
+        (FLOOR_COMPARISON, '            until dpkg --compare-versions "${status:4}" ge "$floor"; do break; done')
     ],
     "check_command_substitution": [
-        (GLIBC_COMPARISON, '            echo "$(dpkg --compare-versions "${status:4}" ge "$GLIBC_FLOOR")"')
+        (FLOOR_COMPARISON, '            echo "$(dpkg --compare-versions "${status:4}" ge "$floor")"')
     ],
-    "check_exec_first": [(GLIBC, "\\g<0>          exec echo ok\n")],
-    "check_dpkg_function": [(GLIBC, "\\g<0>          dpkg() { :; }\n")],
-    "check_test_function": [(GLIBC, "\\g<0>          test() { :; }\n")],
+    "check_exec_first": [(FLOORS_STEP, "\\g<0>          exec echo ok\n")],
+    "check_dpkg_function": [(FLOORS_STEP, "\\g<0>          dpkg() { :; }\n")],
+    "check_test_function": [(FLOORS_STEP, "\\g<0>          test() { :; }\n")],
     "scan_image_continue_on_error": [(r"^      - name: Scan image\n", "\\g<0>        continue-on-error: true\n")],
     "scan_image_exit_code_zero": [(r"--exit-code 1 ", "--exit-code 0 ")],
     "aggregator_step_if": [(r"^          RESULTS: .*\n", "\\g<0>        if: false\n")],
@@ -737,8 +871,13 @@ MUTATIONS = {
 }
 
 
-def assert_the_image_checks_gate(text):
-    assert text == WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB + "\n" + SCAN_JOB + "\n" + AGGREGATOR_JOB
+def assert_the_image_checks_gate(content):
+    pin = WORKFLOW_HEADER + CHANGES_JOB + "\n" + DB_JOB + "\n" + SCAN_JOB + "\n" + AGGREGATOR_JOB
+    assert content == pin.encode()
+
+
+def assert_the_image_scan_file_gates(path):
+    assert_the_image_checks_gate(path.read_bytes())
 
 
 def test_the_pinned_scan_job_runs_every_image_check_as_a_plain_step():
@@ -747,10 +886,27 @@ def test_the_pinned_scan_job_runs_every_image_check_as_a_plain_step():
 
 
 def test_every_image_check_step_and_its_route_to_the_required_check_gates_the_build():
-    assert_the_image_checks_gate(IMAGE_SCAN.read_text())
+    assert_the_image_scan_file_gates(IMAGE_SCAN)
+
+
+LINE_ENDINGS = {
+    "crlf_everywhere": (rb"\n", b"\r\n", 0),
+    "crlf_on_one_line": (rb"\n", b"\r\n", 1),
+    "lone_cr": (rb"\n(?=[^\n])", b"\r", 1),
+}
+
+
+@pytest.mark.parametrize("ending", LINE_ENDINGS.values(), ids=LINE_ENDINGS.keys())
+def test_the_gate_check_refuses_the_workflow_with_other_line_endings(tmp_path, ending):
+    pattern, replacement, count = ending
+    copy = tmp_path / IMAGE_SCAN.name
+    copy.write_bytes(re.sub(pattern, replacement, IMAGE_SCAN.read_bytes(), count=count))
+    with pytest.raises(AssertionError):
+        assert_the_image_scan_file_gates(copy)
 
 
 REQUIRED_IMAGE_CHECK = "image-scan"
+OTHER_WORKFLOWS = {"ci.yml": CI_YML, "pins.yml": PIN_CHECK_YML, "release.yml": RELEASE_YML}
 CHECK_NAME_REUSES = [
     rf"""(?:^|[{{,])\s*["']?{REQUIRED_IMAGE_CHECK}["']?\s*:""",
     rf"""\bname\s*:\s*["']?{REQUIRED_IMAGE_CHECK}["']?\s*(?:[,}}#]|$)""",
@@ -767,11 +923,15 @@ SHADOW_WORKFLOWS = {
 
 
 def assert_no_other_workflow_reuses_the_image_check_name(workflows):
-    for path in sorted(workflows.rglob("*")):
-        if path.is_file() and path != workflows / IMAGE_SCAN.name:
-            text = path.read_text()
-            for reuse in CHECK_NAME_REUSES:
-                assert not re.search(reuse, text, re.MULTILINE | re.IGNORECASE), path
+    others = {
+        path.relative_to(workflows).as_posix(): path.read_bytes()
+        for path in sorted(workflows.rglob("*"))
+        if path.is_file() and path != workflows / IMAGE_SCAN.name
+    }
+    assert others == {name: pin.encode() for name, pin in OTHER_WORKFLOWS.items()}
+    for name, pin in OTHER_WORKFLOWS.items():
+        for reuse in CHECK_NAME_REUSES:
+            assert not re.search(reuse, pin, re.MULTILINE | re.IGNORECASE), name
 
 
 def test_no_other_workflow_reuses_the_required_image_check_name():
@@ -787,6 +947,30 @@ def test_the_check_name_check_refuses_another_workflow_that_reuses_it(tmp_path, 
         assert_no_other_workflow_reuses_the_image_check_name(workflows)
 
 
+RESOLVED_SHADOW_JOBS = {
+    "escaped_dash_job_id": '  "image\\x2dscan":\n    runs-on: ubuntu-latest\n',
+    "escaped_dash_name": '  shadow:\n    name: "image\\x2dscan"\n    runs-on: ubuntu-latest\n',
+    "folded_name": "  shadow:\n    name: >-\n      image-scan\n    runs-on: ubuntu-latest\n",
+    "anchored_name": "  shadow:\n    name: &check image-scan\n    runs-on: ubuntu-latest\n",
+    "tagged_name": "  shadow:\n    name: !!str image-scan\n    runs-on: ubuntu-latest\n",
+    "expression_name": "  shadow:\n    name: ${{ 'image-scan' }}\n    runs-on: ubuntu-latest\n",
+    "matrix_name": (
+        "  shadow:\n    strategy:\n      matrix:\n        check: [image-scan]\n"
+        "    name: ${{ matrix.check }}\n    runs-on: ubuntu-latest\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("job", RESOLVED_SHADOW_JOBS.values(), ids=RESOLVED_SHADOW_JOBS.keys())
+def test_the_check_name_check_refuses_a_ci_job_that_resolves_to_it(tmp_path, job):
+    workflows = tmp_path / "workflows"
+    shutil.copytree(IMAGE_SCAN.parent, workflows)
+    ci = workflows / "ci.yml"
+    ci.write_bytes(ci.read_bytes() + b"\n" + job.encode())
+    with pytest.raises(AssertionError):
+        assert_no_other_workflow_reuses_the_image_check_name(workflows)
+
+
 @pytest.mark.parametrize("mutation", MUTATIONS.values(), ids=MUTATIONS.keys())
 def test_the_gate_check_refuses_a_change_that_stops_an_image_check_gating_the_build(mutation):
     text = IMAGE_SCAN.read_text()
@@ -794,4 +978,137 @@ def test_the_gate_check_refuses_a_change_that_stops_an_image_check_gating_the_bu
         text, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
         assert count == 1, pattern
     with pytest.raises(AssertionError):
-        assert_the_image_checks_gate(text)
+        assert_the_image_checks_gate(text.encode())
+
+
+def floor_check_script():
+    block = re.search(
+        r"^      - name: Check Debian package floors\n        run: \|\n((?:          .*\n)+)",
+        IMAGE_SCAN.read_text(),
+        re.MULTILINE,
+    )
+    assert block
+    return textwrap.dedent(block.group(1))
+
+
+def dpkg_status(versions):
+    return "".join(
+        f"Package: {package}\nStatus: {state}\nArchitecture: all\nVersion: {version}\n\n"
+        for package, (state, version) in versions.items()
+    )
+
+
+def status_archive(tmp_path, versions, symlink=False):
+    status = tmp_path / "status"
+    archive = tmp_path / "status.tar"
+    with tarfile.open(archive, "w") as tar:
+        if symlink:
+            member = tarfile.TarInfo("status")
+            member.type = tarfile.SYMTYPE
+            member.linkname = str(tmp_path / "elsewhere")
+            tar.addfile(member)
+        else:
+            status.write_text(dpkg_status(versions))
+            tar.add(status, arcname="status")
+    return archive
+
+
+def run_floor_check(tmp_path, installed, claimed=None, symlink=False, floors=FLOORS):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub(
+        bin_dir,
+        "docker",
+        'case "$1" in\n'
+        "  create) echo container ;;\n"
+        '  cp) cat "$STATUS_TAR" ;;\n'
+        "  rm) ;;\n"
+        '  run) awk -v package="${8}" \'$1 == package { print "ii  " $2; found = 1 } END { exit !found }\''
+        ' "$CLAIMED" ;;\n'
+        "  *) exit 64 ;;\n"
+        "esac\n",
+    )
+    claims = installed if claimed is None else claimed
+    (tmp_path / "claimed").write_text("".join(f"{package} {version}\n" for package, (_, version) in claims.items()))
+    workspace = tmp_path / "workspace"
+    (workspace / "deploy" / "debian").mkdir(parents=True)
+    shutil.copyfile(floors, workspace / "deploy" / "debian" / "floors.txt")
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    return subprocess.run(
+        ["bash", "-e", "-c", floor_check_script()],
+        cwd=workspace,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "IMAGE": "agent-bailiff-test:scan",
+            "RUNNER_TEMP": str(runner_temp),
+            "STATUS_TAR": str(status_archive(tmp_path, installed, symlink)),
+            "CLAIMED": str(tmp_path / "claimed"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def at_the_floors():
+    return {package: ("install ok installed", floor) for package, floor, *_ in floor_rows()}
+
+
+@needs_dpkg
+def test_the_floor_check_passes_an_image_at_every_floor(tmp_path):
+    result = run_floor_check(tmp_path, at_the_floors())
+    assert result.returncode == 0, result.stderr
+
+
+@needs_dpkg
+@pytest.mark.parametrize("package", FLOOR_PACKAGES)
+def test_the_floor_check_fails_an_image_below_a_floor(tmp_path, package):
+    installed = at_the_floors()
+    state, floor = installed[package]
+    installed[package] = (state, f"{floor}~")
+    assert run_floor_check(tmp_path, installed).returncode != 0
+
+
+@needs_dpkg
+@pytest.mark.parametrize("name", MALFORMED_TABLES)
+def test_the_floor_check_fails_on_a_malformed_table(tmp_path, name):
+    floors = malformed_table(tmp_path, name)
+    assert run_floor_check(tmp_path, at_the_floors(), floors=floors).returncode != 0
+
+
+@needs_dpkg
+@pytest.mark.parametrize("suffix", APT_ACTION_SUFFIXES)
+def test_the_floor_check_refuses_a_package_name_apt_reads_as_an_action(tmp_path, suffix):
+    installed = at_the_floors()
+    installed[FLOOR_PACKAGES[0] + suffix] = installed[FLOOR_PACKAGES[0]]
+    floors = table_with_a_package_ending_in(tmp_path, suffix)
+    assert run_floor_check(tmp_path, installed, floors=floors).returncode != 0
+
+
+@needs_dpkg
+def test_the_floor_check_fails_an_image_without_a_package(tmp_path):
+    installed = at_the_floors()
+    del installed["libc-bin"]
+    assert run_floor_check(tmp_path, installed).returncode != 0
+
+
+@needs_dpkg
+def test_the_floor_check_reads_the_status_file_not_what_the_image_answers(tmp_path):
+    installed = at_the_floors()
+    claimed = dict(installed)
+    installed["libzstd1"] = ("install ok installed", "1.5.7+dfsg-1")
+    assert run_floor_check(tmp_path, installed, claimed).returncode != 0
+
+
+@needs_dpkg
+def test_the_floor_check_fails_when_the_status_file_is_a_link(tmp_path):
+    assert run_floor_check(tmp_path, at_the_floors(), symlink=True).returncode != 0
+
+
+@needs_dpkg
+def test_the_floor_check_fails_a_package_that_is_not_fully_installed(tmp_path):
+    installed = at_the_floors()
+    installed["libc6"] = ("deinstall ok config-files", installed["libc6"][1])
+    assert run_floor_check(tmp_path, installed).returncode != 0
