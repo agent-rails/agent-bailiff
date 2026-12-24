@@ -317,7 +317,7 @@ At the defaults (8 MiB, 512, 4096) the share is 1 MiB (1,048,576 bytes). A relea
 
 - `put-credential` refuses a credential longer than the share, naming `inflight_max_bytes`, `inflight_per_tenant` and `inflight_max`, and stores nothing. `check-credentials` reports a stored credential longer than the share as `secret exceeds per-tenant in-flight share (N bytes)`.
 
-The custodian does not check stored credentials against the share at start: a credential over it starts without a warning, and every release of it is refused `inflight_full`. Before upgrading, run `agent-bailiff custodian check-credentials` with the new release against your custodian config, and raise `inflight_max_bytes` or `inflight_per_tenant` if it reports a credential over the share. Before any later change that lowers the share (a lower `inflight_max_bytes` or `inflight_per_tenant`, or a higher `inflight_max`), run `check-credentials --config` against the changed config and fix what it reports before you restart the custodian with it.
+The custodian does not check stored credentials against the share at start: a credential over it starts without a warning, and every release of it is refused `inflight_full`. Before upgrading, run `agent-bailiff custodian check-credentials --config PATH` with the new release against your custodian config, and raise `inflight_max_bytes` or `inflight_per_tenant` if it reports a credential over the share. Before any later change that lowers the share (a lower `inflight_max_bytes` or `inflight_per_tenant`, or a higher `inflight_max`), run `check-credentials --config` against the changed config and fix what it reports before you restart the custodian with it.
 
 ### Rollback
 
