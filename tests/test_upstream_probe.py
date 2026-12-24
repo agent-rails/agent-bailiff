@@ -57,8 +57,12 @@ def answer(body, result=None, error=None):
     if error is not None:
         message["error"] = error
     else:
-        message["result"] = {"tools": TOOLS} if result is None else result
+        message["result"] = {"resultType": "complete", **({"tools": TOOLS} if result is None else result)}
     return json.dumps(message).encode()
+
+
+def legacy_listing(body):
+    return json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": TOOLS}}).encode()
 
 
 def json_reply(result=None, status=200, headers=None, error=None):
@@ -202,6 +206,16 @@ def test_every_page_is_read_with_the_cursor(listing):
     assert [body["params"].get("cursor") for _, body in server.requests] == [None, "page-2"]
 
 
+def test_a_later_page_without_a_result_type_fails(listing):
+    def reply(body):
+        if body["params"].get("cursor") == "page-2":
+            return 200, {"content-type": "application/json"}, legacy_listing(body)
+        return json_reply({"tools": [], "nextCursor": "page-2"})(body)
+
+    failed = failure(listing(reply).url)
+    assert (failed.reason, failed.problems) == ("not_a_listing", ("resultType None is not 'complete'",))
+
+
 @pytest.mark.parametrize(
     ("reply", "reason", "detail"),
     [
@@ -214,6 +228,12 @@ def test_every_page_is_read_with_the_cursor(listing):
         (json_reply({"tools": [{"name": 7}]}), "not_a_listing", "string name"),
         (json_reply({"tools": [GET_ME, GET_ME]}), "not_a_listing", "listed twice"),
         (lambda body: (200, {"content-type": "application/json"}, b"not json"), "not_a_listing", "request id"),
+        (
+            lambda body: (200, {"content-type": "application/json"}, legacy_listing(body)),
+            "not_a_listing",
+            "resultType None",
+        ),
+        (json_reply({"resultType": "incomplete", "tools": TOOLS}), "not_a_listing", "resultType 'incomplete'"),
     ],
     ids=[
         "http_unsupported_version",
@@ -225,6 +245,8 @@ def test_every_page_is_read_with_the_cursor(listing):
         "nameless_tool",
         "duplicate_tool",
         "not_json",
+        "missing_result_type",
+        "incomplete_result_type",
     ],
 )
 def test_a_legacy_or_broken_upstream_fails_with_a_named_reason(listing, reply, reason, detail):

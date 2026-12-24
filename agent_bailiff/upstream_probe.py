@@ -12,7 +12,13 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from agent_bailiff.client.contract import METHOD_HEADER, PROTOCOL_HEADER, PROTOCOL_VERSION, request_meta
+from agent_bailiff.client.contract import (
+    METHOD_HEADER,
+    PROTOCOL_HEADER,
+    PROTOCOL_VERSION,
+    RESULT_TYPE_COMPLETE,
+    request_meta,
+)
 from agent_bailiff.plain_http import PLAIN_HTTP_HOSTS, allows_plain_http, parse_transport_url
 from agent_bailiff.route_generation import MAX_TOOLS_BYTES, draft_param_headers
 from agent_bailiff.routes import ToolRoutes
@@ -214,6 +220,10 @@ def listing_result(
     result = message.get("result")
     if not isinstance(result, dict):
         raise UpstreamProbeFailed("not_a_listing", ("the response has no result object",))
+    if result.get("resultType") != RESULT_TYPE_COMPLETE:
+        raise UpstreamProbeFailed(
+            "not_a_listing", (f"resultType {escaped(result.get('resultType'))} is not {RESULT_TYPE_COMPLETE!r}",)
+        )
     return result
 
 

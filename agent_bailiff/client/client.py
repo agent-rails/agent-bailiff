@@ -21,6 +21,7 @@ from agent_bailiff.client.contract import (
     METHOD_HEADER,
     PROTOCOL_HEADER,
     PROTOCOL_VERSION,
+    RESULT_TYPE_COMPLETE,
     Holder,
     PreparedCall,
     TokenBytes,
@@ -31,7 +32,6 @@ from agent_bailiff.plain_http import PLAIN_HTTP_HOSTS, allows_plain_http, parse_
 from agent_bailiff.routes import ToolRoutes
 
 UNSUPPORTED_PROTOCOL_VERSION = -32022
-RESULT_TYPE_COMPLETE = "complete"
 RESULT_TYPE_INPUT_REQUIRED = "input_required"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 STREAM_CHUNK_BYTES = 64 * 1024

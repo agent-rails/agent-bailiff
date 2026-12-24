@@ -669,7 +669,7 @@ The client speaks MCP 2026-07-28 only: no `initialize`, no session, `_meta` and 
 
 A route may carry a `headers` map from schema arguments to header names. On a released `tools/call` the custodian sets `mcp-param-<header>` from the call body and no agent-sent `mcp-param-*` reaches the upstream on a request. `agent-bailiff routes generate` drafts the map from `x-mcp-header` annotations, and `agent-bailiff routes probe` checks an upstream before deploy; the quickstart runs the same check as `upstream-check` before the gateway starts.
 
-Upstream requirement: an upstream behind the gateway must serve 2026-07-28 without a session and answer `tools/list` without the agent's credential, directly or through a sidecar such as the quickstart's `github-mcp-tls`. The probe fails an upstream that answers with HTTP other than 200, a JSON-RPC error, an `Mcp-Session-Id`, or annotations that differ from the routes. Re-run the probe on every upstream pin change.
+Upstream requirement: an upstream behind the gateway must serve 2026-07-28 without a session and answer `tools/list` without the agent's credential, directly or through a sidecar such as the quickstart's `github-mcp-tls`. The probe fails an upstream that answers with HTTP other than 200, a JSON-RPC error, an `Mcp-Session-Id`, a listing without `resultType: complete`, or annotations that differ from the routes. Re-run the probe on every upstream pin change.
 
 ### Why
 
