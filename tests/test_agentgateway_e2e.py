@@ -964,6 +964,62 @@ def test_the_same_call_with_the_2026_version_header_reaches_the_upstream_once(st
         assert [method for method, _ in stack["upstream"].requests] == ["tools/call"]
 
 
+def routing_variant(variant):
+    message, pairs = modern_call_pairs()
+    params = message["params"]
+    routing = dict(pairs[-2:])
+    agent = pairs[:-2]
+    if variant == "no_meta":
+        message = {**message, "params": {key: value for key, value in params.items() if key != "_meta"}}
+    if variant == "legacy_meta":
+        message = {**message, "params": {**params, "_meta": {"io.modelcontextprotocol/protocolVersion": "2025-11-25"}}}
+    if variant == "method_mismatch":
+        routing["mcp-method"] = b"tools/list"
+    if variant == "method_missing":
+        del routing["mcp-method"]
+    if variant == "name_mismatch":
+        routing["mcp-name"] = b"other_tool"
+    if variant == "name_missing":
+        del routing["mcp-name"]
+    if variant == "notification_method_mismatch":
+        message = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}
+        routing = {"mcp-method": b"tools/list"}
+    if variant == "custom_without_id":
+        message = {"jsonrpc": "2.0", "method": "custom/thing"}
+        routing = {"mcp-method": b"custom/thing"}
+    return message, [*agent, *routing.items(), ("mcp-protocol-version", PROTOCOL_VERSION.encode())]
+
+
+def routing_error(code, text):
+    return 400, json.dumps({"jsonrpc": "2.0", "id": 5, "error": {"code": code, "message": text}}, separators=(",", ":"))
+
+
+ROUTING_REFUSALS = {
+    "no_meta": routing_error(
+        -32602, "invalid request parameters: _meta.protocolVersion is required for modern requests"
+    ),
+    "legacy_meta": routing_error(-32020, "MCP protocol version header/body mismatch"),
+    "method_mismatch": routing_error(-32020, "Mcp-Method header/body mismatch"),
+    "method_missing": routing_error(-32020, "invalid MCP routing header: Mcp-Method"),
+    "name_mismatch": routing_error(-32020, "Mcp-Name header/body mismatch"),
+    "name_missing": routing_error(-32020, "invalid MCP routing header: Mcp-Name"),
+    "notification_method_mismatch": (403, "authorization failed"),
+    "custom_without_id": (400, "invalid request parameters: custom/thing is not a notification"),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(ROUTING_REFUSALS))
+def test_a_2026_request_whose_routing_headers_disagree_with_its_body_is_refused_before_decide(
+    stack, monkeypatch, variant
+):
+    decided = record_decided(monkeypatch)
+    message, pairs = routing_variant(variant)
+    assert send_bare(stack["agent"], "POST", message, pairs) == ROUTING_REFUSALS[variant]
+    assert decided == []
+    with stack["upstream"].lock:
+        assert stack["upstream"].requests == []
+
+
 @pytest.mark.parametrize("stack_options", [{"max_buffer_size": 3 * MIB}], ids=["3MiB"])
 def test_an_oversize_result_is_refused_as_response_oversize_and_frees_its_entry(stack, workdir, monkeypatch):
     seen, scanned = [], []
