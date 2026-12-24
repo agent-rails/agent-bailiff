@@ -389,16 +389,27 @@ def check_credentials(settings: CustodianSettings) -> CredentialCheck:
         try:
             check = store.check(required, byte_share=_byte_share(settings))
             trips = claims.echo_trips()
-            tripped = tuple(
-                problem for problem in (_trip_problem(store, trip) for trip in trips) if problem is not None
+            tripped = _merged_problems(
+                tuple(problem for problem in (_trip_problem(store, trip) for trip in trips) if problem is not None)
             )
             listed = {(problem.tenant, problem.credential_id, problem.target) for problem in check.problems + tripped}
             retired = _retired_problems(store, claims, listed)
         finally:
             claims.close()
-        return CredentialCheck(check.checked, check.problems + tripped + retired, len(tripped), len(retired))
+        problems = _merged_problems(check.problems, tripped, retired)
+        return CredentialCheck(check.checked, problems, len(tripped), len(retired))
     finally:
         store.close()
+
+
+def _merged_problems(*groups: tuple[CredentialProblem, ...]) -> tuple[CredentialProblem, ...]:
+    reasons: dict[tuple[str, str, str], list[str]] = {}
+    for group in groups:
+        for problem in group:
+            found = reasons.setdefault((problem.tenant, problem.credential_id, problem.target), [])
+            if problem.problem not in found:
+                found.append(problem.problem)
+    return tuple(CredentialProblem(*key, "; ".join(found)) for key, found in reasons.items())
 
 
 def _retired_problems(

@@ -1197,6 +1197,25 @@ def test_check_credentials_lists_a_live_echo_trip(deployment, capsys):
     assert SECRET.decode() not in json.dumps(problems) + err
 
 
+def test_check_credentials_lists_a_tripped_credential_over_a_shrunk_byte_share_once(deployment, capsys):
+    store_bound(deployment, sized(16384))
+    trip_bound(deployment)
+    set_inflight(deployment, inflight_per_tenant=8)
+    status, problems, err = checked_problems(deployment, capsys)
+    assert status == cli.EXIT_REFUSED
+    assert problems == [
+        {
+            "credential_id": "deploy-api",
+            "problem": "secret exceeds per-tenant in-flight share (8192 bytes); "
+            f"echo breaker tripped at {TRIPPED_AT_UTC} (entry alert-1); rotate at the provider, then store "
+            "the new secret",
+            "target": "deploy.example",
+            "tenant": TENANT,
+        }
+    ]
+    assert "1 would be refused at release (1 echo-tripped, 0 echo-retired); 1 stored" in err
+
+
 def test_check_credentials_reports_same_secret_restore(deployment, capsys):
     store_bound(deployment, SECRET)
     trip_bound(deployment)
