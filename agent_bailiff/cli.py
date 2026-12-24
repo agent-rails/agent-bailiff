@@ -506,7 +506,10 @@ def _add_routes(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     probe.add_argument("--service", required=True, help="the gateway service whose routes this upstream serves")
     probe.add_argument("--ca-file", help="CA bundle for an https upstream URL")
     probe.add_argument(
-        "--timeout", type=float, default=DEFAULT_PROBE_SECONDS, help="seconds the whole probe may take with retries"
+        "--timeout",
+        type=float,
+        default=DEFAULT_PROBE_SECONDS,
+        help="seconds the whole probe may take with retries, except a host name lookup in progress",
     )
     probe.set_defaults(handler=_routes_probe)
 

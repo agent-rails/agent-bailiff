@@ -685,6 +685,7 @@ The predecide bench gained a 2026-07-28 arm and keeps the legacy arm, whose gate
 - N4: HTTP 400 and 403 on `tools/call` stay `OutcomeUnknown`, since gateway-origin and upstream-origin codes look the same.
 - N5: the stdio proxy and the live-run shim keep the host side of their MCP sessions as before; only the gateway side moved to 2026-07-28.
 - N6: the probe sends no credential. An upstream that requires a credential on every request, such as github-mcp-server v2.3.0 reached directly (401), cannot be checked without a sidecar. A credentialed probe is rejected, since passing a token through is forbidden by the MCP security best practices.
+- N7: the probe's `--timeout` does not bound a host name lookup in progress; the system resolver's own timeout does. Bounding it would mean resolving in a separate thread and connecting by address while keeping the host name for TLS, for a one-shot command an operator or the quickstart runs before deploy. If `--timeout` has run out by the time a lookup returns, the probe fails at once (`tests/test_upstream_probe.py`).
 
 ### Rejected
 

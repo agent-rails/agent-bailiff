@@ -388,6 +388,21 @@ def test_an_unreachable_upstream_fails_at_the_deadline():
     assert DEADLINE_SECONDS - 0.1 <= time.monotonic() - started <= DEADLINE_SECONDS + EPSILON
 
 
+def test_a_slow_name_lookup_is_not_interrupted_but_ends_the_probe_once_it_returns(listing, monkeypatch):
+    server = listing(json_reply())
+    getaddrinfo = socket.getaddrinfo
+
+    def slow(*arguments, **options):
+        time.sleep(DEADLINE_SECONDS + EPSILON)
+        return getaddrinfo(*arguments, **options)
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    started = time.monotonic()
+    assert failure(server.url).reason == "deadline"
+    assert DEADLINE_SECONDS + EPSILON <= time.monotonic() - started <= DEADLINE_SECONDS + 2 * EPSILON
+    assert server.requests == []
+
+
 def test_an_upstream_that_starts_listening_late_passes():
     port = free_port()
     started = []
