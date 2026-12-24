@@ -58,6 +58,11 @@ services:
       certs:
         condition: service_completed_successfully
 
+  upstream-check:
+    depends_on:
+      tls-upstream:
+        condition: service_started
+
   gateway:
     depends_on:
       tls-upstream:

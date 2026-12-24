@@ -18,12 +18,21 @@ MALFORMED = "Bearer placeholder"
 AUTHORIZATION_SCRIPT = """
 import http.client, json, ssl, sys
 context = ssl.create_default_context(cafile="/v/certs-public/current/ca.pem")
+meta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+    "io.modelcontextprotocol/clientInfo": {"name": "probe", "version": "1"},
+}
 body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": sys.argv[1], "params": {
-    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"},
-    "name": "list_issues", "arguments": {"owner": "agent-rails", "repo": "agent-bailiff"}}})
+    "_meta": meta, "name": "list_issues", "arguments": {"owner": "agent-rails", "repo": "agent-bailiff"}}})
 statuses = []
 for authorization in sys.argv[2:]:
-    headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+    headers = {
+        "content-type": "application/json", "accept": "application/json, text/event-stream",
+        "mcp-protocol-version": "2026-07-28", "mcp-method": sys.argv[1],
+    }
+    if sys.argv[1] == "tools/call":
+        headers["mcp-name"] = "list_issues"
     if authorization:
         headers["authorization"] = authorization
     connection = http.client.HTTPSConnection("github-mcp-tls", 8443, timeout=10, context=context)
@@ -43,14 +52,19 @@ def answers(stack, method, *authorizations):
 @pytest.fixture(autouse=True, scope="module")
 def answering(stack):
     for _ in range(60):
-        if test_quickstart_stack.initialize(stack, "github-mcp-tls", 8443, attempts=60) == [200, True]:
+        if answers(stack, "tools/list", "")[0][0] == 200:
             return
         time.sleep(0.5)
-    pytest.fail("github-mcp did not answer initialize through its sidecar")
+    pytest.fail("github-mcp did not answer tools/list through its sidecar")
 
 
-def test_the_sidecar_answers_the_session_methods_without_a_credential(stack):
-    assert [answers(stack, method, "")[0][0] for method in ("initialize", "tools/list", "ping")] == [200, 200, 200]
+def test_the_upstream_check_passes_against_the_github_sidecar(stack):
+    logs = stack.compose("logs", "--no-color", "--no-log-prefix", "upstream-check").strip().splitlines()
+    assert logs == ["upstream: https://github-mcp-tls:8443/mcp lists every github route over 2026-07-28"]
+
+
+def test_the_sidecar_lists_tools_without_a_credential_but_adds_none_to_other_methods(stack):
+    assert [answers(stack, method, "")[0][0] for method in ("tools/list", "initialize", "ping")] == [200, 401, 401]
 
 
 def test_the_sidecar_gives_a_tool_call_without_a_credential_no_placeholder(stack):
@@ -58,7 +72,7 @@ def test_the_sidecar_gives_a_tool_call_without_a_credential_no_placeholder(stack
 
 
 def test_the_sidecar_leaves_a_request_that_carries_an_authorization_header_unchanged(stack):
-    assert answers(stack, "initialize", MALFORMED) == [[400, "bad request: Authorization header is badly formatted"]]
+    assert answers(stack, "tools/list", MALFORMED) == [[400, "bad request: Authorization header is badly formatted"]]
 
 
 @pytest.fixture

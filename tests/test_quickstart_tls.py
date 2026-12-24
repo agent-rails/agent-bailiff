@@ -164,6 +164,7 @@ def test_a_client_without_the_install_ca_is_refused_before_sending_a_proof(stack
 
 def test_a_call_reaches_the_https_upstream_with_the_stored_credential(stack, proxy, secret):
     assert proxy.call("write_note", note="allowed", text="over tls") == {
+        "resultType": "complete",
         "content": [{"type": "text", "text": "wrote allowed"}],
         "isError": False,
     }

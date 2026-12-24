@@ -21,6 +21,7 @@ EGRESS = {
     "gitea-mcp-spike": {"spike"},
     "gateway": {"egress"},
     "github-mcp-tls": {"egress"},
+    "upstream-check": {"egress"},
 }
 PUBLISHED = {"jaeger", "gitea-mcp-spike", "gateway"}
 GATEWAY_IMAGE = re.compile(r"ghcr\.io/agentgateway/agentgateway(:[^@/]+)?(@[^@/]+)?")
@@ -40,6 +41,7 @@ CERT_VOLUMES = {
 CERT_MOUNTS = {
     "certs": {(volume, False) for volume in CERT_VOLUMES},
     "cert-watch": {("certs-public", True)},
+    "upstream-check": {("certs-public", True)},
     "gateway-init": {("certs-public", True)},
     "gateway": {("certs-gateway", True)},
     "agent": {("certs-public", True)},
@@ -48,7 +50,7 @@ CERT_MOUNTS = {
     "github-mcp-tls": {("certs-github-mcp-tls", True)},
     "baseline": {("certs-public", True)},
 }
-OWN_UIDS = ("certs", "cert-watch", "gitea-mcp-tls", "gitea-mcp", "github-mcp-tls", "github-mcp")
+OWN_UIDS = ("certs", "cert-watch", "upstream-check", "gitea-mcp-tls", "gitea-mcp", "github-mcp-tls", "github-mcp")
 KEY_GIDS = {f"certs-{leaf}": str(settings.gid) for leaf, settings in certs_module.SERVICES.items()}
 STUB_LEAF = f"{CERTS}/stub-upstream/current/stub-upstream"
 SIDECAR_LEAF = f"{CERTS}/gitea-mcp-tls/current/gitea-mcp-tls"
@@ -68,7 +70,7 @@ def config():
     return json.loads(result.stdout)
 
 
-def test_only_jaeger_the_spike_the_gateway_and_the_github_sidecar_reach_a_routable_network(config):
+def test_only_jaeger_the_spike_the_gateway_the_upstream_check_and_the_github_sidecar_reach_a_routable_network(config):
     internal = {name for name, network in config["networks"].items() if network.get("internal")}
     routable = {
         name: set(service.get("networks", {})) - internal
@@ -126,6 +128,37 @@ def test_the_gateway_depends_on_a_profile_upstream_only_when_its_profile_runs(co
         name: {"condition": "service_completed_successfully", "required": False}
         for name in ("bootstrap", "credential-put")
     }
+
+
+def test_the_gateway_requires_the_upstream_check(config):
+    assert config["services"]["gateway"]["depends_on"]["upstream-check"] == {
+        "condition": "service_completed_successfully",
+        "required": True,
+    }
+
+
+def test_the_upstream_check_probes_the_configured_upstream_once_on_the_gateway_upstream_networks(config):
+    service = config["services"]["upstream-check"]
+    assert "profiles" not in service
+    assert service["restart"] == "no"
+    assert service["command"] == ["/app/quickstart/bootstrap.py", "upstream"]
+    assert service["environment"] == config["services"]["decide-init"]["environment"]
+    assert service["networks"].keys() == {"upstream", "egress"}
+    assert set(service["networks"]) == set(config["services"]["gateway"]["networks"]) - {"edge"}
+    assert {(volume["target"], volume["read_only"]) for volume in service["volumes"]} == {
+        ("/etc/bailiff/upstreams", True),
+        (f"{CERTS}/public", True),
+    }
+
+
+def test_the_upstream_check_waits_for_a_profile_sidecar_only_when_its_profile_runs(config):
+    depends = config["services"]["upstream-check"]["depends_on"]
+    assert depends["certs"] == {"condition": "service_completed_successfully", "required": True}
+    assert depends["stub-upstream"] == {"condition": "service_started", "required": True}
+    assert {name: depends[name] for name in (*GITEA_ONLY[1:3], *GITHUB_ONLY)} == {
+        name: {"condition": "service_started", "required": False} for name in (*GITEA_ONLY[1:3], *GITHUB_ONLY)
+    }
+    assert depends.keys() == {"certs", "stub-upstream", *GITEA_ONLY[1:3], *GITHUB_ONLY}
 
 
 HANDOFF = "/run/bailiff/credential-handoff"
@@ -558,8 +591,7 @@ def test_the_github_sidecar_config_is_the_gitea_one_with_its_own_leaf_backend_an
     assert transformations == {
         "conditional": [
             {
-                "condition": "!has(request.headers.authorization) && json(request.body).method in "
-                "['initialize', 'notifications/initialized', 'ping', 'tools/list']",
+                "condition": "!has(request.headers.authorization) && json(request.body).method == 'tools/list'",
                 "request": {"set": {"authorization": "'Bearer ghs_placeholder'"}},
             }
         ]

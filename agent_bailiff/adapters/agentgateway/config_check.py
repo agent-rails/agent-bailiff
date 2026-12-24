@@ -12,6 +12,7 @@ from typing import Any
 from agent_bailiff.adapters.agentgateway.processors import CLEARANCE_KEY
 from agent_bailiff.chain_headers import CALL_HEADERS, REQUIRED_HEADERS, TRACEPARENT_HEADER
 from agent_bailiff.client.client import REFUSAL_REASONS
+from agent_bailiff.client.contract import PROTOCOL_HEADER, PROTOCOL_VERSION
 from agent_bailiff.custodian.bindings import HEADER_NAME
 from agent_bailiff.custodian.config import MAX_UPSTREAM_TIMEOUT
 from agent_bailiff.custodian.release import RELEASE_HEADER
@@ -30,7 +31,7 @@ LOGGING_LEVELS = ("error", "warn", "info")
 LOGGING_FORMATS = ("text", "json")
 MCP_KEYS = frozenset({"port", "targets", "policies", "statefulMode", "dnsRebindingProtection"})
 DEFAULT_MCP_PORT = 3000
-MCP_POLICY_KEYS = frozenset({"mcpGuardrails", "mcpAuthorization", "timeout", "requestHeaderModifier"})
+MCP_POLICY_KEYS = frozenset({"mcpGuardrails", "mcpAuthorization", "authorization", "timeout", "requestHeaderModifier"})
 TARGET_KEYS = frozenset({"name", "mcp", "sse", "stdio", "openapi", "policies"})
 TARGET_POLICY_KEYS = frozenset({"backendTLS"})
 TARGET_TLS_KEYS = frozenset({"root"})
@@ -46,9 +47,14 @@ MAX_UPSTREAM_TIMEOUT_MS = MAX_UPSTREAM_TIMEOUT * 1000
 DURATION = re.compile(r"([1-9][0-9]{0,8})(ms|s|m)")
 DURATION_UNIT_MS = {"ms": 1, "s": 1000, "m": 60_000}
 METHOD_RULE = 'mcp.methodName == "tools/call" || mcp.methodName == "tools/list"'
+PROTOCOL_RULE = (
+    f'"{PROTOCOL_HEADER}" in request.headers && request.headers["{PROTOCOL_HEADER}"] == "{PROTOCOL_VERSION}"'
+    ' && has(mcp.methodName) && !mcp.methodName.startsWith("notifications/")'
+)
 AGENT_CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", RELEASE_HEADER})
 CHAIN_HEADER_PREFIX = "x-bailiff-"
 REMOVE_PATH = "$.mcp.policies.requestHeaderModifier.remove"
+PROTOCOL_POLICY_KEY = ("$.mcp.policies", "authorization")
 CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
 SESSION_LOG_FIELD = "agentgateway.session"
@@ -404,6 +410,8 @@ def _check_policies(problems: list[str], policies: object, expected: GatewayExpe
     _only_keys(problems, "mcp.policies", policies, MCP_POLICY_KEYS)
     if policies.get("mcpAuthorization") != {"rules": [METHOD_RULE]}:
         problems.append(f"mcp.policies.mcpAuthorization must be exactly {{'rules': [{METHOD_RULE!r}]}}")
+    if policies.get("authorization") != {"rules": [PROTOCOL_RULE]}:
+        problems.append(f"mcp.policies.authorization must be exactly {{'rules': [{PROTOCOL_RULE!r}]}}")
     _check_header_modifier(problems, policies.get("requestHeaderModifier"), expected.credential_headers)
     _check_timeouts(problems, policies.get("timeout"))
     guardrails = policies.get("mcpGuardrails")
@@ -580,7 +588,7 @@ def _check_credential_headers(problems: list[str], document: object, headers: fr
         for header in sorted(headers)
     }
     for path, text in _strings(document, "$"):
-        if path.startswith(f"{REMOVE_PATH}["):
+        if path.startswith(f"{REMOVE_PATH}[") or (path, text) == PROTOCOL_POLICY_KEY:
             continue
         for header, pattern in patterns.items():
             if pattern.search(text):

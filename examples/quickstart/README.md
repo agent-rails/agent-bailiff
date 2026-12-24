@@ -64,7 +64,7 @@ $ export UPSTREAM=gitea COMPOSE_PROFILES=gitea
 | `gitea` | image default | `gitea` profile: upstream Git service, with no network and HTTP only on a Unix socket |
 | `gitea-mcp-tls` | 10013 | `gitea` profile: TLS sidecar for gitea-mcp, the pinned agentgateway image with `gitea-mcp-tls.json`; serves its install leaf on `upstream` port 8443 and proxies plain HTTPS to `127.0.0.1:8080` with the Host set to that address (gitea-mcp refuses any other Host on a loopback bind), with its admin, stats and readiness ports on loopback |
 | `gitea-mcp` | 10014 | `gitea` profile: Gitea's MCP server (`gitea-mcp-server:1.13.0`), in the sidecar's network namespace, listening on `127.0.0.1:8080` only |
-| `github-mcp-tls` | 10016 | `github` profile: TLS sidecar for github-mcp, the pinned agentgateway image with `github-mcp-tls.json`; serves its install leaf on `upstream` port 8443 and proxies to `127.0.0.1:8082`; adds a placeholder `Authorization` header to a session request that has none ([Run the github profile](#run-the-github-profile)); also joins `egress`, since github-mcp shares its network namespace and calls the GitHub API |
+| `github-mcp-tls` | 10016 | `github` profile: TLS sidecar for github-mcp, the pinned agentgateway image with `github-mcp-tls.json`; serves its install leaf on `upstream` port 8443 and proxies to `127.0.0.1:8082`; adds a placeholder `Authorization` header to a `tools/list` request that has none ([Run the github profile](#run-the-github-profile)); also joins `egress`, since github-mcp shares its network namespace and calls the GitHub API |
 | `github-mcp` | 10017 | `github` profile: GitHub's MCP server (`github-mcp-server:v2.3.0`), in the sidecar's network namespace, listening on `127.0.0.1:8082` only, started with `--read-only` and four tools |
 | `gateway` | 10004 | agentgateway v1.8.1 with the decide, custodian and redactor processors and the refusal guard, `failClosed`; serves MCP over TLS with its install leaf |
 | `decide` | 10002 | Verifies the chain, checks scope and budget, writes the ledger |
@@ -79,6 +79,7 @@ $ export UPSTREAM=gitea COMPOSE_PROFILES=gitea
 | `agent` | 10006 | Scripted agent on the internal `edge` network only; trusts the install CA for `https://gateway:8080` |
 | `gitea-mcp-spike` | image default | `spike` profile: a second gitea-mcp with a host port and no `upstream` network, for the spike test only |
 | `baseline` | 10003 | `load` profile: calls the upstream directly over https with the credential's header value, read on stdin, for the load test's baseline; it mounts no store |
+| `upstream-check` | 10018 | One-shot before the gateway: sends the configured upstream an uncredentialed MCP 2026-07-28 `tools/list` and checks each route's `headers` against the tools' `x-mcp-header` annotations, as `agent-bailiff routes probe` does; the gateway does not start when it fails; joins the gateway's `upstream` and `egress` networks so it reaches the same upstream |
 | `*-init`, `gateway-init` | per component | One-shot setup; `gateway-init` writes the gateway config with the upstream config's target |
 | `gitea-secret`, `gitea-admin`, `bootstrap`, `credential-put`, `agent-key`, `gitea-task` | per component | `gitea` profile: seed Gitea, check and store its token, issue the walkthrough task |
 | `task-issuer` | 10007 | `operator` profile: `agent-bailiff task issue` into the bind-mounted `BAILIFF_TASK_DIR` (default `./tasks`), which must exist, owned by uid 10007 and not group or other writable |
@@ -123,6 +124,7 @@ Solid lines are networks; dotted lines are a shared namespace, a Unix socket or 
 
 - The upstream MCP servers, `cert-watch`, `baseline` and `gateway` have a network beyond `edge`: `upstream`, which is internal too.
 - The gateway and, on the `github` profile, `github-mcp-tls` also join `egress`, a routable network with no destination filter. github-mcp shares the sidecar's network namespace and needs `egress` to call the GitHub API. For the gateway: Docker publishes a port only for a container on a routable network, and an `https://` upstream needs it.
+- `upstream-check` joins `upstream` and `egress` too, so it reaches any upstream the gateway can. It holds no credential and sends one `tools/list`.
 
 gitea-mcp has no network of its own: it joins `gitea-mcp-tls`'s network namespace and binds `127.0.0.1`, so the other containers on `upstream` reach it only through the sidecar's TLS port. If the sidecar restarts, gitea-mcp is left in the old namespace; recover with `docker compose restart gitea-mcp-tls`, which restarts gitea-mcp after it.
 
@@ -468,6 +470,15 @@ $ docker compose logs --no-log-prefix credential-put
 credential: created
 ```
 
+Before the gateway starts, `upstream-check` lists the upstream's tools over MCP 2026-07-28 without a credential and compares the routes' `headers` maps with the tools' `x-mcp-header` annotations. The gateway refuses every request that is not 2026-07-28, so an upstream that cannot answer that protocol could not serve a call:
+
+```console
+$ docker compose logs --no-log-prefix upstream-check
+upstream: https://stub-upstream:8443/mcp lists every stub route over 2026-07-28
+```
+
+When the check fails, `up` exits 1, `upstream-check` logs the reason and the gateway stays created but not started. The check runs on `up` only: `docker compose restart gateway` does not re-run it, so run `docker compose up` again after changing the upstream, its pin or its routes. The check sends no credential, so the upstream, or a sidecar in front of it, must answer `tools/list` without one.
+
 The probes are real calls made with the token before it is stored, so this is the token's measured reach, not its intended reach.
 
 The repository list is a sample of the first 50 the token can see; `credential-check` pages through all of them, and refuses past `--max-repos` (default 1000, or the upstream config's `max_repos`).
@@ -569,7 +580,7 @@ flowchart LR
 
 A task lasts 8 hours and 100 calls. When it expires, run step 5 again. When its budget runs out first, the script refuses to issue over it: revoke the task ([ADOPT.md](../../docs/ADOPT.md), step 7), then run step 5 with `--replace`. The proxy reads the task file before each call and switches to the new task without a restart ([ADOPT.md](../../docs/ADOPT.md), Renew).
 
-github-mcp-server v2.3.0 answers every request that has no `Authorization` header with 401, `initialize` and `tools/list` included, and one whose token is not in a GitHub token form with 400. The custodian sets the credential header only on an allowed `tools/call`, so the gateway's own `initialize` and `tools/list` carry none. For those, `github-mcp-tls` sets `Authorization: Bearer ghs_placeholder` on a request that has no such header and whose JSON-RPC method is `initialize`, `notifications/initialized`, `ping` or `tools/list` (`github-mcp-tls.json`). The placeholder is a fixed string in the repository, not a credential. With v2.3.0 and the placeholder, `initialize`, `tools/list` and `ping` returned 200. A `tools/call` with no header gets no placeholder and returned 401, and a request with a malformed header returned 400, so the placeholder was not set on either.
+github-mcp-server v2.3.0 answers every request that has no `Authorization` header with 401, `tools/list` included, and one whose token is not in a GitHub token form with 400. The custodian sets the credential header only on an allowed `tools/call`, so `tools/list`, from the agent or from `upstream-check`, carries none. For it, `github-mcp-tls` sets `Authorization: Bearer ghs_placeholder` on a request that has no such header and whose JSON-RPC method is `tools/list` (`github-mcp-tls.json`). The placeholder is a fixed string in the repository, not a credential. With v2.3.0 and the placeholder, a 2026-07-28 `tools/list` returned 200, while `initialize` and `ping` with no header got no placeholder and returned 401. A `tools/call` with no header gets no placeholder and returned 401, and a request with a malformed header returned 400, so the placeholder was not set on either (`tests/test_quickstart_github.py`).
 
 On a host where the agent runs as the user who owns the Docker socket, `proxy run` refuses to start without `--allow-shared-user`, and with it the task scope does not bind the agent ([ADOPT.md](../../docs/ADOPT.md), Single-user development). Such a host shows that the path works, not that it holds an agent.
 
@@ -580,8 +591,8 @@ Limits of the profile, beyond those of its two scripts:
 - The token carries `contents: read` on the whole repository. A task does not narrow what the token can reach; it narrows the calls that are given the token.
 - The egress of `github-mcp-tls` and `github-mcp` is not filtered, and a route binds only the owner, the repository and the method ([THREAT_MODEL.md](../../docs/THREAT_MODEL.md)). Issue and pull request numbers and every other argument are not checked. `issue_read` offers `get_sub_issues` and `get_parent`, which may return issues of another repository that the token can read; this was not tested.
 - One GitHub App installation serves every agent, and GitHub limits requests per installation. The stack sets no per-agent share of that limit.
-- The placeholder depends on github-mcp-server v2.3.0 checking only the form of a token on `initialize` and `tools/list`. A later version that checks the token at GitHub there would answer the gateway's `initialize` with an error, and no call would be forwarded. `tests/test_quickstart_github.py` starts the profile and fails then; it runs with the pinned image, so check it when you change the pin.
-- An `initialize`, `ping` or `tools/list` that reaches `github-mcp-tls` with no `Authorization` header is answered by github-mcp instead of refused with 401, for any container on `upstream`. The sidecar reads the method from the request body and github-mcp reads it again. For a body that names `method` twice both used the last one in a test with the two pinned images; other bodies that the two might read differently were not tested. A caller on `upstream` can also send a made-up token of its own, as before; in a test of the server alone, GitHub refused such a call with 401 `Bad credentials`.
+- The placeholder depends on github-mcp-server v2.3.0 checking only the form of a token on `tools/list`. A later version that checks the token at GitHub there would fail `upstream-check`, and the gateway would not start. `tests/test_quickstart_github.py` starts the profile and fails then; it runs with the pinned image, so check it when you change the pin.
+- A `tools/list` that reaches `github-mcp-tls` with no `Authorization` header is answered by github-mcp instead of refused with 401, for any container on `upstream`. The sidecar reads the method from the request body and github-mcp reads it again. For a body that names `method` twice both used the last one in a test with the two pinned images; other bodies that the two might read differently were not tested. A caller on `upstream` can also send a made-up token of its own, as before; in a test of the server alone, GitHub refused such a call with 401 `Bad credentials`.
 - No test in this repository calls GitHub. All seven steps were run by hand on 2026-11-30, on macOS with OrbStack, Docker 29.8.2 and Compose v5.5.0, with a token of a read-only GitHub App installed on one repository: `list_issues`, `issue_read` and `list_pull_requests` on that repository returned its data, and `list_issues` on another repository was refused with `out_of_scope`. `pull_request_read`, token expiry and the scheduled refresh were not run.
 
 ## Certificates

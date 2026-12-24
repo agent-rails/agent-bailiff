@@ -298,7 +298,7 @@ class TicketHandler(BaseHTTPRequestHandler):
                 self.server.executions[ticket] += 1
                 result = self.server.results.get(ticket.partition("-")[0], self.server.result)
         else:
-            result = json.dumps(self.session_result(body)).encode()
+            result = json.dumps(self.listing_result(body)).encode()
         data = envelope + result + b"}"
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -310,13 +310,7 @@ class TicketHandler(BaseHTTPRequestHandler):
             with self.server.lock:
                 self.server.times[ticket] = (received, written)
 
-    def session_result(self, body):
-        if body["method"] == "initialize":
-            return {
-                "protocolVersion": body.get("params", {}).get("protocolVersion", "2025-06-18"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "tickets", "version": "1"},
-            }
+    def listing_result(self, body):
         if body["method"] == "tools/list":
             return {"tools": [{"name": "create_ticket", "inputSchema": {"type": "object"}}]}
         return {}
