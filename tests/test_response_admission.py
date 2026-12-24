@@ -4,7 +4,14 @@ import time
 
 import pytest
 
-from agent_bailiff.adapters.agentgateway.admission import AGED_WAIT_SECONDS, FairSlots, TenantCounts, TenantPlaces
+from agent_bailiff.adapters.agentgateway.admission import (
+    AGED_WAIT_SECONDS,
+    GRANT_MEMORY_SECONDS,
+    GRANT_MEMORY_TENANTS,
+    FairSlots,
+    TenantCounts,
+    TenantPlaces,
+)
 from agent_bailiff.adapters.agentgateway.server import RESPONSE_MAX_CONCURRENT_RPCS, ResponseAdmission
 
 LIMIT = 16
@@ -214,6 +221,11 @@ def granted(waiter):
     return waiter.result
 
 
+def assert_settled(slots, free):
+    assert (slots._free, slots._held, slots._waiting, slots._queued_at) == (free, {}, {}, {})
+    assert slots._last_grant.keys() == slots._idle_since.keys()
+
+
 def test_lone_tenant_uses_all_slots():
     slots = FairSlots(4, POLL)
     assert [slots.acquire("a", lambda: True) for _ in range(4)] == [True] * 4
@@ -284,7 +296,7 @@ def test_waiter_that_stops_being_wanted_while_queued_returns_false():
     assert granted(waiter) is False
     assert slots._waiting == {}
     slots.release("x")
-    assert (slots._free, slots._held, slots._last_grant) == (1, {}, {})
+    assert_settled(slots, 1)
 
 
 def test_selected_waiter_cancelled_at_grant_returns_slot():
@@ -328,7 +340,7 @@ def test_an_exception_while_queued_removes_the_waiter_and_wakes_the_others():
     assert isinstance(broken.error, KeyboardInterrupt)
     assert (slots._waiting, slots._free, slots._held) == ({}, 0, {"x": 1})
     slots.release("x")
-    assert (slots._free, slots._held, slots._last_grant) == (1, {}, {})
+    assert_settled(slots, 1)
 
 
 def test_an_exception_at_grant_returns_the_slot():
@@ -345,16 +357,45 @@ def test_an_exception_at_grant_returns_the_slot():
     slots.release("x")
     assert broken.done.wait(5)
     assert isinstance(broken.error, KeyboardInterrupt)
-    assert (slots._waiting, slots._free, slots._held, slots._last_grant) == ({}, 1, {}, {})
+    assert_settled(slots, 1)
 
 
-def test_last_grant_map_bounded():
-    slots = FairSlots(2, POLL)
-    for number in range(1000):
+@pytest.mark.parametrize(("step", "most"), [(0.001, GRANT_MEMORY_TENANTS), (0.125, 80)])
+def test_last_grant_map_bounded(step, most):
+    now = [0.0]
+    slots = FairSlots(2, POLL, clock=lambda: now[0])
+    for number in range(10000):
         tenant = f"tenant-{number}"
         assert slots.acquire(tenant, lambda: True)
         slots.release(tenant)
-    assert (slots._held, slots._waiting, slots._queued_at, slots._last_grant) == ({}, {}, {}, {})
+        assert len(slots._last_grant) <= most
+        now[0] += step
+    assert len(slots._last_grant) == most
+    assert_settled(slots, 2)
+    now[0] += GRANT_MEMORY_SECONDS
+    assert slots.acquire("late", lambda: True)
+    slots.release("late")
+    assert list(slots._last_grant) == ["late"]
+    assert_settled(slots, 2)
+
+
+def test_a_released_tenant_keeps_its_grant_record_within_the_memory_bound():
+    slots = FairSlots(1, POLL)
+    for tenant in ("victim", "one-call"):
+        assert slots.acquire(tenant, lambda: True)
+        slots.release(tenant)
+    assert slots.acquire("x", lambda: True)
+    one_call = Waiter(slots, "one-call")
+    assert waiting(slots, 1)
+    victim = Waiter(slots, "victim")
+    assert waiting(slots, 2)
+    slots.release("x")
+    assert granted(victim)
+    assert not one_call.done.is_set()
+    slots.release("victim")
+    assert granted(one_call)
+    slots.release("one-call")
+    assert_settled(slots, 1)
 
 
 class OneCallTenants:
@@ -398,7 +439,7 @@ def test_one_call_tenants_cannot_keep_an_aged_waiter_waiting(frees_other_slot):
     slots.release("victim")
     if not frees_other_slot:
         slots.release("victim")
-    assert (slots._free, slots._held, slots._waiting, slots._queued_at, slots._last_grant) == (4, {}, {}, {}, {})
+    assert_settled(slots, 4)
 
 
 def test_aged_waiters_of_a_stalled_tenant_still_yield_to_a_victim_holding_none():
@@ -419,7 +460,38 @@ def test_aged_waiters_of_a_stalled_tenant_still_yield_to_a_victim_holding_none()
     for waiter in more_noisy:
         assert granted(waiter)
         slots.release("noisy")
-    assert (slots._free, slots._held, slots._waiting, slots._queued_at, slots._last_grant) == (2, {}, {}, {}, {})
+    assert_settled(slots, 2)
+
+
+def test_aged_waiters_of_tenants_granted_before_do_not_pass_a_victim_holding_none():
+    slots = FairSlots(4, POLL, aged=0.2)
+    stall = 1.0
+    tenants = [f"stalling-{number}" for number in range(4)]
+    for tenant in tenants:
+        assert slots.acquire(tenant, lambda: True)
+
+    def stalled_call(tenant):
+        if slots.acquire(tenant, lambda: True):
+            time.sleep(stall)
+            slots.release(tenant)
+
+    callers = [threading.Thread(target=stalled_call, args=(tenant,)) for tenant in tenants for _ in range(2)]
+    for caller in callers:
+        caller.start()
+    assert waiting(slots, 8)
+    time.sleep(0.3)
+    victim = Waiter(slots, "victim")
+    assert waiting(slots, 9)
+    time.sleep(0.3)
+    for tenant in tenants:
+        slots.release(tenant)
+    assert victim.done.wait(stall / 2)
+    assert victim.result
+    slots.release("victim")
+    for caller in callers:
+        caller.join(stall * 3 + 2)
+    assert not any(caller.is_alive() for caller in callers)
+    assert_settled(slots, 4)
 
 
 class CountingCondition(threading.Condition):
@@ -457,7 +529,7 @@ def test_wakeups_per_grant_bounded():
     for tenant in "bcd":
         slots.release(tenant)
     assert sum(bool(waiter.result) for waiter in waiters) == 1
-    assert (slots._free, slots._held, slots._waiting, slots._last_grant) == (4, {}, {}, {})
+    assert_settled(slots, 4)
 
 
 def test_a_stalled_tenant_gives_the_first_freed_slot_to_the_victim():
@@ -477,7 +549,7 @@ def test_a_stalled_tenant_gives_the_first_freed_slot_to_the_victim():
     for waiter in more_noisy:
         assert granted(waiter)
         slots.release("noisy")
-    assert (slots._free, slots._held, slots._waiting, slots._last_grant) == (4, {}, {}, {})
+    assert_settled(slots, 4)
 
 
 def test_slots_are_conserved_under_random_acquire_release_and_cancel():
@@ -502,4 +574,4 @@ def test_slots_are_conserved_under_random_acquire_release_and_cancel():
     for thread in threads:
         thread.join(60)
     assert failures == []
-    assert (slots._free, slots._held, slots._waiting, slots._last_grant) == (4, {}, {}, {})
+    assert_settled(slots, 4)
