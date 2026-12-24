@@ -19,6 +19,7 @@ from agent_bailiff.client.contract import (
     RESULT_TYPE_COMPLETE,
     request_meta,
 )
+from agent_bailiff.client.event_lines import LineEndings
 from agent_bailiff.plain_http import PLAIN_HTTP_HOSTS, allows_plain_http, parse_transport_url
 from agent_bailiff.route_generation import MAX_TOOLS_BYTES, draft_param_headers
 from agent_bailiff.routes import ToolRoutes
@@ -219,14 +220,12 @@ class EventStream:
     def __init__(self, request_id: int) -> None:
         self._request_id = request_id
         self._pending = bytearray()
-        self._after_carriage = False
+        self._line_endings = LineEndings()
         self._message: dict[str, Any] | None = None
 
     def feed(self, chunk: bytes) -> bool:
-        data = chunk[1:] if self._after_carriage and chunk.startswith(b"\n") else chunk
-        self._after_carriage = data.endswith(b"\r")
         start = max(0, len(self._pending) - 1)
-        self._pending += data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        self._pending += self._line_endings.normalize(chunk)
         consumed = 0
         while self._message is None:
             boundary = self._pending.find(b"\n\n", start)

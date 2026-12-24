@@ -225,6 +225,14 @@ def test_an_event_stream_read_a_byte_at_a_time_parses_each_event_once(listing, m
     assert parsed == [len(SIDE_EVENT)] * SIDE_EVENTS + [len(results[0])]
 
 
+def test_an_empty_chunk_keeps_a_carriage_return_waiting_for_its_line_feed():
+    stream = upstream_probe.EventStream(1)
+    event = b'data: {"jsonrpc":"2.0","id":1,"result":{}}'
+    chunks = (event + b"\r", b"", b"\n", b"\r\n")
+    assert [stream.feed(chunk) for chunk in chunks] == [False, False, False, True]
+    assert stream.message() == {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+
 def test_every_page_is_read_with_the_cursor(listing):
     def reply(body):
         if body["params"].get("cursor") == "page-2":
