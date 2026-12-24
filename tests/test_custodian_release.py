@@ -957,6 +957,31 @@ def test_a_breaker_refusal_takes_no_tenant_byte_share_and_leaves_no_result_to_ad
     assert isinstance(result, Released) and result.header_value == SHARE_SIZED_SECRET.decode()
 
 
+@pytest.mark.parametrize("reason", ["echo_breaker_open", "echoed_secret_retired"])
+def test_the_echo_breaker_runs_its_trip_work_before_the_release_holds_any_in_flight_share(
+    make_custodian, issue, state, monkeypatch, reason
+):
+    custodian = make_custodian(monotonic_ns=test_custodian_echo.Clock(), **test_custodian_echo.ONE_SECRET_SHARE)
+    if reason == "echo_breaker_open":
+        trip_row(state, DEPLOY_KEY)
+    else:
+        burn(custodian, DEPLOY_SECRET.decode())
+    inflight = custodian._inflight
+    held = []
+    check = custodian._check_echo_breaker
+
+    def observed(*args):
+        held.append((len(inflight._slots), inflight._bytes, dict(inflight._tenants)))
+        return check(*args)
+
+    monkeypatch.setattr(custodian, "_check_echo_breaker", observed)
+    request, token = issue(nonce="n-1")
+    assert custodian.release(token, request, NOW + 1) == Refused(reason)
+    assert held == [(0, 0, {})]
+    assert (len(inflight._slots), inflight._bytes, inflight._tenants) == (0, 0, {})
+    assert custodian.claim_response(token, 10, NOW + 1) == ResponseRefused("response_unmatched")
+
+
 def test_a_tenant_byte_share_refusal_neither_trips_nor_resets_the_echo_breaker(make_custodian, issue, state, workdir):
     custodian, token, _ = test_custodian_echo.released(make_custodian, issue, **test_custodian_echo.ONE_SECRET_SHARE)
     assert release_next(custodian, issue, "n-2", now=NOW + 1) == Refused("inflight_full")
