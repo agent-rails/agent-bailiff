@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from agent_bailiff.adapters.agentgateway.admission import FairSlots, TenantCounts, TenantPlaces
+from agent_bailiff.adapters.agentgateway.admission import AGED_WAIT_SECONDS, FairSlots, TenantCounts, TenantPlaces
 from agent_bailiff.adapters.agentgateway.server import RESPONSE_MAX_CONCURRENT_RPCS, ResponseAdmission
 
 LIMIT = 16
@@ -354,7 +354,72 @@ def test_last_grant_map_bounded():
         tenant = f"tenant-{number}"
         assert slots.acquire(tenant, lambda: True)
         slots.release(tenant)
-    assert (slots._held, slots._waiting, slots._last_grant) == ({}, {}, {})
+    assert (slots._held, slots._waiting, slots._queued_at, slots._last_grant) == ({}, {}, {}, {})
+
+
+class OneCallTenants:
+    def __init__(self, slots, count):
+        self.slots = slots
+        self.stop = threading.Event()
+        self.threads = [threading.Thread(target=self._loop, args=(f"one-call-{number}",)) for number in range(count)]
+        for thread in self.threads:
+            thread.start()
+
+    def _loop(self, tenant):
+        while not self.stop.is_set():
+            if self.slots.acquire(tenant, lambda: not self.stop.is_set()):
+                time.sleep(0.01)
+                self.slots.release(tenant)
+
+    def end(self):
+        self.stop.set()
+        for thread in self.threads:
+            thread.join(5)
+        assert not any(thread.is_alive() for thread in self.threads)
+
+
+@pytest.mark.parametrize("frees_other_slot", [True, False])
+def test_one_call_tenants_cannot_keep_an_aged_waiter_waiting(frees_other_slot):
+    slots = FairSlots(4, POLL)
+    assert slots.acquire("victim", lambda: True)
+    crowd = OneCallTenants(slots, 4)
+    try:
+        time.sleep(0.2)
+        began = time.monotonic()
+        second = Waiter(slots, "victim")
+        if frees_other_slot:
+            time.sleep(0.5)
+            slots.release("victim")
+        assert second.done.wait(AGED_WAIT_SECONDS + 1)
+        assert second.result
+        assert time.monotonic() - began < AGED_WAIT_SECONDS + 1
+    finally:
+        crowd.end()
+    slots.release("victim")
+    if not frees_other_slot:
+        slots.release("victim")
+    assert (slots._free, slots._held, slots._waiting, slots._queued_at, slots._last_grant) == (4, {}, {}, {}, {})
+
+
+def test_aged_waiters_of_a_stalled_tenant_still_yield_to_a_victim_holding_none():
+    slots = FairSlots(2, POLL, aged=0.2)
+    for _ in range(2):
+        slots.acquire("noisy", lambda: True)
+    more_noisy = [Waiter(slots, "noisy") for _ in range(2)]
+    assert waiting(slots, 2)
+    time.sleep(0.3)
+    victim = Waiter(slots, "victim")
+    assert waiting(slots, 3)
+    time.sleep(0.3)
+    slots.release("noisy")
+    assert granted(victim)
+    assert not any(waiter.done.is_set() for waiter in more_noisy)
+    slots.release("noisy")
+    slots.release("victim")
+    for waiter in more_noisy:
+        assert granted(waiter)
+        slots.release("noisy")
+    assert (slots._free, slots._held, slots._waiting, slots._queued_at, slots._last_grant) == (2, {}, {}, {}, {})
 
 
 class CountingCondition(threading.Condition):

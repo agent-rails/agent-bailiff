@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import itertools
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable
 from typing import Literal
 
 Refusal = Literal["limit", "tenant"]
+
+AGED_WAIT_SECONDS = 1.0
 
 
 class TenantPlaces:
@@ -74,14 +77,16 @@ class TenantCounts:
 
 
 class FairSlots:
-    def __init__(self, slots: int, poll: float) -> None:
+    def __init__(self, slots: int, poll: float, aged: float = AGED_WAIT_SECONDS) -> None:
         if slots < 1:
             raise ValueError(f"slots must be at least 1, got {slots}")
         self._condition = threading.Condition()
         self._poll = poll
+        self._aged = aged
         self._free = slots
         self._held: dict[str, int] = {}
         self._waiting: dict[int, str] = {}
+        self._queued_at: dict[int, float] = {}
         self._arrivals = itertools.count()
         self._grants = itertools.count(1)
         self._last_grant: dict[str, int] = {}
@@ -90,11 +95,13 @@ class FairSlots:
         with self._condition:
             seq = next(self._arrivals)
             self._waiting[seq] = tenant
+            self._queued_at[seq] = time.monotonic()
             granted = False
             try:
                 while wanted():
                     if self._free and self._next() == seq:
                         del self._waiting[seq]
+                        del self._queued_at[seq]
                         self._grant(tenant)
                         granted = True
                         if wanted():
@@ -113,14 +120,15 @@ class FairSlots:
             self._condition.notify_all()
 
     def _next(self) -> int:
-        return min(
-            self._waiting,
-            key=lambda seq: (
-                self._held.get(self._waiting[seq], 0),
-                self._last_grant.get(self._waiting[seq], 0),
-                seq,
-            ),
-        )
+        aged_before = time.monotonic() - self._aged
+        return min(self._waiting, key=lambda seq: self._order(seq, aged_before))
+
+    def _order(self, seq: int, aged_before: float) -> tuple[int, int, int, int]:
+        tenant = self._waiting[seq]
+        held = self._held.get(tenant, 0)
+        if self._queued_at[seq] <= aged_before:
+            return (0, held, 0, seq)
+        return (1, held, self._last_grant.get(tenant, 0), seq)
 
     def _grant(self, tenant: str) -> None:
         self._free -= 1
@@ -140,6 +148,7 @@ class FairSlots:
 
     def _leave(self, seq: int, tenant: str, granted: bool) -> None:
         self._waiting.pop(seq, None)
+        self._queued_at.pop(seq, None)
         if granted:
             self._return(tenant)
         else:
