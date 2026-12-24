@@ -120,16 +120,15 @@ class Target:
             set_remaining(sock, deadline)
             response = connection.getresponse()
             streaming = (response.getheader("content-type") or "").startswith("text/event-stream")
-            finished = (lambda raw: event_message(raw, request_id) is not None) if streaming else None
-            raw = read_bounded(response, sock, deadline, limit, finished)
+            reader: EventStream | JsonBody = EventStream(request_id) if streaming else JsonBody()
+            size = read_bounded(response, sock, deadline, limit, reader.feed)
         except TimeoutError:
             raise UpstreamProbeFailed("deadline") from None
         except (OSError, http.client.HTTPException) as error:
             raise UpstreamProbeFailed("connection_failed", (escaped(type(error).__name__),)) from None
         finally:
             connection.close()
-        message = event_message(raw, request_id) if streaming else json_message(raw)
-        return listing_result(response, message, request_id), len(raw)
+        return listing_result(response, reader.message(), request_id), size
 
     def _connect(self, deadline: float) -> http.client.HTTPConnection:
         delay = RETRY_START
@@ -188,20 +187,60 @@ def read_bounded(
     sock: socket.socket | None,
     deadline: float,
     limit: int,
-    finished: Callable[[bytes], bool] | None = None,
-) -> bytes:
-    raw = b""
+    feed: Callable[[bytes], bool],
+) -> int:
+    size = 0
     while not response.isclosed():
         set_remaining(sock, deadline)
         chunk = response.read1(READ_CHUNK_BYTES)
         if not chunk:
             break
-        raw += chunk
-        if len(raw) > limit:
+        size += len(chunk)
+        if size > limit:
             raise UpstreamProbeFailed("oversize", (f"the listing is larger than {MAX_TOOLS_BYTES} bytes",))
-        if finished is not None and finished(raw):
-            return raw
-    return raw
+        if feed(chunk):
+            break
+    return size
+
+
+class JsonBody:
+    def __init__(self) -> None:
+        self._raw = bytearray()
+
+    def feed(self, chunk: bytes) -> bool:
+        self._raw += chunk
+        return False
+
+    def message(self) -> dict[str, Any] | None:
+        return json_message(bytes(self._raw))
+
+
+class EventStream:
+    def __init__(self, request_id: int) -> None:
+        self._request_id = request_id
+        self._pending = bytearray()
+        self._carriage = b""
+        self._message: dict[str, Any] | None = None
+
+    def feed(self, chunk: bytes) -> bool:
+        data = self._carriage + chunk
+        self._carriage = b"\r" if data.endswith(b"\r") else b""
+        start = max(0, len(self._pending) - 1)
+        self._pending += data[: len(data) - len(self._carriage)].replace(b"\r\n", b"\n")
+        consumed = 0
+        while self._message is None:
+            boundary = self._pending.find(b"\n\n", start)
+            if boundary < 0:
+                break
+            message = event_data(bytes(self._pending[consumed:boundary]))
+            if message is not None and message.get("id") == self._request_id:
+                self._message = message
+            consumed = start = boundary + 2
+        del self._pending[:consumed]
+        return self._message is not None
+
+    def message(self) -> dict[str, Any] | None:
+        return self._message
 
 
 def listing_result(
@@ -242,13 +281,9 @@ def json_message(raw: bytes) -> dict[str, Any] | None:
     return message if isinstance(message, dict) else None
 
 
-def event_message(raw: bytes, request_id: int) -> dict[str, Any] | None:
-    for event in raw.replace(b"\r\n", b"\n").split(b"\n\n")[:-1]:
-        data = [line[len(b"data:") :].removeprefix(b" ") for line in event.split(b"\n") if line.startswith(b"data:")]
-        message = json_message(b"\n".join(data))
-        if message is not None and message.get("id") == request_id:
-            return message
-    return None
+def event_data(event: bytes) -> dict[str, Any] | None:
+    data = [line[len(b"data:") :].removeprefix(b" ") for line in event.split(b"\n") if line.startswith(b"data:")]
+    return json_message(b"\n".join(data))
 
 
 def compare_annotations(tools: list[dict[str, Any]], routes: ToolRoutes, service: str) -> list[str]:
