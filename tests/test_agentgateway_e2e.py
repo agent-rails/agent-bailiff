@@ -868,7 +868,7 @@ def send_bare(agent, verb, message, pairs):
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=15)
     try:
         connection.putrequest(verb, url.path, skip_accept_encoding=True)
-        body = json.dumps(message).encode() if message is not None else b""
+        body = message if isinstance(message, bytes) else json.dumps(message).encode() if message is not None else b""
         base = [("accept", b"application/json, text/event-stream"), ("content-length", str(len(body)).encode())]
         if message is not None:
             base.append(("content-type", b"application/json"))
@@ -964,6 +964,12 @@ def test_the_same_call_with_the_2026_version_header_reaches_the_upstream_once(st
         assert [method for method, _ in stack["upstream"].requests] == ["tools/call"]
 
 
+DUPLICATE_METHODS = {
+    "duplicate_method_notification_first": b'"method":"notifications/cancelled","method":"tools/list"',
+    "duplicate_method_notification_last": b'"method":"tools/list","method":"notifications/cancelled"',
+}
+
+
 def routing_variant(variant):
     message, pairs = modern_call_pairs()
     params = message["params"]
@@ -987,6 +993,9 @@ def routing_variant(variant):
     if variant == "custom_without_id":
         message = {"jsonrpc": "2.0", "method": "custom/thing"}
         routing = {"mcp-method": b"custom/thing"}
+    if variant in DUPLICATE_METHODS:
+        message = b'{"jsonrpc":"2.0",%s,"params":{"requestId":1}}' % DUPLICATE_METHODS[variant]
+        routing = {"mcp-method": b"tools/list"}
     return message, [*agent, *routing.items(), ("mcp-protocol-version", PROTOCOL_VERSION.encode())]
 
 
@@ -1005,6 +1014,8 @@ ROUTING_REFUSALS = {
     "name_missing": routing_error(-32020, "invalid MCP routing header: Mcp-Name"),
     "notification_method_mismatch": (403, "authorization failed"),
     "custom_without_id": (400, "invalid request parameters: custom/thing is not a notification"),
+    "duplicate_method_notification_first": (403, "authorization failed"),
+    "duplicate_method_notification_last": (403, "authorization failed"),
 }
 
 
