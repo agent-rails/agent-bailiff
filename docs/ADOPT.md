@@ -6,7 +6,7 @@ The agent gets a short-lived task: a scope, a budget and an expiry, bound to a k
 
 The server receives the credential on every allowed call. If it echoes the credential in a call's result, the custodian replaces it with `[redacted by agent-bailiff]` before the agent sees the result; it cannot do that for error messages, short credentials or transformed echoes, so the server must still be trusted with the credential.
 
-Linux and macOS only.
+Linux and macOS only. On macOS, google-re2 publishes wheels for macOS 15 and later only; on macOS 13 or 14, pip builds it from source, which needs a C++ toolchain, Abseil and pybind11.
 
 ## Two users
 
