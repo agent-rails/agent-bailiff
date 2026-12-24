@@ -199,8 +199,16 @@ SIDE_EVENT = b'{"jsonrpc":"2.0","method":"notifications/message","params":{}}'
 SIDE_EVENTS = 50
 
 
-@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
-def test_an_event_stream_read_a_byte_at_a_time_parses_each_event_once(listing, monkeypatch, newline):
+LINE_ENDINGS = {
+    "lf": (b"\n", b"\n", b"\n"),
+    "crlf": (b"\r\n", b"\r\n", b"\r\n"),
+    "cr": (b"\r", b"\r", b"\r"),
+    "mixed": (b"\r", b"\n", b"\r\n"),
+}
+
+
+@pytest.mark.parametrize("endings", LINE_ENDINGS.values(), ids=LINE_ENDINGS.keys())
+def test_an_event_stream_read_a_byte_at_a_time_parses_each_event_once(listing, monkeypatch, endings):
     monkeypatch.setattr(upstream_probe, "READ_CHUNK_BYTES", 1)
     parsed = []
     json_message = upstream_probe.json_message
@@ -209,7 +217,8 @@ def test_an_event_stream_read_a_byte_at_a_time_parses_each_event_once(listing, m
 
     def reply(body):
         results.append(answer(body))
-        events = [b"event: message" + newline + b"data: " + data + newline * 2 for data in (SIDE_EVENT, results[0])]
+        field, data_end, blank = endings
+        events = [b"event: message" + field + b"data: " + data + data_end + blank for data in (SIDE_EVENT, results[0])]
         return 200, {"content-type": "text/event-stream"}, events[0] * SIDE_EVENTS + events[1]
 
     probe_upstream(listing(reply).url, None, ROUTES, "github", time.monotonic() + 30)

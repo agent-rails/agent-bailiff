@@ -219,14 +219,14 @@ class EventStream:
     def __init__(self, request_id: int) -> None:
         self._request_id = request_id
         self._pending = bytearray()
-        self._carriage = b""
+        self._after_carriage = False
         self._message: dict[str, Any] | None = None
 
     def feed(self, chunk: bytes) -> bool:
-        data = self._carriage + chunk
-        self._carriage = b"\r" if data.endswith(b"\r") else b""
+        data = chunk[1:] if self._after_carriage and chunk.startswith(b"\n") else chunk
+        self._after_carriage = data.endswith(b"\r")
         start = max(0, len(self._pending) - 1)
-        self._pending += data[: len(data) - len(self._carriage)].replace(b"\r\n", b"\n")
+        self._pending += data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         consumed = 0
         while self._message is None:
             boundary = self._pending.find(b"\n\n", start)
