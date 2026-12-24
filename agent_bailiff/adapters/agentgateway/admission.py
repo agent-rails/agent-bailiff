@@ -103,9 +103,10 @@ class FairSlots:
 
     def acquire(self, tenant: str, wanted: Callable[[], bool]) -> bool:
         with self._condition:
+            queued_at = self._clock()
             seq = next(self._arrivals)
             self._waiting[seq] = tenant
-            self._queued_at[seq] = self._clock()
+            self._queued_at[seq] = queued_at
             self._idle_since.pop(tenant, None)
             granted = False
             try:

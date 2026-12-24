@@ -360,6 +360,16 @@ def test_an_exception_at_grant_returns_the_slot():
     assert_settled(slots, 1)
 
 
+def test_a_clock_fault_at_queueing_leaves_no_waiter():
+    def broken_clock():
+        raise OSError("clock unavailable")
+
+    slots = FairSlots(1, POLL, clock=broken_clock)
+    with pytest.raises(OSError):
+        slots.acquire("a", lambda: True)
+    assert (slots._free, slots._held, slots._waiting, slots._queued_at) == (1, {}, {}, {})
+
+
 @pytest.mark.parametrize(("step", "most"), [(0.001, GRANT_MEMORY_TENANTS), (0.125, 80)])
 def test_last_grant_map_bounded(step, most):
     now = [0.0]
