@@ -49,6 +49,7 @@ DURATION_UNIT_MS = {"ms": 1, "s": 1000, "m": 60_000}
 METHOD_RULE = 'mcp.methodName == "tools/call" || mcp.methodName == "tools/list"'
 PROTOCOL_RULE = (
     f'"{PROTOCOL_HEADER}" in request.headers && request.headers["{PROTOCOL_HEADER}"] == "{PROTOCOL_VERSION}"'
+    ' && has(mcp.methodName) && !mcp.methodName.startsWith("notifications/")'
 )
 AGENT_CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", RELEASE_HEADER})
 CHAIN_HEADER_PREFIX = "x-bailiff-"

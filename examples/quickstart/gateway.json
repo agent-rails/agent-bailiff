@@ -35,7 +35,7 @@
       },
       "authorization": {
         "rules": [
-          "\"mcp-protocol-version\" in request.headers && request.headers[\"mcp-protocol-version\"] == \"2026-07-28\""
+          "\"mcp-protocol-version\" in request.headers && request.headers[\"mcp-protocol-version\"] == \"2026-07-28\" && has(mcp.methodName) && !mcp.methodName.startsWith(\"notifications/\")"
         ]
       },
       "requestHeaderModifier": {

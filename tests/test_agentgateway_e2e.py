@@ -858,7 +858,7 @@ def test_a_request_body_over_the_buffer_limit_is_refused_before_decide(stack, mo
     assert status == 200 and refused(_json_rpc(text), "malformed_request"), text
     assert checked == ["tools/call"]
     status, text = stack["agent"].exchange(padded_call(request, DEFAULT_BODY_LIMIT + 1), agent_headers(request))
-    assert (status, text) == (413, "request body too large")
+    assert (status, text) == (403, "authorization failed")
     assert checked == ["tools/call"]
     assert stack["upstream"].calls() == []
 
@@ -1379,18 +1379,39 @@ def test_check_config_refuses_a_stateful_gateway_the_gateway_itself_accepts(stac
     assert any("statefulMode" in problem for problem in validate_gateway_config(config, stack["expected"]))
 
 
-def test_a_notification_reaches_the_upstream_with_agent_headers_but_without_agent_credentials(stack):
+CLIENT_NOTIFICATIONS = {
+    "cancelled": {"method": "notifications/cancelled", "params": {"requestId": 1}},
+    "progress": {"method": "notifications/progress", "params": {"progressToken": 1, "progress": 1}},
+    "initialized": {"method": "notifications/initialized"},
+    "roots_list_changed": {"method": "notifications/roots/list_changed"},
+}
+
+
+@pytest.mark.parametrize("name", sorted(CLIENT_NOTIFICATIONS))
+def test_a_client_notification_with_a_forged_param_header_is_refused_before_the_upstream(stack, monkeypatch, name):
+    decided = record_decided(monkeypatch)
     request = make_request()
-    status, body = stack["agent"].post(
-        {"method": "notifications/cancelled", "params": {"requestId": 1}},
-        {**agent_headers(request), "mcp-param-owner": "evil"},
-        notify=True,
+    status, text = stack["agent"].exchange(
+        {"jsonrpc": "2.0", **CLIENT_NOTIFICATIONS[name]}, {**agent_headers(request), "mcp-param-owner": "evil"}
     )
-    assert status == 202
-    [headers] = stack["upstream"].calls("notifications/cancelled")
-    assert not {"authorization", "proxy-authorization", "cookie"} & set(headers)
-    assert headers["x-bailiff-nonce"] == request.nonce
-    assert (headers["mcp-protocol-version"], headers["mcp-param-owner"]) == (PROTOCOL_VERSION, "evil")
+    assert (status, text) == (403, "authorization failed")
+    assert decided == []
+    with stack["upstream"].lock:
+        assert stack["upstream"].requests == []
+
+
+@pytest.mark.parametrize("method_header", [[], [("mcp-method", b"tools/call")]], ids=["bare", "method_header"])
+def test_a_client_json_rpc_response_is_refused_before_the_upstream(stack, monkeypatch, method_header):
+    decided = record_decided(monkeypatch)
+    request = make_request()
+    pairs = [(key, value.encode()) for key, value in agent_headers(request).items()]
+    message = {"jsonrpc": "2.0", "id": 9, "result": {}}
+    version = [("mcp-protocol-version", PROTOCOL_VERSION.encode())]
+    status, text = send_bare(stack["agent"], "POST", message, [*pairs, *version, *method_header])
+    assert (status, text) == (403, "authorization failed")
+    assert decided == []
+    with stack["upstream"].lock:
+        assert stack["upstream"].requests == []
 
 
 def batch_of(*messages):
@@ -1411,7 +1432,7 @@ def test_the_gateway_rejects_json_rpc_batches_before_any_upstream_call(stack, wo
     }
     payload, headers = batches[name]
     status, body = stack["agent"].send(payload, headers)
-    assert (status, body) == (400, {"text": "fail to deserialize request body: unrecognized JSON-RPC message"})
+    assert (status, body) == (403, {"text": "authorization failed"})
     with stack["upstream"].lock:
         methods = [method for method, _ in stack["upstream"].requests]
     assert methods == [], methods

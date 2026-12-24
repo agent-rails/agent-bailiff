@@ -51,7 +51,7 @@ check-config now accepts a body limit in the gateway config, beside the access-l
 - The only accepted value is 2097152 (2 MiB). It is the value agentgateway v1.8.1 uses when the key is absent, so adding the key changes no behaviour.
 - A config without `http` still passes.
 - Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}`.
-- The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused with HTTP 413 and the text `request body too large`, before any processor runs.
+- The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused before any processor runs, with HTTP 403 `authorization failed` under the `authorization` rule of [MCP 2026-07-28](#mcp-2026-07-28) (HTTP 413 `request body too large` without it).
 
 ### Order
 
@@ -290,10 +290,10 @@ The custodian starts each worker from the installed package. If the package is r
 The client and the stdio proxy's gateway side now speak MCP 2026-07-28 only, with no `initialize` and no session (contract v2, [CLIENT.md](CLIENT.md#protocol)). check-config now requires this policy beside `mcpAuthorization`, and refuses a config without it:
 
 ```json
-"authorization": {"rules": ["\"mcp-protocol-version\" in request.headers && request.headers[\"mcp-protocol-version\"] == \"2026-07-28\""]}
+"authorization": {"rules": ["\"mcp-protocol-version\" in request.headers && request.headers[\"mcp-protocol-version\"] == \"2026-07-28\" && has(mcp.methodName) && !mcp.methodName.startsWith(\"notifications/\")"]}
 ```
 
-agentgateway then answers every request without exactly one `mcp-protocol-version: 2026-07-28` header with 403, so a client from an earlier release can no longer reach the upstream. Decide now refuses `initialize` and `ping` with `method_refused`.
+agentgateway then answers with 403 every request without exactly one `mcp-protocol-version: 2026-07-28` header, every client notification and every message without a method, so a client from an earlier release can no longer reach the upstream. Decide now refuses `initialize` and `ping` with `method_refused`.
 
 ### Order
 

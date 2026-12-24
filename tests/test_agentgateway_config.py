@@ -36,7 +36,10 @@ EXPECTED = GatewayExpectations(
 
 
 METHOD_RULE = 'mcp.methodName == "tools/call" || mcp.methodName == "tools/list"'
-PROTOCOL_RULE = '"mcp-protocol-version" in request.headers && request.headers["mcp-protocol-version"] == "2026-07-28"'
+PROTOCOL_RULE = (
+    '"mcp-protocol-version" in request.headers && request.headers["mcp-protocol-version"] == "2026-07-28"'
+    ' && has(mcp.methodName) && !mcp.methodName.startsWith("notifications/")'
+)
 AGENT_CREDENTIALS = ["authorization", "proxy-authorization", "cookie", "bailiff-release"]
 
 
@@ -849,6 +852,7 @@ def protocol_rules(config, rules):
         lambda config: protocol_rules(config, ["true", PROTOCOL_RULE]),
         lambda config: protocol_rules(config, [PROTOCOL_RULE.replace("2026-07-28", "2025-11-25")]),
         lambda config: protocol_rules(config, [PROTOCOL_RULE.replace(" == ", " != ")]),
+        lambda config: protocol_rules(config, [PROTOCOL_RULE.split(" && has(")[0]]),
         lambda config: protocol_rules(config, [{"allow": PROTOCOL_RULE}]),
         lambda config: config["mcp"]["policies"]["authorization"].update(extra=1),
         lambda config: config["mcp"]["policies"].update(authorization=PROTOCOL_RULE),
@@ -862,6 +866,10 @@ def test_the_protocol_rule_is_required_exactly_and_is_the_only_problem(change):
 
 def test_the_protocol_rule_pins_the_clients_protocol_header_and_version():
     assert f'request.headers["{PROTOCOL_HEADER}"] == "{PROTOCOL_VERSION}"' in PROTOCOL_RULE
+
+
+def test_the_protocol_rule_refuses_client_notifications_and_messages_without_a_method():
+    assert PROTOCOL_RULE.endswith(' && has(mcp.methodName) && !mcp.methodName.startsWith("notifications/")')
 
 
 def test_the_quickstart_gateway_carries_the_protocol_rule():

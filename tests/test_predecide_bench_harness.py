@@ -453,7 +453,8 @@ def test_the_bench_runs_the_2026_arm_unless_the_legacy_arm_is_asked_for(value, p
 
 PROTOCOL_PROBLEM = (
     "mcp.policies.authorization must be exactly {'rules': ['\"mcp-protocol-version\" in request.headers && "
-    'request.headers["mcp-protocol-version"] == "2026-07-28"\']}'
+    'request.headers["mcp-protocol-version"] == "2026-07-28" && has(mcp.methodName) && '
+    '!mcp.methodName.startsWith("notifications/")\']}'
 )
 
 
