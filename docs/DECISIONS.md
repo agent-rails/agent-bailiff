@@ -44,7 +44,7 @@ Contents:
 | D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
 | D29 | [Scan call results in worker processes](#d29-scan-call-results-in-worker-processes) |
 | D30 | [Speak only MCP 2026-07-28 at the gateway](#d30-speak-only-mcp-2026-07-28-at-the-gateway) |
-| D31 | [Per-tenant response admission and in-flight byte share](#d31-per-tenant-response-admission-and-in-flight-byte-share) |
+| D32 | [Per-tenant response admission and in-flight byte share](#d32-per-tenant-response-admission-and-in-flight-byte-share) |
 
 ## Credits
 
@@ -558,7 +558,7 @@ Results beyond the 16 slots are shed after the upstream acted; each has already 
 
 ### Not goals
 
-- Fairness between tenants, superseded by D31. A per-tenant share was first planned and dropped: in the planning bench of 2026-11-29, with real scans, the noisy tenant never held more than one slot at a time, so the share did not bind, and the victim's refusals came from gRPC's concurrent-call limit before the handler ran. A bench through agentgateway on 2026-12-02 timed each stage of a call ([AGENTGATEWAY.md](AGENTGATEWAY.md#credential-echo-redaction)): as deployed, the victim's delay lay between the upstream writing its answer and the redactor's handler starting, the last mark recorded for each lost victim call was the upstream's write, and the handler's 16-slot limit shed nothing, so a share of 4 or more of those slots would not have bound. Where the results were lost was not traced. With the relay bypassed the noisy tenant filled all 16 slots in one of three runs, so a per-tenant share was not ruled out there. Later arms whose noisy results stall or crash the scan worker showed one tenant's results shedding another's at the 16 places (D31), which adds the share.
+- Fairness between tenants, superseded by D32. A per-tenant share was first planned and dropped: in the planning bench of 2026-11-29, with real scans, the noisy tenant never held more than one slot at a time, so the share did not bind, and the victim's refusals came from gRPC's concurrent-call limit before the handler ran. A bench through agentgateway on 2026-12-02 timed each stage of a call ([AGENTGATEWAY.md](AGENTGATEWAY.md#credential-echo-redaction)): as deployed, the victim's delay lay between the upstream writing its answer and the redactor's handler starting, the last mark recorded for each lost victim call was the upstream's write, and the handler's 16-slot limit shed nothing, so a share of 4 or more of those slots would not have bound. Where the results were lost was not traced. With the relay bypassed the noisy tenant filled all 16 slots in one of three runs, so a per-tenant share was not ruled out there. Later arms whose noisy results stall or crash the scan worker showed one tenant's results shedding another's at the 16 places (D32), which adds the share.
 - A docket record for a shed or abandoned result. The entry is freed, the shed and abandon counts are logged at most once every 10 seconds, and the docket gets no entry naming the operation. The client reports `OutcomeUnknown`.
 - A docket record for every unmatched result. The record is best-effort: a result refused while 4 records are being written leaves no entry naming its operation, and because a clean result writes no entry either, the docket cannot show which released calls were refused this way. The count line and the client's `OutcomeUnknown` are the only traces.
 - Bounding a hung docket sink. A refusal's append runs on the calling thread before the refusal returns. A sink that does not answer holds up to 4 unmatched records, up to 32 input `response_oversize` records, which are appended before admission, and every scan-path refusal, and with them the scan workers. The docket client's timeout (5 seconds by default) applies to each blocking socket call and is not a deadline for an append: an append connects, sends and reads in a loop, fetches the head first when it has none and again after a chain refusal, and waits for one client lock with no timeout. A sink that keeps answering slowly, and the queue on the lock, therefore have no overall bound.
@@ -647,13 +647,13 @@ What a lying worker can do: given a truthful first reply, a lying table can only
 
 In the two-tenant bench with the credential echoed in every noisy result (macOS, 2026-12-09, 4 workers, through the relay, 6 runs per arm, 3 of them interleaved), the victim's release p99 was 123 to 746 ms after against 723 to 1,540 ms before, and lower after in each interleaved pair; the noisy tenant completed 83 to 419 results per run after against 30 to 159 before. The noisy scan p50 did not move consistently (176 to 1,219 ms after, 384 to 1,300 ms before). The host load average was 13 to 123, so these runs are not comparable with the tables above, and no arm met the bar.
 
-At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted, the echoing tenant's first once it is past its share (D31). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load; a per-binding breaker is #259.
+At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted, the echoing tenant's first once it is past its share (D32). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load; a per-binding breaker is #259.
 
 The splice does work for each string it replaces, so a result where every string holds an echo costs more than one echo among many strings. On a 2 MiB array of 74,898 strings (macOS, 2026-12-09, host load average 12 to 13, best of 7, 3 runs each), the splice took 194 to 196 ms with an echo in every string against 93 ms for the earlier rewrite, and 36 ms with one echo against 67 to 68 ms. Profiling showed most of the first spent searching each echoed string again for every form after the count had found it. The splice now searches the joined strings once and marks each string from those matches, which brought it to 150 to 151 ms with an echo in every string, still slower than the earlier rewrite's 94 ms, and 57 ms with one echo, against 71 ms, after the scan for the opening quote. Its heap peak with an echo in every string rose from 36 to 40 MiB. No bound or cutoff is set for the number of echoed strings; that is the owner's decision. These figures are from macOS only; Docker was not answering on the host, so there is no Linux measurement.
 
 ### Not goals
 
-- Fairness between tenants beyond the shares in D31.
+- Fairness between tenants beyond the shares in D32.
 - A per-binding echo circuit breaker (#259); it changes D20's contract.
 
 ### Rejected
@@ -694,7 +694,7 @@ The predecide bench gained a 2026-07-28 arm and keeps the legacy arm, whose gate
 
 Keeping the legacy handshake and checking the gateway's own `initialize` (agentgateway v1.8.1 runs no processor on it); a `server/discover` call in the probe (the listing and annotation check already decide whether a call can be served).
 
-## D31. Per-tenant response admission and in-flight byte share
+## D32. Per-tenant response admission and in-flight byte share
 
 ### Decision
 
