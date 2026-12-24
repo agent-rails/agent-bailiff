@@ -8,7 +8,7 @@
       "purls": [
         "pkg:golang/golang.org/x/net@v0.62.0"
       ],
-      "statement": "golang.org/x/net v0.62.0 in kubectl v1.37.4, the current stable 1.37 release; no kubectl release ships the fix (0.64.0): v1.38.0 still vendors v0.63.0. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. A kubeconfig with a proxy-url or a hostile server would expose kubectl to an untrusted HTTP peer.",
+      "statement": "golang.org/x/net v0.62.0 in kubectl v1.37.4, the current stable 1.37 release; no kubectl release ships the fix (0.64.0): v1.38.0 still vendors v0.63.0. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. The launcher refuses a kubeconfig cluster entry that sets anything but server and certificate-authority-data, so no proxy-url, and the harness removes the proxy variables from kubectl's environment. The remaining exposure is a hostile or compromised API server the operator chose, or its TLS peer, and any process running as the same uid.",
       "expired_at": "2027-01-21T00:00:00Z"
     },
     {
@@ -19,7 +19,7 @@
       "purls": [
         "pkg:golang/golang.org/x/net@v0.62.0"
       ],
-      "statement": "golang.org/x/net v0.62.0 in kubectl v1.37.4, the current stable 1.37 release; no kubectl release ships the fix (0.64.0): v1.38.0 still vendors v0.63.0. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. A kubeconfig with a proxy-url or a hostile server would expose kubectl to an untrusted HTTP peer.",
+      "statement": "golang.org/x/net v0.62.0 in kubectl v1.37.4, the current stable 1.37 release; no kubectl release ships the fix (0.64.0): v1.38.0 still vendors v0.63.0. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. The launcher refuses a kubeconfig cluster entry that sets anything but server and certificate-authority-data, so no proxy-url, and the harness removes the proxy variables from kubectl's environment. The remaining exposure is a hostile or compromised API server the operator chose, or its TLS peer, and any process running as the same uid.",
       "expired_at": "2027-01-21T00:00:00Z"
     },
     {
@@ -30,7 +30,7 @@
       "purls": [
         "pkg:golang/stdlib@v1.26.11"
       ],
-      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. A kubeconfig with a proxy-url or a hostile server would expose kubectl to an untrusted HTTP peer.",
+      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. The launcher refuses a kubeconfig cluster entry that sets anything but server and certificate-authority-data, so no proxy-url, and the harness removes the proxy variables from kubectl's environment. The remaining exposure is a hostile or compromised API server the operator chose, or its TLS peer, and any process running as the same uid.",
       "expired_at": "2027-01-21T00:00:00Z"
     },
     {
@@ -41,7 +41,7 @@
       "purls": [
         "pkg:golang/stdlib@v1.26.11"
       ],
-      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. A kubeconfig with a proxy-url or a hostile server would expose kubectl to an untrusted HTTP peer.",
+      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. The launcher refuses a kubeconfig cluster entry that sets anything but server and certificate-authority-data, so no proxy-url, and the harness removes the proxy variables from kubectl's environment. The remaining exposure is a hostile or compromised API server the operator chose, or its TLS peer, and any process running as the same uid.",
       "expired_at": "2027-01-21T00:00:00Z"
     },
     {
@@ -52,7 +52,7 @@
       "purls": [
         "pkg:golang/stdlib@v1.26.11"
       ],
-      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. A kubeconfig with a proxy-url or a hostile server would expose kubectl to an untrusted HTTP peer.",
+      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. The launcher refuses a kubeconfig cluster entry that sets anything but server and certificate-authority-data, so no proxy-url, and the harness removes the proxy variables from kubectl's environment. The remaining exposure is a hostile or compromised API server the operator chose, or its TLS peer, and any process running as the same uid.",
       "expired_at": "2027-01-21T00:00:00Z"
     },
     {
@@ -63,7 +63,7 @@
       "purls": [
         "pkg:golang/stdlib@v1.26.11"
       ],
-      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. A kubeconfig with a proxy-url or a hostile server would expose kubectl to an untrusted HTTP peer.",
+      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. The launcher refuses a kubeconfig cluster entry that sets anything but server and certificate-authority-data, so no proxy-url, and the harness removes the proxy variables from kubectl's environment. The remaining exposure is a hostile or compromised API server the operator chose, or its TLS peer, and any process running as the same uid.",
       "expired_at": "2027-01-21T00:00:00Z"
     },
     {
@@ -74,7 +74,7 @@
       "purls": [
         "pkg:golang/stdlib@v1.26.11"
       ],
-      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. A kubeconfig with a proxy-url or a hostile server would expose kubectl to an untrusted HTTP peer.",
+      "statement": "Go stdlib 1.26.11 in kubectl v1.37.4, the current stable 1.37 release; no 1.37 release ships the fix (1.26.12). v1.38.0 builds with go1.27.5, but it is two minor versions ahead of the 1.36 clusters the harness supports, outside kubectl's skew. The live-run harness runs kubectl itself, with fixed arguments, against the API server in the operator's kubeconfig; the agent cannot change that kubeconfig or kubectl's environment. The launcher refuses a kubeconfig cluster entry that sets anything but server and certificate-authority-data, so no proxy-url, and the harness removes the proxy variables from kubectl's environment. The remaining exposure is a hostile or compromised API server the operator chose, or its TLS peer, and any process running as the same uid.",
       "expired_at": "2027-01-21T00:00:00Z"
     }
   ]
