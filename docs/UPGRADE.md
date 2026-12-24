@@ -12,6 +12,7 @@
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
 - [MCP 2026-07-28](#mcp-2026-07-28)
+- [Echo breaker](#echo-breaker)
 - [Upstream hosts](#upstream-hosts)
 
 ## Result size caps
@@ -125,7 +126,7 @@ The custodian, `put-credential` and `check-credentials` add a nullable `exceptio
 ```console
 $ agent-bailiff custodian check-credentials --config /var/lib/bailiff/custodian/config.json
 {"credential_id": "notes-token", "problem": "credential cannot be redacted from results and has no accepted exception: ...", "target": "notes", "tenant": "quickstart"}
-agent-bailiff check-credentials: 1 would be refused at release; 3 stored
+agent-bailiff check-credentials: 1 would be refused at release (0 echo-tripped, 0 echo-retired); 3 stored
 ```
 
 Store each listed credential again with the new `put-credential`; the ones it refuses need a longer credential or `--accept-unredactable`. Run the check again until it exits 0. Exit 0 covers the stored credentials and the binding table only; the other release checks still run at release.
@@ -306,6 +307,23 @@ An earlier release refuses the `authorization` key, so the new config needs the 
 ### Rollback
 
 Remove the `authorization` policy, then install the earlier release. Clients from the earlier release run the legacy handshake again, and agentgateway again sends its own `initialize` upstream ahead of their calls.
+
+## Echo breaker
+
+The custodian now refuses releases of a credential after one of its results echoed it (D31 in [DECISIONS.md](DECISIONS.md)). It is always on, with no config key. The agent sees `release_refused`; the docket entry carries the new reason `echo_breaker_open`.
+
+- The first start after upgrading writes the `echo_trips` and `echoed_secrets` tables, and the `echoed_secrets_by_tenant` index, into the claims database; each open adds any of them that is missing. A claims database the custodian cannot write stops it at start with an error that names the file; make it writable first.
+- An echo also burns the secret for its tenant: the `echoed_secrets` record refuses that secret under any credential of the tenant, as the new reason `echoed_secret_retired`, and no reset or command removes it. Rotation at the provider is the only remedy, so a secret the provider cannot rotate cannot be bound again in that tenant.
+- Before upgrading, search the docket for `credential_echo` alerts. Each credential named there trips on its next echo. Move an upstream that echoes its credential by design off bailiff credentials first ([ADOPT.md](ADOPT.md#requirements)).
+- A trip also trips every other credential of the tenant that holds the same secret.
+- After a trip, rotate the credential at the provider, then store the new secret with `custodian put-credential`. The next release clears the trip and records `reset/echo_breaker_reset`. `put-credential` refuses the echoed secret while its trip is live. It now opens the custodian's claims database read-write, so run it as the custodian's uid, which must own that file and its directory; run against a claims database the upgraded custodian has not opened yet, it creates the new tables in it. A row stored again with the same secret by other means keeps the trip and logs `re-stored the echoed secret`. Storing a different secret does not prove the old one was revoked at the provider; revoke it there. [AGENTGATEWAY.md](AGENTGATEWAY.md#echo-breaker) has the runbook.
+- `custodian check-credentials` lists the tripped credentials, and the stored credentials whose secret an echoed-secret record retires, and exits 1. It is the source of truth: a trip alert's parent entry can be missing if the echo alert was not written.
+- If the claims database cannot be written when a credential trips, every credential release is refused as `claims_unavailable` until it can. If the trip or record cannot be sealed, such as when the key encryption key backend fails, every release of that secret in the tenant is refused as `echo_breaker_open` until it can, and the ERROR log says `was not written`. A restart before either write succeeds loses the trip and the record; the ERROR log names the operation. `put-credential` cannot see that in-memory hold, so do not store secrets for that tenant until the write succeeds. A durable record of a failed write is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+- Replacing the key encryption key does not wrap the trip or record keys again. Every trip then reads `echo trip cannot be verified` and keeps refusing, every credential release of a tenant with an echoed-secret record is refused as `echo_breaker_open`, and `put-credential` refuses every secret of those tenants. After rotating at the provider, stop the custodian, delete the rows from `echo_trips` and `echoed_secrets` as the custodian's uid, and start it again. The docket does not record the delete; note it in your change record.
+
+### Rollback
+
+The earlier release ignores the `echo_trips` and `echoed_secrets` tables, so installing it turns enforcement off: a tripped credential is released again and its upstream can reflect it again. Stop the bindings `check-credentials` lists before downgrading, or accept that gap. No data migration is needed. After upgrading again, a trip whose stored secret changed meanwhile clears at the next release; a trip of the same secret stays, and every echoed-secret record still refuses its secret.
 
 ## Upstream hosts
 

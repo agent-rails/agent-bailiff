@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -20,14 +21,22 @@ from agent_bailiff.adapters.agentgateway.server import (
 )
 from agent_bailiff.control.control import Control
 from agent_bailiff.control.suspension import Suspension, SuspensionView
-from agent_bailiff.custodian.backend import LocalBackend
+from agent_bailiff.custodian.backend import BackendError, LocalBackend
 from agent_bailiff.custodian.bindings import BindingTable
-from agent_bailiff.custodian.claims import ClaimsStore
+from agent_bailiff.custodian.claims import ClaimsStore, EchoTrip
 from agent_bailiff.custodian.config import CustodianConfig
 from agent_bailiff.custodian.custodian import Custodian
 from agent_bailiff.custodian.release import ReleaseSigner
 from agent_bailiff.custodian.scan_workers import ScanWorkers
-from agent_bailiff.custodian.store import CredentialCheck, CredentialStore
+from agent_bailiff.custodian.store import (
+    CredentialCheck,
+    CredentialProblem,
+    CredentialStore,
+    CredentialStoreBusy,
+    CredentialUnavailable,
+    TripSealInvalid,
+    header_value,
+)
 from agent_bailiff.decide.config import DeciderConfig
 from agent_bailiff.decide.decider import Decider
 from agent_bailiff.docket.client import DocketClient
@@ -55,6 +64,12 @@ from agent_bailiff.service.settings import (
 
 logger = logging.getLogger(__name__)
 sink_euid = os.geteuid
+TRIP_UNVERIFIABLE = "echo trip cannot be verified; delete the row by hand after rotating"
+RETIRED_UNVERIFIABLE = "an echoed-secret record of the tenant cannot be verified; delete the row by hand after rotating"
+
+
+class EchoedSecret(ValueError):
+    pass
 
 
 class Closeable(Protocol):
@@ -232,7 +247,10 @@ def put_credential(
 ) -> None:
     store = CredentialStore.open(settings.credentials, LocalBackend.load(settings.kek))
     try:
-        store.put(
+        value = header_value(secret) if isinstance(secret, bytes) else None
+        if value is not None:
+            _refuse_an_echoed_secret(settings, store, tenant, value)
+        generation = store.put(
             tenant,
             credential_id,
             target,
@@ -240,8 +258,79 @@ def put_credential(
             accept_unredactable=accept_unredactable,
             accept_broader=accept_broader,
         )
+        if value is not None:
+            _recheck_the_stored_secret(settings, store, (tenant, credential_id, target), value, generation)
     finally:
         store.close()
+
+
+def _recheck_the_stored_secret(
+    settings: CustodianSettings, store: CredentialStore, key: tuple[str, str, str], value: str, generation: bytes
+) -> None:
+    try:
+        _refuse_an_echoed_secret(settings, store, key[0], value)
+    except BaseException as error:
+        try:
+            removed = store.delete_generation(*key, generation)
+        except Exception as failure:
+            logger.error(
+                "the secret put-credential stored for tenant %r credential %r target %r was echoed while it was stored "
+                "or could not be checked after (%s), and removing it failed (%s); it may still be stored",
+                *key,
+                _describe_error(error),
+                _describe_error(failure),
+            )
+            raise EchoedSecret(
+                f"the secret was echoed while it was stored or could not be checked after ({_describe_error(error)}), "
+                f"and removing it failed ({_describe_error(failure)}); it may still be stored as credential "
+                f"{key[1]!r} for target {key[2]!r}, so rotate it at the provider and delete it by hand"
+            ) from failure
+        logger.error(
+            "the secret put-credential stored for tenant %r credential %r target %r was echoed while it was stored "
+            "or could not be checked after; %s",
+            *key,
+            "it was removed and nothing is stored for it now" if removed else "another secret has replaced it",
+        )
+        raise
+
+
+def _describe_error(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
+
+
+def _refuse_an_echoed_secret(settings: CustodianSettings, store: CredentialStore, tenant: str, value: str) -> None:
+    claims = ClaimsStore.open(settings.claims)
+    try:
+        trips = claims.echo_trips(tenant)
+        secrets = claims.echoed_secrets(tenant)
+    finally:
+        claims.close()
+    for trip in trips:
+        try:
+            echoed = store.matches_trip(*trip.store_key, value, trip.seal)
+        except (BackendError, TripSealInvalid):
+            raise EchoedSecret(
+                f"the echo trip of credential {trip.credential_id!r} for target {trip.target!r} cannot be verified; "
+                "delete the row by hand after rotating"
+            ) from None
+        if echoed:
+            raise EchoedSecret(
+                f"the secret matches credential {trip.credential_id!r} for target {trip.target!r} whose echo "
+                "breaker tripped; rotate it at the provider and store the new secret"
+            )
+    for record in secrets:
+        try:
+            retired = store.matches_secret(tenant, value, record.seal)
+        except (BackendError, TripSealInvalid):
+            raise EchoedSecret(
+                f"echoed-secret record {record.id} of tenant {tenant!r} cannot be verified; delete the row by hand "
+                "after rotating"
+            ) from None
+        if retired:
+            raise EchoedSecret(
+                f"the secret was echoed by an upstream (entry {record.alert_entry}) and is retired; rotate it at the "
+                "provider and store a new secret"
+            )
 
 
 def check_credentials(settings: CustodianSettings) -> CredentialCheck:
@@ -253,9 +342,78 @@ def check_credentials(settings: CustodianSettings) -> CredentialCheck:
     }
     store = CredentialStore.open(settings.credentials, LocalBackend.load(settings.kek))
     try:
-        return store.check(required)
+        claims = ClaimsStore.open(settings.claims)
+        try:
+            check = store.check(required)
+            trips = claims.echo_trips()
+            tripped = tuple(
+                problem for problem in (_trip_problem(store, trip) for trip in trips) if problem is not None
+            )
+            listed = {(problem.tenant, problem.credential_id, problem.target) for problem in check.problems + tripped}
+            retired = _retired_problems(store, claims, listed)
+        finally:
+            claims.close()
+        return CredentialCheck(check.checked, check.problems + tripped + retired, len(tripped), len(retired))
     finally:
         store.close()
+
+
+def _retired_problems(
+    store: CredentialStore, claims: ClaimsStore, listed: set[tuple[str, str, str]]
+) -> tuple[CredentialProblem, ...]:
+    tenants: dict[str, list[tuple[str, str, str]]] = {}
+    for key in store.stored_keys():
+        if key not in listed:
+            tenants.setdefault(key[0], []).append(key)
+    problems: list[CredentialProblem] = []
+    for tenant, keys in tenants.items():
+        records = claims.echoed_secrets(tenant)
+        if not records:
+            continue
+        try:
+            opened = tuple((record, store.open_secret(tenant, record.seal)) for record in records)
+        except (BackendError, TripSealInvalid):
+            problems.extend(CredentialProblem(*key, RETIRED_UNVERIFIABLE) for key in keys)
+            continue
+        for key in keys:
+            current = store.current(*key)
+            if current is None:
+                continue
+            echoed = next((record for record, secret in opened if secret.matches(current[1])), None)
+            if echoed is not None:
+                problems.append(
+                    CredentialProblem(
+                        *key,
+                        f"secret was echoed by an upstream (entry {echoed.alert_entry}) and is retired; "
+                        "rotate at the provider, then store a new secret",
+                    )
+                )
+    return tuple(problems)
+
+
+def _trip_problem(store: CredentialStore, trip: EchoTrip) -> CredentialProblem | None:
+    key = trip.store_key
+    try:
+        current = store.current(*key)
+    except CredentialStoreBusy:
+        raise
+    except CredentialUnavailable:
+        return CredentialProblem(*key, TRIP_UNVERIFIABLE)
+    if current is None:
+        return CredentialProblem(*key, "echo trip for a deleted credential")
+    generation, value = current
+    if generation != trip.generation:
+        try:
+            if not store.matches_trip(*key, value, trip.seal):
+                return None
+        except (BackendError, TripSealInvalid):
+            return CredentialProblem(*key, TRIP_UNVERIFIABLE)
+    tripped_at = datetime.fromtimestamp(trip.tripped_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return CredentialProblem(
+        *key,
+        f"echo breaker tripped at {tripped_at} (entry {trip.alert_entry}); "
+        "rotate at the provider, then store the new secret",
+    )
 
 
 async def serve_docket(settings: DocketSettings, stop: asyncio.Event) -> None:

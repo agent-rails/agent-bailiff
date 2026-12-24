@@ -33,6 +33,7 @@ from agent_bailiff.client import BailiffClient, GatewayError
 from agent_bailiff.control.control import LEVELS, ControlRefused, ControlUnrecorded, Outcome
 from agent_bailiff.core_dumps import turn_off_dumping
 from agent_bailiff.custodian.backend import BackendError
+from agent_bailiff.custodian.claims import ClaimsUnavailable
 from agent_bailiff.custodian.files import OwnedFileError
 from agent_bailiff.custodian.store import CredentialUnavailable, UnredactableCredential
 from agent_bailiff.docket.archiver import ArchiveMismatch, ArchiverLocked, DocketArchiver
@@ -379,7 +380,9 @@ def _parser() -> argparse.ArgumentParser:
             )
             put.set_defaults(handler=_put_credential)
             check = component.add_parser(
-                "check-credentials", help="list stored credentials the custodian would refuse to release"
+                "check-credentials",
+                help="list stored credentials the custodian would refuse to release, echo-tripped and echo-retired "
+                "ones included",
             )
             check.add_argument("--config", type=Path, required=True)
             check.set_defaults(handler=_check_credentials)
@@ -1251,13 +1254,16 @@ def _expire_credential_check(_signum: int, _frame: object) -> None:
 def _check_credentials(args: argparse.Namespace) -> int:
     try:
         check = run.check_credentials(load_custodian(args.config))
-    except (CredentialUnavailable, *STARTUP_ERRORS) as exc:
+    except (CredentialUnavailable, ClaimsUnavailable, *STARTUP_ERRORS) as exc:
         return _refused("check-credentials", exc)
     for problem in check.problems:
         print(json.dumps(dataclasses.asdict(problem), sort_keys=True))
     if check.problems:
-        found = len(check.problems)
-        print(f"{PROG} check-credentials: {found} would be refused at release; {check.checked} stored", file=sys.stderr)
+        found = (
+            f"{len(check.problems)} would be refused at release "
+            f"({check.tripped} echo-tripped, {check.retired} echo-retired)"
+        )
+        print(f"{PROG} check-credentials: {found}; {check.checked} stored", file=sys.stderr)
         return EXIT_REFUSED
     print(f"{PROG} check-credentials: none would be refused at release; {check.checked} stored", file=sys.stderr)
     return 0

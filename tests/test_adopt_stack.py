@@ -205,8 +205,7 @@ class Adopter:
         return [line for line in lines if line["method"] == "tools/call"]
 
 
-@pytest.fixture(scope="module")
-def secret(stack):
+def store_secret(stack):
     value = secrets.token_hex(16)
     stack.compose(
         "run", "--rm", "--no-deps", "-T", "custodian", "-m", "agent_bailiff.cli", "custodian", "put-credential",
@@ -215,6 +214,11 @@ def secret(stack):
         stdin=value,
     )  # fmt: skip
     return value
+
+
+@pytest.fixture(scope="module")
+def secret(stack):
+    return store_secret(stack)
 
 
 @pytest.fixture(scope="module")
@@ -298,10 +302,29 @@ def test_an_echoed_credential_is_redacted_and_alerted_against_its_release(adopte
     entries = [row["entry"] for row in test_quickstart.verified_rows(adopter.stack, task_id)]
     releases = {entry["entry_id"]: entry for entry in entries if entry["decision"] == "release"}
     alerts = [entry for entry in entries if entry["decision"] == "alert"]
+    op_id = releases[alerts[0]["parent_entry"]]["op_id"]
     assert [(alert["reason"], alert["tool"], alert["op_id"]) for alert in alerts] == [
-        ("credential_echo", "stub.echo_auth", releases[alerts[0]["parent_entry"]]["op_id"])
+        ("credential_echo", "stub.echo_auth", op_id),
+        ("echo_breaker_tripped", "stub.echo_auth", op_id),
     ]
+    assert alerts[1]["parent_entry"] == alerts[0]["entry_id"]
     assert releases[alerts[0]["parent_entry"]]["tool"] == "stub.echo_auth"
+
+
+def test_an_echoed_credential_is_refused_until_a_different_secret_is_stored(adopter, proxy, secret):
+    task_id, _ = adopter.issue()
+    before = len(adopter.upstream_calls())
+    assert refusal(proxy.call("read_note", note="allowed"), "release_refused")
+    assert len(adopter.upstream_calls()) == before
+    rotated = store_secret(adopter.stack)
+    assert proxy.call("read_note", note="allowed")["isError"] is False
+    [upstream_call] = adopter.upstream_calls()[before:]
+    assert upstream_call["credential_sha256"] == hashlib.sha256(rotated.encode()).hexdigest()
+    entries = [row["entry"] for row in test_quickstart.verified_rows(adopter.stack, task_id)]
+    assert [(entry["decision"], entry["reason"]) for entry in entries if entry["decision"] in ("refuse", "reset")] == [
+        ("refuse", "echo_breaker_open"),
+        ("reset", "echo_breaker_reset"),
+    ]
 
 
 def test_an_out_of_scope_call_is_refused_with_guidance(adopter, proxy):
