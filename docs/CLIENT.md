@@ -85,6 +85,6 @@ sub_agent = BailiffClient(url, Holder(task_root, links, sub_agent_key, decider_i
 ## Limits
 
 - Responses are capped at 4 MiB. `timeout` (default 30 s) bounds each socket operation while connecting, sending, and reading headers or a JSON body. An event-stream response must deliver its result within `timeout` after its headers arrive.
-- Event streams: empty-data events (such as a priming event) and messages for other ids are skipped. A stream that ends before the result is `OutcomeUnknown`; the client does not resume with `GET` and `Last-Event-ID`.
+- Event streams: lines may end in CR, CRLF or LF, as in `routes probe`. Empty-data events (such as a priming event) and messages for other ids are skipped. A stream that ends before the result is `OutcomeUnknown`; the client does not resume with `GET` and `Last-Event-ID`.
 - A `PreparedCall` is sent at most once. Its `headers` and `body` stay readable, which is how the quickstart's replay scenario captures and resends a call.
 - Not in v2: event-stream resumption, tool-name prefixes from a multi-target gateway, approval resubmission, outcome reconciliation by op_id.

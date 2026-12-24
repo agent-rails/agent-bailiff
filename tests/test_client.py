@@ -23,6 +23,7 @@ from test_control_suspension import shared_suspension
 from test_custodian import NOW, docket_entries
 from test_decide import AGENT_KEY, CHILD_KEY, DECIDER_ID, make_root
 from test_quickstart_bootstrap import issue_certificate, pem, private_pem
+from test_upstream_probe import LINE_ENDINGS
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.adapters.agentgateway.calls import read_call
@@ -850,6 +851,26 @@ def event_stream(*messages):
 
 def test_an_event_stream_response_is_read_by_request_id(client, stub):
     stub.responders["tools/call"] = [event_stream(DEPLOYED)]
+    assert client.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
+
+
+@pytest.mark.parametrize("endings", LINE_ENDINGS.values(), ids=LINE_ENDINGS.keys())
+def test_an_event_stream_read_a_byte_at_a_time_ends_lines_on_cr_crlf_or_lf(client, stub, monkeypatch, endings):
+    client.list_tools()
+    monkeypatch.setattr(client_module, "STREAM_CHUNK_BYTES", 1)
+    field, data_end, blank = endings
+
+    def respond(message):
+        events = [
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": {}},
+            {"jsonrpc": "2.0", "id": message["id"], "result": DEPLOYED},
+        ]
+        payload = b"".join(
+            b"event: message" + field + b"data: " + json.dumps(event).encode() + data_end + blank for event in events
+        )
+        return 200, {"content-type": "text/event-stream"}, payload
+
+    stub.responders["tools/call"] = [respond]
     assert client.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
 
 

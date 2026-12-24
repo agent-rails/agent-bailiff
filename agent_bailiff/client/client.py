@@ -28,6 +28,7 @@ from agent_bailiff.client.contract import (
     prepare_call,
     request_meta,
 )
+from agent_bailiff.client.event_lines import LineEndings
 from agent_bailiff.plain_http import PLAIN_HTTP_HOSTS, allows_plain_http, parse_transport_url
 from agent_bailiff.routes import ToolRoutes
 
@@ -442,6 +443,7 @@ def read_event_stream(
 ) -> dict[str, Any]:
     received = 0
     pending = b""
+    line_endings = LineEndings()
     data: list[str] = []
     while True:
         remaining = deadline - time.monotonic()
@@ -452,7 +454,7 @@ def read_event_stream(
         received += len(chunk)
         if received > MAX_RESPONSE_BYTES:
             raise _ResponseError("response too large")
-        lines = (pending + chunk).split(b"\n")
+        lines = (pending + line_endings.normalize(chunk)).split(b"\n")
         pending = lines.pop() if chunk else b""
         if not chunk:
             lines.append(b"")
@@ -466,7 +468,7 @@ def read_event_stream(
 
 def _event_line(line: bytes, data: list[str], request_id: int) -> dict[str, Any] | None:
     try:
-        text = line.decode("utf-8").rstrip("\r")
+        text = line.decode("utf-8")
     except UnicodeDecodeError:
         raise _ResponseError("an event was not UTF-8") from None
     if text:
