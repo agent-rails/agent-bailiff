@@ -590,7 +590,7 @@ The control against an upstream that echoes its credential stays a short-lived, 
 
 ### Revisit when
 
-agentgateway ships response processing for errors and side messages (#177); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
+agentgateway ships response processing for errors and side messages (#177, tracked in #357); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
 
 ### Rejected
 
@@ -660,6 +660,36 @@ More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2
 ### Revisit when
 
 A sandbox or separate uid for the workers is available in the deployment targets (#260).
+
+## D30. Speak only MCP 2026-07-28 at the gateway
+
+### Decision
+
+The client speaks MCP 2026-07-28 only: no `initialize`, no session, `_meta` and the `mcp-protocol-version`, `mcp-method` and `mcp-name` headers on every request (contract v2, [CLIENT.md](CLIENT.md#protocol)). check-config requires an agentgateway `authorization` rule that answers with 403, before decide or the upstream sees it, any request without exactly one `mcp-protocol-version: 2026-07-28` header, any client notification and any message without a method ([AGENTGATEWAY.md](AGENTGATEWAY.md#mcp-protocol-version)). Decide passes only `tools/list` untouched and refuses `initialize` and `ping`.
+
+A route may carry a `headers` map from schema arguments to header names. On a released `tools/call` the custodian sets `mcp-param-<header>` from the call body and no agent-sent `mcp-param-*` reaches the upstream on a request. `agent-bailiff routes generate` drafts the map from `x-mcp-header` annotations, and `agent-bailiff routes probe` checks an upstream before deploy; the quickstart runs the same check as `upstream-check` before the gateway starts.
+
+Upstream requirement: an upstream behind the gateway must serve 2026-07-28 without a session and answer `tools/list` without the agent's credential, directly or through a sidecar such as the quickstart's `github-mcp-tls`. The probe fails an upstream that answers with HTTP other than 200, a JSON-RPC error, an `Mcp-Session-Id`, a listing without `resultType: complete`, or annotations that differ from the routes. Re-run the probe on every upstream pin change.
+
+### Why
+
+For a stateless `tools/call` at `2025-06-18` or `2025-11-25` without a session, agentgateway v1.8.1 sends its own `initialize` and `notifications/initialized` upstream first; neither passes decide, and a call cost three upstream round trips. Under 2026-07-28 a call is one round trip and every request the client causes passes decide. Measured against the pinned v1.8.1 binary (`tests/test_agentgateway_e2e.py`): legacy requests, missing, duplicated, comma-joined or future version headers, and GET or DELETE without the header get 403 and reach neither decide nor the upstream; a 2026-07-28 `tools/call` reaches the upstream once, as the only request. Client notifications and client JSON-RPC responses run no processor in v1.8.1; without the notification and method terms they reached the upstream with the agent's `mcp-param-*` and `x-bailiff-*` headers. With them, each gets 403 and reaches neither decide nor the upstream. The client sends neither.
+
+The predecide bench gained a 2026-07-28 arm and keeps the legacy arm, whose gateway config fails check-config. The two arms were not compared: on 2026-12-23 three runs of the 2026-07-28 arm on a host shared with other agents failed the contention thresholds in two runs, so no numbers are recorded here.
+
+### Not goals
+
+- N1 residual: the rule is config and check-config runs at startup only. agentgateway v1.8.1 reloads its watched config file, and a write that drops the rule takes effect without a restart (measured once while planning, not pinned by a test). Validating the rule on every rollout and reload is tracked in #360.
+- N2: answers to server-initiated requests (`elicitation/create`, `sampling/createMessage`) cannot reach an upstream through the gateway, since the rule refuses every message without a method. Supporting them needs a processor hook for client responses, which v1.8.1 lacks.
+- N3 residual: a lenient upstream that also answers legacy requests passes the probe (no `server/discover` check); an upstream upgraded after deploy is caught only when the probe runs again; the quickstart check gates `up`, not `docker compose restart`.
+- N4: HTTP 400 and 403 on `tools/call` stay `OutcomeUnknown`, since gateway-origin and upstream-origin codes look the same.
+- N5: the stdio proxy and the live-run shim keep the host side of their MCP sessions as before; only the gateway side moved to 2026-07-28.
+- N6: the probe sends no credential. An upstream that requires a credential on every request, such as github-mcp-server v2.3.0 reached directly (401), cannot be checked without a sidecar. A credentialed probe is rejected, since passing a token through is forbidden by the MCP security best practices.
+- N7: the probe's `--timeout` does not bound a host name lookup in progress; the system resolver's own timeout does. Bounding it would mean resolving in a separate thread and connecting by address while keeping the host name for TLS, for a one-shot command an operator or the quickstart runs before deploy. If `--timeout` has run out by the time a lookup returns, the probe fails at once (`tests/test_upstream_probe.py`). The quickstart runs the probe unattended before the gateway starts, so a hanging resolver delays that start; a bounded lookup is tracked in #358.
+
+### Rejected
+
+Keeping the legacy handshake and checking the gateway's own `initialize` (agentgateway v1.8.1 runs no processor on it); a `server/discover` call in the probe (the listing and annotation check already decide whether a call can be served).
 
 ## Deferred
 

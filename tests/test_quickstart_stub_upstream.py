@@ -48,6 +48,7 @@ def call(url, name, arguments, authorization="Bearer stub"):
 def test_it_lists_its_tools(server):
     status, reply = post(server, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert status == 200
+    assert reply["result"]["resultType"] == "complete"
     assert [tool["name"] for tool in reply["result"]["tools"]] == [
         "read_note",
         "write_note",

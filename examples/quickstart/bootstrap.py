@@ -58,6 +58,7 @@ from agent_bailiff.service.settings import (
     load_issuers,
 )
 from agent_bailiff.strict_json import parse_strict_json
+from agent_bailiff.upstream_probe import PROTOCOL_VERSION, UpstreamProbeFailed, probe_upstream
 
 DOCKET_UID = 10001
 DECIDE_UID = 10002
@@ -107,6 +108,7 @@ CLEANUP_SECONDS = 30
 HANDOFF_WRITE_SECONDS = 1
 HANDOFF_POLL_SECONDS = 0.5
 CLI_TIMEOUT_SECONDS = 60
+UPSTREAM_CHECK_SECONDS = 60
 
 TENANT = "quickstart"
 PRINCIPAL = "user:operator"
@@ -142,9 +144,9 @@ STACK_HOSTS = frozenset(
         "docket-init",
         "gateway-init", "bootstrap", "credential-put", "agent-key", "task-issuer", "gitea-task", "gitea-secret",
         "gitea-admin",
-        "docket", "decide", "custodian", "gateway-check", "gateway", "agent", "reader", "archiver", "control",
-        "jaeger", "exporter", "rule", "certs", "cert-watch", "gitea", "gitea-mcp", "gitea-mcp-spike", "baseline",
-        "github-mcp",
+        "docket", "decide", "custodian", "gateway-check", "upstream-check", "gateway", "agent", "reader", "archiver",
+        "control", "jaeger", "exporter", "rule", "certs", "cert-watch", "gitea", "gitea-mcp", "gitea-mcp-spike",
+        "baseline", "github-mcp",
     }
 )  # fmt: skip
 UPSTREAM_HOSTS = frozenset({"stub-upstream", "gitea-mcp-tls", "github-mcp-tls"})
@@ -702,6 +704,18 @@ def init_gateway() -> str:
     if ca_pem is None and current_ca is not None:
         GATEWAY_CA.unlink()
     return outcome
+
+
+def check_upstream() -> str:
+    upstream = load_upstream(UPSTREAM_FILE)
+    routes = ToolRoutes.from_document({"routes": list(upstream.routes)})
+    cafile = None if upstream.ca_file is None else str(upstream.ca_file)
+    deadline = time.monotonic() + UPSTREAM_CHECK_SECONDS
+    try:
+        probe_upstream(upstream.url, cafile, routes, upstream.service, deadline)
+    except UpstreamProbeFailed as failure:
+        raise BootstrapError(f"{upstream.url} failed the {PROTOCOL_VERSION} tools/list check: {failure}") from None
+    return f"{upstream.url} lists every {upstream.service} route over {PROTOCOL_VERSION}"
 
 
 def control_arguments() -> list[object]:
@@ -1503,6 +1517,7 @@ COMMANDS: dict[str, Callable[[], str]] = {
     "reader": init_reader,
     "docket": init_docket,
     "gateway": init_gateway,
+    "upstream": check_upstream,
     "admin-secret": admin_secret,
     "gitea": bootstrap_gitea,
     "credential": put_credential,

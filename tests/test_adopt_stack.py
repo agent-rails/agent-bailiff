@@ -268,6 +268,7 @@ def test_the_proxy_lists_only_routed_tools(proxy):
 def test_an_in_scope_call_reaches_the_upstream_with_the_stored_credential(adopter, proxy, secret):
     before = len(adopter.upstream_calls())
     assert proxy.call("write_note", note="allowed", text="hello") == {
+        "resultType": "complete",
         "content": [{"type": "text", "text": "wrote allowed"}],
         "isError": False,
     }
@@ -281,6 +282,7 @@ def test_an_echoed_credential_is_redacted_and_alerted_against_its_release(adopte
     echo = {"tools": ["stub.echo_auth"], "resources": [ALLOWED], "max_cost_per_call": 1}
     task_id, _ = adopter.issue(scope={"permissions": [*SCOPE["permissions"], echo]})
     assert proxy.call("write_note", note="allowed", text="plain") == {
+        "resultType": "complete",
         "content": [{"type": "text", "text": "wrote allowed"}],
         "isError": False,
     }

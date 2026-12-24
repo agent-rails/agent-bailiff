@@ -15,7 +15,7 @@ from agent_bailiff.chain_headers import (
 )
 from agent_bailiff.decide.identity import MAX_ARGS_BYTES
 from agent_bailiff.decide.request import OperationRequest
-from agent_bailiff.routes import ToolRoutes
+from agent_bailiff.routes import ToolRoute, ToolRoutes
 from agent_bailiff.strict_json import parse_strict_json
 
 TOOLS_CALL = "tools/call"
@@ -36,6 +36,10 @@ class CallRefused(Exception):
 
 
 def read_call(message: ext_mcp_pb2.McpRequest, routes: ToolRoutes) -> OperationRequest:
+    return read_routed_call(message, routes)[1]
+
+
+def read_routed_call(message: ext_mcp_pb2.McpRequest, routes: ToolRoutes) -> tuple[ToolRoute, OperationRequest]:
     if len(message.service_names) != 1:
         raise CallRefused("malformed_request")
     name, arguments = _params(message)
@@ -51,7 +55,7 @@ def read_call(message: ext_mcp_pb2.McpRequest, routes: ToolRoutes) -> OperationR
     if not all(link_tokens):
         raise CallRefused("malformed_request")
     trace = TRACEPARENT.fullmatch(headers.get(TRACEPARENT_HEADER, ""))
-    return OperationRequest(
+    return route, OperationRequest(
         tool=route.tool,
         resource=resource,
         args=arguments,
