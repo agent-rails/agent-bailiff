@@ -4,8 +4,11 @@ import logging
 import os
 import queue
 import sqlite3
+import subprocess
+import sys
 import threading
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import test_custodian
@@ -23,9 +26,12 @@ from test_custodian import (
 )
 from test_decide import NOW, TENANT, make_request, make_root
 
+import agent_bailiff
 from agent_bailiff.client.client import REFUSAL_REASONS
 from agent_bailiff.custodian import ClaimsStore, CredentialStore, CustodianConfig, LocalBackend, credential_context
 from agent_bailiff.custodian import custodian as custodian_module
+from agent_bailiff.custodian import store as store_module
+from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.config import (
     DEFAULT_INFLIGHT_MAX,
     DEFAULT_INFLIGHT_MAX_BYTES,
@@ -41,8 +47,9 @@ from agent_bailiff.custodian.custodian import (
     ResponseRefused,
 )
 from agent_bailiff.custodian.echo import MARKER, MAX_REDACTED_BYTES, MAX_RESULT_BYTES
-from agent_bailiff.custodian.inflight import InflightRelease
+from agent_bailiff.custodian.inflight import CredentialKey, InflightRelease
 from agent_bailiff.custodian.scan_workers import ResultUnreadable, ScanWorkerFailed
+from agent_bailiff.custodian.store import CredentialStoreBusy
 from agent_bailiff.scan_worker import LOCATED_OFFSET, locate_strings
 from agent_bailiff.signing import token_hash
 
@@ -197,6 +204,31 @@ def test_a_release_holds_the_released_value_under_the_clearance_hash(make_custod
     held = custodian._inflight.take(token_hash(token))
     assert (held.header_value, held.tenant, held.release_entry_id) == (DEPLOY_SECRET.decode(), TENANT, result.entry_id)
     assert held.entry.clearance_digest == token_hash(token)
+
+
+def test_a_release_holds_the_released_credential_key_at_its_stored_generation(make_custodian, issue, state):
+    request, token = issue()
+    custodian = make_custodian(monotonic_ns=Clock())
+    custodian.release(token, request, NOW + 1)
+    store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
+    try:
+        stored = store.get(TENANT, "deploy-api", "deploy.example")
+    finally:
+        store.close()
+    credential = custodian._inflight.take(token_hash(token)).credential
+    assert credential.store_key == (TENANT, "deploy-api", "deploy.example")
+    assert credential.generation == stored.generation
+
+
+def test_an_effector_release_holds_no_credential_key(make_custodian, issue):
+    request, token = issue()
+    custodian = make_custodian(
+        bindings=test_custodian_release.EFFECTOR_BINDINGS,
+        release_signer=test_custodian_release.signer(),
+        monotonic_ns=Clock(),
+    )
+    assert custodian.release(token, request, NOW + 1).tier == "effector"
+    assert custodian._inflight.take(token_hash(token)).credential is None
 
 
 def store_unchecked(state, secret):
@@ -357,12 +389,26 @@ def test_an_echoed_credential_is_redacted_and_alerted(make_custodian, issue, wor
     assert document["content"][0]["text"] == f"got {MARKER}"
     assert MARKER in document["structuredContent"]["b"]
     assert b"deploy-secret" not in checked.result
-    release_entry, alert = custodian_entries(workdir)
+    release_entry, alert, trip_alert = custodian_entries(workdir)
     assert (alert.decision, alert.reason, alert.parent_entry) == ("alert", "credential_echo", result.entry_id)
     assert (alert.op_id, alert.trace_id, alert.at) == (release_entry.op_id, release_entry.trace_id, NOW + 2)
     assert alert.entry_id not in (release_entry.entry_id, "custodian")
     assert alert.clearance_digest == token_hash(token)
+    assert (trip_alert.decision, trip_alert.reason, trip_alert.parent_entry) == (
+        "alert",
+        "echo_breaker_tripped",
+        alert.entry_id,
+    )
+    assert (trip_alert.op_id, trip_alert.at) == (release_entry.op_id, NOW + 2)
     assert b"deploy-secret" not in (workdir / "docket.log").read_bytes()
+
+
+def test_the_echo_alert_takes_the_entry_id_its_caller_chose(make_custodian, issue, workdir):
+    custodian, token, result = released(make_custodian, issue)
+    claim = custodian.claim_response(token, 0, NOW + 2)
+    custodian._alert_echo(claim, "alert-chosen", NOW + 2)
+    _, alert = custodian_entries(workdir)
+    assert (alert.entry_id, alert.reason, alert.parent_entry) == ("alert-chosen", "credential_echo", result.entry_id)
 
 
 def test_claim_response_returns_the_entry_with_its_tenant(make_custodian, issue):
@@ -482,7 +528,7 @@ def test_scan_response_redacts_an_echo(make_custodian, issue, workdir):
     checked = custodian.scan_response(claim, call_result(f"got {SECRET}"), NOW + 2)
     assert isinstance(checked, ResponseChecked)
     assert json.loads(checked.result)["content"][0]["text"] == f"got {MARKER}"
-    assert [entry.decision for entry in custodian_entries(workdir)] == ["release", "alert"]
+    assert [entry.reason for entry in custodian_entries(workdir)] == ["ok", "credential_echo", "echo_breaker_tripped"]
 
 
 def test_scan_response_passes_a_clean_result(make_custodian, issue, workdir):
@@ -608,7 +654,7 @@ def test_an_echo_in_the_strings_splices_the_located_strings_of_the_result(make_c
     custodian, token, _ = released(make_custodian, issue, result_strings=FixedStrings(SECRET.encode()))
     checked = check_response(custodian, token, call_result(f"got {SECRET}"), NOW + 2)
     assert json.loads(checked.result)["content"][0]["text"] == f"got {MARKER}"
-    assert [entry.decision for entry in custodian_entries(workdir)] == ["release", "alert"]
+    assert [entry.reason for entry in custodian_entries(workdir)] == ["ok", "credential_echo", "echo_breaker_tripped"]
 
 
 def test_a_result_the_scan_workers_cannot_read_is_refused(make_custodian, issue, workdir, monkeypatch):
@@ -657,7 +703,7 @@ def test_every_response_reason_is_outside_the_client_refusal_reasons():
     assert not reasons & REFUSAL_REASONS
 
 
-def test_an_echoed_effector_release_token_is_redacted(make_custodian, issue, workdir):
+def test_an_echoed_effector_release_token_is_redacted_without_a_trip(make_custodian, issue, state, workdir):
     request, token = issue()
     custodian = make_custodian(
         bindings=test_custodian_release.EFFECTOR_BINDINGS,
@@ -669,6 +715,7 @@ def test_an_echoed_effector_release_token_is_redacted(make_custodian, issue, wor
     checked = check_response(custodian, token, call_result(f"release was {result.header_value}"), NOW + 2)
     assert json.loads(checked.result)["content"][0]["text"] == f"release was {MARKER}"
     assert [entry.reason for entry in custodian_entries(workdir)] == ["ok", "credential_echo"]
+    assert tripped(state) == {}
 
 
 def test_each_release_of_an_unredactable_credential_is_refused_recorded_and_logged(
@@ -907,3 +954,514 @@ def test_a_redacted_result_keeps_the_upstream_bytes_outside_the_echoed_string(ma
     raw = '{ "content" : [ {"type":"text", "text": "got SECRET"} ],\n "note": "café" }'
     checked = check_response(custodian, token, raw.replace("SECRET", SECRET).encode(), NOW + 2)
     assert checked == ResponseChecked(raw.replace('"got SECRET"', f'"got {MARKER}"').encode())
+
+
+DEPLOY_KEY = (TENANT, "deploy-api", "deploy.example")
+SIBLING_KEY = (TENANT, "deploy-copy", "copy.example")
+OTHER_TENANT_KEY = ("tenant-b", "deploy-api", "deploy.example")
+ROTATED_SECRET = b"Bearer rotated-secret-value"
+PACKAGE_ROOT = str(Path(agent_bailiff.__file__).resolve().parent.parent)
+
+
+def open_store(state):
+    return CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
+
+
+def put(state, key, secret):
+    store = open_store(state)
+    try:
+        store.put(*key, secret)
+    finally:
+        store.close()
+
+
+def stored_generation(state, key):
+    store = open_store(state)
+    try:
+        return store.get(*key).generation
+    finally:
+        store.close()
+
+
+def delete_stored(state, key):
+    connection = sqlite3.connect(state / "credentials.db")
+    try:
+        connection.execute("DELETE FROM credentials WHERE tenant = ? AND credential_id = ? AND target = ?", key)
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def tripped(state):
+    claims = ClaimsStore.open(state / "claims.db")
+    try:
+        return {trip.store_key: trip for trip in claims.echo_trips()}
+    finally:
+        claims.close()
+
+
+def echoed_secrets(state, tenant=TENANT):
+    claims = ClaimsStore.open(state / "claims.db")
+    try:
+        return claims.echoed_secrets(tenant)
+    finally:
+        claims.close()
+
+
+def echo(custodian, token):
+    checked = check_response(custodian, token, call_result(f"got {SECRET}"), NOW + 2)
+    assert isinstance(checked, ResponseChecked) and checked.result is not None
+
+
+def echo_reasons(workdir):
+    return [entry.reason for entry in custodian_entries(workdir)]
+
+
+def custodian_messages(caplog):
+    return [record.getMessage() for record in caplog.records if record.name == custodian_module.__name__]
+
+
+class FailingTripWrites:
+    def __init__(self, connection):
+        self.connection = connection
+
+    @property
+    def in_transaction(self):
+        return self.connection.in_transaction
+
+    def execute(self, sql, parameters=()):
+        if sql.startswith("INSERT INTO echo_trips"):
+            error = sqlite3.OperationalError("database or disk is full")
+            error.sqlite_errorcode = sqlite3.SQLITE_FULL
+            error.sqlite_errorname = "SQLITE_FULL"
+            raise error
+        return self.connection.execute(sql, parameters)
+
+    def close(self):
+        self.connection.close()
+
+
+class CountingScans:
+    def __init__(self, store, failures=0):
+        self.store = store
+        self.calls = 0
+        self.failures = failures
+
+    def __call__(self, tenant, value, skip, after=None):
+        self.calls += 1
+        if self.failures:
+            self.failures -= 1
+            raise CredentialStoreBusy("credential store is busy; retry")
+        return CredentialStore.same_secret_trips(self.store, tenant, value, skip, after)
+
+
+def test_an_echo_trips_the_released_credential_under_the_echo_alert(make_custodian, issue, state, workdir, caplog):
+    custodian, token, result = released(make_custodian, issue)
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        echo(custodian, token)
+    _, alert, trip_alert = custodian_entries(workdir)
+    [trip] = tripped(state).values()
+    assert trip.store_key == DEPLOY_KEY
+    assert trip.generation == stored_generation(state, DEPLOY_KEY)
+    assert (trip.tripped_at, trip.alert_entry) == (NOW + 2, alert.entry_id)
+    assert trip_alert.parent_entry == alert.entry_id
+    assert (
+        f"echo breaker of tenant {TENANT!r} tripped after an echo in op {result.op_id} for credential 'deploy-api' "
+        "for target 'deploy.example'"
+    ) in custodian_messages(caplog)
+    assert "deploy-secret" not in caplog.text
+
+
+def test_the_own_trip_and_the_same_secret_rows_commit_apart_before_the_alerts(
+    make_custodian, issue, open_docket, state
+):
+    put(state, SIBLING_KEY, DEPLOY_SECRET)
+    events = []
+    inner = open_docket("custodian", "custodian-1", test_custodian.CUSTODIAN_KEY)
+
+    class Recording:
+        def append(self, entry):
+            events.append(entry.reason)
+            return inner.append(entry)
+
+    custodian, token, _ = released(make_custodian, issue, docket=Recording())
+    claims = custodian._claims
+    trip_echoes = claims.trip_echoes
+
+    def recorded_trip(trips, secret=None):
+        flags = trip_echoes(trips, secret)
+        events.append("committed")
+        return flags
+
+    claims.trip_echoes = recorded_trip
+    echo(custodian, token)
+    assert events == ["ok", "committed", "committed", "credential_echo", "echo_breaker_tripped"]
+
+
+def test_an_echo_trips_same_secret_rows_in_bounded_batches_under_one_trip_alert(
+    make_custodian, issue, state, workdir, monkeypatch, caplog
+):
+    copies = [(TENANT, f"copy-{index}", "copy.example") for index in range(5)]
+    for key in copies:
+        put(state, key, DEPLOY_SECRET)
+    monkeypatch.setattr(store_module, "SCAN_BATCH", 2)
+    monkeypatch.setattr(custodian_module, "TRIP_LOG_IDS", 3)
+    custodian, token, result = released(make_custodian, issue)
+    claims = custodian._claims
+    real = claims.trip_echoes
+    batches = []
+    secrets = set()
+
+    def recorded(trips, secret=None):
+        batches.append([trip.credential_id for trip in trips])
+        secrets.add(secret.seal.wrapped_key)
+        return real(trips, secret)
+
+    claims.trip_echoes = recorded
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        echo(custodian, token)
+    assert batches == [["deploy-api"], ["copy-0"], ["copy-1", "copy-2"], ["copy-3", "copy-4"]]
+    assert len(secrets) == 1
+    assert len(echoed_secrets(state)) == 1
+    assert sorted(tripped(state)) == sorted([DEPLOY_KEY, *copies])
+    assert echo_reasons(workdir) == ["ok", "credential_echo", "echo_breaker_tripped"]
+    assert (
+        f"echo breaker of tenant {TENANT!r} tripped after an echo in op {result.op_id} for credential 'deploy-api' "
+        "for target 'deploy.example', credential 'copy-0' for target 'copy.example', credential 'copy-1' for "
+        "target 'copy.example' and 3 more"
+    ) in custodian_messages(caplog)
+
+
+def test_a_clean_result_trips_nothing(make_custodian, issue, state, workdir):
+    custodian, token, _ = released(make_custodian, issue)
+    assert check_response(custodian, token, call_result("deployed"), NOW + 2) == ResponseChecked(None)
+    assert tripped(state) == {}
+    assert echo_reasons(workdir) == ["ok"]
+
+
+def echo_alert_pairs(workdir):
+    entries = custodian_entries(workdir)
+    echoes = sorted(entry.entry_id for entry in entries if entry.reason == "credential_echo")
+    trips = sorted(entry.parent_entry for entry in entries if entry.reason == "echo_breaker_tripped")
+    return echoes, trips
+
+
+def test_concurrent_echoes_of_one_release_write_one_trip_row_and_a_trip_alert_per_echo(
+    make_custodian, issue, state, workdir
+):
+    custodian, token, _ = released(make_custodian, issue)
+    held = custodian.claim_response(token, 0, NOW + 2)
+    threads = 8
+    start = threading.Barrier(threads)
+
+    def trip(index):
+        start.wait(5)
+        custodian._trip_echo_breaker(held, f"alert-{index}", NOW + 2)
+
+    workers = [threading.Thread(target=trip, args=(index,)) for index in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(10)
+        assert not worker.is_alive()
+    assert list(tripped(state)) == [DEPLOY_KEY]
+    echoes, trips = echo_alert_pairs(workdir)
+    assert len(echoes) == threads
+    assert trips == echoes
+
+
+def test_every_repeat_echo_of_a_held_or_written_trip_writes_its_own_trip_alert(
+    make_custodian, issue, workdir, monkeypatch
+):
+    custodian, token, _ = released(make_custodian, issue)
+    held = custodian.claim_response(token, 0, NOW + 2)
+    real = custodian._commit_echo
+
+    def failing_commit(*args):
+        raise BackendError("kek backend down")
+
+    monkeypatch.setattr(custodian, "_commit_echo", failing_commit)
+    custodian._trip_echo_breaker(held, "alert-held", NOW + 2)
+    monkeypatch.setattr(custodian, "_commit_echo", real)
+    custodian._trip_echo_breaker(held, "alert-first", NOW + 2)
+    custodian._trip_echo_breaker(held, "alert-repeat", NOW + 3)
+    echoes, trips = echo_alert_pairs(workdir)
+    assert echoes == ["alert-first", "alert-held", "alert-repeat"]
+    assert trips == echoes
+
+
+def test_an_echo_trips_every_row_of_the_tenant_holding_the_same_secret(make_custodian, issue, state):
+    put(state, SIBLING_KEY, DEPLOY_SECRET)
+    put(state, OTHER_TENANT_KEY, DEPLOY_SECRET)
+    custodian, token, _ = released(make_custodian, issue)
+    echo(custodian, token)
+    trips = tripped(state)
+    assert sorted(trips) == sorted([DEPLOY_KEY, SIBLING_KEY])
+    assert trips[SIBLING_KEY].generation == stored_generation(state, SIBLING_KEY)
+    assert trips[SIBLING_KEY].alert_entry == trips[DEPLOY_KEY].alert_entry
+
+
+def test_an_echo_trips_a_basic_row_holding_the_token_as_its_password(make_custodian, issue, state):
+    password = DEPLOY_SECRET.split(b" ", 1)[1]
+    put(state, SIBLING_KEY, b"Basic " + base64.b64encode(b"deploy-user:" + password))
+    custodian, token, _ = released(make_custodian, issue)
+    echo(custodian, token)
+    assert SIBLING_KEY in tripped(state)
+
+
+def test_repeat_echoes_of_one_generation_scan_the_tenant_once(make_custodian, issue):
+    custodian, token, _ = released(make_custodian, issue, inflight_max=2)
+    held = custodian.claim_response(token, 0, NOW + 2)
+    scans = CountingScans(custodian._store)
+    custodian._store.same_secret_trips = scans
+    for index in range(16):
+        custodian._trip_echo_breaker(held, f"alert-{index}", NOW + 2)
+    assert scans.calls == 1
+    for generation in (b"a" * 12, b"b" * 12):
+        rotated = replace(held, credential=replace(held.credential, generation=generation))
+        custodian._trip_echo_breaker(rotated, "alert-rotated", NOW + 2)
+    assert scans.calls == 3
+    assert len(custodian._echo_scanned) == 2
+    custodian._trip_echo_breaker(held, "alert-again", NOW + 2)
+    assert scans.calls == 4
+
+
+def test_a_store_busy_during_the_scan_is_retried_on_the_next_echo(make_custodian, issue, state, workdir, caplog):
+    put(state, SIBLING_KEY, DEPLOY_SECRET)
+    root = make_root()
+    first_request, first_token = issue(root, nonce="n-1")
+    second_request, second_token = issue(root, nonce="n-2")
+    custodian = make_custodian(monotonic_ns=Clock())
+    assert isinstance(custodian.release(first_token, first_request, NOW + 1), Released)
+    assert isinstance(custodian.release(second_token, second_request, NOW + 1), Released)
+    scans = CountingScans(custodian._store, failures=1)
+    custodian._store.same_secret_trips = scans
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        echo(custodian, first_token)
+    assert f"same-secret rows of tenant {TENANT!r} were not checked" in caplog.text
+    assert list(tripped(state)) == [DEPLOY_KEY]
+    echo(custodian, second_token)
+    assert scans.calls == 2
+    assert sorted(tripped(state)) == sorted([DEPLOY_KEY, SIBLING_KEY])
+    assert echo_reasons(workdir).count("credential_echo") == 2
+
+
+def test_a_sibling_rotated_before_the_commit_is_not_tripped(make_custodian, issue, state, caplog):
+    put(state, SIBLING_KEY, DEPLOY_SECRET)
+    custodian, token, _ = released(make_custodian, issue)
+    store = custodian._store
+    generations = store.generations
+
+    def rotated(keys):
+        return {**generations(keys), SIBLING_KEY: b"r" * 12}
+
+    store.generations = rotated
+    with caplog.at_level(logging.WARNING, logger=custodian_module.__name__):
+        echo(custodian, token)
+    assert list(tripped(state)) == [DEPLOY_KEY]
+    assert (
+        "credential 'deploy-copy' for target 'copy.example' of tenant 'tenant-a' changed after it was found holding "
+        "the echoed secret; it was not tripped"
+    ) in custodian_messages(caplog)
+
+
+def test_a_late_echo_of_a_rotated_secret_alerts_without_an_own_trip(make_custodian, issue, state, workdir, caplog):
+    custodian, token, _ = released(make_custodian, issue)
+    put(state, DEPLOY_KEY, ROTATED_SECRET)
+    with caplog.at_level(logging.WARNING, logger=custodian_module.__name__):
+        echo(custodian, token)
+    assert tripped(state) == {}
+    assert echo_reasons(workdir) == ["ok", "credential_echo"]
+    assert "echo of a rotated credential 'deploy-api' for target 'deploy.example'" in caplog.text
+
+
+def test_a_late_echo_of_a_rotated_secret_trips_siblings_still_holding_it(make_custodian, issue, state, workdir):
+    put(state, SIBLING_KEY, DEPLOY_SECRET)
+    custodian, token, _ = released(make_custodian, issue)
+    put(state, DEPLOY_KEY, ROTATED_SECRET)
+    echo(custodian, token)
+    assert list(tripped(state)) == [SIBLING_KEY]
+    assert echo_reasons(workdir) == ["ok", "credential_echo", "echo_breaker_tripped"]
+
+
+def test_a_late_echo_after_the_same_secret_was_stored_again_trips_the_current_generation(make_custodian, issue, state):
+    custodian, token, _ = released(make_custodian, issue)
+    released_generation = stored_generation(state, DEPLOY_KEY)
+    put(state, DEPLOY_KEY, DEPLOY_SECRET)
+    echo(custodian, token)
+    current = stored_generation(state, DEPLOY_KEY)
+    assert current != released_generation
+    assert tripped(state)[DEPLOY_KEY].generation == current
+
+
+def test_an_echo_of_a_deleted_credential_alerts_without_an_own_trip(make_custodian, issue, state, workdir, caplog):
+    custodian, token, _ = released(make_custodian, issue)
+    delete_stored(state, DEPLOY_KEY)
+    with caplog.at_level(logging.WARNING, logger=custodian_module.__name__):
+        echo(custodian, token)
+    assert tripped(state) == {}
+    assert echo_reasons(workdir) == ["ok", "credential_echo"]
+    assert "echoed credential 'deploy-api' for target 'deploy.example'" in caplog.text
+
+
+def test_an_echo_with_the_store_busy_trips_the_released_generation(make_custodian, issue, state, monkeypatch, caplog):
+    custodian, token, _ = released(make_custodian, issue)
+    released_generation = stored_generation(state, DEPLOY_KEY)
+    put(state, DEPLOY_KEY, ROTATED_SECRET)
+
+    def busy(*key):
+        raise CredentialStoreBusy("credential store is busy; retry")
+
+    monkeypatch.setattr(custodian._store, "current", busy)
+    with caplog.at_level(logging.WARNING, logger=custodian_module.__name__):
+        echo(custodian, token)
+    assert tripped(state)[DEPLOY_KEY].generation == released_generation
+    assert "could not be read after an echo; tripping the released secret" in caplog.text
+
+
+def test_a_trip_the_claims_database_did_not_take_is_held_pending(make_custodian, issue, state, workdir, caplog):
+    custodian, token, result = released(make_custodian, issue)
+    claims = custodian._claims
+    real = claims._connection
+    claims._connection = FailingTripWrites(real)
+    with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
+        echo(custodian, token)
+    assert (
+        f"echo trip for op {result.op_id} held pending; credential releases are refused until the claims database "
+        "is written"
+    ) in custodian_messages(caplog)
+    assert tripped(state) == {}
+    [held] = claims.echo_trips_of(*DEPLOY_KEY)
+    assert held.generation == stored_generation(state, DEPLOY_KEY)
+    assert echo_reasons(workdir) == ["ok", "credential_echo", "echo_breaker_tripped"]
+    claims._connection = real
+    claims.flush_pending()
+    assert list(tripped(state)) == [DEPLOY_KEY]
+
+
+def test_an_echo_alert_the_docket_did_not_take_leaves_the_trip_and_a_dangling_parent(
+    make_custodian, issue, open_docket, state, workdir
+):
+    inner = open_docket("custodian", "custodian-1", test_custodian.CUSTODIAN_KEY)
+
+    class FailEchoAlert:
+        def append(self, entry):
+            if entry.reason == "credential_echo":
+                raise OSError("docket sink is down")
+            return inner.append(entry)
+
+    custodian, token, _ = released(make_custodian, issue, docket=FailEchoAlert())
+    echo(custodian, token)
+    entries = custodian_entries(workdir)
+    trip = tripped(state)[DEPLOY_KEY]
+    assert [entry.reason for entry in entries] == ["ok", "echo_breaker_tripped"]
+    assert entries[1].parent_entry == trip.alert_entry
+    assert trip.alert_entry not in {entry.entry_id for entry in entries}
+
+
+def test_a_trip_log_escapes_its_identifiers(make_custodian, issue, state, caplog):
+    key = ("tenant\n\x1b[31mx", "deploy\napi", "deploy\x1b.example")
+    put(state, key, DEPLOY_SECRET)
+    custodian, token, _ = released(make_custodian, issue)
+    held = custodian.claim_response(token, 0, NOW + 2)
+    odd = replace(held, tenant=key[0], credential=CredentialKey(*key, stored_generation(state, key)))
+    with caplog.at_level(logging.DEBUG, logger=custodian_module.__name__):
+        custodian._trip_echo_breaker(odd, "alert-1", NOW + 2)
+    assert key in tripped(state)
+    messages = custodian_messages(caplog)
+    assert any(all(repr(part) in message for part in key) for message in messages)
+    assert not any("\n" in message or "\x1b" in message for message in messages)
+
+
+CRASH_CHILD = """
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from agent_bailiff.custodian import BindingTable, ClaimsStore, CredentialStore, Custodian, CustodianConfig
+from agent_bailiff.custodian import LocalBackend
+from agent_bailiff.custodian.inflight import CredentialKey, InflightRelease
+from agent_bailiff.docket.entry import Entry
+
+state, crash, log = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
+key = ("tenant-a", "deploy-api", "deploy.example")
+
+
+class CrashAtCommit:
+    def __init__(self, connection):
+        self.connection = connection
+
+    @property
+    def in_transaction(self):
+        return self.connection.in_transaction
+
+    def execute(self, sql, parameters=()):
+        if crash == "before_commit" and sql == "COMMIT":
+            os._exit(9)
+        return self.connection.execute(sql, parameters)
+
+
+class CrashAtAppend:
+    def append(self, entry):
+        if crash == "after_commit":
+            os._exit(9)
+        with log.open("a") as written:
+            written.write(entry.reason + "\\n")
+
+
+store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
+claims = ClaimsStore.open(state / "claims.db")
+claims._connection = CrashAtCommit(claims._connection)
+config = CustodianConfig(
+    custodian_id="c",
+    decider_id="d",
+    decide_keys={"k": Ed25519PrivateKey.generate().public_key()},
+    docket_writer="c",
+    max_proof_age=60,
+    max_clearance_lifetime=60,
+    skew_seconds=5,
+    rate_limit=3,
+    rate_window=60,
+)
+custodian = Custodian(config, BindingTable([]), store, claims, None, None, None, CrashAtAppend(), None, None)
+generation, value = store.current(*key)
+entry = Entry(entry_id="release-1", trace_id="t", hop="custodian", component="c", decision="release", at=1, op_id="op")
+release = InflightRelease(value, key[0], "release-1", entry, CredentialKey(*key, generation), 0)
+custodian._trip_echo_breaker(release, "alert-1", 1)
+os._exit(0)
+"""
+
+
+def crash_echo(state, tmp_path, crash):
+    log = tmp_path / "docket.txt"
+    log.touch()
+    finished = subprocess.run(
+        [sys.executable, "-I", "-c", CRASH_CHILD, PACKAGE_ROOT, str(state), crash, str(log)],
+        capture_output=True,
+        cwd="/",
+        timeout=60,
+    )
+    assert finished.returncode == 9, finished.stderr.decode()
+    return log.read_text().splitlines()
+
+
+def test_a_crash_before_the_trip_batch_commits_trips_nothing(state, tmp_path):
+    put(state, SIBLING_KEY, DEPLOY_SECRET)
+    assert crash_echo(state, tmp_path, "before_commit") == []
+    assert tripped(state) == {}
+    connection = sqlite3.connect(state / "claims.db")
+    try:
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    finally:
+        connection.close()
+
+
+def test_a_crash_after_the_commit_before_the_alerts_keeps_every_trip(state, tmp_path):
+    put(state, SIBLING_KEY, DEPLOY_SECRET)
+    assert crash_echo(state, tmp_path, "after_commit") == []
+    trips = tripped(state)
+    assert sorted(trips) == sorted([DEPLOY_KEY, SIBLING_KEY])
+    assert {trip.alert_entry for trip in trips.values()} == {"alert-1"}

@@ -1,5 +1,7 @@
 import base64
 import dataclasses
+import hashlib
+import hmac
 import logging
 import os
 import sqlite3
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -26,14 +29,19 @@ from agent_bailiff.custodian import store as credential_store
 from agent_bailiff.custodian.files import create_owned
 from agent_bailiff.custodian.store import (
     ADD_EXCEPTION,
+    SEAL_VERSION,
     CredentialCheck,
     CredentialProblem,
     CredentialStoreBusy,
     StoredCredential,
+    TripSeal,
+    TripSealInvalid,
     UnredactableCredential,
     _add_exception_column,
     decode_exceptions,
     encode_exceptions,
+    secret_context,
+    trip_context,
 )
 
 SECRET = b"Bearer deploy-secret-value"
@@ -50,6 +58,10 @@ CREATE TABLE credentials (
     PRIMARY KEY (tenant, credential_id, target)
 );
 """
+
+
+def contents(stored):
+    return stored.secret, stored.exceptions
 
 
 @pytest.fixture
@@ -140,7 +152,7 @@ def test_unwrap_under_another_context_fails(backend):
 
 def test_stored_credential_round_trips_and_is_not_stored_in_plaintext(state, store):
     store.put("tenant-a", "deploy-api", "deploy.example", SECRET)
-    assert store.get("tenant-a", "deploy-api", "deploy.example") == StoredCredential(SECRET, frozenset())
+    assert contents(store.get("tenant-a", "deploy-api", "deploy.example")) == (SECRET, frozenset())
     assert SECRET not in (state / "credentials.db").read_bytes()
     assert stat.S_IMODE(os.lstat(state / "credentials.db").st_mode) == 0o600
 
@@ -285,7 +297,7 @@ def test_a_put_the_disk_cannot_hold_names_the_store_and_keeps_what_was_stored(st
     assert "Traceback" not in output and "grown-" not in output
     reopened = CredentialStore.open(path, LocalBackend.load(state / "kek"))
     try:
-        assert reopened.get(*BINDING) == StoredCredential(SECRET, frozenset())
+        assert contents(reopened.get(*BINDING)) == (SECRET, frozenset())
         with pytest.raises(CredentialUnavailable, match="no credential"):
             reopened.get("tenant-a", "other-api", "deploy.example")
     finally:
@@ -324,7 +336,7 @@ def test_a_migration_the_disk_cannot_hold_names_the_store_and_leaves_it_unmigrat
         connection.close()
     store = CredentialStore.open(path, backend)
     try:
-        assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
+        assert contents(store.get(*BINDING)) == (SECRET, frozenset())
     finally:
         store.close()
 
@@ -434,7 +446,7 @@ def sized(length):
 
 def test_put_accepts_a_secret_of_exactly_64_kib(store):
     store.put(*BINDING, sized(65536))
-    assert store.get(*BINDING) == StoredCredential(sized(65536), frozenset())
+    assert contents(store.get(*BINDING)) == (sized(65536), frozenset())
     assert store.check() == CredentialCheck(1, ())
 
 
@@ -473,7 +485,7 @@ def test_a_stored_basic_credential_with_a_nul_and_no_exception_fails_the_check(s
 def test_an_accepted_exception_is_stored_with_the_credential_and_logged(state, store, caplog):
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.store"):
         store.put(*BINDING, SHORT, accept_unredactable=True)
-    assert store.get(*BINDING) == StoredCredential(SHORT, frozenset({"unredactable"}))
+    assert contents(store.get(*BINDING)) == (SHORT, frozenset({"unredactable"}))
     assert "'deploy-api'" in caplog.text and "unredactable exception" in caplog.text
     assert "short-key" not in caplog.text
     connection = sqlite3.connect(state / "credentials.db")
@@ -486,7 +498,7 @@ def test_an_accepted_exception_is_stored_with_the_credential_and_logged(state, s
 def test_an_accepted_broader_exception_is_stored_with_the_credential_and_logged(state, store, caplog):
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.store"):
         store.put(*BINDING, SECRET, accept_broader=True)
-    assert store.get(*BINDING) == StoredCredential(SECRET, frozenset({"broader"}))
+    assert contents(store.get(*BINDING)) == (SECRET, frozenset({"broader"}))
     assert "'deploy-api'" in caplog.text and "accepted broader exception" in caplog.text
     assert "deploy-secret-value" not in caplog.text
     connection = sqlite3.connect(state / "credentials.db")
@@ -498,7 +510,7 @@ def test_an_accepted_broader_exception_is_stored_with_the_credential_and_logged(
 
 def test_both_exceptions_are_stored_as_one_sorted_value(state, store):
     store.put(*BINDING, SHORT, accept_unredactable=True, accept_broader=True)
-    assert store.get(*BINDING) == StoredCredential(SHORT, frozenset({"broader", "unredactable"}))
+    assert contents(store.get(*BINDING)) == (SHORT, frozenset({"broader", "unredactable"}))
     assert store.check() == CredentialCheck(1, ())
     connection = sqlite3.connect(state / "credentials.db")
     try:
@@ -510,7 +522,7 @@ def test_both_exceptions_are_stored_as_one_sorted_value(state, store):
 def test_storing_again_without_broader_clears_it(store):
     store.put(*BINDING, SECRET, accept_broader=True)
     store.put(*BINDING, SECRET)
-    assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
+    assert contents(store.get(*BINDING)) == (SECRET, frozenset())
 
 
 def test_a_broader_exception_alone_does_not_pass_an_unredactable_credential(state, store, backend):
@@ -529,7 +541,7 @@ def test_an_exception_for_a_credential_that_can_be_redacted_is_refused(store):
 def test_storing_again_without_the_exception_clears_it(store):
     store.put(*BINDING, SHORT, accept_unredactable=True)
     store.put(*BINDING, SECRET)
-    assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
+    assert contents(store.get(*BINDING)) == (SECRET, frozenset())
 
 
 @pytest.mark.parametrize(
@@ -612,7 +624,7 @@ def test_a_row_written_under_the_earlier_context_decrypts(state, store, backend,
     )
     connection.commit()
     connection.close()
-    assert store.get(*BINDING) == StoredCredential(secret, decode_exceptions(exception))
+    assert contents(store.get(*BINDING)) == (secret, decode_exceptions(exception))
     assert store.check() == CredentialCheck(1, ())
 
 
@@ -636,7 +648,7 @@ def test_opening_an_older_store_adds_the_exception_column_and_keeps_its_credenti
     legacy_store(path, backend, SHORT)
     store = CredentialStore.open(path, backend)
     try:
-        assert store.get(*BINDING) == StoredCredential(SHORT, frozenset())
+        assert contents(store.get(*BINDING)) == (SHORT, frozenset())
     finally:
         store.close()
     connection = sqlite3.connect(path)
@@ -687,7 +699,7 @@ def test_concurrent_opens_of_an_older_store_add_the_column_once(state, backend):
     assert columns.count("exception") == 1
     store = CredentialStore.open(path, backend)
     try:
-        assert store.get(*BINDING) == StoredCredential(SECRET, frozenset())
+        assert contents(store.get(*BINDING)) == (SECRET, frozenset())
     finally:
         store.close()
 
@@ -738,7 +750,7 @@ def test_check_reports_a_credential_release_would_refuse(state, store, backend, 
 def test_check_reports_row_over_64k(state, store, backend):
     insert_unchecked(state / "credentials.db", backend, BINDING, sized(65537))
     assert store.check() == CredentialCheck(1, (CredentialProblem(*BINDING, "secret is longer than 65536 bytes"),))
-    assert store.get(*BINDING) == StoredCredential(sized(65537), frozenset())
+    assert contents(store.get(*BINDING)) == (sized(65537), frozenset())
 
 
 def test_check_reports_secret_over_byte_share(store):
@@ -923,3 +935,360 @@ def test_a_store_without_its_table_is_unreadable_not_busy(state, store):
         with pytest.raises(CredentialUnavailable, match="unreadable") as raised:
             read()
         assert not isinstance(raised.value, CredentialStoreBusy)
+
+
+def test_generation_changes_on_every_put_of_the_same_secret(store):
+    store.put(*BINDING, SECRET)
+    first = store.get(*BINDING).generation
+    store.put(*BINDING, SECRET)
+    second = store.get(*BINDING).generation
+    assert len(first) == len(second) == 12
+    assert first != second
+
+
+def test_generation_is_not_in_the_repr(store):
+    store.put(*BINDING, SECRET)
+    stored = store.get(*BINDING)
+    assert repr(stored.generation) not in repr(stored)
+    assert repr(StoredCredential(SECRET, frozenset(), b"g" * 12)) == "StoredCredential(exceptions=frozenset())"
+
+
+class UnwrapSpy:
+    def __init__(self, backend, unwrapping=lambda: None):
+        self.backend = backend
+        self.unwrapping = unwrapping
+        self.unwrapped = 0
+
+    def wrap(self, dek, context):
+        return self.backend.wrap(dek, context)
+
+    def unwrap(self, wrapped, context):
+        self.unwrapped += 1
+        self.unwrapping()
+        return self.backend.unwrap(wrapped, context)
+
+
+def test_generations_read_many_keys_in_one_select_without_decrypting(state, store, backend):
+    other = ("tenant-b", "deploy-api", "deploy.example")
+    store.put(*BINDING, SECRET)
+    store.put(*other, SECRET)
+    store.put("tenant-b", "unasked-api", "deploy.example", SECRET)
+    expected = {BINDING: store.get(*BINDING).generation, other: store.get(*other).generation}
+    spy = UnwrapSpy(backend)
+    reader = CredentialStore.open(state / "credentials.db", spy)
+    statements = []
+    reader._connection.set_trace_callback(statements.append)
+    try:
+        missing = ("tenant-a", "missing-api", "deploy.example")
+        assert reader.generations([BINDING, other, missing]) == expected
+        assert reader.generations([]) == {}
+    finally:
+        reader.close()
+    assert spy.unwrapped == 0
+    assert len([statement for statement in statements if statement.startswith("SELECT")]) == 1
+
+
+def test_generations_read_only_the_asked_keys_by_the_primary_key_in_bounded_batches(state, store, monkeypatch):
+    monkeypatch.setattr(credential_store, "SCAN_BATCH", 2)
+    keys = [("tenant-a", f"api-{index}", "deploy.example") for index in range(5)]
+    for key in keys:
+        store.put(*key, SECRET)
+    store.put("tenant-a", "unasked-api", "deploy.example", SECRET)
+    statements = []
+    store._connection.set_trace_callback(statements.append)
+    found = store.generations(keys)
+    store._connection.set_trace_callback(None)
+    selects = [statement for statement in statements if statement.startswith("SELECT")]
+    assert set(found) == set(keys)
+    assert [statement.count("'api-") for statement in selects] == [2, 2, 1]
+    assert not any("unasked-api" in statement for statement in selects)
+    plan = store._connection.execute(
+        "EXPLAIN QUERY PLAN SELECT nonce FROM credentials WHERE (tenant, credential_id, target) IN (VALUES (?, ?, ?))",
+        keys[0],
+    ).fetchall()
+    assert any("sqlite_autoindex_credentials" in str(step[-1]) for step in plan)
+
+
+def test_current_returns_the_generation_and_the_header_value(store):
+    store.put(*BINDING, SECRET)
+    assert store.current(*BINDING) == (store.get(*BINDING).generation, SECRET.decode())
+
+
+def test_current_of_a_deleted_credential_is_none(state, store):
+    store.put(*BINDING, SECRET)
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("DELETE FROM credentials")
+    connection.commit()
+    connection.close()
+    assert store.current(*BINDING) is None
+
+
+def test_current_of_a_locked_store_is_busy(locked_out):
+    reader = locked_out(0)
+    with pytest.raises(CredentialStoreBusy):
+        reader.current(*BINDING)
+    with pytest.raises(CredentialStoreBusy):
+        reader.generations([BINDING])
+
+
+def test_current_of_a_credential_that_does_not_decrypt_is_unavailable(state, store):
+    store.put(*BINDING, SECRET)
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("UPDATE credentials SET exception = 'unredactable'")
+    connection.commit()
+    connection.close()
+    with pytest.raises(CredentialUnavailable, match="does not decrypt"):
+        store.current(*BINDING)
+
+
+VALUE = SECRET.decode()
+TOKEN = VALUE.split(" ", 1)[1]
+
+
+def opened_key(backend, seal, binding=BINDING):
+    return backend.unwrap(seal.wrapped_key, trip_context(*binding, seal.version, hashlib.sha256(seal.macs).digest()))
+
+
+def blocks(macs):
+    return [macs[start : start + 32] for start in range(0, len(macs), 32)]
+
+
+def basic_value(pair):
+    return "Basic " + base64.b64encode(pair).decode()
+
+
+def test_a_trip_key_opens_only_under_its_trip_context(store, backend):
+    seal = store.seal_trip(*BINDING, VALUE)
+    assert seal.version == SEAL_VERSION == 1
+    assert len(opened_key(backend, seal)) == 32
+    for other in (("tenant-b", *BINDING[1:]), ("tenant-a", "signer", "deploy.example")):
+        with pytest.raises(BackendError):
+            opened_key(backend, seal, other)
+    with pytest.raises(BackendError):
+        backend.unwrap(seal.wrapped_key, trip_context(*BINDING, 2, hashlib.sha256(seal.macs).digest()))
+
+
+def test_a_credential_context_cannot_open_a_trip_key(store, backend):
+    seal = store.seal_trip(*BINDING, VALUE)
+    for exceptions in (frozenset(), frozenset({"unredactable"}), frozenset({"broader", "unredactable"})):
+        with pytest.raises(BackendError):
+            backend.unwrap(seal.wrapped_key, credential_context(*BINDING, exceptions))
+    context = trip_context(*BINDING, 1, b"\0" * 32)
+    assert context == (
+        b'{"credential_id":"deploy-api","macs_sha256":"' + b"00" * 32 + b'","purpose":"echo-trip",'
+        b'"seal_version":1,"target":"deploy.example","tenant":"tenant-a"}'
+    )
+
+
+def test_the_seal_repr_hides_the_key_and_the_macs(store):
+    assert repr(store.seal_trip(*BINDING, VALUE)) == "TripSeal(version=1)"
+
+
+def test_a_trip_matches_the_same_secret_and_not_a_different_one(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    assert store.matches_trip(*BINDING, VALUE, seal)
+    assert not store.matches_trip(*BINDING, "Bearer rotated-secret-value", seal)
+
+
+def test_a_basic_credential_with_the_same_password_and_another_user_keeps_the_trip(store):
+    seal = store.seal_trip(*BINDING, basic_value(b"deploy-user:" + TOKEN.encode()))
+    assert store.matches_trip(*BINDING, basic_value(b"other-user:" + TOKEN.encode()), seal)
+
+
+def test_the_same_token_under_another_scheme_keeps_the_trip(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    assert store.matches_trip(*BINDING, "Token " + TOKEN, seal)
+    assert store.matches_trip(*BINDING, basic_value(b"deploy-user:" + TOKEN.encode()), seal)
+
+
+def test_the_mac_input_is_tagged_and_length_prefixed(store, backend):
+    seal = store.seal_trip(*BINDING, VALUE)
+    key = opened_key(backend, seal)
+    tag = b"agent-bailiff/echo-trip-mac/v1\x00"
+    expected = sorted(
+        hmac.new(key, tag + len(form).to_bytes(4, "big") + form, "sha256").digest()
+        for form in (VALUE.encode(), TOKEN.encode())
+    )
+    assert seal.macs == b"".join(expected)
+
+
+def test_empty_forms_are_not_maced_and_the_macs_are_distinct_and_sorted(store):
+    seal = store.seal_trip(*BINDING, basic_value(b"deploy-user-long-name:"))
+    assert len(blocks(seal.macs)) == 3
+    assert blocks(seal.macs) == sorted(set(blocks(seal.macs)))
+    assert len(store.seal_trip(*BINDING, TOKEN).macs) == 32
+
+
+def test_corrupted_macs_cannot_be_verified(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    for index in range(len(blocks(seal.macs))):
+        flipped = bytearray(seal.macs)
+        flipped[index * 32] ^= 1
+        with pytest.raises(BackendError):
+            store.matches_trip(*BINDING, "Bearer rotated-secret-value", dataclasses.replace(seal, macs=bytes(flipped)))
+
+
+def test_a_seal_under_another_identifier_cannot_be_verified(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    with pytest.raises(BackendError):
+        store.matches_trip("tenant-a", "signer", "deploy.example", VALUE, seal)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"version": 2}, {"version": 0}, {"macs": b""}, {"macs": b"m" * 31}, {"macs": b"m" * 33}, {"macs": b"m" * 160}],
+)
+def test_an_unknown_seal_version_or_a_malformed_v1_seal_cannot_be_verified(store, change):
+    seal = store.seal_trip(*BINDING, VALUE)
+    with pytest.raises(TripSealInvalid):
+        store.matches_trip(*BINDING, VALUE, dataclasses.replace(seal, **change))
+
+
+def test_a_seal_holds_no_form_of_the_secret(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    for form in (VALUE.encode(), TOKEN.encode(), hashlib.sha256(TOKEN.encode()).digest()):
+        assert form not in seal.wrapped_key + seal.macs
+
+
+def test_an_echoed_secret_key_opens_only_under_its_tenant_secret_context(store, backend):
+    seal = store.seal_secret("tenant-a", VALUE)
+    digest = hashlib.sha256(seal.macs).digest()
+    assert len(backend.unwrap(seal.wrapped_key, secret_context("tenant-a", seal.version, digest))) == 32
+    for context in (
+        secret_context("tenant-b", seal.version, digest),
+        secret_context("tenant-a", 2, digest),
+        trip_context(*BINDING, seal.version, digest),
+    ):
+        with pytest.raises(BackendError):
+            backend.unwrap(seal.wrapped_key, context)
+    assert secret_context("tenant-a", 1, b"\0" * 32) == (
+        b'{"macs_sha256":"' + b"00" * 32 + b'","purpose":"echoed-secret","seal_version":1,"tenant":"tenant-a"}'
+    )
+
+
+def test_a_trip_seal_does_not_open_as_an_echoed_secret(store):
+    seal = store.seal_trip(*BINDING, VALUE)
+    with pytest.raises(BackendError):
+        store.matches_secret("tenant-a", VALUE, seal)
+
+
+def test_an_echoed_secret_matches_any_shared_form_in_its_tenant_only(store):
+    seal = store.seal_secret("tenant-a", VALUE)
+    assert store.matches_secret("tenant-a", VALUE, seal)
+    assert store.matches_secret("tenant-a", "Token " + TOKEN, seal)
+    assert store.matches_secret("tenant-a", basic_value(b"other-user:" + TOKEN.encode()), seal)
+    assert not store.matches_secret("tenant-a", "Bearer rotated-secret-value", seal)
+    with pytest.raises(BackendError):
+        store.matches_secret("tenant-b", VALUE, seal)
+
+
+def test_an_echoed_secret_covers_a_value_only_when_it_holds_every_form(store):
+    seal = store.seal_secret("tenant-a", VALUE)
+    assert store.covers_secret("tenant-a", VALUE, seal)
+    assert store.covers_secret("tenant-a", TOKEN, seal)
+    assert not store.covers_secret("tenant-a", "Token " + TOKEN, seal)
+    assert not store.covers_secret("tenant-a", basic_value(b"deploy-user:" + TOKEN.encode()), seal)
+    assert not store.covers_secret("tenant-a", "Bearer rotated-secret-value", seal)
+
+
+@pytest.mark.parametrize("change", [{"version": 2}, {"macs": b""}, {"macs": b"m" * 33}, {"macs": b"m" * 160}])
+def test_a_malformed_echoed_secret_seal_cannot_be_verified(store, change):
+    seal = store.seal_secret("tenant-a", VALUE)
+    for check in (store.matches_secret, store.covers_secret):
+        with pytest.raises(TripSealInvalid):
+            check("tenant-a", VALUE, dataclasses.replace(seal, **change))
+
+
+def test_an_echoed_secret_seal_holds_no_form_of_the_secret(store):
+    seal = store.seal_secret("tenant-a", VALUE)
+    for form in (VALUE.encode(), TOKEN.encode(), hashlib.sha256(TOKEN.encode()).digest()):
+        assert form not in seal.wrapped_key + seal.macs
+
+
+def test_same_secret_trips_finds_the_tenant_rows_holding_the_secret(state, store, backend):
+    sibling = ("tenant-a", "sibling-api", "other.example")
+    store.put(*BINDING, SECRET)
+    store.put(*sibling, basic_value(b"deploy-user:" + TOKEN.encode()).encode())
+    store.put("tenant-a", "unrelated-api", "deploy.example", b"Bearer unrelated-secret")
+    store.put("tenant-b", "deploy-api", "deploy.example", SECRET)
+    insert_unchecked(state / "credentials.db", backend, ("tenant-a", "broken-api", "deploy.example"), SECRET)
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("UPDATE credentials SET exception = 'broader' WHERE credential_id = 'broken-api'")
+    connection.commit()
+    connection.close()
+    [(key, generation, seal)], after = store.same_secret_trips("tenant-a", VALUE, skip=BINDING)
+    assert after is None
+    assert key == sibling
+    assert generation == store.get(*sibling).generation
+    assert store.matches_trip(*sibling, "Bearer " + TOKEN, seal)
+    with pytest.raises(BackendError):
+        store.matches_trip(*BINDING, VALUE, seal)
+
+
+def test_same_secret_trips_skips_a_malformed_row(state, store):
+    store.put(*BINDING, SECRET)
+    store.put("tenant-a", "other-api", "deploy.example", SECRET)
+    connection = sqlite3.connect(state / "credentials.db")
+    connection.execute("UPDATE credentials SET nonce = 'not-bytes' WHERE credential_id = 'other-api'")
+    connection.commit()
+    connection.close()
+    assert store.same_secret_trips("tenant-a", VALUE, skip=BINDING) == ((), None)
+
+
+def test_same_secret_trips_reads_one_bounded_batch_after_a_cursor(store, monkeypatch):
+    monkeypatch.setattr(credential_store, "SCAN_BATCH", 2)
+    store.put(*BINDING, SECRET)
+    for index in range(4):
+        store.put("tenant-a", f"copy-{index}", "copy.example", SECRET)
+    store.put("tenant-a", "unrelated-api", "deploy.example", b"Bearer unrelated-secret")
+    pages = []
+    after = None
+    while True:
+        found, after = store.same_secret_trips("tenant-a", VALUE, BINDING, after)
+        pages.append([key[1] for key, _, _ in found])
+        if after is None:
+            break
+    assert pages == [["copy-0", "copy-1"], ["copy-2", "copy-3"], [], []]
+
+
+def test_same_secret_trips_and_trip_seals_match_exact_bytes_without_unicode_normalization(store):
+    composed = "deploy-user:pässword-secret-value"
+    decomposed = unicodedata.normalize("NFD", composed)
+    store.put(*BINDING, basic_value(composed.encode()).encode())
+    store.put("tenant-a", "composed-api", "deploy.example", basic_value(composed.encode()).encode())
+    store.put("tenant-a", "decomposed-api", "deploy.example", basic_value(decomposed.encode()).encode())
+    found, _ = store.same_secret_trips("tenant-a", basic_value(composed.encode()), BINDING)
+    assert [key[1] for key, _, _ in found] == ["composed-api"]
+    seal = store.seal_trip(*BINDING, basic_value(composed.encode()))
+    assert store.matches_trip(*BINDING, basic_value(composed.encode()), seal)
+    assert not store.matches_trip(*BINDING, basic_value(decomposed.encode()), seal)
+
+
+def test_same_secret_trips_decrypts_outside_the_store_lock(state, store, backend):
+    store.put(*BINDING, SECRET)
+    store.put("tenant-a", "other-api", "deploy.example", SECRET)
+    free = []
+
+    def probe():
+        acquired = reader._lock.acquire(timeout=1)
+        if acquired:
+            reader._lock.release()
+        free.append(acquired)
+
+    reader = CredentialStore.open(state / "credentials.db", UnwrapSpy(backend, probe))
+    try:
+        assert len(reader.same_secret_trips("tenant-a", VALUE, skip=BINDING)[0]) == 1
+    finally:
+        reader.close()
+    assert free and all(free)
+
+
+def test_same_secret_trips_of_a_locked_store_is_busy(locked_out):
+    reader = locked_out(0)
+    with pytest.raises(CredentialStoreBusy):
+        reader.same_secret_trips("tenant-a", VALUE, skip=BINDING)
+
+
+def test_a_trip_seal_is_frozen():
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        TripSeal(1, b"k", b"m" * 32).version = 2

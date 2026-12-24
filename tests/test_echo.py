@@ -17,6 +17,8 @@ from agent_bailiff.custodian.echo import (
     Oversize,
     Redaction,
     UnreadableResult,
+    credential_forms,
+    forms_intersect,
     has_echo,
     needles,
     redact,
@@ -96,6 +98,37 @@ def test_basic_credentials_yield_the_pair_and_the_password():
     header = "Basic " + base64.b64encode(pair.encode()).decode()
     assert pair in needles(header)
     assert "correct-horse-battery" in needles(header)
+
+
+def basic_header(pair):
+    return "Basic " + base64.b64encode(pair.encode()).decode()
+
+
+def test_credential_forms_lists_header_token_pair_password():
+    header = basic_header("deploy-user:correct-horse-battery")
+    assert credential_forms(header) == [
+        header,
+        header.split(" ", 1)[1],
+        "deploy-user:correct-horse-battery",
+        "correct-horse-battery",
+    ]
+    assert credential_forms(HEADER) == [HEADER, TOKEN]
+    assert credential_forms(TOKEN) == [TOKEN]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("Bearer correct-horse-battery", basic_header("deploy-user:correct-horse-battery"), True),
+        (basic_header("other-user:correct-horse-battery"), basic_header("deploy-user:correct-horse-battery"), True),
+        ("Token correct-horse-battery", "Bearer correct-horse-battery", True),
+        ("Bearer correct-horse-battery", "Bearer correct-horse-staple", False),
+        (basic_header("deploy-user-one:"), basic_header("deploy-user-two:"), False),
+    ],
+)
+def test_forms_intersect_across_schemes(first, second, expected):
+    assert forms_intersect(first, second) is expected
+    assert forms_intersect(second, first) is expected
 
 
 def test_a_basic_scheme_that_does_not_decode_is_not_basic():
