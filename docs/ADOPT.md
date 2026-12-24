@@ -285,6 +285,17 @@ It routes nothing on its own: every resource in the draft is empty, and decide r
   - A fixed resource such as `notes/all` scopes only by tool.
   - A template filled from named arguments, such as `notes/{note}` with `"schema": [{"name": "note", "kind": "identifier"}]`, scopes per object.
   - Arguments that do not build the resource reach the upstream unchecked.
+- Keep each `headers` map the generator drafted. It comes from the tool's `x-mcp-header` annotations (MCP 2026-07-28): the custodian sets `mcp-param-<header>` from each mapped argument on a released call, and the resource must use exactly those arguments as placeholders. The generator says so on stderr for each such route.
+
+### Check the upstream
+
+The gateway refuses every request that is not MCP 2026-07-28, so the upstream must answer that protocol without a session. Check it, and that its annotations match the edited routes, before applying them:
+
+```console
+$ agent-bailiff routes probe --url https://notes.example.com/mcp --routes draft-routes.json --service notes
+```
+
+The probe sends one uncredentialed `tools/list`. Until its `--timeout` runs out it retries a refused connection and HTTP 502, 503 or 504, the answers a proxy gives while the server behind it is still starting. It fails on any other HTTP status than 200, a JSON-RPC error, an `Mcp-Session-Id`, a listing page whose `resultType` is missing or not `complete` (2026-07-28 servers must send it), a routed tool the upstream does not list, or annotations that differ from a route's `headers`. `--timeout` does not interrupt a host name lookup in progress: a resolver that does not answer holds the probe until the system resolver gives up, and the probe then fails at once if `--timeout` has run out (#358). An upstream that requires a credential on every request needs a sidecar that answers `tools/list` without one, as the quickstart's `github-mcp-tls` does. The quickstart runs the same check as `upstream-check` on every `docker compose up`; re-run it whenever the upstream's version changes.
 
 ### Apply the routes
 

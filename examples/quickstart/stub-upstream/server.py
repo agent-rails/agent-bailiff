@@ -132,7 +132,7 @@ class Handler(BaseHTTPRequestHandler):
                 "serverInfo": {"name": "stub-upstream", "version": "1"},
             }
         if method == "tools/list":
-            return {"tools": TOOLS}
+            return {"resultType": "complete", "tools": TOOLS}
         if method == "tools/call":
             if not authorization:
                 return text("missing credential", True)

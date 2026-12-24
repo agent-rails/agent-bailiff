@@ -11,6 +11,7 @@
 - [GitHub sidecar certificate](#github-sidecar-certificate)
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
+- [MCP 2026-07-28](#mcp-2026-07-28)
 - [Echo breaker](#echo-breaker)
 - [Upstream hosts](#upstream-hosts)
 
@@ -51,7 +52,7 @@ check-config now accepts a body limit in the gateway config, beside the access-l
 - The only accepted value is 2097152 (2 MiB). It is the value agentgateway v1.8.1 uses when the key is absent, so adding the key changes no behaviour.
 - A config without `http` still passes.
 - Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}`.
-- The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused with HTTP 413 and the text `request body too large`, before any processor runs.
+- The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused before any processor runs, with HTTP 403 `authorization failed` under the `authorization` rule of [MCP 2026-07-28](#mcp-2026-07-28) (HTTP 413 `request body too large` without it).
 
 ### Order
 
@@ -284,6 +285,28 @@ An earlier release accepts such results again, and scans them without matching s
 The custodian and its scan workers now exchange frames with a kind byte, and a worker answers a second locate request for an echoed result (D29). A worker and a custodian from different releases do not understand each other's frames.
 
 The custodian starts each worker from the installed package. If the package is replaced while the custodian runs, the next worker it starts speaks the new protocol, and every result sent to that worker is refused as `response_internal_error`. Restart the custodian after replacing the package. A container image replaced as a whole is not affected.
+
+## MCP 2026-07-28
+
+The client and the stdio proxy's gateway side now speak MCP 2026-07-28 only, with no `initialize` and no session (contract v2, [CLIENT.md](CLIENT.md#protocol)). check-config now requires this policy beside `mcpAuthorization`, and refuses a config without it:
+
+```json
+"authorization": {"rules": ["\"mcp-protocol-version\" in request.headers && request.headers[\"mcp-protocol-version\"] == \"2026-07-28\" && has(mcp.methodName) && !mcp.methodName.startsWith(\"notifications/\")"]}
+```
+
+agentgateway then answers with 403 every request without exactly one `mcp-protocol-version: 2026-07-28` header, every client notification and every message without a method, so a client from an earlier release can no longer reach the upstream. Decide now refuses `initialize` and `ping` with `method_refused`.
+
+### Order
+
+1. Check each upstream with `agent-bailiff routes probe` ([ADOPT.md](ADOPT.md#check-the-upstream)). An upstream that fails cannot serve calls after step 3.
+2. Upgrade every agent host's client and proxy. Against the pinned agentgateway v1.8.1, a 2026-07-28 `tools/call` reached the upstream once through a config without the rule (measured on 2026-12-23 by running `tests/test_agentgateway_e2e.py` with the rule removed; not pinned by a test).
+3. Upgrade agent-bailiff on the gateway host, add the `authorization` policy to `gateway.json` and restart the gateway.
+
+An earlier release refuses the `authorization` key, so the new config needs the new check-config. The quickstart template and `examples/live-run` already carry the policy, and the quickstart runs the probe as `upstream-check` on `up`.
+
+### Rollback
+
+Remove the `authorization` policy, then install the earlier release. Clients from the earlier release run the legacy handshake again, and agentgateway again sends its own `initialize` upstream ahead of their calls.
 
 ## Echo breaker
 

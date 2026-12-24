@@ -43,6 +43,7 @@ Contents:
 | D27 | [Response admission: claim, then size, then slot](#d27-response-admission-claim-then-size-then-slot) |
 | D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
 | D29 | [Scan call results in worker processes](#d29-scan-call-results-in-worker-processes) |
+| D30 | [Speak only MCP 2026-07-28 at the gateway](#d30-speak-only-mcp-2026-07-28-at-the-gateway) |
 | D31 | [Refuse releases of a credential an upstream reflected](#d31-refuse-releases-of-a-credential-an-upstream-reflected) |
 
 ## Credits
@@ -366,9 +367,11 @@ Tokens of other schemes stay opaque: the redactor knows no structure in them, so
 
 ### Decision
 
-Every python image stage first runs `apt-get install --only-upgrade` for `libzstd1`, `libssl3t64`, `openssl`, `openssl-provider-legacy`, `libc6`, `libc-bin`, `login.defs` and `passwd`, and fails the build unless `libzstd1` is at least `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), each OpenSSL package is at least `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709), each glibc package is at least `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1) and each shadow package is at least `1:4.17.5-0+deb13u1` (CVE-2026-150246, DSA-6714-1). It then runs `apt-get dist-clean` as the base does.
+The floors live in one table, `deploy/debian/floors.txt`: one row per package with its floor, the advisories it fixes and a recheck date. Every python image stage first runs `deploy/debian/upgrade.sh` on that table, which runs `apt-get install --only-upgrade` for every package in it and fails the build unless each is at least its floor: `libzstd1` at `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), `libssl3t64`, `openssl` and `openssl-provider-legacy` at `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709), `libc6` and `libc-bin` at `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1), and `login.defs` and `passwd` at `1:4.17.5-0+deb13u1` (CVE-2026-150246, DSA-6714-1). It then runs `apt-get dist-clean` as the base does.
 
-A test requires the step directly after each python `FROM`, and the image scan reads the installed versions in each built image and fails below a floor.
+A test requires the step directly after each python `FROM` and refuses a floor written into an image file. The image scan copies `/var/lib/dpkg/status` out of each built image without running it, reads each package in the table from that file with the runner's `dpkg-query`, and fails below a floor, on a package that is missing or not fully installed, or when the file is a link. The image still writes that file itself, as it does for trivy; the control on what an image file may do is code-owner review of `**/Dockerfile*`, and of `/deploy/debian/` for the table.
+
+A test fails once a row's recheck date has passed or is more than 31 days away, the same window as `.trivyignore.yaml`. At the recheck, retire the row if the rule below holds, and otherwise move the date.
 
 No image carries a JAR today. The scan runs with `--skip-java-db-update`, which makes trivy fail if one appears; then add the Java DB download to the database job (about 1 GB per cache entry, measured in run 45931977588).
 
@@ -594,7 +597,7 @@ The control against an upstream that echoes its credential stays a short-lived, 
 
 ### Revisit when
 
-agentgateway ships response processing for errors and side messages (#177); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
+agentgateway ships response processing for errors and side messages (#177, tracked in #357); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
 
 ### Rejected
 
@@ -664,6 +667,36 @@ More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2
 ### Revisit when
 
 A sandbox or separate uid for the workers is available in the deployment targets (#260).
+
+## D30. Speak only MCP 2026-07-28 at the gateway
+
+### Decision
+
+The client speaks MCP 2026-07-28 only: no `initialize`, no session, `_meta` and the `mcp-protocol-version`, `mcp-method` and `mcp-name` headers on every request (contract v2, [CLIENT.md](CLIENT.md#protocol)). check-config requires an agentgateway `authorization` rule that answers with 403, before decide or the upstream sees it, any request without exactly one `mcp-protocol-version: 2026-07-28` header, any client notification and any message without a method ([AGENTGATEWAY.md](AGENTGATEWAY.md#mcp-protocol-version)). Decide passes only `tools/list` untouched and refuses `initialize` and `ping`.
+
+A route may carry a `headers` map from schema arguments to header names. On a released `tools/call` the custodian sets `mcp-param-<header>` from the call body and no agent-sent `mcp-param-*` reaches the upstream on a request. `agent-bailiff routes generate` drafts the map from `x-mcp-header` annotations, and `agent-bailiff routes probe` checks an upstream before deploy; the quickstart runs the same check as `upstream-check` before the gateway starts.
+
+Upstream requirement: an upstream behind the gateway must serve 2026-07-28 without a session and answer `tools/list` without the agent's credential, directly or through a sidecar such as the quickstart's `github-mcp-tls`. The probe fails an upstream that answers with HTTP other than 200, a JSON-RPC error, an `Mcp-Session-Id`, a listing without `resultType: complete`, or annotations that differ from the routes. Re-run the probe on every upstream pin change.
+
+### Why
+
+For a stateless `tools/call` at `2025-06-18` or `2025-11-25` without a session, agentgateway v1.8.1 sends its own `initialize` and `notifications/initialized` upstream first; neither passes decide, and a call cost three upstream round trips. Under 2026-07-28 a call is one round trip and every request the client causes passes decide. Measured against the pinned v1.8.1 binary (`tests/test_agentgateway_e2e.py`): legacy requests, missing, duplicated, comma-joined or future version headers, and GET or DELETE without the header get 403 and reach neither decide nor the upstream; a 2026-07-28 `tools/call` reaches the upstream once, as the only request. Client notifications and client JSON-RPC responses run no processor in v1.8.1; without the notification and method terms they reached the upstream with the agent's `mcp-param-*` and `x-bailiff-*` headers. With them, each gets 403 and reaches neither decide nor the upstream. The client sends neither.
+
+The predecide bench gained a 2026-07-28 arm and keeps the legacy arm, whose gateway config fails check-config. The two arms were not compared: on 2026-12-23 three runs of the 2026-07-28 arm on a host shared with other agents failed the contention thresholds in two runs, so no numbers are recorded here.
+
+### Not goals
+
+- N1 residual: the rule is config and check-config runs at startup only. agentgateway v1.8.1 reloads its watched config file, and a write that drops the rule takes effect without a restart (measured once while planning, not pinned by a test). Validating the rule on every rollout and reload is tracked in #360.
+- N2: answers to server-initiated requests (`elicitation/create`, `sampling/createMessage`) cannot reach an upstream through the gateway, since the rule refuses every message without a method. Supporting them needs a processor hook for client responses, which v1.8.1 lacks.
+- N3 residual: a lenient upstream that also answers legacy requests passes the probe (no `server/discover` check); an upstream upgraded after deploy is caught only when the probe runs again; the quickstart check gates `up`, not `docker compose restart`.
+- N4: HTTP 400 and 403 on `tools/call` stay `OutcomeUnknown`, since gateway-origin and upstream-origin codes look the same.
+- N5: the stdio proxy and the live-run shim keep the host side of their MCP sessions as before; only the gateway side moved to 2026-07-28.
+- N6: the probe sends no credential. An upstream that requires a credential on every request, such as github-mcp-server v2.3.0 reached directly (401), cannot be checked without a sidecar. A credentialed probe is rejected, since passing a token through is forbidden by the MCP security best practices.
+- N7: the probe's `--timeout` does not bound a host name lookup in progress; the system resolver's own timeout does. Bounding it would mean resolving in a separate thread and connecting by address while keeping the host name for TLS, for a one-shot command an operator or the quickstart runs before deploy. If `--timeout` has run out by the time a lookup returns, the probe fails at once (`tests/test_upstream_probe.py`). The quickstart runs the probe unattended before the gateway starts, so a hanging resolver delays that start; a bounded lookup is tracked in #358.
+
+### Rejected
+
+Keeping the legacy handshake and checking the gateway's own `initialize` (agentgateway v1.8.1 runs no processor on it); a `server/discover` call in the probe (the listing and annotation check already decide whether a call can be served).
 
 ## D31. Refuse releases of a credential an upstream reflected
 
