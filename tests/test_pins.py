@@ -683,7 +683,7 @@ def pin_check_repository(tmp_path, *parents):
 CHECKOUT_COMMIT = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 FAKE_GH = """import os, subprocess, sys
 args = sys.argv[1:]
-with open(os.environ["GH_FAKE_LOG"], "a") as log:
+with open(LOG, "a") as log:
     print(*args, file=log)
 if args[:2] == ["api", "--include"]:
     assert args[2:] == ["repos/actions/checkout/git/ref/tags/v7.0.1"], args
@@ -696,7 +696,7 @@ assert head == "refs/heads/main", head
 
 
 def git(*command):
-    return subprocess.run(["git", "-C", os.environ["GH_FAKE_REPO"], *command], capture_output=True, text=True)
+    return subprocess.run(["git", "-C", REPO, *command], capture_output=True, text=True)
 
 
 if git("cat-file", "-e", f"{base}^{{commit}}").returncode:
@@ -720,7 +720,8 @@ def run_pin_check(tmp_path, event, main_repo, base_sha=""):
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir(exist_ok=True)
     gh = fake_bin / "gh"
-    gh.write_text(f"#!{sys.executable}\n{FAKE_GH}")
+    log = str(tmp_path / "gh.log")
+    gh.write_text(f"#!{sys.executable}\nLOG = {log!r}\nREPO = {str(main_repo)!r}\n{FAKE_GH}")
     gh.chmod(0o755)
     return subprocess.run(
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
@@ -732,8 +733,6 @@ def run_pin_check(tmp_path, event, main_repo, base_sha=""):
             "EVENT": event,
             "BASE_SHA": base_sha,
             "GITHUB_REPOSITORY": "agent-rails/agent-bailiff",
-            "GH_FAKE_REPO": str(main_repo),
-            "GH_FAKE_LOG": str(tmp_path / "gh.log"),
         },
         capture_output=True,
         text=True,
