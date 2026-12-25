@@ -327,7 +327,7 @@ permissions:
 
 concurrency:
   group: pins-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   COSIGN_VERSION: 3.1.6
