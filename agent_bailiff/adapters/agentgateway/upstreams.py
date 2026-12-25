@@ -12,6 +12,8 @@ PORT = re.compile(r"[1-9][0-9]{0,4}")
 MAX_PORT = 65535
 UPSTREAM_FLAG = "--upstream SERVICE=HOST:PORT"
 MAX_SHOWN_CHARS = 128
+LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+NOT_A_HOST = "must be an ASCII DNS host name or an IP address other than an IPv4-mapped IPv6 address"
 
 
 @dataclass(frozen=True)
@@ -23,8 +25,7 @@ class UpstreamOrigin:
         host = canonical_host(self.host) if isinstance(self.host, str) else None
         if host is None:
             raise ValueError(
-                f"upstream host {_shown(self.host)} must be an ASCII DNS host name or an IP address; "
-                "write an internationalized host in its IDNA form"
+                f"upstream host {_shown(self.host)} {NOT_A_HOST}; write an internationalized host in its IDNA form"
             )
         if not isinstance(self.port, int) or isinstance(self.port, bool) or not 1 <= self.port <= MAX_PORT:
             raise ValueError(f"upstream port {_shown(self.port)} must be an integer from 1 to {MAX_PORT}")
@@ -36,13 +37,13 @@ class UpstreamOrigin:
 
     @property
     def listener(self) -> str:
-        if self.host == "localhost" or self.host.endswith(".localhost"):
+        if self.host in LOOPBACK_NAMES or self.host.endswith(".localhost"):
             return f"loopback port {self.port}"
         try:
-            loopback = ipaddress.ip_address(self.host).is_loopback
+            address = ipaddress.ip_address(self.host)
         except ValueError:
-            loopback = False
-        return f"loopback port {self.port}" if loopback else str(self)
+            return str(self)
+        return f"loopback port {self.port}" if address.is_loopback or address.is_unspecified else str(self)
 
 
 def parse_upstream_flag(text: str) -> tuple[str, UpstreamOrigin]:

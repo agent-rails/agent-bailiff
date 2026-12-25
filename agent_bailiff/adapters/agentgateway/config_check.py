@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 from agent_bailiff.adapters.agentgateway.processors import CLEARANCE_KEY
-from agent_bailiff.adapters.agentgateway.upstreams import UpstreamOrigin, canonical_host
+from agent_bailiff.adapters.agentgateway.upstreams import NOT_A_HOST, UpstreamOrigin, canonical_host
 from agent_bailiff.chain_headers import CALL_HEADERS, REQUIRED_HEADERS, TRACEPARENT_HEADER
 from agent_bailiff.client.client import REFUSAL_REASONS
 from agent_bailiff.client.contract import PROTOCOL_HEADER, PROTOCOL_VERSION
@@ -402,8 +402,7 @@ def _target_origin(target: Mapping[str, Any], url: urllib.parse.SplitResult) -> 
     host = canonical_host(url.hostname or "")
     if host is None:
         raise ValueError(
-            f"host {_shown(url.hostname)} must be an ASCII DNS host name or an IP address; "
-            "a name ending in a number is read as an IPv4 address"
+            f"host {_shown(url.hostname)} {NOT_A_HOST}; a name ending in a number is read as an IPv4 address"
         )
     if "port" in target:
         return UpstreamOrigin(host, target["port"])
@@ -427,7 +426,7 @@ def _approved_host(name: object) -> str:
     host = canonical_host(name) if isinstance(name, str) else None
     if host is None:
         raise ValueError(
-            f"--stack-host {_shown(name)} must be an ASCII DNS host name or an IP address, "
+            f"--stack-host {_shown(name)} {NOT_A_HOST}, "
             "without a scheme, port or path; write an internationalized host in its IDNA form"
         )
     return host

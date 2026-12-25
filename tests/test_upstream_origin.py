@@ -45,6 +45,7 @@ def test_parse_splits_on_the_last_equals():
         ("stub=a..b:80", "must be an ASCII DNS host name or an IP address"),
         ("stub=[127.0.0.1]:80", "must be an ASCII DNS host name or an IP address"),
         ("stub=:80", "must be an ASCII DNS host name or an IP address"),
+        ("stub=[::ffff:127.0.0.1]:80", "or an IP address other than an IPv4-mapped IPv6 address"),
     ],
 )
 def test_parse_refuses(text, reason):

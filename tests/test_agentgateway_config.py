@@ -1196,7 +1196,8 @@ def test_an_entry_matches_its_target_on_any_path_without_case_or_a_trailing_dot(
 def test_a_target_host_that_is_not_a_host_name_is_refused_as_malformed():
     problems = problems_for_target({"host": "https://mcp.example.com../mcp"}, expecting(MCP_EXAMPLE))
     assert problems == (
-        "mcp target 'deploy' is malformed: host 'mcp.example.com..' must be an ASCII DNS host name or an IP address; "
+        "mcp target 'deploy' is malformed: host 'mcp.example.com..' must be an ASCII DNS host name or an IP address "
+        "other than an IPv4-mapped IPv6 address; "
         "a name ending in a number is read as an IPv4 address",
     )
 
@@ -1264,7 +1265,20 @@ def test_an_entry_equal_to_a_catalog_target_origin_is_refused():
     )
 
 
-@pytest.mark.parametrize("alias", ["localhost", "mcp.localhost", "[::1]", "127.0.0.2"])
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "localhost",
+        "mcp.localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "[::1]",
+        "127.0.0.2",
+        "0.0.0.0",
+        "[::]",
+    ],
+)
 def test_two_services_on_one_loopback_listener_are_refused(alias):
     config, fields = two_services(f"https://{alias}:8080/mcp")
     copy = UpstreamOrigin(alias, 8080)
@@ -1332,7 +1346,8 @@ def test_a_stack_host_whose_last_label_is_not_a_number_is_approved(name):
 def test_a_target_host_that_ends_in_a_number_is_refused(host):
     problems = problems_for_target({"host": f"https://{host}/mcp"}, EXPECTED)
     assert problems == (
-        f"mcp target 'deploy' is malformed: host {host.lower()!r} must be an ASCII DNS host name or an IP address; "
+        f"mcp target 'deploy' is malformed: host {host.lower()!r} must be an ASCII DNS host name or an IP address "
+        "other than an IPv4-mapped IPv6 address; "
         "a name ending in a number is read as an IPv4 address",
     )
 
@@ -1341,7 +1356,8 @@ def test_a_target_host_that_ends_in_a_number_is_refused(host):
 def test_a_cleartext_target_to_an_integer_ipv4_host_is_refused(host):
     problems = problems_for_target({"host": f"http://{host}:8080/mcp"}, EXPECTED)
     assert problems == (
-        f"mcp target 'deploy' is malformed: host {host!r} must be an ASCII DNS host name or an IP address; "
+        f"mcp target 'deploy' is malformed: host {host!r} must be an ASCII DNS host name or an IP address "
+        "other than an IPv4-mapped IPv6 address; "
         "a name ending in a number is read as an IPv4 address",
     )
 
