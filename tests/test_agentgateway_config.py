@@ -1271,6 +1271,10 @@ def test_an_entry_equal_to_a_catalog_target_origin_is_refused():
         "localhost",
         "mcp.localhost",
         "localhost.localdomain",
+        "localhost4",
+        "localhost4.localdomain4",
+        "localhost6",
+        "localhost6.localdomain6",
         "ip6-localhost",
         "ip6-loopback",
         "[::1]",
@@ -1289,12 +1293,13 @@ def test_two_services_on_one_loopback_listener_are_refused(alias):
     )
 
 
-def test_an_entry_on_a_catalog_target_loopback_listener_is_refused():
+@pytest.mark.parametrize("alias", ["localhost", "localhost6", "localhost6.localdomain6", "0.0.0.0"])
+def test_an_entry_on_a_catalog_target_loopback_listener_is_refused(alias):
     config, fields = two_services("http://[::1]:9090/mcp", catalog=frozenset({"copy"}))
-    config["mcp"]["targets"][0]["mcp"]["host"] = "https://localhost:9090/mcp"
-    upstreams = {"deploy": UpstreamOrigin("localhost", 9090)}
+    config["mcp"]["targets"][0]["mcp"]["host"] = f"https://{alias}:9090/mcp"
+    upstreams = {"deploy": UpstreamOrigin(alias, 9090)}
     assert validate_gateway_config(config, GatewayExpectations(**{**fields, "upstreams": upstreams})) == (
-        "--upstream entry for 'deploy' is 'localhost:9090', the listener of catalog service 'copy'; "
+        f"--upstream entry for 'deploy' is '{alias}:9090', the listener of catalog service 'copy'; "
         "the custodian would release the service's credential to the effector",
     )
 

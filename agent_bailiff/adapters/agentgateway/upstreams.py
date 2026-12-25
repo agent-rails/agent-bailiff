@@ -12,7 +12,18 @@ PORT = re.compile(r"[1-9][0-9]{0,4}")
 MAX_PORT = 65535
 UPSTREAM_FLAG = "--upstream SERVICE=HOST:PORT"
 MAX_SHOWN_CHARS = 128
-LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+LOOPBACK_NAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "localhost4",
+        "localhost4.localdomain4",
+        "localhost6",
+        "localhost6.localdomain6",
+        "ip6-localhost",
+        "ip6-loopback",
+    }
+)
 NOT_A_HOST = "must be an ASCII DNS host name or an IP address other than an IPv4-mapped IPv6 address"
 
 
