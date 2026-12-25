@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
 import urllib.parse
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bailiff.adapters.agentgateway.processors import CLEARANCE_KEY
+from agent_bailiff.adapters.agentgateway.upstreams import canonical_host
 from agent_bailiff.chain_headers import CALL_HEADERS, REQUIRED_HEADERS, TRACEPARENT_HEADER
 from agent_bailiff.client.client import REFUSAL_REASONS
 from agent_bailiff.client.contract import PROTOCOL_HEADER, PROTOCOL_VERSION
@@ -58,9 +58,6 @@ PROTOCOL_POLICY_KEY = ("$.mcp.policies", "authorization")
 CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
 SESSION_LOG_FIELD = "agentgateway.session"
-HOST_LABEL = re.compile(r"(?!-)[a-z0-9_-]{1,63}(?<!-)")
-NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
-MAX_HOST_NAME = 253
 APPROVED_HOST_FLAGS = {"stack_hosts": "--stack-host", "upstream_hosts": "--upstream-host"}
 MAX_LISTED_KEYS = 10
 MAX_SHOWN_CHARS = 128
@@ -359,40 +356,17 @@ def _is_valid_target_path(path: object) -> bool:
 
 
 def _names_host(host: str, names: frozenset[str]) -> bool:
-    canonical = _canonical_host(host)
+    canonical = canonical_host(host)
     return canonical is not None and canonical in names
 
 
 def _approved_host(name: object, flag: str) -> str:
-    host = _canonical_host(name) if isinstance(name, str) else None
+    host = canonical_host(name) if isinstance(name, str) else None
     if host is None:
         raise ValueError(
             f"{flag} {_shown(name)} must be an ASCII DNS host name or an IP address, without a scheme, port or path; "
             "write an internationalized host in its IDNA form"
         )
-    return host
-
-
-def _canonical_host(text: str) -> str | None:
-    if not text.isascii():
-        return None
-    bracketed = text.startswith("[") and text.endswith("]")
-    host = text[1:-1] if bracketed else text.lower().removesuffix(".")
-    try:
-        address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
-    except ValueError:
-        address = None
-    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
-        return None
-    if bracketed:
-        return str(address) if isinstance(address, ipaddress.IPv6Address) else None
-    if address is not None:
-        return str(address)
-    labels = host.split(".")
-    if len(host) > MAX_HOST_NAME or not all(HOST_LABEL.fullmatch(label) for label in labels):
-        return None
-    if NUMERIC_LABEL.fullmatch(labels[-1]):
-        return None
     return host
 
 
