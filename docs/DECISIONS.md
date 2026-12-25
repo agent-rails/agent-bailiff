@@ -894,7 +894,7 @@ The victim loses calls in the stall arms with places and least-held slots in pla
 
 Decided 2026-12-25 under owner delegation (#331).
 
-check-config takes `--upstream SERVICE=HOST:PORT`, repeatable, in place of the pre-release `--upstream-host HOST`. Every gateway-bound service needs exactly one entry, and its target passes only when its canonical host and the port agentgateway dials equal the entry. PORT is always written. Two entries may not share a listener (`localhost`, names under `.localhost` and loopback addresses count as one per port), an entry may not be on a catalog target's listener, an IPv4-mapped IPv6 address is refused, and an entry for an unknown or catalog service is refused. `--stack-host` keeps only its private-CA meaning.
+check-config takes `--upstream SERVICE=HOST:PORT`, repeatable, in place of the pre-release `--upstream-host HOST`. Every gateway-bound service needs exactly one entry, and its target passes only when its canonical host and the port agentgateway dials equal the entry. PORT is always written. Two entries may not share a listener (`localhost`, `localhost.localdomain`, `ip6-localhost`, `ip6-loopback`, names under `.localhost`, loopback addresses and the unspecified addresses `0.0.0.0` and `::` count as one per port), an entry may not be on a catalog target's listener, an IPv4-mapped IPv6 address is refused, and an entry for an unknown or catalog service is refused. `--stack-host` keeps only its private-CA meaning.
 
 The custodian releases a credential binding only on a call the gateway routed to the binding's `target` service (`binding_mismatch` otherwise). The custodian processor passes the routed service, `service_names[0]` of the call, which the gateway sets from its routing; the agent picks a service only by calling a tool the gateway routes there and cannot set it apart from that routing. An effector binding is exempt: its target is a cluster label, and its release is a token signed over the catalog digest and credential id that only the effector holding the key redeems, so no secret leaves the custodian.
 
@@ -911,7 +911,7 @@ The port rule mirrors agentgateway v1.8.1 as measured on 2026-12-25: a URL dials
 ### Not goals
 
 - The scheme and path. An origin that routes by path can hand the header on, and an `http` and an `https` target to one loopback host and port pass the same entry; cleartext is already limited to loopback.
-- Name resolution: a name that resolves elsewhere, or two DNS names for one server, is not caught. Only the loopback names are folded.
+- Name resolution: a name that resolves elsewhere, or two DNS names for one server, is not caught. Only the loopback names listed above are folded; other hosts-file aliases are not. The fold is a deliberate restriction: separate sockets such as `127.0.0.1:8080` and `[::1]:8080` are refused as one listener.
 - A config edited or reloaded after the check ([#360](https://github.com/agent-rails/agent-bailiff/issues/360)). The release-time service check still holds then; the origin check does not.
 - A file form of the map. One flag per service suffices for the deployments in this repo.
 
