@@ -326,7 +326,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pins-${{ github.ref }}
+  group: pins-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
