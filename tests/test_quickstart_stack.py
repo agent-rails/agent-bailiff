@@ -452,19 +452,26 @@ def started(stack):
     host = Path(tempfile.mkdtemp(prefix="bailiff-ca-"))
     try:
         os.chmod(host, 0o755)
-        stack.compose("up", "--build", "--detach", "--wait", timeout=UP_TIMEOUT_SECONDS)
+        up = stack.run_result("up", "--build", "--detach", "--wait", timeout=UP_TIMEOUT_SECONDS)
+        if up.returncode != 0:
+            check = stack.run_result("logs", "--no-color", "upstream-check")
+            pytest.fail(f"up failed:\n{up.stdout}\n{up.stderr}\nupstream-check logs:\n{check.stdout}\n{check.stderr}")
         stack.gateway_ca = host / "ca.pem"
         stack.compose("cp", f"cert-watch:{b.INSTALL_CA}", str(stack.gateway_ca))
         yield stack
     finally:
-        subprocess.run(
-            ["docker", "compose", *stack.file_arguments(), "--profile", "*", "down", "--volumes", "--remove-orphans"],
-            env=stack.env,
-            capture_output=True,
-            timeout=RUN_TIMEOUT_SECONDS,
-            check=False,
-        )
+        down(stack)
         shutil.rmtree(host)
+
+
+def down(stack):
+    subprocess.run(
+        ["docker", "compose", *stack.file_arguments(), "--profile", "*", "down", "--volumes", "--remove-orphans"],
+        env=stack.env,
+        capture_output=True,
+        timeout=RUN_TIMEOUT_SECONDS,
+        check=False,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -489,6 +496,12 @@ def identity(container):
 def test_uid_matrix(stack):
     for service, (uid, gid, groups) in EXPECTED_IDENTITIES.items():
         assert identity(stack.container(service)) == {(uid, gid, frozenset(groups))}, service
+
+
+def test_the_upstream_check_passes_against_gitea_mcp_and_reruns(stack):
+    passed = "upstream: https://gitea-mcp-tls:8443/mcp lists every gitea route over 2026-07-28"
+    assert stack.compose("logs", "--no-color", "--no-log-prefix", "upstream-check").strip().splitlines() == [passed]
+    assert stack.compose("run", "--rm", "--no-deps", "upstream-check").strip().splitlines()[-1] == passed
 
 
 def test_every_volume_entry_has_its_expected_owner_and_mode(stack):

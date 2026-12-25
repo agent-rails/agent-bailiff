@@ -11,8 +11,12 @@
 - [GitHub sidecar certificate](#github-sidecar-certificate)
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
+- [MCP 2026-07-28](#mcp-2026-07-28)
+- [Echo breaker](#echo-breaker)
 - [Restart interval](#restart-interval)
 - [Upstream hosts](#upstream-hosts)
+- [In-flight byte share](#in-flight-byte-share)
+- [Per-tenant response admission](#per-tenant-response-admission)
 
 ## Result size caps
 
@@ -51,7 +55,7 @@ check-config now accepts a body limit in the gateway config, beside the access-l
 - The only accepted value is 2097152 (2 MiB). It is the value agentgateway v1.8.1 uses when the key is absent, so adding the key changes no behaviour.
 - A config without `http` still passes.
 - Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}`.
-- The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused with HTTP 413 and the text `request body too large`, before any processor runs.
+- The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused before any processor runs, with HTTP 403 `authorization failed` under the `authorization` rule of [MCP 2026-07-28](#mcp-2026-07-28) (HTTP 413 `request body too large` without it).
 
 ### Order
 
@@ -125,7 +129,7 @@ The custodian, `put-credential` and `check-credentials` add a nullable `exceptio
 ```console
 $ agent-bailiff custodian check-credentials --config /var/lib/bailiff/custodian/config.json
 {"credential_id": "notes-token", "problem": "credential cannot be redacted from results and has no accepted exception: ...", "target": "notes", "tenant": "quickstart"}
-agent-bailiff check-credentials: 1 would be refused at release; 3 stored
+agent-bailiff check-credentials: 1 would be refused at release (0 echo-tripped, 0 echo-retired); 3 stored
 ```
 
 Store each listed credential again with the new `put-credential`; the ones it refuses need a longer credential or `--accept-unredactable`. Run the check again until it exits 0. Exit 0 covers the stored credentials and the binding table only; the other release checks still run at release.
@@ -285,9 +289,47 @@ The custodian and its scan workers now exchange frames with a kind byte, and a w
 
 The custodian starts each worker from the installed package. If the package is replaced while the custodian runs, the next worker it starts speaks the new protocol, and every result sent to that worker is refused as `response_internal_error`. Restart the custodian after replacing the package. A container image replaced as a whole is not affected.
 
+## MCP 2026-07-28
+
+The client and the stdio proxy's gateway side now speak MCP 2026-07-28 only, with no `initialize` and no session (contract v2, [CLIENT.md](CLIENT.md#protocol)). check-config now requires this policy beside `mcpAuthorization`, and refuses a config without it:
+
+```json
+"authorization": {"rules": ["\"mcp-protocol-version\" in request.headers && request.headers[\"mcp-protocol-version\"] == \"2026-07-28\" && has(mcp.methodName) && !mcp.methodName.startsWith(\"notifications/\")"]}
+```
+
+agentgateway then answers with 403 every request without exactly one `mcp-protocol-version: 2026-07-28` header, every client notification and every message without a method, so a client from an earlier release can no longer reach the upstream. Decide now refuses `initialize` and `ping` with `method_refused`.
+
+### Order
+
+1. Check each upstream with `agent-bailiff routes probe` ([ADOPT.md](ADOPT.md#check-the-upstream)). An upstream that fails cannot serve calls after step 3.
+2. Upgrade every agent host's client and proxy. Against the pinned agentgateway v1.8.1, a 2026-07-28 `tools/call` reached the upstream once through a config without the rule (measured on 2026-12-23 by running `tests/test_agentgateway_e2e.py` with the rule removed; not pinned by a test).
+3. Upgrade agent-bailiff on the gateway host, add the `authorization` policy to `gateway.json` and restart the gateway.
+
+An earlier release refuses the `authorization` key, so the new config needs the new check-config. The quickstart template and `examples/live-run` already carry the policy, and the quickstart runs the probe as `upstream-check` on `up`.
+
+### Rollback
+
+Remove the `authorization` policy, then install the earlier release. Clients from the earlier release run the legacy handshake again, and agentgateway again sends its own `initialize` upstream ahead of their calls.
+
+## Echo breaker
+
+The custodian now refuses releases of a credential after one of its results echoed it (D31 in [DECISIONS.md](DECISIONS.md)). It is always on, with no config key. The agent sees `release_refused`; the docket entry carries the new reason `echo_breaker_open`.
+
+- The first start after upgrading writes the `echo_trips` and `echoed_secrets` tables, and the `echoed_secrets_by_tenant` index, into the claims database; each open adds any of them that is missing. A claims database the custodian cannot write stops it at start with an error that names the file; make it writable first.
+- An echo also burns the secret for its tenant: the `echoed_secrets` record refuses that secret under any credential of the tenant, as the new reason `echoed_secret_retired`, and no reset or command removes it. Rotation at the provider is the only remedy, so a secret the provider cannot rotate cannot be bound again in that tenant.
+- Before upgrading, search the docket for `credential_echo` alerts. Each credential named there trips on its next echo. Move an upstream that echoes its credential by design off bailiff credentials first ([ADOPT.md](ADOPT.md#requirements)).
+- A trip also trips every other credential of the tenant that holds the same secret.
+- After a trip, rotate the credential at the provider, then store the new secret with `custodian put-credential`. The next release clears the trip and records `reset/echo_breaker_reset`. `put-credential` refuses the echoed secret while its trip is live. It now opens the custodian's claims database read-write, so run it as the custodian's uid, which must own that file and its directory; run against a claims database the upgraded custodian has not opened yet, it creates the new tables in it. A row stored again with the same secret by other means keeps the trip and logs `re-stored the echoed secret`. Storing a different secret does not prove the old one was revoked at the provider; revoke it there. [AGENTGATEWAY.md](AGENTGATEWAY.md#echo-breaker) has the runbook.
+- `custodian check-credentials` lists the tripped credentials, and the stored credentials whose secret an echoed-secret record retires, and exits 1. It is the source of truth: a trip alert's parent entry can be missing if the echo alert was not written.
+- If the claims database cannot be written when a credential trips, every credential release is refused as `claims_unavailable` until it can. If the trip or record cannot be sealed, such as when the key encryption key backend fails, every release of that secret in the tenant is refused as `echo_breaker_open` until it can, and the ERROR log says `was not written`. A restart before either write succeeds loses the trip and the record; the ERROR log names the operation. `put-credential` cannot see that in-memory hold, so do not store secrets for that tenant until the write succeeds. A durable record of a failed write is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+- Replacing the key encryption key does not wrap the trip or record keys again. Every trip then reads `echo trip cannot be verified` and keeps refusing, every credential release of a tenant with an echoed-secret record is refused as `echo_breaker_open`, and `put-credential` refuses every secret of those tenants. After rotating at the provider, stop the custodian, delete the rows from `echo_trips` and `echoed_secrets` as the custodian's uid, and start it again. The docket does not record the delete; note it in your change record.
+
+### Rollback
+
+The earlier release ignores the `echo_trips` and `echoed_secrets` tables, so installing it turns enforcement off: a tripped credential is released again and its upstream can reflect it again. Stop the bindings `check-credentials` lists before downgrading, or accept that gap. No data migration is needed. After upgrading again, a trip whose stored secret changed meanwhile clears at the next release; a trip of the same secret stays, and every echoed-secret record still refuses its secret.
 ## Restart interval
 
-The release webhook's pins now require `restart_min_interval_seconds`, an integer from 12 to 86400, and the webhook refuses a Bailiff restart of a Deployment restarted within that many seconds ([RELEASE_WEBHOOK.md](RELEASE_WEBHOOK.md#restart-interval), D32). There is no default. Pins without the key are refused: `agent-bailiff-webhook manifests` exits 2 with a usage error, and `serve` exits at start, so a webhook pod given the old pins crash-loops. Choose a value above the normal rollout time of the Deployments Bailiff restarts; `examples/live-run` uses 300.
+The release webhook's pins now require `restart_min_interval_seconds`, an integer from 12 to 86400, and the webhook refuses a Bailiff restart of a Deployment restarted within that many seconds ([RELEASE_WEBHOOK.md](RELEASE_WEBHOOK.md#restart-interval), D33). There is no default. Pins without the key are refused: `agent-bailiff-webhook manifests` exits 2 with a usage error, and `serve` exits at start, so a webhook pod given the old pins crash-loops. Choose a value above the normal rollout time of the Deployments Bailiff restarts; `examples/live-run` uses 300.
 
 The generated pod template now carries `bailiff.dev/pins-digest`, the SHA-256 of the ConfigMap's `webhook.json`, so a pins change rolls the webhook pods. `agent-bailiff-webhook audit` now also compares the Deployment's `bailiff.dev/*` pod-template annotations with the generated ones, so a Deployment left on older pins is reported.
 
@@ -356,3 +398,48 @@ check-config compares the host only. It does not check the port or the path, and
 ### Rollback
 
 An earlier release refuses `--upstream-host` as an unrecognized argument and exits 2. Drop every `--upstream-host` from check-config calls before rolling back. In the quickstart, the earlier `compose.yaml` does not pass it, and `BAILIFF_UPSTREAM_HOST` in `.env` is then unused.
+
+## In-flight byte share
+
+Each tenant now gets a share of `inflight_max_bytes`, the bound on the credential header bytes the custodian holds for releases whose result has not returned:
+
+```text
+share = inflight_max_bytes x inflight_per_tenant // inflight_max
+```
+
+At the defaults (8 MiB, 512, 4096) the share is 1 MiB (1,048,576 bytes). A release that would take its tenant's held header bytes over the share is refused as `inflight_full` before the upstream acts, as a full entry count already was. Before, only the global `inflight_max_bytes` applied, so one tenant with large credentials could fill it and refuse every other tenant's releases. No config key is added or renamed.
+
+- A config sized as [ADOPT.md](ADOPT.md#sizing-the-in-flight-bounds) asks, with `inflight_max_bytes` at least `inflight_max` x the largest header value, sees no change: the share holds `inflight_per_tenant` of the largest values, so the entry count binds first.
+- A smaller `inflight_max_bytes` now refuses a tenant at its share. At the defaults, a tenant whose header values are 16 KiB holds 64 releases at once, not 512.
+- An effector binding's release holds the signed release token, up to 16,384 bytes, against the share. A share under 16 KiB refuses the largest tokens.
+- If the share is 0 (`inflight_max_bytes` x `inflight_per_tenant` < `inflight_max`), every release would be refused, so the custodian refuses to start with `the per-tenant in-flight byte share (...) is 0`. Such a config started on an earlier release, which had no share; raise `inflight_max_bytes` or `inflight_per_tenant` before upgrading. A share of 1 byte or more starts as before, including one under 64 KiB: credentials longer than the share are caught by `put-credential` and `check-credentials`, not at start. The custodian warns at start when the share is not below `inflight_max_bytes` (`inflight_per_tenant` >= `inflight_max`), which leaves no byte isolation between tenants.
+
+- `put-credential` refuses a credential longer than the share, naming `inflight_max_bytes`, `inflight_per_tenant` and `inflight_max`, and stores nothing. `check-credentials` reports a stored credential longer than the share as `secret exceeds per-tenant in-flight share (N bytes)`.
+
+The custodian does not check stored credentials against the share at start: a credential over it starts without a warning, and every release of it is refused `inflight_full`. Before upgrading, run `agent-bailiff custodian check-credentials --config PATH` with the new release against your custodian config, and raise `inflight_max_bytes` or `inflight_per_tenant` if it reports a credential over the share. Before any later change that lowers the share (a lower `inflight_max_bytes` or `inflight_per_tenant`, or a higher `inflight_max`), run `check-credentials --config` against the changed config and fix what it reports before you restart the custodian with it.
+
+### Rollback
+
+An earlier release has no per-tenant byte share and applies only the global `inflight_max_bytes`. The config needs no change either way.
+
+## Per-tenant response admission
+
+The redactor's 16 admission places are now shared by tenant. Each tenant has a share of 16 // `response_workers` places and may hold more only while a reserve of two shares stays free ([AGENTGATEWAY.md](AGENTGATEWAY.md#processor-sockets)). No config key is added or renamed.
+
+| `response_workers` | share | reserve | most places one tenant holds |
+| --- | --- | --- | --- |
+| 1 | 16 | 16 | 16 |
+| 2 | 8 | 16 | 8 |
+| 4 (default) | 4 | 8 | 8 |
+| 5 | 3 | 6 | 10 |
+| 8 | 2 | 4 | 12 |
+| 16 | 1 | 2 | 14 |
+
+- Before, one tenant could hold all 16 places. Now a tenant past its limit is refused with `RESOURCE_EXHAUSTED` and the detail `response check limit for the tenant reached` while other places are free, after the upstream acted. The agent sees the same JSON-RPC `-32603` as for any other shed, and the client reports `OutcomeUnknown`.
+- A deployment with one tenant that runs more than the last column's checks at once now sheds them. At the default 4 workers a lone tenant's 9th concurrent check is shed while 8 of the 16 places are free. The shed happens after the upstream acted, so the agent sees `-32603` for a call whose effect may have happened. Raising `response_workers` to 5, 8 or 16 raises the ceiling to 10, 12 or 14, within the memory budget in [Scan worker processes](AGENTGATEWAY.md#scan-worker-processes); 2 workers keep it at 8. Spreading the load across tenants also changes it, since each tenant has its own share.
+- The custodian logs these sheds in a new warning, at most once every 10 seconds, that starts `shed N response checks of tenants over their share` and names up to five tenants with their counts, from the first 16 tenants shed since the last warning; later tenants' sheds are counted together. The warning for a full limit is unchanged.
+- At `response_workers` 1 nothing changes, and the start warning now says tenants are not isolated.
+
+### Rollback
+
+An earlier release shares the 16 places among all tenants. Nothing on disk or in the config changes.

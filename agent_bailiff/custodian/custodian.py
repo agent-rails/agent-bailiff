@@ -14,20 +14,22 @@ from agent_warrant.resolver import IssuerResolver
 from agent_warrant.task_root import TaskRoot
 from agent_warrant.trust import IssuerTrustPolicy
 
+from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.bindings import Binding, BindingTable, CredentialBinding, EffectorBinding
-from agent_bailiff.custodian.claims import ClaimsStore, ClaimsUnavailable
+from agent_bailiff.custodian.claims import ClaimsStore, ClaimsUnavailable, EchoedSecretRecord, EchoTrip, StoreKey
 from agent_bailiff.custodian.config import CustodianConfig
 from agent_bailiff.custodian.echo import (
     MAX_RESULT_BYTES,
     BadTable,
     Oversize,
     UnreadableResult,
+    forms_intersect,
     has_echo,
     needles,
     redaction_problem,
     splice,
 )
-from agent_bailiff.custodian.inflight import InflightFull, InflightRelease, InflightReleases
+from agent_bailiff.custodian.inflight import CredentialKey, InflightFull, InflightRelease, InflightReleases
 from agent_bailiff.custodian.inflight import Reservation as InflightReservation
 from agent_bailiff.custodian.ratelimit import TaskRateLimiter
 from agent_bailiff.custodian.release import RELEASE_HEADER, ReleaseSigner, ReleaseTooLarge
@@ -37,6 +39,9 @@ from agent_bailiff.custodian.store import (
     CredentialStore,
     CredentialStoreBusy,
     CredentialUnavailable,
+    OpenedSecret,
+    TripSeal,
+    TripSealInvalid,
     header_value,
 )
 from agent_bailiff.decide.clearance import Clearance, decode_clearance, verify_clearance
@@ -59,7 +64,9 @@ CLEARANCE_REFUSALS = {
     "expired": "clearance_expired",
     "not_yet_valid": "clearance_not_yet_valid",
 }
-ONCE_REFUSALS = frozenset({"already_issued", "task_denied", "chain_refused"})
+ONCE_REFUSALS = frozenset(
+    {"already_issued", "task_denied", "chain_refused", "echo_breaker_open", "echoed_secret_retired"}
+)
 RESPONSE_REASONS = frozenset(
     {
         "response_unmatched",
@@ -72,6 +79,9 @@ RESPONSE_REASONS = frozenset(
 MAX_RECORDED_REFUSALS = 65536
 UNMATCHED_RECORD_LIMIT = 4
 UNMATCHED_LOG_INTERVAL_NS = 10_000_000_000
+TRIP_LOG_IDS = 10
+MAX_HOLDS_PER_TENANT = 256
+MAX_ECHOED_SECRETS_PER_TENANT = 1024
 REFUSAL_ENTRY = "docket entry for custodian refusal (tenant %r, task %r, op %r, reason %s)"
 
 logger = logging.getLogger(__name__)
@@ -106,6 +116,31 @@ class Refused:
 
 
 ReleaseResult = Released | Refused
+
+
+@dataclass
+class _Hold:
+    credential: CredentialKey
+    alert_id: str
+    tripped_at: int
+    echoes: int = 1
+
+
+@dataclass
+class _Tripped:
+    sample: list[StoreKey] = field(default_factory=list)
+    count: int = 0
+
+    def add(self, keys: tuple[StoreKey, ...]) -> None:
+        self.sample.extend(keys[: TRIP_LOG_IDS - len(self.sample)])
+        self.count += len(keys)
+
+
+@dataclass
+class _BurnedSecrets:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    last_id: int = 0
+    opened: list[tuple[int, OpenedSecret]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -145,6 +180,10 @@ class _ChainRefused(_Refusal):
         self.clearance = clearance
         self.token = token
         self.library_reason = library_reason
+
+
+class _EchoedSecretsFull(Exception):
+    pass
 
 
 class _UnacknowledgedRelease(_Refusal):
@@ -197,6 +236,18 @@ class Custodian:
         self._refusals_lock = threading.Lock()
         self._unmatched_gate = threading.BoundedSemaphore(UNMATCHED_RECORD_LIMIT)
         self._unmatched_skipped = ReportedCount(monotonic_ns, UNMATCHED_LOG_INTERVAL_NS)
+        self._echo_scanned: dict[tuple[str, str, str, bytes], None] = {}
+        self._echo_lock = threading.Lock()
+        self._breaker_locks: dict[StoreKey, threading.Lock] = {}
+        self._resets_recorded: dict[StoreKey, frozenset[bytes]] = {}
+        self._holds: dict[str, dict[str, _Hold]] = {}
+        self._blocked: set[str] = set()
+        self._holds_lock = threading.Lock()
+        self._tenant_locks: dict[str, threading.Lock] = {}
+        self._tenant_locks_lock = threading.Lock()
+        self._secrets_checked: dict[StoreKey, tuple[bytes, int, bool]] = {}
+        self._secrets_checked_lock = threading.Lock()
+        self._burned: dict[str, _BurnedSecrets] = {}
         logger.info("custodian %s effective scope_v1_cutoff=%d", config.custodian_id, config.scope_v1_cutoff)
 
     def release(self, clearance_token: object, request: object, now: int) -> ReleaseResult:
@@ -276,7 +327,7 @@ class Custodian:
         logger.error(
             "redacted %d echoes of the released credential from the call result for op %s", redaction.hits, op_id
         )
-        self._alert_echo(release, now)
+        self._trip_echo_breaker(release, uuid.uuid4().hex, now)
         return ResponseChecked(redaction.result)
 
     def _refuse_response(self, release: InflightRelease, reason: str, now: int) -> ResponseRefused:
@@ -330,10 +381,332 @@ class Custodian:
             return None
         return clearance
 
-    def _alert_echo(self, release: InflightRelease, now: int) -> None:
+    def _trip_echo_breaker(self, release: InflightRelease, alert_id: str, now: int) -> None:
+        credential = release.credential
+        if credential is None:
+            self._alert_echo(release, alert_id, now)
+            return
+        held = self._take_hold(credential, release.header_value, alert_id, now)
+        tripped = _Tripped()
+        committed, secret = self._trip_own_echo(credential, release.header_value, alert_id, now, release, tripped)
+        if not (committed or held):
+            self._block_tenant(credential.tenant)
+        if committed:
+            self._trip_same_secret_rows(release, credential, alert_id, now, secret, tripped)
+        self._alert_echo(release, alert_id, now)
+        self._alert_echo_trips(release, tripped, alert_id, now)
+
+    def _trip_own_echo(
+        self,
+        credential: CredentialKey,
+        released: str,
+        alert_id: str,
+        now: int,
+        release: InflightRelease,
+        tripped: _Tripped,
+    ) -> tuple[bool, EchoedSecretRecord | None]:
+        op_id = release.entry.op_id
+        committed = False
+        try:
+            with self._tenant_lock(credential.tenant):
+                keys, secret = self._commit_echo(credential, released, alert_id, now)
+            committed = True
+            tripped.add(keys)
+            return True, secret
+        except ClaimsUnavailable:
+            logger.error(
+                "echo trip for op %s held pending; credential releases are refused until the claims database is "
+                "written",
+                op_id,
+            )
+        except Exception:
+            logger.exception(
+                "echo trip for credential %r for target %r of tenant %r after op %s was not written; releases of its "
+                "secret in the tenant are refused until it is",
+                credential.credential_id,
+                credential.target,
+                credential.tenant,
+                op_id,
+            )
+        finally:
+            self._finish_hold(credential.tenant, released, committed)
+        tripped.add((credential.store_key,))
+        return False, None
+
+    def _commit_echo(
+        self, credential: CredentialKey, value: str, alert_id: str, now: int
+    ) -> tuple[tuple[StoreKey, ...], EchoedSecretRecord | None]:
+        secret = self._new_echoed_secret(credential.tenant, value, alert_id, now)
+        trips = self._own_echo_trip(credential, value, alert_id, now)
+        if not trips and secret is None:
+            return (), None
+        self._claims.trip_echoes(trips, secret)
+        return tuple(trip.store_key for trip in trips), secret
+
+    def _take_hold(self, credential: CredentialKey, value: str, alert_id: str, now: int) -> bool:
+        with self._holds_lock:
+            held = self._holds.setdefault(credential.tenant, {})
+            hold = held.get(value)
+            if hold is not None:
+                hold.echoes += 1
+                return True
+            if len(held) >= MAX_HOLDS_PER_TENANT:
+                return False
+            held[value] = _Hold(credential, alert_id, now)
+            return True
+
+    def _block_tenant(self, tenant: str) -> None:
+        with self._holds_lock:
+            if tenant in self._blocked:
+                return
+            self._blocked.add(tenant)
+        logger.error(
+            "tenant %r has %d unsealed echoes held; an echo past them was not held or written, so the tenant's "
+            "credential releases are refused until the custodian restarts",
+            tenant,
+            MAX_HOLDS_PER_TENANT,
+        )
+
+    def _finish_hold(self, tenant: str, value: str, committed: bool) -> None:
+        with self._holds_lock:
+            held = self._holds.get(tenant)
+            hold = None if held is None else held.get(value)
+            if held is None or hold is None:
+                return
+            if committed:
+                del held[value]
+            else:
+                hold.echoes = max(0, hold.echoes - 1)
+            if not held:
+                del self._holds[tenant]
+
+    def _settle_holds(self, tenant: str) -> None:
+        with self._holds_lock:
+            idle = tuple((value, hold) for value, hold in self._holds.get(tenant, {}).items() if not hold.echoes)
+        if not idle:
+            return
+        lock = self._tenant_lock(tenant)
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            for value, hold in idle:
+                self._settle_hold(value, hold)
+        finally:
+            lock.release()
+
+    def _settle_hold(self, value: str, hold: _Hold) -> None:
+        try:
+            self._commit_echo(hold.credential, value, hold.alert_id, hold.tripped_at)
+        except Exception:
+            logger.error(
+                "echo of tenant %r credential %r target %r is still not sealed; releases of its secret stay refused",
+                *hold.credential.store_key,
+                exc_info=True,
+            )
+            return
+        self._finish_hold(hold.credential.tenant, value, True)
+
+    def _refuse_held(self, tenant: str, value: str) -> None:
+        with self._holds_lock:
+            if tenant in self._blocked:
+                raise _Refusal("claims_unavailable")
+            held = tuple(self._holds.get(tenant, ()))
+        if any(forms_intersect(value, secret) for secret in held):
+            raise _Refusal("echo_breaker_open")
+
+    def _new_echoed_secret(self, tenant: str, value: str, alert_id: str, now: int) -> EchoedSecretRecord | None:
+        burned = self._burned_secrets(tenant)
+        if any(opened.covers(value) for _, opened in burned):
+            return None
+        if len(burned) >= MAX_ECHOED_SECRETS_PER_TENANT:
+            logger.error(
+                "tenant %r has %d echoed-secret records; a new echoed secret was not recorded, so it stays held and "
+                "its releases are refused",
+                tenant,
+                len(burned),
+            )
+            raise _EchoedSecretsFull(tenant)
+        return EchoedSecretRecord(tenant, self._store.seal_secret(tenant, value), now, alert_id)
+
+    def _burned_secrets(self, tenant: str) -> tuple[tuple[int, OpenedSecret], ...]:
+        with self._tenant_locks_lock:
+            burned = self._burned.setdefault(tenant, _BurnedSecrets())
+        with burned.lock:
+            for record in self._claims.echoed_secrets(tenant, burned.last_id):
+                try:
+                    opened = self._store.open_secret(tenant, record.seal)
+                except (BackendError, TripSealInvalid):
+                    logger.error(
+                        "echoed-secret record %d of tenant %r cannot be verified; the tenant's releases are refused",
+                        record.id,
+                        tenant,
+                        exc_info=True,
+                    )
+                    raise
+                burned.opened.append((record.id, opened))
+                burned.last_id = record.id
+            return tuple(burned.opened)
+
+    def _tenant_lock(self, tenant: str) -> threading.Lock:
+        with self._tenant_locks_lock:
+            return self._tenant_locks.setdefault(tenant, threading.Lock())
+
+    def _breaker_lock(self, key: StoreKey) -> threading.Lock:
+        with self._tenant_locks_lock:
+            return self._breaker_locks.setdefault(key, threading.Lock())
+
+    def _write_echo_trips(
+        self, trips: tuple[EchoTrip, ...], secret: EchoedSecretRecord | None, op_id: str | None
+    ) -> tuple[StoreKey, ...]:
+        if not trips and secret is None:
+            return ()
+        try:
+            flags = self._claims.trip_echoes(trips, secret)
+        except ClaimsUnavailable:
+            logger.error(
+                "echo trip for op %s held pending; credential releases are refused until the claims database is "
+                "written",
+                op_id,
+            )
+            return tuple(trip.store_key for trip in trips)
+        return tuple(trip.store_key for trip, flag in zip(trips, flags, strict=True) if flag)
+
+    def _own_echo_trip(self, credential: CredentialKey, released: str, alert_id: str, now: int) -> tuple[EchoTrip, ...]:
+        tenant, credential_id, target = credential.store_key
+        try:
+            current = self._store.current(tenant, credential_id, target)
+        except CredentialUnavailable:
+            logger.warning(
+                "stored credential %r for target %r of tenant %r could not be read after an echo; tripping the "
+                "released secret",
+                credential_id,
+                target,
+                tenant,
+            )
+            current = (credential.generation, released)
+        if current is None:
+            logger.warning(
+                "echoed credential %r for target %r of tenant %r is no longer stored; it was not tripped",
+                credential_id,
+                target,
+                tenant,
+            )
+            return ()
+        generation, value = current
+        if generation != credential.generation and not forms_intersect(value, released):
+            logger.warning(
+                "echo of a rotated credential %r for target %r of tenant %r; the stored secret differs, so it was "
+                "not tripped",
+                credential_id,
+                target,
+                tenant,
+            )
+            return ()
+        seal = self._store.seal_trip(tenant, credential_id, target, value)
+        return (EchoTrip(tenant, credential_id, target, generation, seal, now, alert_id),)
+
+    def _trip_same_secret_rows(
+        self,
+        release: InflightRelease,
+        credential: CredentialKey,
+        alert_id: str,
+        now: int,
+        secret: EchoedSecretRecord | None,
+        tripped: _Tripped,
+    ) -> None:
+        guard = (*credential.store_key, credential.generation)
+        if not self._mark_echo_scanned(guard):
+            return
+        after: tuple[str, str] | None = None
+        try:
+            while True:
+                found, after = self._store.same_secret_trips(
+                    credential.tenant, release.header_value, credential.store_key, after
+                )
+                trips = self._unchanged_echo_trips(credential.tenant, found, alert_id, now)
+                if trips:
+                    tripped.add(self._write_echo_trips(trips, secret, release.entry.op_id))
+                if after is None:
+                    return
+        except (CredentialUnavailable, BackendError):
+            logger.error(
+                "same-secret rows of tenant %r were not checked after the echo of credential %r for target %r; a "
+                "later echo checks them",
+                credential.tenant,
+                credential.credential_id,
+                credential.target,
+                exc_info=True,
+            )
+        except Exception:
+            logger.exception("same-secret trips for op %s failed with an internal error", release.entry.op_id)
+        self._forget_echo_scanned(guard)
+
+    def _unchanged_echo_trips(
+        self, tenant: str, found: tuple[tuple[StoreKey, bytes, TripSeal], ...], alert_id: str, now: int
+    ) -> tuple[EchoTrip, ...]:
+        if not found:
+            return ()
+        try:
+            generations = self._store.generations(key for key, _, _ in found)
+        except CredentialUnavailable:
+            logger.warning("same-secret rows of tenant %r were not read again before they were tripped", tenant)
+            generations = {key: generation for key, generation, _ in found}
+        trips = []
+        for key, generation, seal in found:
+            if generations.get(key) != generation:
+                logger.warning(
+                    "credential %r for target %r of tenant %r changed after it was found holding the echoed secret; "
+                    "it was not tripped",
+                    key[1],
+                    key[2],
+                    key[0],
+                )
+                continue
+            trips.append(EchoTrip(*key, generation, seal, now, alert_id))
+        return tuple(trips)
+
+    def _mark_echo_scanned(self, guard: tuple[str, str, str, bytes]) -> bool:
+        with self._echo_lock:
+            if guard in self._echo_scanned:
+                return False
+            if len(self._echo_scanned) >= self._config.inflight_max:
+                del self._echo_scanned[next(iter(self._echo_scanned))]
+            self._echo_scanned[guard] = None
+            return True
+
+    def _forget_echo_scanned(self, guard: tuple[str, str, str, bytes]) -> None:
+        with self._echo_lock:
+            self._echo_scanned.pop(guard, None)
+
+    def _alert_echo_trips(self, release: InflightRelease, tripped: _Tripped, alert_id: str, now: int) -> None:
+        if not tripped.count:
+            return
+        listed = ", ".join(f"credential {key[1]!r} for target {key[2]!r}" for key in tripped.sample)
+        unlisted = tripped.count - len(tripped.sample)
+        logger.error(
+            "echo breaker of tenant %r tripped after an echo in op %s for %s%s",
+            tripped.sample[0][0],
+            release.entry.op_id,
+            listed,
+            f" and {unlisted} more" if unlisted > 0 else "",
+        )
         alert = replace(
             release.entry,
             entry_id=uuid.uuid4().hex,
+            decision="alert",
+            reason="echo_breaker_tripped",
+            parent_entry=alert_id,
+            at=now,
+        )
+        try:
+            self._docket.append(alert)
+        except Exception:
+            logger.exception("echo breaker trip alert entry for op %s was not acknowledged", release.entry.op_id)
+
+    def _alert_echo(self, release: InflightRelease, alert_id: str, now: int) -> None:
+        alert = replace(
+            release.entry,
+            entry_id=alert_id,
             decision="alert",
             reason="credential_echo",
             parent_entry=release.release_entry_id,
@@ -380,7 +753,8 @@ class Custodian:
             self._trip_canary(clearance.tenant, clearance.task, entry, now)
             raise _Refusal("canary")
         self._precheck(clearance, now)
-        header_value, exceptions = self._decrypt(binding)
+        header_value, exceptions, generation = self._decrypt(binding)
+        self._check_echo_breaker(binding, header_value, generation, entry)
         if self._suspension.suspended is not False:
             raise _Refusal("suspended")
         _warn_unredactable(header_value)
@@ -401,7 +775,8 @@ class Custodian:
         except BaseException:
             self._inflight.discard(reservation)
             raise
-        self._inflight.commit(reservation, release_entry.entry_id, entry)
+        credential = CredentialKey(binding.tenant, binding.credential_id, binding.target, generation)
+        self._inflight.commit(reservation, release_entry.entry_id, entry, credential)
         return Released(binding.header_name, header_value, TIER, clearance.op_id, release_entry.entry_id)
 
     def _verify(self, clearance_token: object, request: object, now: int) -> _Verified:
@@ -481,7 +856,7 @@ class Custodian:
         except BaseException:
             self._inflight.discard(reservation)
             raise
-        self._inflight.commit(reservation, release_entry.entry_id, entry)
+        self._inflight.commit(reservation, release_entry.entry_id, entry, None)
         return Released(RELEASE_HEADER, token, EFFECTOR_TIER, clearance.op_id, release_entry.entry_id)
 
     def _binding(self, verified: _Verified) -> Binding:
@@ -596,7 +971,7 @@ class Custodian:
                 raise _Refusal(result)
             self._limiter.record(clearance.tenant, clearance.task, now)
 
-    def _decrypt(self, binding: CredentialBinding) -> tuple[str, tuple[str, ...]]:
+    def _decrypt(self, binding: CredentialBinding) -> tuple[str, tuple[str, ...], bytes]:
         try:
             stored = self._store.get(binding.tenant, binding.credential_id, binding.target)
         except CredentialStoreBusy:
@@ -615,7 +990,85 @@ class Custodian:
                 problem,
             )
             raise _Refusal("credential_unredactable")
-        return value, tuple(sorted(stored.exceptions))
+        return value, tuple(sorted(stored.exceptions)), stored.generation
+
+    def _check_echo_breaker(self, binding: CredentialBinding, value: str, generation: bytes, entry: Entry) -> None:
+        key = (binding.tenant, binding.credential_id, binding.target)
+        try:
+            self._claims.flush_pending()
+            self._settle_holds(binding.tenant)
+            self._refuse_held(binding.tenant, value)
+            if not self._claims.echo_trips_of(*key):
+                self._check_echoed_secrets(key, value, generation)
+                return
+            with self._breaker_lock(key):
+                trips = self._claims.echo_trips_of(*key)
+                if trips:
+                    self._refuse_an_open_breaker(key, value, generation, trips)
+                self._check_echoed_secrets(key, value, generation)
+                if trips:
+                    self._reset_echo_breaker(key, entry, trips)
+        except ClaimsUnavailable:
+            raise _Refusal("claims_unavailable") from None
+
+    def _check_echoed_secrets(self, key: StoreKey, value: str, generation: bytes) -> None:
+        tenant = key[0]
+        with self._secrets_checked_lock:
+            checked = self._secrets_checked.get(key)
+        after = 0
+        if checked is not None and checked[0] == generation:
+            if checked[2]:
+                raise _Refusal("echoed_secret_retired")
+            after = checked[1]
+        try:
+            burned = self._burned_secrets(tenant)
+        except (BackendError, TripSealInvalid):
+            raise _Refusal("echo_breaker_open") from None
+        for record_id, opened in burned:
+            if record_id > after and opened.matches(value):
+                self._mark_secrets_checked(key, (generation, record_id, True))
+                logger.error(
+                    "tenant %r credential %r target %r holds a secret an upstream echoed; rotate it at the provider "
+                    "and store a new secret",
+                    *key,
+                )
+                raise _Refusal("echoed_secret_retired")
+        self._mark_secrets_checked(key, (generation, burned[-1][0] if burned else after, False))
+
+    def _mark_secrets_checked(self, key: StoreKey, checked: tuple[bytes, int, bool]) -> None:
+        with self._secrets_checked_lock:
+            self._secrets_checked[key] = checked
+
+    def _refuse_an_open_breaker(
+        self, key: StoreKey, value: str, generation: bytes, trips: tuple[EchoTrip, ...]
+    ) -> None:
+        if any(trip.generation == generation for trip in trips):
+            raise _Refusal("echo_breaker_open")
+        for trip in trips:
+            try:
+                same_secret = self._store.matches_trip(*key, value, trip.seal)
+            except (BackendError, TripSealInvalid):
+                logger.error("echo trip for tenant %r credential %r target %r cannot be verified", *key, exc_info=True)
+                raise _Refusal("echo_breaker_open") from None
+            if same_secret:
+                if self._claims.retag_echo_trip(*key, trip.generation, generation):
+                    logger.error(
+                        "tenant %r credential %r target %r re-stored the echoed secret; its releases stay refused",
+                        *key,
+                    )
+                raise _Refusal("echo_breaker_open")
+
+    def _reset_echo_breaker(self, key: StoreKey, entry: Entry, trips: tuple[EchoTrip, ...]) -> None:
+        generations = frozenset(trip.generation for trip in trips)
+        if self._resets_recorded.get(key) != generations:
+            self._record_echo_reset(key, entry)
+            self._resets_recorded[key] = generations
+        self._claims.clear_echo_trips(*key, generations)
+        del self._resets_recorded[key]
+
+    def _record_echo_reset(self, key: StoreKey, entry: Entry) -> None:
+        logger.warning("echo breaker reset for tenant %r credential %r target %r: a different secret is stored", *key)
+        self._record(replace(entry, entry_id=uuid.uuid4().hex, decision="reset", reason="echo_breaker_reset"))
 
     def _record_refusal(self, clearance: Clearance, entry: Entry, reason: str, started: int) -> None:
         key = (clearance.tenant, clearance.task, clearance.op_id, reason)

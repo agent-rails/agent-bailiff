@@ -16,11 +16,24 @@ class InflightFull(Exception):
 
 
 @dataclass(frozen=True)
+class CredentialKey:
+    tenant: str
+    credential_id: str
+    target: str
+    generation: bytes = field(repr=False)
+
+    @property
+    def store_key(self) -> tuple[str, str, str]:
+        return self.tenant, self.credential_id, self.target
+
+
+@dataclass(frozen=True)
 class InflightRelease:
     header_value: str = field(repr=False)
     tenant: str
     release_entry_id: str
     entry: Entry
+    credential: CredentialKey | None
     expires_at: int
 
 
@@ -30,6 +43,12 @@ class Reservation:
     tenant: str
     header_value: str = field(repr=False)
     size: int
+
+
+@dataclass
+class _TenantUse:
+    entries: int = 0
+    bytes: int = 0
 
 
 @dataclass
@@ -60,11 +79,12 @@ class InflightReleases:
         self._max_entries = max_entries
         self._max_bytes = max_bytes
         self._per_tenant = per_tenant
+        self._tenant_bytes = tenant_byte_share(max_bytes, per_tenant, max_entries)
         self._ttl_ns = ttl_ns
         self._monotonic_ns = monotonic_ns
         self._slots: dict[str, _Slot] = {}
         self._expiry: dict[str, int] = {}
-        self._tenants: dict[str, int] = {}
+        self._tenants: dict[str, _TenantUse] = {}
         self._bytes = 0
         self._lock = threading.Lock()
 
@@ -76,21 +96,28 @@ class InflightReleases:
                 raise ValueError("release key is already in flight")
             if len(self._slots) >= self._max_entries or self._bytes + size > self._max_bytes:
                 raise InflightFull("in-flight release map is full")
-            if self._tenants.get(tenant, 0) >= self._per_tenant:
+            use = self._tenants.get(tenant) or _TenantUse()
+            if use.entries >= self._per_tenant:
                 raise InflightFull("in-flight release quota for the tenant is full")
+            if use.bytes + size > self._tenant_bytes:
+                raise InflightFull("in-flight release byte share for the tenant is full")
             reservation = Reservation(key, tenant, header_value, size)
             self._slots[key] = _Slot(reservation)
-            self._tenants[tenant] = self._tenants.get(tenant, 0) + 1
+            use.entries += 1
+            use.bytes += size
+            self._tenants[tenant] = use
             self._bytes += size
         _warn_expired(expired)
         return reservation
 
-    def commit(self, reservation: Reservation, release_entry_id: str, entry: Entry) -> None:
+    def commit(
+        self, reservation: Reservation, release_entry_id: str, entry: Entry, credential: CredentialKey | None
+    ) -> None:
         with self._lock:
             slot = self._pending(reservation)
             expires_at = self._monotonic_ns() + self._ttl_ns
             slot.release = InflightRelease(
-                reservation.header_value, reservation.tenant, release_entry_id, entry, expires_at
+                reservation.header_value, reservation.tenant, release_entry_id, entry, credential, expires_at
             )
             self._expiry[reservation.key] = expires_at
 
@@ -144,11 +171,15 @@ class InflightReleases:
         reservation = self._slots.pop(key).reservation
         self._expiry.pop(key, None)
         self._bytes -= reservation.size
-        remaining = self._tenants[reservation.tenant] - 1
-        if remaining:
-            self._tenants[reservation.tenant] = remaining
-        else:
+        use = self._tenants[reservation.tenant]
+        use.entries -= 1
+        use.bytes -= reservation.size
+        if not use.entries:
             del self._tenants[reservation.tenant]
+
+
+def tenant_byte_share(max_bytes: int, per_tenant: int, max_entries: int) -> int:
+    return max_bytes * per_tenant // max_entries
 
 
 def _warn_expired(expired: int) -> None:

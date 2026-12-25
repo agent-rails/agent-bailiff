@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Protocol
 
 from google.protobuf import struct_pb2
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
-from agent_bailiff.adapters.agentgateway.calls import TOOLS_CALL, CallRefused, read_call
+from agent_bailiff.adapters.agentgateway.calls import TOOLS_CALL, CallRefused, read_call, read_routed_call
 from agent_bailiff.adapters.agentgateway.server import ClaimResult
 from agent_bailiff.chain_headers import (
     LEAF_PROOF_HEADER,
@@ -35,7 +35,7 @@ from agent_bailiff.routes import ToolRoutes
 CLEARANCE_KEY = "clearance"
 RELEASE_REFUSED = "release_refused"
 METHOD_REFUSED = "method_refused"
-SESSION_METHODS = frozenset({"initialize", "ping", "tools/list"})
+LISTING_METHODS = frozenset({"tools/list"})
 AGENT_CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", RELEASE_HEADER})
 CHAIN_HEADERS = frozenset({LEAF_PROOF_HEADER, LINKS_HEADER, NONCE_HEADER, TASK_ROOT_HEADER})
 UPSTREAM_HEADERS = frozenset({"accept", "content-type", "mcp-protocol-version", TRACEPARENT_HEADER, "tracestate"})
@@ -77,7 +77,7 @@ class DecideProcessor:
             return refuse("internal_error")
 
     def _check(self, message: ext_mcp_pb2.McpRequest) -> ext_mcp_pb2.McpRequestResult:
-        if message.method in SESSION_METHODS:
+        if message.method in LISTING_METHODS:
             return passed()
         if message.method != TOOLS_CALL:
             logger.warning("decide processor refused a method outside the allowlist: %r", message.method[:64])
@@ -126,26 +126,35 @@ class CustodianProcessor:
             logger.warning("custodian processor refused a call without a clearance in the metadata context")
             return refuse("clearance_missing")
         try:
-            request = read_call(message, self._routes)
+            route, request = read_routed_call(message, self._routes)
         except CallRefused as refusal:
             logger.warning("custodian processor refused an unreadable call: %s", refusal.reason)
             return refuse(refusal.reason)
+        try:
+            params = [
+                ext_mcp_pb2.McpHeader(key=name, value=value.encode("ascii"))
+                for name, value in route.param_header_values(request.args)
+            ]
+        except ValueError:
+            logger.error("custodian processor refused a call whose header arguments the route did not check")
+            return refuse("internal_error")
         result = self._custodian.release(clearance, request, self._clock())
         if not isinstance(result, Released):
             logger.warning("custodian processor refused a release: %s", result.reason)
             return refuse(RELEASE_REFUSED)
         released = ext_mcp_pb2.McpHeader(key=result.header_name, value=result.header_value.encode("ascii"))
-        return self._passed_without(message, frozenset({result.header_name.lower()}), released)
+        kept = frozenset({result.header_name.lower()} | {header.key for header in params})
+        return self._passed_without(message, kept, [released, *params])
 
     def _passed_without(
         self,
         message: ext_mcp_pb2.McpRequest,
         kept: frozenset[str],
-        released: ext_mcp_pb2.McpHeader | None = None,
+        released: Sequence[ext_mcp_pb2.McpHeader] = (),
     ) -> ext_mcp_pb2.McpRequestResult:
         seen = {header.key.lower() for header in message.headers if not header.key.startswith(":")}
         mutation = ext_mcp_pb2.HeaderMutation(
-            set=[released] if released is not None else [],
+            set=released,
             remove=sorted((self._stripped | seen) - UPSTREAM_HEADERS - kept),
         )
         return ext_mcp_pb2.McpRequestResult(**{"pass": ext_mcp_pb2.Pass()}, header_mutation=mutation)
