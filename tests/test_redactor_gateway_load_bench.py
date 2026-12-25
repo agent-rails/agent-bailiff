@@ -16,6 +16,7 @@ import pytest
 import test_agentgateway_e2e
 import test_custodian
 from agent_warrant.trust import IssuerAllowance, IssuerTrustPolicy, TenantAllowance
+from agentgateway_expectations import expectations_for
 from test_agentgateway_config import gateway_config
 from test_agentgateway_e2e import CREDENTIAL_HEADERS, Gateway, free_ports
 from test_custodian import CUSTODIAN_BINDINGS, DECIDE_BINDINGS, DEPLOY_SECRET, NOW
@@ -37,7 +38,7 @@ from test_redactor_load_bench import make_result as make_document
 
 from agent_bailiff.adapters.agentgateway import server as server_module
 from agent_bailiff.adapters.agentgateway.calls import TOOLS_CALL
-from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
+from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_config
 from agent_bailiff.adapters.agentgateway.processors import (
     CLEARANCE_KEY,
     CustodianProcessor,
@@ -1057,13 +1058,13 @@ def test_redactor_load_through_agentgateway(binary, workdir, private, make_decid
             "statsAddr": f"127.0.0.1:{stats}",
             "readinessAddr": f"127.0.0.1:{readiness}",
         }
-        expected = GatewayExpectations(
+        expected = expectations_for(
+            upstream_url,
             sockets["decide"],
             sockets["custodian"],
             sockets["redactor"],
             ROUTES.services,
             frozenset({"Authorization"}),
-            upstream_hosts=frozenset({"127.0.0.1"}),
         )
         assert validate_gateway_config(config, expected) == ()
         gateway = Gateway(binary, config, workdir)
@@ -1224,13 +1225,13 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
             "statsAddr": f"127.0.0.1:{stats}",
             "readinessAddr": f"127.0.0.1:{readiness}",
         }
-        expected = GatewayExpectations(
+        expected = expectations_for(
+            upstream_url,
             sockets["decide"],
             sockets["custodian"],
             redactor_socket,
             ROUTES.services,
             frozenset({"Authorization"}),
-            upstream_hosts=frozenset({"127.0.0.1"}),
         )
         assert validate_gateway_config(config, expected) == ()
         gateway = Gateway(binary, config, workdir)
@@ -1501,13 +1502,13 @@ def start_tenant_gateway(binary, sockets, upstream_url, workdir):
         "statsAddr": f"127.0.0.1:{stats}",
         "readinessAddr": f"127.0.0.1:{readiness}",
     }
-    expected = GatewayExpectations(
+    expected = expectations_for(
+        upstream_url,
         sockets["decide"],
         sockets["custodian"],
         sockets["redactor"],
         ROUTES.services,
         frozenset({"Authorization"}),
-        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     assert validate_gateway_config(config, expected) == ()
     return Gateway(binary, config, workdir)

@@ -20,6 +20,7 @@ import test_agentgateway_e2e
 from agent_warrant.ledger import TaskLedger
 from agent_warrant.resolver import PinnedResolver
 from agent_warrant.trust import IssuerAllowance, IssuerTrustPolicy, TenantAllowance
+from agentgateway_expectations import expectations_for
 from predecide_bench_janitor import MAX_WORKER_RECORDS, WORKER_RECORD, started_at
 from test_agentgateway_config import gateway_config
 from test_agentgateway_e2e import CREDENTIAL_HEADERS, Gateway, free_ports
@@ -71,7 +72,6 @@ from agent_bailiff.adapters.agentgateway import server as server_module
 from agent_bailiff.adapters.agentgateway.calls import TOOLS_CALL
 from agent_bailiff.adapters.agentgateway.config_check import (
     PROTOCOL_RULE,
-    GatewayExpectations,
     validate_gateway_config,
 )
 from agent_bailiff.adapters.agentgateway.processors import (
@@ -534,13 +534,13 @@ def bench_gateway(sockets, upstream_url, protocol):
     )
     if protocol == LEGACY_PROTOCOL:
         del config["mcp"]["policies"]["authorization"]
-    expected = GatewayExpectations(
+    expected = expectations_for(
+        upstream_url,
         sockets["decide"],
         sockets["custodian"],
         sockets["redactor"],
         ROUTES.services,
         frozenset({"Authorization"}),
-        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     return config, expected, config_problems(protocol)
 
