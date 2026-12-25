@@ -46,6 +46,7 @@ Contents:
 | D30 | [Speak only MCP 2026-07-28 at the gateway](#d30-speak-only-mcp-2026-07-28-at-the-gateway) |
 | D31 | [Refuse releases of a credential an upstream reflected](#d31-refuse-releases-of-a-credential-an-upstream-reflected) |
 | D32 | [Per-tenant response admission and in-flight byte share](#d32-per-tenant-response-admission-and-in-flight-byte-share) |
+| D34 | [Bind each gateway-bound service to one upstream origin](#d34-bind-each-gateway-bound-service-to-one-upstream-origin) |
 
 ## Credits
 
@@ -886,6 +887,41 @@ Weighted fair queuing or deficit round robin in front of admission (a queue hold
 ### Revisit when
 
 The victim loses calls in the stall arms with places and least-held slots in place (weighted queuing); victim calls are abandoned at the gateway's 10 s timeout while they wait for a slot, which 2 x `response_workers` identities that each send one stalling call already cause (a deadline-aware wait or a shorter scan deadline, #359; a per-tenant cap on scan slots would not help); a victim call waits well past 1 s for a slot while no tenant stalls (shorten `AGED_WAIT_SECONDS` or lengthen `GRANT_MEMORY_SECONDS`); a crashing tenant harms the victim (a restart charge); gRPC's limit loses victim calls before the handler (raise it, within the custodian's `pids_limit` and memory limit).
+
+## D34. Bind each gateway-bound service to one upstream origin
+
+### Decision
+
+Decided 2026-12-25 under owner delegation (#331).
+
+check-config takes `--upstream SERVICE=HOST:PORT`, repeatable, in place of the pre-release `--upstream-host HOST`. Every gateway-bound service needs exactly one entry, and its target passes only when its canonical host and the port agentgateway dials equal the entry. PORT is always written. Two entries may not share an origin, an entry may not equal a catalog target's origin, and an entry for an unknown or catalog service is refused. `--stack-host` keeps only its private-CA meaning.
+
+The custodian releases a credential binding only on a call the gateway routed to the binding's `target` service (`binding_mismatch` otherwise). The custodian processor passes the routed service, `service_names[0]` of the call, which the gateway sets and the agent cannot choose. An effector binding is exempt: its target is a cluster label, and its release is a token signed over the catalog digest and credential id that only the effector holding the key redeems, so no secret leaves the custodian.
+
+In the quickstart, `gateway-check` and `gateway-init` read one compose value built from `BAILIFF_UPSTREAM_SERVICE` and `BAILIFF_UPSTREAM_ORIGIN`, and `gateway-init` refuses one that does not match the upstream config. That check is usability: the operator sets both.
+
+### Why
+
+The unit a bearer credential is meant for is an origin, and the grant is per credential, so a fleet-wide host list let service A's target name service B's host, or another port on a named host, and the custodian released A's credential there. check-config is the only place the service-to-destination map is checked: the custodian never sees the destination URL. A per-service map in check-config's arguments keeps the existing trust split (whoever sets the arguments chooses destinations; the config writer cannot).
+
+The map alone did not tie a credential to a service. A binding resolves by tenant, tool and resource, so with one tool routed on two services and a binding `repo/*` covering both, a call routed to the second service released the first service's credential to the second upstream (reproduced on 089c232 before the change). A static check of tool-to-service sets could not close it; comparing the binding's target with the routed service at release does, in O(1) per call, and holds when the gateway config is reloaded.
+
+The port rule mirrors agentgateway v1.8.1 as measured on 2026-12-25: a URL dials its port, else 443 for `https` and 80 for `http`; a bare host dials 80 and a bare `host:port` that port; a split target without a path is refused by the gateway. A default port in the flag was dropped, since loopback `http` on 80 and `https` on 443 would both pass a bare host.
+
+### Not goals
+
+- The scheme and path. An origin that routes by path can hand the header on, and an `http` and an `https` target to one loopback host and port pass the same entry; cleartext is already limited to loopback.
+- Name resolution: a name that resolves elsewhere is not caught.
+- A config edited or reloaded after the check ([#360](https://github.com/agent-rails/agent-bailiff/issues/360)). The release-time service check still holds then; the origin check does not.
+- A file form of the map. One flag per service suffices for the deployments in this repo.
+
+### Rejected
+
+Keeping `--upstream-host` beside `--upstream` (two ways to approve, and the old one reopens the gap); the map in the binding table or routes file (moves the choice to the custodian data writer and couples its schema to the gateway's shape); deriving the quickstart entry from the upstream config inside check-config (the config writer would choose the destination); a static tool-to-service check (does not close the wildcard case above); binding the path (the same server receives the header either way); an escape hatch for two services on one origin (none needed yet; would be per-path binding).
+
+### Revisit when
+
+A deployment needs two services on one origin (bind path); a deployment has enough services that one flag each is unwieldy (an owned file read by check-config); the gateway reloads config without check-config (#360).
 
 ## Deferred
 
