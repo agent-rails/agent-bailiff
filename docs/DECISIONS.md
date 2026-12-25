@@ -180,7 +180,7 @@ Runtime dependencies are pinned exactly. CI installs only from a hash lock. The 
 
 Every pinned image, checksum-pinned download and npm package has an entry in `.github/upstream-signers.toml`, which names the signer its upstream release pipeline uses or marks it unsigned. The `pins` workflow runs `scripts/verify_provenance.py` from the merge commit's first parent:
 
-- Pull requests: each changed signed pin is checked with cosign against the signer named in the base policy (`--mode pr`). A changed unsigned image is probed and fails if upstream now signs it. A pin with no entry fails.
+- Pull requests: each changed signed pin is checked with cosign against the signer named in the base policy (`--mode pr`). A changed unsigned image is probed and fails if upstream now signs it; a new image may enter as unsigned this way without a base entry. Any other changed pin missing from the base or head policy fails.
 - Weekly: every pin must have an entry, and up to five unsigned image pins, rotating by week, are probed for a new signature (`--mode weekly`). Unchanged signed pins are not re-verified: the digest cannot change, and a keyless signature has no revocation list to check.
 - Manual dispatch: every pin must have an entry, and every signed pin is verified (`--mode all`).
 
@@ -213,7 +213,7 @@ The owner bypasses the required check (break-glass) when:
 - a signed image or download becomes unsigned, or a signed pin is dropped from the policy;
 - a revert restores a digest whose `.sig` upstream has since deleted.
 
-A weekly probe that hits a transient registry error reads as "no signature found" (cosign exit 10), so an image that starts signing can go unnoticed for one more week.
+A weekly probe that hits a transient registry error reads as "no signature found" (cosign exit 10), so an image that starts signing can go unnoticed until the rotation next reaches it.
 
 ### Why
 
