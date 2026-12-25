@@ -286,7 +286,7 @@ class SeedingRedactor(CountingRedactor):
         reservation = self.custodian._inflight.reserve(
             token_hash(name), clearance_tenant(message), self.held.header_value
         )
-        self.custodian._inflight.commit(reservation, self.held.release_entry_id, self.held.entry)
+        self.custodian._inflight.commit(reservation, self.held.release_entry_id, self.held.entry, self.held.credential)
         return super().claim_response(message)
 
 
@@ -464,7 +464,7 @@ def host():
 def seed(custodian, held, names):
     for name in names:
         reservation = custodian._inflight.reserve(token_hash(name), held.tenant, held.header_value)
-        custodian._inflight.commit(reservation, held.release_entry_id, held.entry)
+        custodian._inflight.commit(reservation, held.release_entry_id, held.entry, held.credential)
 
 
 def unseed(custodian, names):
