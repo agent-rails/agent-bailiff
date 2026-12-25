@@ -583,7 +583,7 @@ def text_body(size):
 
 def test_an_oversize_body_is_refused_after_the_claim_and_before_the_slot(make_custodian, issue, workdir, monkeypatch):
     custodian, token, scans, admission = admission_after_release(make_custodian, issue, monkeypatch)
-    assert admission._admitted.acquire(blocking=False)
+    assert admission._places.take("another-tenant") is None
     response = call_response(clearance=token, body=text_body(MAX_RESULT_BYTES + 1))
     result = admission.check_response(response, ActiveContext())
     assert (result_kind(result), result.error.reason) == ("error", "response_oversize")

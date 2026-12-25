@@ -587,10 +587,10 @@ class Stack:
     def __init__(self, deployment):
         self.deployment = deployment
         create_writer(deployment.ledger, GID).close()
-        self.decide = run.start_decide(load_decide(deployment.paths["decide"]))
+        self.decide = run.start_decide(load_decide(deployment.paths["decide"]), threading.Event())
         stdin = io.TextIOWrapper(io.BytesIO(SECRET + b"\n"))
         self.put(stdin)
-        self.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+        self.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
 
     def put(self, stdin):
         directory = self.deployment.custodian
@@ -716,7 +716,7 @@ def test_the_custodian_runs_response_workers_scan_workers_and_closing_ends_them(
     before = len(scan_worker_children())
     stack.custodian.close()
     assert before - len(scan_worker_children()) == 2
-    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
 
 
 def test_a_custodian_that_fails_to_start_leaves_no_scan_worker(stack, deployment, monkeypatch):
@@ -729,9 +729,9 @@ def test_a_custodian_that_fails_to_start_leaves_no_scan_worker(stack, deployment
     with monkeypatch.context() as patched:
         patched.setattr(run, "response_server", explode)
         with pytest.raises(RuntimeError, match="no redactor"):
-            run.start_custodian(load_custodian(deployment.paths["custodian"]))
+            run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
     assert len(scan_worker_children()) == before
-    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
 
 
 @pytest.mark.parametrize(("workers", "warned"), [(1, True), (2, False)])
@@ -740,8 +740,44 @@ def test_one_response_worker_is_warned_at_start(stack, deployment, caplog, worke
     document = mutate(deployment.documents["custodian"], lambda doc: doc.update(response_workers=workers))
     write_owned(deployment.paths["custodian"], document)
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
-        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
     assert ("response_workers is 1" in caplog.text) is warned
+    assert ("tenants are not isolated" in caplog.text) is warned
+
+
+@pytest.mark.parametrize(
+    ("inflight", "warned"),
+    [
+        ({"inflight_per_tenant": 64}, ["share (65536 bytes) is not below inflight_max_bytes (65536)"]),
+        ({"inflight_max_bytes": 64, "inflight_per_tenant": 1}, []),
+        ({}, []),
+    ],
+)
+def test_a_byte_share_of_the_whole_cap_is_warned_at_start(stack, deployment, caplog, inflight, warned):
+    stack.custodian.close()
+    document = mutate(deployment.documents["custodian"], lambda doc: doc.update(inflight))
+    write_owned(deployment.paths["custodian"], document)
+    with caplog.at_level(logging.WARNING, logger="agent_bailiff.service.run"):
+        stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
+    shares = [record.getMessage() for record in caplog.records if "in-flight byte share" in record.getMessage()]
+    assert [any(text in share for share in shares) for text in warned] == [True] * len(warned)
+    assert len(shares) == len(warned)
+
+
+def test_a_byte_share_of_zero_is_refused_at_start_before_anything_opens(stack, deployment):
+    stack.custodian.close()
+    before = len(scan_worker_children())
+    zero = mutate(
+        deployment.documents["custodian"], lambda doc: doc.update(inflight_max_bytes=63, inflight_per_tenant=1)
+    )
+    write_owned(deployment.paths["custodian"], zero)
+    with pytest.raises(ValueError, match=r"the per-tenant in-flight byte share .* is 0: every credential release"):
+        run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
+    assert not deployment.sockets["redactor"].exists()
+    assert not deployment.sockets["custodian"].exists()
+    assert len(scan_worker_children()) == before
+    write_owned(deployment.paths["custodian"], deployment.documents["custodian"])
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
 
 
 def test_closing_the_custodian_removes_its_response_socket(stack, deployment):
@@ -749,7 +785,7 @@ def test_closing_the_custodian_removes_its_response_socket(stack, deployment):
     stack.custodian.close()
     assert not deployment.sockets["redactor"].exists()
     assert not deployment.sockets["custodian"].exists()
-    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]))
+    stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
     assert deployment.sockets["redactor"].exists()
 
 
@@ -942,7 +978,7 @@ def test_put_credential_refuses_a_store_the_disk_cannot_grow_and_names_it(deploy
     path = directory / "credentials.db"
     CredentialStore.create(path, LocalBackend.generate(directory / "kek")).close()
     ClaimsStore.create(directory / "claims.db").close()
-    grown = b"Bearer grown-" + b"g" * 20000
+    grown = b"Bearer grown-" + b"g" * 16000
     arguments = ["custodian", "put-credential", "--config", str(deployment.paths["custodian"])]
     process = subprocess.run(
         [sys.executable, "-c", PUT_UNDER_FILE_SIZE_LIMIT, str(path), *arguments, "--tenant", TENANT]
@@ -967,6 +1003,63 @@ def test_put_credential_refuses_an_exception_a_credential_does_not_need(deployme
     assert "can be redacted" in capsys.readouterr().err
     with pytest.raises(CredentialUnavailable):
         stored(deployment)
+
+
+def sized(length):
+    return b"Bearer " + b"a" * (length - len(b"Bearer "))
+
+
+def set_inflight(deployment, **inflight):
+    document = mutate(deployment.documents["custodian"], lambda doc: doc.update(inflight))
+    write_owned(deployment.paths["custodian"], document)
+
+
+def test_put_credential_refuses_a_secret_one_byte_over_the_tenant_byte_share(deployment, capsys):
+    assert put_credential(deployment, sized(16385) + b"\n") == cli.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "per-tenant in-flight byte share of 16384 bytes" in captured.err
+    for key in ("inflight_max_bytes", "inflight_per_tenant", "inflight_max"):
+        assert key in captured.err
+    assert b"a" * 64 not in captured.err.encode()
+    with pytest.raises(CredentialUnavailable):
+        stored(deployment)
+
+
+def test_put_credential_accepts_a_secret_at_the_tenant_byte_share(deployment, capsys):
+    assert put_credential(deployment, sized(16384) + b"\n") == 0
+    assert stored(deployment) == (sized(16384), frozenset())
+
+
+def test_put_credential_accepts_64_kib_at_the_default_bounds(deployment, capsys):
+    set_inflight(deployment, inflight_max=4096, inflight_max_bytes=8 << 20, inflight_per_tenant=512)
+    assert put_credential(deployment, sized(65536)) == 0
+    assert stored(deployment) == (sized(65536), frozenset())
+
+
+def test_put_credential_refuses_every_secret_when_the_byte_share_is_zero(deployment, capsys):
+    set_inflight(deployment, inflight_max_bytes=63, inflight_per_tenant=1)
+    assert put_credential(deployment, SECRET + b"\n") == cli.EXIT_REFUSED
+    assert "per-tenant in-flight byte share of 0 bytes" in capsys.readouterr().err
+    with pytest.raises(CredentialUnavailable):
+        stored(deployment)
+
+
+def test_check_credentials_reports_a_credential_over_a_shrunk_byte_share(deployment, capsys):
+    store_bound(deployment, sized(16384))
+    assert check_credentials(deployment) == 0
+    capsys.readouterr()
+    set_inflight(deployment, inflight_per_tenant=8)
+    assert check_credentials(deployment) == cli.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert [json.loads(line) for line in captured.out.splitlines()] == [
+        {
+            "credential_id": "deploy-api",
+            "problem": "secret exceeds per-tenant in-flight share (8192 bytes)",
+            "target": "deploy.example",
+            "tenant": TENANT,
+        }
+    ]
 
 
 def check_credentials(deployment):
@@ -1102,6 +1195,25 @@ def test_check_credentials_lists_a_live_echo_trip(deployment, capsys):
     ]
     assert "1 would be refused at release (1 echo-tripped, 0 echo-retired); 1 stored" in err
     assert SECRET.decode() not in json.dumps(problems) + err
+
+
+def test_check_credentials_lists_a_tripped_credential_over_a_shrunk_byte_share_once(deployment, capsys):
+    store_bound(deployment, sized(16384))
+    trip_bound(deployment)
+    set_inflight(deployment, inflight_per_tenant=8)
+    status, problems, err = checked_problems(deployment, capsys)
+    assert status == cli.EXIT_REFUSED
+    assert problems == [
+        {
+            "credential_id": "deploy-api",
+            "problem": "secret exceeds per-tenant in-flight share (8192 bytes); "
+            f"echo breaker tripped at {TRIPPED_AT_UTC} (entry alert-1); rotate at the provider, then store "
+            "the new secret",
+            "target": "deploy.example",
+            "tenant": TENANT,
+        }
+    ]
+    assert "1 would be refused at release (1 echo-tripped, 0 echo-retired); 1 stored" in err
 
 
 def test_check_credentials_reports_same_secret_restore(deployment, capsys):
@@ -1409,6 +1521,40 @@ def test_a_service_that_cannot_turn_off_dumping_is_refused_before_it_starts(comp
     assert cli.main([component, "run", "--config", "/nonexistent"]) == cli.EXIT_REFUSED
     assert "PR_SET_DUMPABLE" in capsys.readouterr().err
     assert started == []
+
+
+class FailedService:
+    def __init__(self, failure):
+        self._failure = failure
+        self.closed = False
+
+    def serve(self, stop):
+        stop.wait()
+
+    def close(self):
+        self.closed = True
+
+    def failure(self):
+        return self._failure
+
+
+@pytest.mark.parametrize("component", ["decide", "custodian"])
+@pytest.mark.parametrize(("failure", "code"), [("the processor socket stopped accepting connections", 1), (None, 0)])
+def test_a_service_whose_processor_server_failed_exits_non_zero(component, failure, code, monkeypatch, capsys):
+    services = []
+
+    def start(settings, stop):
+        services.append(FailedService(failure))
+        stop.set()
+        return services[-1]
+
+    monkeypatch.setattr(cli, "turn_off_dumping", lambda: None)
+    monkeypatch.setattr(cli, f"load_{component}", lambda path: path)
+    monkeypatch.setattr(run, f"start_{component}", start)
+    assert cli.main([component, "run", "--config", "/nonexistent"]) == code
+    assert services[0].closed
+    err = capsys.readouterr().err
+    assert (f"{component} failed: {failure}" in err) is (failure is not None)
 
 
 def test_a_service_with_a_bad_config_exits_refused(deployment, capsys):

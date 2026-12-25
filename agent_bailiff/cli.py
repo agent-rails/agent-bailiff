@@ -35,7 +35,7 @@ from agent_bailiff.core_dumps import turn_off_dumping
 from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.claims import ClaimsUnavailable
 from agent_bailiff.custodian.files import OwnedFileError
-from agent_bailiff.custodian.store import CredentialUnavailable, UnredactableCredential
+from agent_bailiff.custodian.store import MAX_SECRET_BYTES, CredentialUnavailable, UnredactableCredential
 from agent_bailiff.docket.archiver import ArchiveMismatch, ArchiverLocked, DocketArchiver
 from agent_bailiff.docket.client import DocketError
 from agent_bailiff.docket.grants import INVALID_GRANT, GrantReport, grant_header, grant_json_row, grant_table_row
@@ -126,7 +126,6 @@ EXIT_NO_CREDENTIAL = 2
 EXIT_LEDGER_MISMATCH = 5
 TASK_ROLE_FLAGS = {DECIDE_HOP: "--decide-pin", CUSTODIAN_HOP: "--custodian-pin", CONTROL_HOP: "--control-pin"}
 GRANT_ROLE_FLAGS = {DECIDE_HOP: "--decide-pin"}
-MAX_SECRET_BYTES = 65536
 CREDENTIAL_CHECK_GRACE_SECONDS = 1.0
 FINGERPRINT_DIGITS = frozenset("0123456789abcdef")
 TORN_TAIL_HINT = "an append may still be in progress, so run again; if it stays, see Torn tail repair in docs/DOCKET.md"
@@ -686,28 +685,28 @@ def _run_decide(args: argparse.Namespace) -> int:
     stop = _stop_on_signals()
     try:
         turn_off_dumping()
-        service = run.start_decide(load_decide(args.config))
+        service = run.start_decide(load_decide(args.config), stop)
     except STARTUP_ERRORS as exc:
         return _refused("decide", exc)
     try:
         service.serve(stop)
     finally:
         service.close()
-    return 0
+    return _served("decide", service.failure())
 
 
 def _run_custodian(args: argparse.Namespace) -> int:
     stop = _stop_on_signals()
     try:
         turn_off_dumping()
-        service = run.start_custodian(load_custodian(args.config))
+        service = run.start_custodian(load_custodian(args.config), stop)
     except STARTUP_ERRORS as exc:
         return _refused("custodian", exc)
     try:
         stop.wait()
     finally:
         service.close()
-    return 0
+    return _served("custodian", service.failure())
 
 
 def _run_effector(args: argparse.Namespace) -> int:
@@ -1354,6 +1353,13 @@ def _stop_on_signals() -> threading.Event:
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda _signum, _frame: stop.set())
     return stop
+
+
+def _served(command: str, failure: str | None) -> int:
+    if failure is None:
+        return 0
+    print(f"{PROG} {command} failed: {failure}", file=sys.stderr)
+    return 1
 
 
 def _refused(command: str, exc: BaseException | str) -> int:

@@ -32,6 +32,7 @@ NONCE_BYTES = 12
 STORE_LABEL = "credential store"
 STORE_BUSY = "credential store is busy; retry"
 READ_WAIT_SECONDS = 1
+MAX_SECRET_BYTES = 65536
 SCAN_BATCH = 1000
 UNREDACTABLE = "unredactable"
 BROADER = "broader"
@@ -246,6 +247,8 @@ class CredentialStore:
     ) -> bytes:
         if not isinstance(secret, bytes) or not secret:
             raise ValueError("secret must be non-empty bytes")
+        if len(secret) > MAX_SECRET_BYTES:
+            raise ValueError(f"secret is longer than {MAX_SECRET_BYTES} bytes")
         value = header_value(secret)
         if value is None:
             raise ValueError("secret must be printable ASCII with no leading or trailing space or tab")
@@ -426,7 +429,7 @@ class CredentialStore:
             return None
         return self._decrypt(tenant, credential_id, target, *row)
 
-    def check(self, required: Iterable[tuple[str, str, str]] = ()) -> CredentialCheck:
+    def check(self, required: Iterable[tuple[str, str, str]] = (), byte_share: int | None = None) -> CredentialCheck:
         try:
             with self._read_lock():
                 self._pinned.check()
@@ -438,7 +441,7 @@ class CredentialStore:
             raise _read_refusal(exc) from None
         problems = []
         for row in rows:
-            problem = self._row_problem(*row)
+            problem = self._row_problem(*row, byte_share=byte_share)
             if problem is not None:
                 problems.append(problem)
         stored = {tuple(row[:3]) for row in rows}
@@ -471,6 +474,8 @@ class CredentialStore:
         nonce: object,
         ciphertext: object,
         exception: object,
+        *,
+        byte_share: int | None,
     ) -> CredentialProblem | None:
         if not (
             isinstance(tenant, str)
@@ -484,7 +489,9 @@ class CredentialStore:
             return CredentialProblem(
                 _shown(tenant), _shown(credential_id), _shown(target), "credential row is malformed"
             )
-        problem = self._release_problem(tenant, credential_id, target, wrapped, nonce, ciphertext, exception)
+        problem = self._release_problem(
+            tenant, credential_id, target, wrapped, nonce, ciphertext, exception, byte_share
+        )
         return None if problem is None else CredentialProblem(tenant, credential_id, target, problem)
 
     def _release_problem(
@@ -496,6 +503,7 @@ class CredentialStore:
         nonce: bytes,
         ciphertext: bytes,
         exception: str | None,
+        byte_share: int | None,
     ) -> str | None:
         try:
             stored = self._decrypt(tenant, credential_id, target, wrapped, nonce, ciphertext, exception)
@@ -504,6 +512,10 @@ class CredentialStore:
         value = header_value(stored.secret)
         if value is None:
             return "credential is not printable ASCII with no leading or trailing space or tab"
+        if len(stored.secret) > MAX_SECRET_BYTES:
+            return f"secret is longer than {MAX_SECRET_BYTES} bytes"
+        if byte_share is not None and len(stored.secret) > byte_share:
+            return f"secret exceeds per-tenant in-flight share ({byte_share} bytes)"
         problem = redaction_problem(value)
         if problem is not None and UNREDACTABLE not in stored.exceptions:
             return f"credential cannot be redacted from results and has no accepted exception: {problem}"

@@ -2,7 +2,14 @@ import logging
 
 import pytest
 
-from agent_bailiff.custodian.inflight import CredentialKey, InflightFull, InflightRelease, InflightReleases
+from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_MAX, DEFAULT_INFLIGHT_MAX_BYTES, DEFAULT_INFLIGHT_PER_TENANT
+from agent_bailiff.custodian.inflight import (
+    CredentialKey,
+    InflightFull,
+    InflightRelease,
+    InflightReleases,
+    tenant_byte_share,
+)
 
 TTL = 60_000_000_000
 ENTRY = object()
@@ -128,6 +135,89 @@ def test_a_full_tenant_does_not_block_another_tenant(clock):
     inflight.reserve("k3", "tenant-b", "Bearer secret-value-1")
     inflight.take("k1")
     inflight.reserve("k4", "tenant-a", "Bearer secret-value-1")
+
+
+def defaults(clock):
+    return make(
+        clock,
+        max_entries=DEFAULT_INFLIGHT_MAX,
+        max_bytes=DEFAULT_INFLIGHT_MAX_BYTES,
+        per_tenant=DEFAULT_INFLIGHT_PER_TENANT,
+    )
+
+
+HEADER_16_KIB = "Bearer " + "a" * (16384 - len("Bearer "))
+
+
+def test_the_tenant_byte_share_at_defaults_is_one_mib():
+    assert tenant_byte_share(DEFAULT_INFLIGHT_MAX_BYTES, DEFAULT_INFLIGHT_PER_TENANT, DEFAULT_INFLIGHT_MAX) == 1048576
+    assert tenant_byte_share(1024, 4, 4) == 1024
+    assert tenant_byte_share(7, 1, 8) == 0
+
+
+def test_a_tenant_with_16_kib_headers_cannot_fill_another_tenants_room_at_defaults(clock):
+    inflight = defaults(clock)
+    admitted = 0
+    for index in range(DEFAULT_INFLIGHT_PER_TENANT):
+        try:
+            inflight.reserve(f"a{index}", "tenant-a", HEADER_16_KIB)
+        except InflightFull as refused:
+            assert str(refused) == "in-flight release byte share for the tenant is full"
+        else:
+            admitted += 1
+    assert admitted == 64
+    for index in range(64):
+        inflight.reserve(f"b{index}", "tenant-b", HEADER_16_KIB)
+    inflight.reserve("c0", "tenant-c", "Bearer secret-value-1")
+
+
+def test_the_entry_quota_still_binds_below_the_byte_share(clock):
+    inflight = make(clock, max_entries=8, max_bytes=8192, per_tenant=2)
+    inflight.reserve("k1", "tenant-a", "x")
+    inflight.reserve("k2", "tenant-a", "x")
+    with pytest.raises(InflightFull, match="quota for the tenant is full"):
+        inflight.reserve("k3", "tenant-a", "x")
+
+
+def test_secret_at_share_allows_one_in_flight(clock):
+    inflight = make(clock, max_entries=4, max_bytes=1024, per_tenant=2)
+    inflight.reserve("k1", "tenant-a", "x" * 512)
+    with pytest.raises(InflightFull, match="byte share for the tenant is full"):
+        inflight.reserve("k2", "tenant-a", "y")
+    inflight.reserve("k2", "tenant-b", "y" * 512)
+
+
+def free_by_take(inflight, clock, reservation):
+    inflight.commit(reservation, "release-1", ENTRY, CREDENTIAL)
+    assert inflight.take(reservation.key) is not None
+
+
+def free_by_discard(inflight, clock, reservation):
+    inflight.discard(reservation)
+
+
+def free_by_sweep(inflight, clock, reservation):
+    inflight.commit(reservation, "release-1", ENTRY, CREDENTIAL)
+    clock.now += TTL
+    assert inflight.sweep() == 1
+
+
+@pytest.mark.parametrize("free", [free_by_take, free_by_discard, free_by_sweep])
+def test_freeing_a_release_returns_its_bytes_to_the_tenant_share(clock, free):
+    inflight = make(clock, max_entries=8, max_bytes=2048, per_tenant=4)
+    first = inflight.reserve("k1", "tenant-a", "x" * 600)
+    inflight.reserve("k2", "tenant-a", "x" * 400)
+    with pytest.raises(InflightFull, match="byte share"):
+        inflight.reserve("k3", "tenant-a", "z" * 25)
+    free(inflight, clock, first)
+    inflight.reserve("k3", "tenant-a", "z" * 624)
+
+
+@pytest.mark.parametrize("free", [free_by_take, free_by_discard, free_by_sweep])
+def test_a_tenant_leaves_the_byte_accounting_with_its_last_credential_release(clock, free):
+    inflight = make(clock, max_entries=8, max_bytes=2048, per_tenant=4)
+    free(inflight, clock, inflight.reserve("k1", "tenant-a", "x" * 600))
+    assert inflight._tenants == {} and inflight._bytes == 0
 
 
 def test_discard_frees_a_pending_reservation(clock):

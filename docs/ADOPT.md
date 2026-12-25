@@ -470,7 +470,9 @@ The custodian checks three bounds independently on every release, and any full b
 
 - `inflight_per_tenant` at least 2 x that tenant's peak untaken outcomes per second x `inflight_ttl`.
 - `inflight_max` at least the peak entries held by calls in progress, plus 2 x the peak untaken outcomes per second across all tenants x `inflight_ttl`, plus headroom. `inflight_per_tenant` is one tenant's share of it.
-- `inflight_max_bytes` at least `inflight_max` x the largest credential header value in bytes. It counts only the UTF-8 bytes of the credential header values and has no per-tenant share. It is not a memory budget or an isolation boundary (#150).
+- `inflight_max_bytes` at least `inflight_max` x the largest credential header value in bytes. It counts only the UTF-8 bytes of the credential header values (for an effector binding, the signed release token, up to 16,384 bytes). It is not a memory budget (#150).
+
+Each tenant also gets a byte share of `inflight_max_bytes`: `inflight_max_bytes` x `inflight_per_tenant` // `inflight_max`, 1 MiB (1,048,576 bytes) at the defaults. A release that would take its tenant's held header bytes over the share is refused as `inflight_full`, so a tenant with large credentials cannot fill the byte bound and refuse every other tenant. Sized by the rule above, the share holds `inflight_per_tenant` of the largest header values and never binds before the tenant's entry count. A smaller share holds fewer: 64 values of 16 KiB at the defaults. A share under 16 KiB refuses the largest effector release tokens. The custodian refuses to start when the share is 0, which would refuse every release, and logs a warning at start when it is not below `inflight_max_bytes`, which gives no byte isolation. A credential exactly at the share leaves room for one release of it in flight per tenant at a time. `put-credential` refuses a credential longer than the share, and `check-credentials` reports a stored one; the custodian does not check stored credentials at start, so run `check-credentials` against a changed config before restarting with a lower share.
 
 Raising one bound alone does not admit the worst case.
 

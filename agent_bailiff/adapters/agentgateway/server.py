@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import socket
@@ -14,6 +15,7 @@ from typing import Any, Protocol
 import grpc
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
+from agent_bailiff.adapters.agentgateway.admission import FairSlots, Refusal, TenantCounts, TenantPlaces
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS, MAX_RESPONSE_WORKERS
 from agent_bailiff.custodian.inflight import InflightRelease
 from agent_bailiff.docket.peer import PeerCredentialsUnavailable, peer_uid
@@ -39,6 +41,12 @@ RESPONSE_GRPC_THREADS = 2 * RESPONSE_MAX_CONCURRENT_RPCS
 ACCEPT_POLL_SECONDS = 0.2
 SCAN_WAIT_POLL_SECONDS = 0.1
 SHED_LOG_INTERVAL_SECONDS = 10.0
+SHED_LOG_TENANTS = 5
+SHED_COUNT_TENANTS = 16
+SHED_LOG_NAME_CHARS = 64
+ACCEPT_BACKOFF_SECONDS = 0.05
+ACCEPT_BACKOFF_CAP_SECONDS = 1.0
+ACCEPT_RETRY_ERRNOS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 CHUNK_BYTES = 65536
 
 logger = logging.getLogger(__name__)
@@ -73,37 +81,55 @@ class ResponseAdmission:
     ) -> None:
         self._processor = processor
         self._limit = limit
-        self._admitted = threading.BoundedSemaphore(limit)
-        self._scanning = threading.BoundedSemaphore(workers)
+        share = limit // workers
+        self._places = TenantPlaces(limit, share, min(2 * share, limit))
+        self._slots = FairSlots(workers, SCAN_WAIT_POLL_SECONDS)
         self._shed = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
+        self._tenant_shed = TenantCounts(clock, SHED_LOG_INTERVAL_SECONDS, SHED_COUNT_TENANTS)
         self._abandoned = ReportedCount(clock, SHED_LOG_INTERVAL_SECONDS)
 
     def check_response(self, message: ext_mcp_pb2.McpResponse, context: Any) -> ext_mcp_pb2.McpResponseResult:
         claim = self._processor.claim_response(message)
         if isinstance(claim, ext_mcp_pb2.McpResponseResult):
             return claim
-        if not self._admitted.acquire(blocking=False):
-            self._record_shed()
-            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit reached")
+        refusal = self._places.take(claim.tenant)
+        if refusal is not None:
+            self._refuse_place(refusal, claim.tenant, context)
         try:
-            if not self._wait_to_scan(context):
+            if not self._slots.acquire(claim.tenant, context.is_active):
                 self._record_abandon()
                 context.abort(grpc.StatusCode.CANCELLED, "response check abandoned while queued")
             try:
                 return self._processor.scan_response(claim, message)
             finally:
-                self._scanning.release()
+                self._slots.release(claim.tenant)
         finally:
-            self._admitted.release()
+            self._places.give(claim.tenant)
 
-    def _wait_to_scan(self, context: Any) -> bool:
-        while context.is_active():
-            if self._scanning.acquire(timeout=SCAN_WAIT_POLL_SECONDS):
-                if context.is_active():
-                    return True
-                self._scanning.release()
-                return False
-        return False
+    def _refuse_place(self, refusal: Refusal, tenant: str, context: Any) -> None:
+        if refusal == "limit":
+            self._record_shed()
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit reached")
+        self._record_tenant_shed(tenant)
+        context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "response check limit for the tenant reached")
+
+    def _record_tenant_shed(self, tenant: str) -> None:
+        due = self._tenant_shed.add(tenant)
+        if due is None:
+            return
+        counts, others, total = due
+        named = counts.most_common(SHED_LOG_TENANTS)
+        more = len(counts) - len(named)
+        logger.warning(
+            "shed %d response checks of tenants over their share of the %d concurrent check limit after the"
+            " upstream acted since the last report (%d shed since start); per tenant: %s%s%s",
+            counts.total() + others,
+            self._limit,
+            total,
+            ", ".join(f"{name[:SHED_LOG_NAME_CHARS]!r}={count}" for name, count in named),
+            f" and {more} more tenants" if more else "",
+            f" and {others} shed of tenants past the first {SHED_COUNT_TENANTS} counted by name" if others else "",
+        )
 
     def _record_shed(self) -> None:
         due = self._shed.add()
@@ -141,6 +167,7 @@ class ProcessorServer:
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         max_concurrent_rpcs: int = DEFAULT_MAX_CONCURRENT_RPCS,
         grpc_socket_name: str = GRPC_SOCKET_NAME,
+        stop: threading.Event | None = None,
     ) -> None:
         if isinstance(gateway_uid, bool) or not isinstance(gateway_uid, int) or gateway_uid < 0:
             raise ValueError("gateway_uid must be a non-negative integer")
@@ -161,6 +188,11 @@ class ProcessorServer:
         self._stopping = threading.Event()
         self._relays: set[tuple[socket.socket, socket.socket]] = set()
         self._relays_lock = threading.Lock()
+        self._stop = stop
+        self._accept_errors = ReportedCount(time.monotonic, SHED_LOG_INTERVAL_SECONDS)
+        self._relay_refused = ReportedCount(time.monotonic, SHED_LOG_INTERVAL_SECONDS)
+        self.failed = threading.Event()
+        self.failure: str | None = None
 
     def start(self) -> None:
         try:
@@ -218,17 +250,45 @@ class ProcessorServer:
         listener = self._listener
         if listener is None:
             return
+        backoff = ACCEPT_BACKOFF_SECONDS
         while not self._stopping.is_set():
             try:
                 connection, _ = listener.accept()
             except TimeoutError:
                 continue
-            except OSError:
-                if not self._stopping.is_set():
+            except OSError as exc:
+                if self._stopping.is_set():
+                    return
+                if exc.errno == errno.ECONNABORTED:
+                    continue
+                if exc.errno not in ACCEPT_RETRY_ERRNOS:
                     logger.exception("processor socket stopped accepting connections")
-                return
+                    self._fail(f"the processor socket {self._socket_path} stopped accepting connections: {exc}")
+                    return
+                self._record_accept_error(exc)
+                self._stopping.wait(backoff)
+                backoff = min(2 * backoff, ACCEPT_BACKOFF_CAP_SECONDS)
+                continue
+            backoff = ACCEPT_BACKOFF_SECONDS
             connection.settimeout(None)
             self._admit(connection)
+
+    def _fail(self, failure: str) -> None:
+        self.failure = failure
+        self.failed.set()
+        if self._stop is not None:
+            self._stop.set()
+
+    def _record_accept_error(self, exc: OSError) -> None:
+        due = self._accept_errors.add()
+        if due is None:
+            return
+        logger.warning(
+            "could not take %d processor connections since the last report (%d since start): %s; retrying",
+            due[0],
+            due[1],
+            exc,
+        )
 
     def _admit(self, connection: socket.socket) -> None:
         try:
@@ -247,7 +307,12 @@ class ProcessorServer:
             logger.warning("refused a processor connection over the %d connection limit", self._max_connections)
             connection.close()
             return
-        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError as exc:
+            self._record_accept_error(exc)
+            connection.close()
+            return
         try:
             upstream.connect(str(self._grpc_path))
         except OSError:
@@ -281,8 +346,35 @@ class ProcessorServer:
                 if done:
                     self._forget(pair)
 
-        for source, target in ((downstream, upstream), (upstream, downstream)):
-            threading.Thread(target=pump, args=(source, target), name="ext-mcp-relay", daemon=True).start()
+        for started, (source, target) in enumerate(((downstream, upstream), (upstream, downstream))):
+            try:
+                threading.Thread(target=pump, args=(source, target), name="ext-mcp-relay", daemon=True).start()
+            except RuntimeError:
+                self._refuse_relay(pair, started, remaining, remaining_lock)
+                return
+
+    def _refuse_relay(
+        self,
+        pair: tuple[socket.socket, socket.socket],
+        started: int,
+        remaining: list[int],
+        remaining_lock: threading.Lock,
+    ) -> None:
+        for connection in pair:
+            _shutdown(connection)
+        with remaining_lock:
+            remaining[0] -= 2 - started
+            done = remaining[0] == 0
+        if done:
+            self._forget(pair)
+        due = self._relay_refused.add()
+        if due is None:
+            return
+        logger.warning(
+            "refused %d processor connections whose relay thread could not start since the last report"
+            " (%d since start)",
+            *due,
+        )
 
     def _forget(self, pair: tuple[socket.socket, socket.socket]) -> None:
         with self._relays_lock:
@@ -319,6 +411,7 @@ def response_server(
     gateway_uid: int,
     socket_gid: int | None = None,
     workers: int = DEFAULT_RESPONSE_WORKERS,
+    stop: threading.Event | None = None,
 ) -> ProcessorServer:
     if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= MAX_RESPONSE_WORKERS:
         raise ValueError(f"response workers must be an integer between 1 and {MAX_RESPONSE_WORKERS}")
@@ -331,6 +424,7 @@ def response_server(
         workers=RESPONSE_GRPC_THREADS,
         max_concurrent_rpcs=RESPONSE_GRPC_THREADS,
         grpc_socket_name=RESPONSE_GRPC_SOCKET_NAME,
+        stop=stop,
     )
 
 

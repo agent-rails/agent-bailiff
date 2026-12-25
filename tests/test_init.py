@@ -5,6 +5,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -448,7 +449,7 @@ def test_a_stack_built_by_init_releases_once_and_control_revokes(root, ledger_di
     docket = DocketThread(load_docket(root / "docket" / "config.json"))
     decide = custodian = None
     try:
-        decide = run.start_decide(load_decide(root / "decide" / "config.json"))
+        decide = run.start_decide(load_decide(root / "decide" / "config.json"), threading.Event())
         sys.stdin = io.TextIOWrapper(io.BytesIO(SECRET))
         try:
             arguments = ["custodian", "put-credential", "--config", str(root / "custodian" / "config.json")]
@@ -456,7 +457,7 @@ def test_a_stack_built_by_init_releases_once_and_control_revokes(root, ledger_di
             assert cli.main(arguments) == 0
         finally:
             sys.stdin = sys.__stdin__
-        custodian = run.start_custodian(load_custodian(root / "custodian" / "config.json"))
+        custodian = run.start_custodian(load_custodian(root / "custodian" / "config.json"), threading.Event())
         request = live()
         decided = check(sockets["decide"], call_message(request))
         assert decided.WhichOneof("result") == "pass", decided

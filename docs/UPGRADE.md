@@ -14,6 +14,8 @@
 - [MCP 2026-07-28](#mcp-2026-07-28)
 - [Echo breaker](#echo-breaker)
 - [Upstream hosts](#upstream-hosts)
+- [In-flight byte share](#in-flight-byte-share)
+- [Per-tenant response admission](#per-tenant-response-admission)
 
 ## Result size caps
 
@@ -338,3 +340,48 @@ check-config compares the host only. It does not check the port or the path, and
 ### Rollback
 
 An earlier release refuses `--upstream-host` as an unrecognized argument and exits 2. Drop every `--upstream-host` from check-config calls before rolling back. In the quickstart, the earlier `compose.yaml` does not pass it, and `BAILIFF_UPSTREAM_HOST` in `.env` is then unused.
+
+## In-flight byte share
+
+Each tenant now gets a share of `inflight_max_bytes`, the bound on the credential header bytes the custodian holds for releases whose result has not returned:
+
+```text
+share = inflight_max_bytes x inflight_per_tenant // inflight_max
+```
+
+At the defaults (8 MiB, 512, 4096) the share is 1 MiB (1,048,576 bytes). A release that would take its tenant's held header bytes over the share is refused as `inflight_full` before the upstream acts, as a full entry count already was. Before, only the global `inflight_max_bytes` applied, so one tenant with large credentials could fill it and refuse every other tenant's releases. No config key is added or renamed.
+
+- A config sized as [ADOPT.md](ADOPT.md#sizing-the-in-flight-bounds) asks, with `inflight_max_bytes` at least `inflight_max` x the largest header value, sees no change: the share holds `inflight_per_tenant` of the largest values, so the entry count binds first.
+- A smaller `inflight_max_bytes` now refuses a tenant at its share. At the defaults, a tenant whose header values are 16 KiB holds 64 releases at once, not 512.
+- An effector binding's release holds the signed release token, up to 16,384 bytes, against the share. A share under 16 KiB refuses the largest tokens.
+- If the share is 0 (`inflight_max_bytes` x `inflight_per_tenant` < `inflight_max`), every release would be refused, so the custodian refuses to start with `the per-tenant in-flight byte share (...) is 0`. Such a config started on an earlier release, which had no share; raise `inflight_max_bytes` or `inflight_per_tenant` before upgrading. A share of 1 byte or more starts as before, including one under 64 KiB: credentials longer than the share are caught by `put-credential` and `check-credentials`, not at start. The custodian warns at start when the share is not below `inflight_max_bytes` (`inflight_per_tenant` >= `inflight_max`), which leaves no byte isolation between tenants.
+
+- `put-credential` refuses a credential longer than the share, naming `inflight_max_bytes`, `inflight_per_tenant` and `inflight_max`, and stores nothing. `check-credentials` reports a stored credential longer than the share as `secret exceeds per-tenant in-flight share (N bytes)`.
+
+The custodian does not check stored credentials against the share at start: a credential over it starts without a warning, and every release of it is refused `inflight_full`. Before upgrading, run `agent-bailiff custodian check-credentials --config PATH` with the new release against your custodian config, and raise `inflight_max_bytes` or `inflight_per_tenant` if it reports a credential over the share. Before any later change that lowers the share (a lower `inflight_max_bytes` or `inflight_per_tenant`, or a higher `inflight_max`), run `check-credentials --config` against the changed config and fix what it reports before you restart the custodian with it.
+
+### Rollback
+
+An earlier release has no per-tenant byte share and applies only the global `inflight_max_bytes`. The config needs no change either way.
+
+## Per-tenant response admission
+
+The redactor's 16 admission places are now shared by tenant. Each tenant has a share of 16 // `response_workers` places and may hold more only while a reserve of two shares stays free ([AGENTGATEWAY.md](AGENTGATEWAY.md#processor-sockets)). No config key is added or renamed.
+
+| `response_workers` | share | reserve | most places one tenant holds |
+| --- | --- | --- | --- |
+| 1 | 16 | 16 | 16 |
+| 2 | 8 | 16 | 8 |
+| 4 (default) | 4 | 8 | 8 |
+| 5 | 3 | 6 | 10 |
+| 8 | 2 | 4 | 12 |
+| 16 | 1 | 2 | 14 |
+
+- Before, one tenant could hold all 16 places. Now a tenant past its limit is refused with `RESOURCE_EXHAUSTED` and the detail `response check limit for the tenant reached` while other places are free, after the upstream acted. The agent sees the same JSON-RPC `-32603` as for any other shed, and the client reports `OutcomeUnknown`.
+- A deployment with one tenant that runs more than the last column's checks at once now sheds them. At the default 4 workers a lone tenant's 9th concurrent check is shed while 8 of the 16 places are free. The shed happens after the upstream acted, so the agent sees `-32603` for a call whose effect may have happened. Raising `response_workers` to 5, 8 or 16 raises the ceiling to 10, 12 or 14, within the memory budget in [Scan worker processes](AGENTGATEWAY.md#scan-worker-processes); 2 workers keep it at 8. Spreading the load across tenants also changes it, since each tenant has its own share.
+- The custodian logs these sheds in a new warning, at most once every 10 seconds, that starts `shed N response checks of tenants over their share` and names up to five tenants with their counts, from the first 16 tenants shed since the last warning; later tenants' sheds are counted together. The warning for a full limit is unchanged.
+- At `response_workers` 1 nothing changes, and the start warning now says tenants are not isolated.
+
+### Rollback
+
+An earlier release shares the 16 places among all tenants. Nothing on disk or in the config changes.

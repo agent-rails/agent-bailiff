@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agent_bailiff.adapters.agentgateway.processors import CustodianProcessor, DecideProcessor, RedactorProcessor
 from agent_bailiff.adapters.agentgateway.server import (
+    RESPONSE_MAX_CONCURRENT_RPCS,
     ExtMcpProcessor,
     ProcessorServer,
     request_handlers,
@@ -26,6 +27,7 @@ from agent_bailiff.custodian.bindings import BindingTable
 from agent_bailiff.custodian.claims import ClaimsStore, EchoTrip
 from agent_bailiff.custodian.config import CustodianConfig
 from agent_bailiff.custodian.custodian import Custodian
+from agent_bailiff.custodian.inflight import tenant_byte_share
 from agent_bailiff.custodian.release import ReleaseSigner
 from agent_bailiff.custodian.scan_workers import ScanWorkers
 from agent_bailiff.custodian.store import (
@@ -52,6 +54,7 @@ from agent_bailiff.keys import key_id, load_signing_key
 from agent_bailiff.routes import ToolRoutes
 from agent_bailiff.service.ledger import open_reader, open_writer
 from agent_bailiff.service.settings import (
+    ConfigError,
     ControlSettings,
     CustodianSettings,
     DecideSettings,
@@ -91,16 +94,23 @@ class RunningDecide:
         self.server.close()
         _close_all(self._close)
 
+    def failure(self) -> str | None:
+        return self.server.failure
+
 
 @dataclass
 class RunningCustodian:
     custodian: Custodian
     server: ProcessorServer
+    redactor: ProcessorServer
     _close: tuple[Closeable, ...]
 
     def close(self) -> None:
         self.server.close()
         _close_all(self._close)
+
+    def failure(self) -> str | None:
+        return self.server.failure or self.redactor.failure
 
 
 def load_routes(path: Path) -> ToolRoutes:
@@ -121,17 +131,18 @@ def docket_client(settings: DocketClientSettings, writer: str, key: Ed25519Priva
     )
 
 
-def processor_server(processor: ExtMcpProcessor, settings: GatewaySettings) -> ProcessorServer:
+def processor_server(processor: ExtMcpProcessor, settings: GatewaySettings, stop: threading.Event) -> ProcessorServer:
     return ProcessorServer(
         request_handlers(processor),
         settings.socket,
         settings.private_dir,
         gateway_uid=settings.uid,
         socket_gid=settings.socket_group,
+        stop=stop,
     )
 
 
-def start_decide(settings: DecideSettings) -> RunningDecide:
+def start_decide(settings: DecideSettings, stop: threading.Event) -> RunningDecide:
     key = load_signing_key(settings.key)
     routes = load_routes(settings.routes)
     ledger = open_writer(settings.ledger.path, settings.ledger.group)
@@ -158,7 +169,7 @@ def start_decide(settings: DecideSettings) -> RunningDecide:
             signing_key=key,
             costs=settings.costs,
         )
-        server = processor_server(DecideProcessor(decider, routes), settings.gateway)
+        server = processor_server(DecideProcessor(decider, routes), settings.gateway, stop)
         server.start()
     except BaseException:
         _close_all(tuple(opened))
@@ -166,7 +177,8 @@ def start_decide(settings: DecideSettings) -> RunningDecide:
     return RunningDecide(decider, server, settings.reconcile_seconds, tuple(opened))
 
 
-def start_custodian(settings: CustodianSettings) -> RunningCustodian:
+def start_custodian(settings: CustodianSettings, stop: threading.Event) -> RunningCustodian:
+    _check_byte_share(settings)
     key = load_signing_key(settings.key)
     routes = load_routes(settings.routes)
     bindings = BindingTable.load(settings.bindings)
@@ -182,8 +194,10 @@ def start_custodian(settings: CustodianSettings) -> RunningCustodian:
         opened.append(docket)
         if settings.response_workers == 1:
             logger.warning(
-                "response_workers is 1: one large call result holds every other result until its scan ends; "
-                "raise response_workers in the custodian config"
+                "response_workers is 1: one large call result holds every other result until its scan ends, "
+                "and one tenant can hold all %d response admission places, so tenants are not isolated; "
+                "raise response_workers in the custodian config",
+                RESPONSE_MAX_CONCURRENT_RPCS,
             )
         scan_workers = ScanWorkers(settings.response_workers)
         scan_workers.start()
@@ -223,16 +237,38 @@ def start_custodian(settings: CustodianSettings) -> RunningCustodian:
             gateway_uid=settings.gateway.uid,
             socket_gid=settings.gateway.socket_group,
             workers=settings.response_workers,
+            stop=stop,
         )
         redactor.start()
         opened.append(redactor)
         headers = frozenset(binding.header_name for binding in bindings.credential_bindings)
-        server = processor_server(CustodianProcessor(custodian, routes, headers), settings.gateway)
+        server = processor_server(CustodianProcessor(custodian, routes, headers), settings.gateway, stop)
         server.start()
     except BaseException:
         _close_all(tuple(opened))
         raise
-    return RunningCustodian(custodian, server, tuple(opened))
+    return RunningCustodian(custodian, server, redactor, tuple(opened))
+
+
+def _byte_share(settings: CustodianSettings) -> int:
+    return tenant_byte_share(settings.inflight_max_bytes, settings.inflight_per_tenant, settings.inflight_max)
+
+
+def _check_byte_share(settings: CustodianSettings) -> None:
+    share = _byte_share(settings)
+    if share == 0:
+        raise ConfigError(
+            "the per-tenant in-flight byte share (inflight_max_bytes x inflight_per_tenant // inflight_max) is 0: "
+            "every credential release would be refused inflight_full; raise inflight_max_bytes or "
+            "inflight_per_tenant in the custodian config"
+        )
+    if share >= settings.inflight_max_bytes:
+        logger.warning(
+            "the per-tenant in-flight byte share (%d bytes) is not below inflight_max_bytes (%d): one tenant can "
+            "fill every in-flight byte; lower inflight_per_tenant below inflight_max in the custodian config",
+            share,
+            settings.inflight_max_bytes,
+        )
 
 
 def put_credential(
@@ -245,6 +281,13 @@ def put_credential(
     accept_unredactable: bool = False,
     accept_broader: bool = False,
 ) -> None:
+    share = _byte_share(settings)
+    if len(secret) > share:
+        raise ValueError(
+            f"secret is longer than the per-tenant in-flight byte share of {share} bytes "
+            "(inflight_max_bytes x inflight_per_tenant // inflight_max), so every release of it would be refused; "
+            "raise inflight_max_bytes or inflight_per_tenant in the custodian config"
+        )
     store = CredentialStore.open(settings.credentials, LocalBackend.load(settings.kek))
     try:
         value = header_value(secret) if isinstance(secret, bytes) else None
@@ -344,18 +387,29 @@ def check_credentials(settings: CustodianSettings) -> CredentialCheck:
     try:
         claims = ClaimsStore.open(settings.claims)
         try:
-            check = store.check(required)
+            check = store.check(required, byte_share=_byte_share(settings))
             trips = claims.echo_trips()
-            tripped = tuple(
-                problem for problem in (_trip_problem(store, trip) for trip in trips) if problem is not None
+            tripped = _merged_problems(
+                tuple(problem for problem in (_trip_problem(store, trip) for trip in trips) if problem is not None)
             )
             listed = {(problem.tenant, problem.credential_id, problem.target) for problem in check.problems + tripped}
             retired = _retired_problems(store, claims, listed)
         finally:
             claims.close()
-        return CredentialCheck(check.checked, check.problems + tripped + retired, len(tripped), len(retired))
+        problems = _merged_problems(check.problems, tripped, retired)
+        return CredentialCheck(check.checked, problems, len(tripped), len(retired))
     finally:
         store.close()
+
+
+def _merged_problems(*groups: tuple[CredentialProblem, ...]) -> tuple[CredentialProblem, ...]:
+    reasons: dict[tuple[str, str, str], list[str]] = {}
+    for group in groups:
+        for problem in group:
+            found = reasons.setdefault((problem.tenant, problem.credential_id, problem.target), [])
+            if problem.problem not in found:
+                found.append(problem.problem)
+    return tuple(CredentialProblem(*key, "; ".join(found)) for key, found in reasons.items())
 
 
 def _retired_problems(

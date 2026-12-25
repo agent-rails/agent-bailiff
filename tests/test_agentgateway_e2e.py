@@ -765,7 +765,7 @@ def test_the_gateway_does_not_repeat_a_timed_out_check_response_while_watched(st
     assert len(stack["upstream"].calls()) == 1
 
 
-SHED_CALLS = 17
+SHED_CALLS = 9
 
 
 @pytest.mark.parametrize("stack_options", [{"custodian": {"rate_limit": 2 * SHED_CALLS}}], ids=["many-calls"])

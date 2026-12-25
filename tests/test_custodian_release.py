@@ -19,6 +19,7 @@ from agent_bailiff.custodian import custodian as custodian_module
 from agent_bailiff.custodian.backend import BackendError
 from agent_bailiff.custodian.bindings import BindingTable, BindingTableError, CredentialBinding, EffectorBinding
 from agent_bailiff.custodian.claims import EchoedSecretRecord, EchoTrip
+from agent_bailiff.custodian.custodian import ResponseRefused
 from agent_bailiff.custodian.release import (
     RELEASE_FIELDS,
     RELEASE_HEADER,
@@ -933,3 +934,77 @@ def test_a_reset_whose_trips_cannot_be_cleared_is_docketed_once(make_custodian, 
     assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
     assert test_custodian_echo.tripped(state) == {}
     assert custodian_reasons(workdir).count("echo_breaker_reset") == 1
+
+
+SHARE_SIZED_SECRET = b"Bearer " + b"r" * (len(DEPLOY_SECRET) - len(b"Bearer "))
+
+
+@pytest.mark.parametrize("reason", ["echo_breaker_open", "echoed_secret_retired"])
+def test_a_breaker_refusal_takes_no_tenant_byte_share_and_leaves_no_result_to_admit(
+    make_custodian, issue, state, reason
+):
+    custodian = make_custodian(monotonic_ns=test_custodian_echo.Clock(), **test_custodian_echo.ONE_SECRET_SHARE)
+    if reason == "echo_breaker_open":
+        trip_row(state, DEPLOY_KEY)
+    else:
+        burn(custodian, DEPLOY_SECRET.decode())
+    for index in (1, 2):
+        request, token = issue(nonce=f"n-{index}")
+        assert custodian.release(token, request, NOW + index) == Refused(reason)
+        assert custodian.claim_response(token, 10, NOW + index) == ResponseRefused("response_unmatched")
+    test_custodian_echo.put(state, DEPLOY_KEY, SHARE_SIZED_SECRET)
+    result = release_next(custodian, issue, "n-3", task_id="task-3")
+    assert isinstance(result, Released) and result.header_value == SHARE_SIZED_SECRET.decode()
+
+
+@pytest.mark.parametrize("reason", ["echo_breaker_open", "echoed_secret_retired"])
+def test_the_echo_breaker_runs_its_trip_work_before_the_release_holds_any_in_flight_share(
+    make_custodian, issue, state, monkeypatch, reason
+):
+    custodian = make_custodian(monotonic_ns=test_custodian_echo.Clock(), **test_custodian_echo.ONE_SECRET_SHARE)
+    if reason == "echo_breaker_open":
+        trip_row(state, DEPLOY_KEY)
+    else:
+        burn(custodian, DEPLOY_SECRET.decode())
+    inflight = custodian._inflight
+    held = []
+    check = custodian._check_echo_breaker
+
+    def observed(*args):
+        held.append((len(inflight._slots), inflight._bytes, dict(inflight._tenants)))
+        return check(*args)
+
+    monkeypatch.setattr(custodian, "_check_echo_breaker", observed)
+    request, token = issue(nonce="n-1")
+    assert custodian.release(token, request, NOW + 1) == Refused(reason)
+    assert held == [(0, 0, {})]
+    assert (len(inflight._slots), inflight._bytes, inflight._tenants) == (0, 0, {})
+    assert custodian.claim_response(token, 10, NOW + 1) == ResponseRefused("response_unmatched")
+
+
+def test_a_tenant_byte_share_refusal_neither_trips_nor_resets_the_echo_breaker(make_custodian, issue, state, workdir):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue, **test_custodian_echo.ONE_SECRET_SHARE)
+    assert release_next(custodian, issue, "n-2", now=NOW + 1) == Refused("inflight_full")
+    assert test_custodian_echo.tripped(state) == {}
+    test_custodian_echo.echo(custodian, token)
+    tripped = test_custodian_echo.tripped(state)
+    assert set(tripped) == {DEPLOY_KEY}
+    assert release_next(custodian, issue, "n-3", task_id="task-3") == Refused("echo_breaker_open")
+    assert test_custodian_echo.tripped(state) == tripped
+    assert custodian_reasons(workdir) == [
+        "ok",
+        "inflight_full",
+        "credential_echo",
+        "echo_breaker_tripped",
+        "echo_breaker_open",
+    ]
+
+
+def test_a_tripped_credential_is_refused_by_its_breaker_while_the_tenant_byte_share_is_full(
+    make_custodian, issue, state
+):
+    custodian, token, _ = test_custodian_echo.released(make_custodian, issue, **test_custodian_echo.ONE_SECRET_SHARE)
+    trip_row(state, DEPLOY_KEY)
+    assert release_next(custodian, issue, "n-2", now=NOW + 1) == Refused("echo_breaker_open")
+    checked = test_custodian_echo.check_response(custodian, token, test_custodian_echo.call_result("deployed"), NOW + 2)
+    assert checked == test_custodian_echo.ResponseChecked(None)

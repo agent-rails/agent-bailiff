@@ -440,6 +440,23 @@ def test_put_refuses_a_secret_that_is_not_a_header_value(store, secret):
         store.get(*BINDING)
 
 
+def sized(length):
+    return b"Bearer " + b"a" * (length - len(b"Bearer "))
+
+
+def test_put_accepts_a_secret_of_exactly_64_kib(store):
+    store.put(*BINDING, sized(65536))
+    assert contents(store.get(*BINDING)) == (sized(65536), frozenset())
+    assert store.check() == CredentialCheck(1, ())
+
+
+def test_put_refuses_a_secret_one_byte_over_64_kib(store):
+    with pytest.raises(ValueError, match="secret is longer than 65536 bytes"):
+        store.put(*BINDING, sized(65537))
+    with pytest.raises(CredentialUnavailable, match="no credential"):
+        store.get(*BINDING)
+
+
 def test_put_names_the_problem_without_the_credential(store):
     with pytest.raises(UnredactableCredential) as raised:
         store.put(*BINDING, basic(b"deploy-user:\xff\xfe-not-utf-8-password"))
@@ -728,6 +745,21 @@ def test_check_reports_a_credential_release_would_refuse(state, store, backend, 
     assert [(found.tenant, found.credential_id, found.target) for found in check.problems] == [BINDING]
     assert problem in check.problems[0].problem
     assert secret.decode("latin-1").strip() not in check.problems[0].problem
+
+
+def test_check_reports_row_over_64k(state, store, backend):
+    insert_unchecked(state / "credentials.db", backend, BINDING, sized(65537))
+    assert store.check() == CredentialCheck(1, (CredentialProblem(*BINDING, "secret is longer than 65536 bytes"),))
+    assert contents(store.get(*BINDING)) == (sized(65537), frozenset())
+
+
+def test_check_reports_secret_over_byte_share(store):
+    store.put(*BINDING, sized(40960))
+    assert store.check(byte_share=16384) == CredentialCheck(
+        1, (CredentialProblem(*BINDING, "secret exceeds per-tenant in-flight share (16384 bytes)"),)
+    )
+    assert store.check(byte_share=40960) == CredentialCheck(1, ())
+    assert store.check() == CredentialCheck(1, ())
 
 
 def test_check_reports_a_credential_that_does_not_decrypt(state, store):
