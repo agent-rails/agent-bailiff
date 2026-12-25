@@ -433,6 +433,7 @@ def test_an_upstream_url_is_https(tmp_path, url):
         ({"url": "https://user:secret@mcp.example.com/mcp"}, "no credentials, query or fragment"),
         ({"url": "https://mcp.example.com/mcp?key=1"}, "no credentials, query or fragment"),
         ({"url": "https://mcp.example.com:99999/mcp"}, "url Port out of range"),
+        ({"url": "https://mcp.example.com:0/mcp"}, "url port must be from 1 to 65535"),
         ({"url": "http://localhost:15000/"}, "must not name the stack's own localhost"),
         ({"url": "http://gateway:8080/mcp"}, "must not name the stack's own gateway"),
         ({"url": "http://custodian:8080/mcp"}, "must not name the stack's own custodian"),

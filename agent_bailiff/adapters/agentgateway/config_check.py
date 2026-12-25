@@ -286,7 +286,7 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
             f"mcp target {_shown(name)} is not a gateway-bound service; check-config validates the transport "
             "only of services the routes name, so this target's transport is not checked"
         )
-    catalog_origins: dict[UpstreamOrigin, str] = {}
+    catalog_listeners: dict[str, str] = {}
     for service in sorted(expected.services):
         target = seen.get(service)
         if target is None:
@@ -309,7 +309,7 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
         host = url.hostname or ""
         entry = expected.upstreams.get(service)
         if service in expected.effector_services:
-            catalog_origins.setdefault(origin, service)
+            catalog_listeners.setdefault(origin.listener, service)
             if url.scheme != "http" or host not in LOOPBACK_HOSTS:
                 problems.append(
                     f"catalog service {_shown(service)} must target the effector over http on {PLAIN_HTTP_HOSTS}; "
@@ -335,13 +335,13 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
                 f"gateway-bound service {_shown(service)} targets {_shown(str(origin))}, but its --upstream entry "
                 f"is {_shown(str(entry))}; the custodian would release the service's credential to that origin"
             )
-    _check_upstream_entries(problems, expected, catalog_origins)
+    _check_upstream_entries(problems, expected, catalog_listeners)
 
 
 def _check_upstream_entries(
-    problems: list[str], expected: GatewayExpectations, catalog_origins: Mapping[UpstreamOrigin, str]
+    problems: list[str], expected: GatewayExpectations, catalog_listeners: Mapping[str, str]
 ) -> None:
-    services_by_origin: dict[UpstreamOrigin, list[str]] = {}
+    services_by_listener: dict[str, list[str]] = {}
     for service, origin in sorted(expected.upstreams.items()):
         if service not in expected.services:
             problems.append(f"--upstream names {_shown(service)}, which is not a gateway-bound service")
@@ -352,17 +352,17 @@ def _check_upstream_entries(
                 "and takes no --upstream entry"
             )
             continue
-        services_by_origin.setdefault(origin, []).append(service)
-        catalog = catalog_origins.get(origin)
+        services_by_listener.setdefault(origin.listener, []).append(service)
+        catalog = catalog_listeners.get(origin.listener)
         if catalog is not None:
             problems.append(
-                f"--upstream entry for {_shown(service)} is {_shown(str(origin))}, the origin of catalog service "
+                f"--upstream entry for {_shown(service)} is {_shown(str(origin))}, the listener of catalog service "
                 f"{_shown(catalog)}; the custodian would release the service's credential to the effector"
             )
-    for origin, services in services_by_origin.items():
+    for listener, services in services_by_listener.items():
         if len(services) > 1:
             problems.append(
-                f"--upstream entries for {_listed(services)} share the origin {_shown(str(origin))}; "
+                f"--upstream entries for {_listed(services)} share the listener {_shown(listener)}; "
                 "each gateway-bound service must have its own upstream origin"
             )
 

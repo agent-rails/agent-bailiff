@@ -490,9 +490,11 @@ def read_bounded(path: Path, limit: int) -> bytes:
 def check_upstream_url(path: Path, url: str, field: str = "url") -> None:
     try:
         parts = urlsplit(url)
-        _ = parts.port
+        port = parts.port
     except ValueError as error:
         raise BootstrapError(f"{path}: {field} {error}") from None
+    if port == 0:
+        raise BootstrapError(f"{path}: {field} port must be from 1 to 65535")
     if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
         raise BootstrapError(f"{path}: {field} must carry no credentials, query or fragment")
     check_upstream_host(path, (parts.hostname or "").rstrip("."), field)
@@ -701,7 +703,7 @@ def check_upstream_entry(upstream: Upstream) -> None:
         raise BootstrapError(f"BAILIFF_UPSTREAM_ENTRY: {error}") from None
     parts = urlsplit(upstream.url)
     try:
-        expected = UpstreamOrigin(parts.hostname or "", parts.port or 443)
+        expected = UpstreamOrigin(parts.hostname or "", 443 if parts.port is None else parts.port)
     except ValueError as error:
         raise BootstrapError(f"{UPSTREAM_FILE}: url {error}") from None
     if (service, origin) == (upstream.service, expected):

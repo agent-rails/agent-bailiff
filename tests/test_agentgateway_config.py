@@ -1227,7 +1227,7 @@ def test_another_service_entry_does_not_approve_a_target():
     problems = validate_gateway_config(config, expected)
     assert mismatch("127.0.0.1:8080") in problems
     assert (
-        "--upstream entries for 'copy', 'deploy' share the origin 'mcp.example.com:443'; "
+        "--upstream entries for 'copy', 'deploy' share the listener 'mcp.example.com:443'; "
         "each gateway-bound service must have its own upstream origin"
     ) in problems
 
@@ -1237,7 +1237,7 @@ def test_two_services_on_one_origin_are_refused():
     origin = EXPECTED.upstreams["deploy"]
     expected = GatewayExpectations(**{**fields, "upstreams": {"deploy": origin, "copy": origin}})
     assert validate_gateway_config(config, expected) == (
-        "--upstream entries for 'copy', 'deploy' share the origin '127.0.0.1:8080'; "
+        "--upstream entries for 'copy', 'deploy' share the listener 'loopback port 8080'; "
         "each gateway-bound service must have its own upstream origin",
     )
 
@@ -1259,7 +1259,28 @@ def test_an_entry_for_a_catalog_service_is_refused():
 def test_an_entry_equal_to_a_catalog_target_origin_is_refused():
     config, fields = two_services("http://127.0.0.1:8080/mcp", catalog=frozenset({"copy"}))
     assert validate_gateway_config(config, GatewayExpectations(**{**fields, "upstreams": EXPECTED.upstreams})) == (
-        "--upstream entry for 'deploy' is '127.0.0.1:8080', the origin of catalog service 'copy'; "
+        "--upstream entry for 'deploy' is '127.0.0.1:8080', the listener of catalog service 'copy'; "
+        "the custodian would release the service's credential to the effector",
+    )
+
+
+@pytest.mark.parametrize("alias", ["localhost", "mcp.localhost", "[::1]", "127.0.0.2"])
+def test_two_services_on_one_loopback_listener_are_refused(alias):
+    config, fields = two_services(f"https://{alias}:8080/mcp")
+    copy = UpstreamOrigin(alias, 8080)
+    expected = GatewayExpectations(**{**fields, "upstreams": {**EXPECTED.upstreams, "copy": copy}})
+    assert validate_gateway_config(config, expected) == (
+        "--upstream entries for 'copy', 'deploy' share the listener 'loopback port 8080'; "
+        "each gateway-bound service must have its own upstream origin",
+    )
+
+
+def test_an_entry_on_a_catalog_target_loopback_listener_is_refused():
+    config, fields = two_services("http://[::1]:9090/mcp", catalog=frozenset({"copy"}))
+    config["mcp"]["targets"][0]["mcp"]["host"] = "https://localhost:9090/mcp"
+    upstreams = {"deploy": UpstreamOrigin("localhost", 9090)}
+    assert validate_gateway_config(config, GatewayExpectations(**{**fields, "upstreams": upstreams})) == (
+        "--upstream entry for 'deploy' is 'localhost:9090', the listener of catalog service 'copy'; "
         "the custodian would release the service's credential to the effector",
     )
 
@@ -1283,6 +1304,8 @@ NOT_HOSTS = {
     "an ipv4 address with a leading zero": "010.0.0.1",
     "an ipv4 address in brackets": "[127.0.0.1]",
     "a scoped ipv6 address": "fe80::1%eth0",
+    "an ipv4-mapped ipv6 address": "::ffff:127.0.0.1",
+    "a bracketed ipv4-mapped ipv6 address": "[::ffff:7f00:1]",
     "a label starting with a hyphen": "-mcp.example.com",
     "a hex last label after a dotted address": "127.0.0.0x1",
     "a hex ipv4 address in one label": "0x7f000001",

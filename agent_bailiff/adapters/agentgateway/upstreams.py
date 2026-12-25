@@ -34,6 +34,16 @@ class UpstreamOrigin:
         host = f"[{self.host}]" if ":" in self.host else self.host
         return f"{host}:{self.port}"
 
+    @property
+    def listener(self) -> str:
+        if self.host == "localhost" or self.host.endswith(".localhost"):
+            return f"loopback port {self.port}"
+        try:
+            loopback = ipaddress.ip_address(self.host).is_loopback
+        except ValueError:
+            loopback = False
+        return f"loopback port {self.port}" if loopback else str(self)
+
 
 def parse_upstream_flag(text: str) -> tuple[str, UpstreamOrigin]:
     service, separator, origin = text.rpartition("=")
@@ -69,7 +79,7 @@ def canonical_host(text: str) -> str | None:
         address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
     except ValueError:
         address = None
-    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
+    if isinstance(address, ipaddress.IPv6Address) and (address.scope_id is not None or address.ipv4_mapped):
         return None
     if bracketed:
         return str(address) if isinstance(address, ipaddress.IPv6Address) else None
