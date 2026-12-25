@@ -8,6 +8,8 @@ Notable changes. This project follows [Semantic Versioning](https://semver.org).
 
 - `docket tasks --ledger PATH --ledger-uid UID --ledger-group GID` reads decide's ledger read-only after the docket scan and adds its revocation state to each row. A task whose docket STATE and ledger state differ is flagged `mismatch` and the command exits 5, so a revocation a control key recorded without changing the ledger no longer reads as revoked. See [docs/DOCKET.md](docs/DOCKET.md).
 
+- CI: the `pins` workflow checks pinned images and checksum-pinned downloads against the upstream signers in `.github/upstream-signers.toml`, using cosign 3.1.6 and `scripts/verify_provenance.py` from the merge commit's first parent. A pull request that changes a signed pin fails unless the named upstream pipeline signed the new digest, and a pin with no policy entry fails. The weekly run probes unsigned images for a new signature. [docs/DECISIONS.md](docs/DECISIONS.md#d12-pinned-dependencies) D12 lists each upstream, its signer or why it has none, and when the owner bypasses the check ([#291](https://github.com/agent-rails/agent-bailiff/issues/291)).
+
 ### Fixed
 
 - Credential store: `CredentialStore.put` refuses a secret longer than 65536 bytes, the limit `put-credential` already applied to stdin, so a caller that writes through the store directly can no longer store a larger one. `check-credentials` reports a stored row longer than that as `secret is longer than 65536 bytes`; the row stays readable ([#272](https://github.com/agent-rails/agent-bailiff/issues/272)).

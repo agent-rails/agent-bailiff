@@ -178,9 +178,46 @@ With suspension checked only at decide, a clearance issued just before a suspens
 
 Runtime dependencies are pinned exactly. CI installs only from a hash lock. The agentgateway proto and release binary are fetched at a pinned commit and version and checked by sha256, not vendored.
 
+Every pinned image, checksum-pinned download and npm package has an entry in `.github/upstream-signers.toml`, which names the signer its upstream release pipeline uses or marks it unsigned. The `pins` workflow runs `scripts/verify_provenance.py` from the merge commit's first parent:
+
+- Pull requests: each changed signed pin is checked with cosign against the signer named in the base policy (`--mode pr`). A changed unsigned image is probed and fails if upstream now signs it. A pin with no entry fails.
+- Weekly: every pin must have an entry, and up to five unsigned image pins, rotating by week, are probed for a new signature (`--mode weekly`). Unchanged signed pins are not re-verified: the digest cannot change, and a keyless signature has no revocation list to check.
+- Manual dispatch: every pin must have an entry, and every signed pin is verified (`--mode all`).
+
+Upstream signers, as of the date each was checked:
+
+| Upstream | Kind | Signer or reason unsigned | Checked (UTC) | Revisit when |
+| --- | --- | --- | --- | --- |
+| `ghcr.io/agentgateway/agentgateway` | image | `agentgateway/agentgateway` `release.yml` at the tag, GitHub Actions issuer | 2026-12-16 | upstream renames its release workflow |
+| `ghcr.io/github/github-mcp-server` | image | `github/github-mcp-server` `docker-publish.yml` at the tag, GitHub Actions issuer | 2026-12-16 | upstream renames its publish workflow |
+| `registry.k8s.io/pause` | image | `krel-trust@k8s-releng-prod.iam.gserviceaccount.com`, Google issuer | 2026-12-16 | Kubernetes release signing changes |
+| `dl.k8s.io/release` | blob | `krel-staging@k8s-releng-prod.iam.gserviceaccount.com`, Google issuer, `.sig` and `.cert` | 2026-12-16 | upstream publishes a bundle, or cosign drops `--signature`/`--certificate` |
+| `github.com/aquasecurity/trivy/releases/download` | blob | `aquasecurity/trivy` `reusable-release.yaml` at the tag, GitHub Actions issuer, `.sigstore.json` | 2026-12-16 | upstream renames its release workflow |
+| `github.com/sigstore/cosign/releases/download` | blob | `keyless@projectsigstore.iam.gserviceaccount.com`, Google issuer, `.sigstore.json` | 2026-12-17 | cosign release signing changes |
+| `docker.io/library/python` | image | Docker Official Image; no cosign signature, only unsigned build provenance | 2026-12-16 | the weekly probe finds a signature |
+| `docker.io/library/node` | image | Docker Official Image; no cosign signature, only unsigned build provenance | 2026-12-16 | the weekly probe finds a signature |
+| `docker.io/library/busybox` | image | Docker Official Image; no cosign signature, only unsigned build provenance | 2026-12-16 | the weekly probe finds a signature |
+| `docker.io/gitea/gitea` | image | no cosign signature published | 2026-12-16 | the weekly probe finds a signature |
+| `docker.gitea.com/gitea-mcp-server` | image | no cosign signature published | 2026-12-16 | the weekly probe finds a signature |
+| `docker.io/jaegertracing/jaeger` | image | no cosign signature published | 2026-12-16 | the weekly probe finds a signature |
+| `github.com/agentgateway/agentgateway/releases/download` | blob | release binaries carry no signature or attestation; the signed image holds a different build | 2026-12-16 | upstream attests its release binaries |
+| `@anthropic-ai/claude-code`, `@anthropic-ai/claude-code-darwin-arm64`, `@anthropic-ai/claude-code-darwin-x64`, `@anthropic-ai/claude-code-linux-arm64`, `@anthropic-ai/claude-code-linux-arm64-musl`, `@anthropic-ai/claude-code-linux-x64`, `@anthropic-ai/claude-code-linux-x64-musl`, `@anthropic-ai/claude-code-win32-arm64`, `@anthropic-ai/claude-code-win32-x64` | npm | registry signatures only, no publisher provenance (`dist.attestations` is null) | 2026-12-16 | the registry lists attestations for a published version |
+
+Identities were recorded as first observed, so a wrong one stays wrong until reviewed. Unsigned pins are trusted by digest and tag match only.
+
+A new signed upstream, and a new unsigned download or npm package, needs a policy-first pull request: add the entry alone, merge it, then add the pin. A new unsigned image can be added with its pin, because the pull request probes it.
+
+The owner bypasses the required check (break-glass) when:
+
+- upstream renames its signing workflow or identity, until a policy-first pull request records the new one;
+- a signed image or download becomes unsigned, or a signed pin is dropped from the policy;
+- a revert restores a digest whose `.sig` upstream has since deleted.
+
+A weekly probe that hits a transient registry error reads as "no signature found" (cosign exit 10), so an image that starts signing can go unnoticed for one more week.
+
 ### Why
 
-Supply-chain integrity, and no copied gateway code.
+Supply-chain integrity, and no copied gateway code. A digest proves the bytes did not change after review; the signer check proves the digest was signed by the identity recorded for that upstream (its release workflow at the tag, or its signing service account). It is not build provenance.
 
 ## D13. A Bailiff-owned effector for infrastructure operations
 

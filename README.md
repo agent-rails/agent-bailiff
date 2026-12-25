@@ -132,7 +132,7 @@ python3.13 -m venv .venv
 
 `generate_proto.sh` checks the sha256 of the vendored agentgateway `ExtMcp` proto (`adapters/agentgateway/proto/ext_mcp.proto`, v1.8.1, commit `b22a72a`, byte-identical to v1.7.0, Apache-2.0) and generates the Python stubs into `agent_bailiff/adapters/agentgateway/_proto`. The stubs are committed so a git install works without `grpcio-tools`; run the script after changing the proto, and the test suite fails when the committed stubs differ from a fresh run.
 
-The end-to-end tests run against the agentgateway v1.8.1 release binary. `adapters/agentgateway/scripts/fetch_gateway.sh` downloads it into `~/.cache/agent-bailiff`, checked against `adapters/agentgateway/agentgateway-v1.8.1.sha256`; without it those tests are skipped.
+The end-to-end tests run against the agentgateway v1.8.1 release binary. `adapters/agentgateway/scripts/fetch_gateway.sh` downloads it into `~/.cache/agent-bailiff`, checked against `adapters/agentgateway/agentgateway-v1.8.1.sha256`; without it those tests are skipped. Upstream does not sign this binary, so it is trusted by its sha256 alone; see [D12](docs/DECISIONS.md#d12-pinned-dependencies).
 
 ## License
 

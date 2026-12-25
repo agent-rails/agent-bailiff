@@ -33,6 +33,7 @@ Contents:
   - [Provider credential check](#provider-credential-check)
   - [Release webhook and admission](#release-webhook-and-admission)
   - [Effector and cluster privilege](#effector-and-cluster-privilege)
+  - [Pinned dependencies](#pinned-dependencies)
 
 ## Assets
 
@@ -468,3 +469,17 @@ These are known and accepted for the current release:
 - **The restart policy compares a fixed list of fields.** When the cluster's Deployment schema differs from that list, the drift check withdraws restart from the effector. After an upgrade that adds a Deployment or ObjectMeta field, a stolen effector token can change that field through the restart identity in Audit mode or when the release webhook is absent, until the policy is regenerated.
 - **A restart follows the Deployment's strategy.** Under `Recreate`, or `maxUnavailable` at least the replica count, it is an outage. Rollouts do not consult PodDisruptionBudgets.
 - **A stolen audit token reveals the cluster's RBAC and admission layout.** It lists them cluster-wide.
+
+### Pinned dependencies
+
+The `pins` check and the upstream signer policy are described in [DECISIONS.md D12](DECISIONS.md#d12-pinned-dependencies).
+
+- **The check is only as strong as code-owner review of `.github/workflows/`.** `pins.yml` runs from the pull request, so a pull request can delete the signer step and `upstream-tags` stays green. The control is the CODEOWNERS entry for `.github/workflows/` and the `main` ruleset: code-owner review and approval of the last push are required, with zero required approvals. How GitHub combines these is not documented and has not been tested.
+- **Unsigned upstreams have no signer check.** The agentgateway release binary, six Docker images and the claude-code npm packages are trusted by digest and tag match only.
+- **A compromised upstream release pipeline signs legitimately.** A malicious tag push, or a maintainer token with workflow access, produces an artifact the check accepts. Upstream build dependencies and build parameters are not checked.
+- **Sigstore roots are trusted as cosign ships them.** The check relies on cosign 3.1.6's own verification of the Fulcio chain and Rekor entry; `verify_provenance.py` adds no check of its own.
+- **Signer identities were recorded as first observed on 2026-12-16 and 2026-12-17.** A wrong identity stays wrong until reviewed.
+- **Signed pins are checked when they change, not after.** A revert to a digest whose `.sig` upstream deleted fails and needs the owner's bypass.
+- **A pull request is checked against the policy at its first parent.** The `main` ruleset does not require branches to be up to date, so a pull request checked before a policy change that replaces a signer can merge after it without a new check, and no later run re-verifies its unchanged pin.
+- **cosign exit 10 does not prove an image unsigned.** A transient registry error also exits 10, so the weekly probe can miss an image that starts signing for one more week. Signed pins fail closed on it.
+- **Some pins are outside the check.** Checksum-pinned downloads written in Python or Markdown are not found; in workflows the check proves a declared `X_VERSION`/`X_SHA256` pair and its checksum line exist. Hash-locked PyPI wheels and GitHub Actions are covered by the hash lock and tag match only; PEP 740 attestations are not checked. This repository's own images and releases are out of its scope.
