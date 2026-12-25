@@ -339,7 +339,7 @@ gateway-bound service 'notes' targets 'notes.example.com:443', but its --upstrea
 Before, any `https` host passed, and the custodian would release the service's credential there.
 
 - Write PORT always, such as `notes=notes.example.com:443`; it is the port the gateway dials, 443 for an `https` URL without one. Bracket an IPv6 address: `ops=[::1]:8080`. A URL or a path is refused.
-- check-config also refuses a service named twice, an entry for a service no target names or for a catalog service, two entries with the same origin, and an entry equal to a catalog target's origin. A catalog service takes no entry.
+- check-config also refuses a service named twice, an entry for a service no target names or for a catalog service, two entries on one listener (`localhost`, names under `.localhost` and loopback addresses count as one listener per port), and an entry on a catalog target's listener. A catalog service takes no entry.
 - `--stack-host` keeps its meaning, a host a private CA serves, but no longer approves a destination: a stack upstream needs an `--upstream` entry too.
 - A split target (`host`, `port`, `path`) must give all three, and its host must not carry a port. A target port with a leading zero, or a host that a URL parser reads as an integer IPv4 address such as `0x7f000001`, is refused.
 - A pre-release build had `--upstream-host HOST`; it is removed, and passing it exits 2. Replace each one with an `--upstream` entry per service.
