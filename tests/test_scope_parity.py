@@ -111,5 +111,5 @@ def test_decide_and_custodian_agree_on_scope(make_decider, make_custodian, case)
                 leaf_binding=leaf_binding,
             )
         )
-    released = make_custodian(scope_v1_cutoff=cutoff).release(token, request, NOW + 1)
+    released = make_custodian(scope_v1_cutoff=cutoff).release(token, request, "deploy", NOW + 1)
     assert ("ok" if decision.allowed else decision.reason, custodian_verdict(released)) == (expected, expected)

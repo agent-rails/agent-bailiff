@@ -362,6 +362,8 @@ def load_upstream(path: Path) -> Upstream:
     problem = service_problem(text["service"])
     if problem:
         raise BootstrapError(f"{path}: {problem}")
+    if text["target"] != text["service"]:
+        raise BootstrapError(f"{path}: target must equal service; the custodian releases only on calls to that service")
     check_upstream_url(path, text["url"])
     check_install_ca(path, text["url"], text.get("ca_file"))
     if not HEADER_NAME.fullmatch(text["credential_header"]):

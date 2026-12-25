@@ -1142,7 +1142,7 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
     )
     monkeypatch.setattr(test_custodian, "trust_policy", lambda: IssuerTrustPolicy({ISSUER_ID: allowance}))
     store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
-    store.put(NOISY_TENANT, "deploy-api", "deploy.example", DEPLOY_SECRET)
+    store.put(NOISY_TENANT, "deploy-api", "deploy", DEPLOY_SECRET)
     store.close()
     solo_scan = solo_scan_seconds((VICTIM, NOISY))
     worker_count = WORKER_ARMS.get(scan, 1)
@@ -1157,16 +1157,14 @@ def test_a_noisy_tenant_beside_a_victim_through_agentgateway(
         bindings=(
             *CUSTODIAN_BINDINGS,
             CredentialBinding(
-                NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", "Authorization", False
+                NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy", "Authorization", False
             ),
         ),
     )
     decider = make_decider(
         bindings=(
             *DECIDE_BINDINGS,
-            TargetBinding(
-                NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID
-            ),
+            TargetBinding(NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy", CUSTODIAN_ID),
         )
     )
 
@@ -1393,7 +1391,7 @@ class TenantProcessors:
         monkeypatch.setattr(test_custodian, "trust_policy", lambda: IssuerTrustPolicy({ISSUER_ID: allowance}))
         store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
         for tenant in others:
-            store.put(tenant, "deploy-api", "deploy.example", DEPLOY_SECRET)
+            store.put(tenant, "deploy-api", "deploy", DEPLOY_SECRET)
         store.close()
         self.starts = WorkerStarts()
         monkeypatch.setattr(scan_workers_module, "ScanWorker", self.starts.worker())
@@ -1411,7 +1409,7 @@ class TenantProcessors:
                         "deploy.service",
                         "env/staging/*",
                         "deploy-api",
-                        "deploy.example",
+                        "deploy",
                         "Authorization",
                         False,
                     )
@@ -1423,9 +1421,7 @@ class TenantProcessors:
             bindings=(
                 *DECIDE_BINDINGS,
                 *(
-                    TargetBinding(
-                        tenant, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID
-                    )
+                    TargetBinding(tenant, "deploy.service", "env/staging/*", "deploy-api", "deploy", CUSTODIAN_ID)
                     for tenant in others
                 ),
             )

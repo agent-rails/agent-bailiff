@@ -154,13 +154,11 @@ def trust():
 
 DECIDER_BINDINGS = (
     *DECIDE_BINDINGS,
-    TargetBinding(NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID),
+    TargetBinding(NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy", CUSTODIAN_ID),
 )
 BINDINGS_FOR_CUSTODIAN = (
     *CUSTODIAN_BINDINGS,
-    CredentialBinding(
-        NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", "Authorization", False
-    ),
+    CredentialBinding(NOISY_TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy", "Authorization", False),
 )
 
 
@@ -805,7 +803,7 @@ def test_a_victim_beside_a_noisy_tenant_with_decide_and_custodian_in_their_own_p
 ):
     TaskLedger.create(ledger_path, shared_group=GID).close()
     store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
-    store.put(NOISY_TENANT, "deploy-api", "deploy.example", DEPLOY_SECRET)
+    store.put(NOISY_TENANT, "deploy-api", "deploy", DEPLOY_SECRET)
     store.close()
     sockets = {name: workdir / name[0] / f"{name}.sock" for name in ("decide", "custodian", "redactor")}
     grpc_directories = {name: private(f"{name}-grpc") for name in ("decide", "custodian", "redactor")}

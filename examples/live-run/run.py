@@ -279,7 +279,7 @@ class Deployment:
                 "tool": "deploy.service",
                 "resource": "env/staging/*",
                 "credential_id": "deploy-api",
-                "target": "deploy.example",
+                "target": "ops",
                 "custodian": CUSTODIAN,
             }
         ]
@@ -298,7 +298,7 @@ class Deployment:
                         "tool": "deploy.service",
                         "resource": "env/staging/*",
                         "credential_id": "deploy-api",
-                        "target": "deploy.example",
+                        "target": "ops",
                         "header_name": CREDENTIAL_HEADER,
                         "canary": False,
                     }
@@ -307,7 +307,7 @@ class Deployment:
         )
         cli(
             "custodian", "put-credential", "--config", self.config("custodian"), "--tenant", TENANT,
-            "--credential-id", "deploy-api", "--target", "deploy.example", stdin=self.secret + "\n",
+            "--credential-id", "deploy-api", "--target", "ops", stdin=self.secret + "\n",
         )  # fmt: skip
         self.upstream_port = free_port()
         self.gateway_port = free_port()

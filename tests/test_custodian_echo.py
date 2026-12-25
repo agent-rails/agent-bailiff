@@ -137,8 +137,8 @@ def test_a_full_in_flight_map_refuses_without_claiming_or_spending_the_rate_budg
     first_request, first_token = issue(root, nonce="n-1")
     second_request, second_token = issue(root, nonce="n-2")
     custodian = make_custodian(monotonic_ns=clock, inflight_max=1, rate_limit=2)
-    assert isinstance(custodian.release(first_token, first_request, NOW + 1), Released)
-    assert custodian.release(second_token, second_request, NOW + 1) == Refused("inflight_full")
+    assert isinstance(custodian.release(first_token, first_request, "deploy", NOW + 1), Released)
+    assert custodian.release(second_token, second_request, "deploy", NOW + 1) == Refused("inflight_full")
     claims = ClaimsStore.open(state / "claims.db")
     try:
         second_op = [entry for entry in custodian_entries(workdir) if entry.reason == "inflight_full"][0].op_id
@@ -146,7 +146,7 @@ def test_a_full_in_flight_map_refuses_without_claiming_or_spending_the_rate_budg
     finally:
         claims.close()
     clock.now += TTL_NS
-    assert isinstance(custodian.release(second_token, second_request, NOW + 2), Released)
+    assert isinstance(custodian.release(second_token, second_request, "deploy", NOW + 2), Released)
 
 
 def test_a_full_tenant_quota_refuses_the_release(make_custodian, issue):
@@ -154,8 +154,8 @@ def test_a_full_tenant_quota_refuses_the_release(make_custodian, issue):
     first_request, first_token = issue(root, nonce="n-1")
     second_request, second_token = issue(root, nonce="n-2")
     custodian = make_custodian(monotonic_ns=Clock(), inflight_per_tenant=1)
-    assert isinstance(custodian.release(first_token, first_request, NOW + 1), Released)
-    assert custodian.release(second_token, second_request, NOW + 1) == Refused("inflight_full")
+    assert isinstance(custodian.release(first_token, first_request, "deploy", NOW + 1), Released)
+    assert custodian.release(second_token, second_request, "deploy", NOW + 1) == Refused("inflight_full")
 
 
 ONE_SECRET_SHARE = {"inflight_max": 8, "inflight_per_tenant": 2, "inflight_max_bytes": 4 * len(DEPLOY_SECRET)}
@@ -166,8 +166,8 @@ def test_a_full_tenant_byte_share_refuses_the_release(make_custodian, issue):
     first_request, first_token = issue(root, nonce="n-1")
     second_request, second_token = issue(root, nonce="n-2")
     custodian = make_custodian(monotonic_ns=Clock(), **ONE_SECRET_SHARE)
-    assert isinstance(custodian.release(first_token, first_request, NOW + 1), Released)
-    assert custodian.release(second_token, second_request, NOW + 1) == Refused("inflight_full")
+    assert isinstance(custodian.release(first_token, first_request, "deploy", NOW + 1), Released)
+    assert custodian.release(second_token, second_request, "deploy", NOW + 1) == Refused("inflight_full")
 
 
 def test_an_unacknowledged_release_frees_its_byte_share(make_custodian, issue, open_docket):
@@ -176,8 +176,8 @@ def test_an_unacknowledged_release_frees_its_byte_share(make_custodian, issue, o
     second_request, second_token = issue(root, nonce="n-2")
     docket = FailOnceDocket(open_docket("custodian", "custodian-1", test_custodian.CUSTODIAN_KEY))
     custodian = make_custodian(docket=docket, monotonic_ns=Clock(), **ONE_SECRET_SHARE)
-    assert custodian.release(first_token, first_request, NOW + 1) == Refused("docket_unavailable")
-    assert isinstance(custodian.release(second_token, second_request, NOW + 1), Released)
+    assert custodian.release(first_token, first_request, "deploy", NOW + 1) == Refused("docket_unavailable")
+    assert isinstance(custodian.release(second_token, second_request, "deploy", NOW + 1), Released)
 
 
 def test_an_unacknowledged_release_frees_its_reservation(make_custodian, issue, open_docket):
@@ -186,21 +186,21 @@ def test_an_unacknowledged_release_frees_its_reservation(make_custodian, issue, 
     second_request, second_token = issue(root, nonce="n-2")
     docket = FailOnceDocket(open_docket("custodian", "custodian-1", test_custodian.CUSTODIAN_KEY))
     custodian = make_custodian(docket=docket, monotonic_ns=Clock(), inflight_max=1)
-    assert custodian.release(first_token, first_request, NOW + 1) == Refused("docket_unavailable")
-    assert isinstance(custodian.release(second_token, second_request, NOW + 1), Released)
+    assert custodian.release(first_token, first_request, "deploy", NOW + 1) == Refused("docket_unavailable")
+    assert isinstance(custodian.release(second_token, second_request, "deploy", NOW + 1), Released)
 
 
 def test_a_clearance_already_in_flight_is_refused_as_already_issued(make_custodian, issue):
     request, token = issue()
     custodian = make_custodian(monotonic_ns=Clock())
     custodian._inflight.reserve(token_hash(token), TENANT, "Bearer another-value")
-    assert custodian.release(token, request, NOW + 1) == Refused("already_issued")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("already_issued")
 
 
 def test_a_release_holds_the_released_value_under_the_clearance_hash(make_custodian, issue):
     request, token = issue()
     custodian = make_custodian(monotonic_ns=Clock())
-    result = custodian.release(token, request, NOW + 1)
+    result = custodian.release(token, request, "deploy", NOW + 1)
     held = custodian._inflight.take(token_hash(token))
     assert (held.header_value, held.tenant, held.release_entry_id) == (DEPLOY_SECRET.decode(), TENANT, result.entry_id)
     assert held.entry.clearance_digest == token_hash(token)
@@ -209,14 +209,14 @@ def test_a_release_holds_the_released_value_under_the_clearance_hash(make_custod
 def test_a_release_holds_the_released_credential_key_at_its_stored_generation(make_custodian, issue, state):
     request, token = issue()
     custodian = make_custodian(monotonic_ns=Clock())
-    custodian.release(token, request, NOW + 1)
+    custodian.release(token, request, "deploy", NOW + 1)
     store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
     try:
-        stored = store.get(TENANT, "deploy-api", "deploy.example")
+        stored = store.get(TENANT, "deploy-api", "deploy")
     finally:
         store.close()
     credential = custodian._inflight.take(token_hash(token)).credential
-    assert credential.store_key == (TENANT, "deploy-api", "deploy.example")
+    assert credential.store_key == (TENANT, "deploy-api", "deploy")
     assert credential.generation == stored.generation
 
 
@@ -227,13 +227,13 @@ def test_an_effector_release_holds_no_credential_key(make_custodian, issue):
         release_signer=test_custodian_release.signer(),
         monotonic_ns=Clock(),
     )
-    assert custodian.release(token, request, NOW + 1).tier == "effector"
+    assert custodian.release(token, request, "deploy", NOW + 1).tier == "effector"
     assert custodian._inflight.take(token_hash(token)).credential is None
 
 
 def store_unchecked(state, secret):
     backend = LocalBackend.load(state / "kek")
-    binding = (TENANT, "deploy-api", "deploy.example")
+    binding = (TENANT, "deploy-api", "deploy")
     context = credential_context(*binding)
     dek = os.urandom(32)
     nonce = os.urandom(12)
@@ -266,7 +266,7 @@ def test_a_stored_credential_echo_redaction_cannot_cover_is_refused(
     store_unchecked(state, secret)
     request, token = issue()
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
-        assert make_custodian(monotonic_ns=Clock()).release(token, request, NOW + 1) == Refused(
+        assert make_custodian(monotonic_ns=Clock()).release(token, request, "deploy", NOW + 1) == Refused(
             "credential_unredactable"
         )
     assert "no accepted exception" in caplog.text and problem in caplog.text
@@ -293,7 +293,7 @@ def test_the_store_check_reports_exactly_the_credentials_release_refuses(make_cu
     finally:
         store.close()
     request, token = issue()
-    released = make_custodian(monotonic_ns=Clock()).release(token, request, NOW + 1)
+    released = make_custodian(monotonic_ns=Clock()).release(token, request, "deploy", NOW + 1)
     assert bool(check.problems) == isinstance(released, Refused)
 
 
@@ -301,18 +301,18 @@ def test_a_refused_unredactable_credential_leaves_the_op_id_releasable(make_cust
     store_unchecked(state, b"Bearer short-key")
     request, token = issue()
     custodian = make_custodian(monotonic_ns=Clock())
-    assert custodian.release(token, request, NOW + 1) == Refused("credential_unredactable")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("credential_unredactable")
     store_unchecked(state, DEPLOY_SECRET)
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
 
 
 def test_a_credential_with_an_accepted_exception_is_released_with_a_warning(make_custodian, issue, state, caplog):
     store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
-    store.put(TENANT, "deploy-api", "deploy.example", b"Basic dXNlcjpzaG9ydHB3", accept_unredactable=True)
+    store.put(TENANT, "deploy-api", "deploy", b"Basic dXNlcjpzaG9ydHB3", accept_unredactable=True)
     store.close()
     request, token = issue()
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
-        assert isinstance(make_custodian(monotonic_ns=Clock()).release(token, request, NOW + 1), Released)
+        assert isinstance(make_custodian(monotonic_ns=Clock()).release(token, request, "deploy", NOW + 1), Released)
     assert "accepted exception and cannot be redacted" in caplog.text
     assert "dXNlcjpzaG9ydHB3" not in caplog.text
     assert "shortpw" not in caplog.text
@@ -321,7 +321,7 @@ def test_a_credential_with_an_accepted_exception_is_released_with_a_warning(make
 def test_a_long_credential_is_released_without_a_warning(make_custodian, issue, caplog):
     request, token = issue()
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
-        assert isinstance(make_custodian(monotonic_ns=Clock()).release(token, request, NOW + 1), Released)
+        assert isinstance(make_custodian(monotonic_ns=Clock()).release(token, request, "deploy", NOW + 1), Released)
     assert "cannot be redacted" not in caplog.text
 
 
@@ -369,7 +369,7 @@ def check_response(custodian, token, result, now):
 def released(make_custodian, issue, **options):
     request, token = issue()
     custodian = make_custodian(monotonic_ns=Clock(), **options)
-    result = custodian.release(token, request, NOW + 1)
+    result = custodian.release(token, request, "deploy", NOW + 1)
     assert isinstance(result, Released)
     return custodian, token, result
 
@@ -613,7 +613,7 @@ def test_an_echo_of_a_non_bmp_password_split_into_raw_and_escaped_surrogates_is_
     store_unchecked(state, b"Basic " + base64.b64encode("deploy:pass-\U0001f600-secret-value".encode()))
     request, token = issue()
     custodian = make_custodian(monotonic_ns=Clock())
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     raw = b'{"text": "echo pass-\xed\xa0\xbd\\ude00-secret-value"}'
     assert check_response(custodian, token, raw, NOW + 2) == ResponseRefused("response_unreadable")
 
@@ -686,7 +686,7 @@ def test_an_expired_release_is_unmatched(make_custodian, issue):
     clock = Clock()
     request, token = issue()
     custodian = make_custodian(monotonic_ns=clock)
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     clock.now += TTL_NS
     assert check_response(custodian, token, call_result(SECRET), NOW + 2) == ResponseRefused("response_unmatched")
 
@@ -710,7 +710,7 @@ def test_an_echoed_effector_release_token_is_redacted_without_a_trip(make_custod
         release_signer=test_custodian_release.signer(),
         monotonic_ns=Clock(),
     )
-    result = custodian.release(token, request, NOW + 1)
+    result = custodian.release(token, request, "deploy", NOW + 1)
     assert result.tier == "effector"
     checked = check_response(custodian, token, call_result(f"release was {result.header_value}"), NOW + 2)
     assert json.loads(checked.result)["content"][0]["text"] == f"release was {MARKER}"
@@ -726,7 +726,7 @@ def test_each_release_of_an_unredactable_credential_is_refused_recorded_and_logg
     custodian = make_custodian(monotonic_ns=Clock())
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
         for _ in range(3):
-            assert custodian.release(token, request, NOW + 1) == Refused("credential_unredactable")
+            assert custodian.release(token, request, "deploy", NOW + 1) == Refused("credential_unredactable")
     assert [entry.reason for entry in custodian_entries(workdir)] == ["credential_unredactable"] * 3
     assert caplog.text.count("no accepted exception") == 3
 
@@ -772,7 +772,7 @@ def test_a_result_after_its_release_expired_is_recorded_once_under_the_decide_en
     clock = Clock()
     request, token = issue()
     custodian = make_custodian(monotonic_ns=clock)
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     clock.now += TTL_NS
     later = NOW + DEFAULT_INFLIGHT_TTL + 1
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
@@ -799,7 +799,7 @@ def test_a_result_after_its_release_expired_is_recorded_once_under_the_decide_en
 
 def test_an_unmatched_result_after_a_restart_is_recorded(make_custodian, issue, workdir):
     request, token = issue()
-    assert isinstance(make_custodian(monotonic_ns=Clock()).release(token, request, NOW + 1), Released)
+    assert isinstance(make_custodian(monotonic_ns=Clock()).release(token, request, "deploy", NOW + 1), Released)
     restarted = make_custodian(monotonic_ns=Clock())
     assert check_response(restarted, token, call_result("ok"), NOW + 2) == ResponseRefused("response_unmatched")
     assert [entry.reason for entry in custodian_entries(workdir)] == ["ok", "response_unmatched"]
@@ -956,9 +956,9 @@ def test_a_redacted_result_keeps_the_upstream_bytes_outside_the_echoed_string(ma
     assert checked == ResponseChecked(raw.replace('"got SECRET"', f'"got {MARKER}"').encode())
 
 
-DEPLOY_KEY = (TENANT, "deploy-api", "deploy.example")
+DEPLOY_KEY = (TENANT, "deploy-api", "deploy")
 SIBLING_KEY = (TENANT, "deploy-copy", "copy.example")
-OTHER_TENANT_KEY = ("tenant-b", "deploy-api", "deploy.example")
+OTHER_TENANT_KEY = ("tenant-b", "deploy-api", "deploy")
 ROTATED_SECRET = b"Bearer rotated-secret-value"
 PACKAGE_ROOT = str(Path(agent_bailiff.__file__).resolve().parent.parent)
 
@@ -1067,7 +1067,7 @@ def test_an_echo_trips_the_released_credential_under_the_echo_alert(make_custodi
     assert trip_alert.parent_entry == alert.entry_id
     assert (
         f"echo breaker of tenant {TENANT!r} tripped after an echo in op {result.op_id} for credential 'deploy-api' "
-        "for target 'deploy.example'"
+        "for target 'deploy'"
     ) in custodian_messages(caplog)
     assert "deploy-secret" not in caplog.text
 
@@ -1127,7 +1127,7 @@ def test_an_echo_trips_same_secret_rows_in_bounded_batches_under_one_trip_alert(
     assert echo_reasons(workdir) == ["ok", "credential_echo", "echo_breaker_tripped"]
     assert (
         f"echo breaker of tenant {TENANT!r} tripped after an echo in op {result.op_id} for credential 'deploy-api' "
-        "for target 'deploy.example', credential 'copy-0' for target 'copy.example', credential 'copy-1' for "
+        "for target 'deploy', credential 'copy-0' for target 'copy.example', credential 'copy-1' for "
         "target 'copy.example' and 3 more"
     ) in custodian_messages(caplog)
 
@@ -1232,8 +1232,8 @@ def test_a_store_busy_during_the_scan_is_retried_on_the_next_echo(make_custodian
     first_request, first_token = issue(root, nonce="n-1")
     second_request, second_token = issue(root, nonce="n-2")
     custodian = make_custodian(monotonic_ns=Clock())
-    assert isinstance(custodian.release(first_token, first_request, NOW + 1), Released)
-    assert isinstance(custodian.release(second_token, second_request, NOW + 1), Released)
+    assert isinstance(custodian.release(first_token, first_request, "deploy", NOW + 1), Released)
+    assert isinstance(custodian.release(second_token, second_request, "deploy", NOW + 1), Released)
     scans = CountingScans(custodian._store, failures=1)
     custodian._store.same_secret_trips = scans
     with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
@@ -1272,7 +1272,7 @@ def test_a_late_echo_of_a_rotated_secret_alerts_without_an_own_trip(make_custodi
         echo(custodian, token)
     assert tripped(state) == {}
     assert echo_reasons(workdir) == ["ok", "credential_echo"]
-    assert "echo of a rotated credential 'deploy-api' for target 'deploy.example'" in caplog.text
+    assert "echo of a rotated credential 'deploy-api' for target 'deploy'" in caplog.text
 
 
 def test_a_late_echo_of_a_rotated_secret_trips_siblings_still_holding_it(make_custodian, issue, state, workdir):
@@ -1301,7 +1301,7 @@ def test_an_echo_of_a_deleted_credential_alerts_without_an_own_trip(make_custodi
         echo(custodian, token)
     assert tripped(state) == {}
     assert echo_reasons(workdir) == ["ok", "credential_echo"]
-    assert "echoed credential 'deploy-api' for target 'deploy.example'" in caplog.text
+    assert "echoed credential 'deploy-api' for target 'deploy'" in caplog.text
 
 
 def test_an_echo_with_the_store_busy_trips_the_released_generation(make_custodian, issue, state, monkeypatch, caplog):
@@ -1387,7 +1387,7 @@ from agent_bailiff.custodian.inflight import CredentialKey, InflightRelease
 from agent_bailiff.docket.entry import Entry
 
 state, crash, log = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
-key = ("tenant-a", "deploy-api", "deploy.example")
+key = ("tenant-a", "deploy-api", "deploy")
 
 
 class CrashAtCommit:

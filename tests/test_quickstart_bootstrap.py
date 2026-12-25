@@ -387,6 +387,7 @@ def test_an_upstream_url_is_https(tmp_path, url):
         ({"service": ""}, "service must be a non-empty ASCII printable string"),
         ({"credential_id": "gitea token"}, "credential_id must be a non-empty ASCII printable string"),
         ({"target": 7}, "target must be a non-empty ASCII printable string"),
+        ({"target": "other"}, "target must equal service"),
         ({"service": "k8s"}, r"k8s\.\* tools are routed only from their catalog"),
         ({"url": "http://mcp-server:8080/mcp"}, "url must be https://<host>"),
         ({"url": "http://mcp.example.com:8080/mcp"}, "url must be https://<host>"),
@@ -1950,7 +1951,7 @@ def test_credential_put_refuses_a_check_made_under_another_upstream(pair, tmp_pa
     b.export_credential(STORED)
     b.write_handoff("started", "")
     b.hand_off(
-        b.load_upstream(write_upstream(tmp_path, target="elsewhere")),
+        b.load_upstream(write_upstream(tmp_path, credential_id="elsewhere")),
         "created",
         MINTED,
         fingerprint(MINTED),
@@ -1966,7 +1967,7 @@ def test_credential_put_reports_a_kept_check_under_another_upstream_unsaved(pair
     b.export_credential(STORED)
     b.write_handoff("started", "")
     b.hand_off(
-        b.load_upstream(write_upstream(tmp_path, target="elsewhere")),
+        b.load_upstream(write_upstream(tmp_path, credential_id="elsewhere")),
         "kept",
         STORED,
         fingerprint(STORED),
@@ -2030,7 +2031,6 @@ def test_a_kept_credential_checked_under_another_policy_retires_nothing(pair, gi
     "changes",
     [
         {"credential_id": "another-token"},
-        {"target": "elsewhere"},
         {"binding_resource": "gitea/repos/other/*"},
         {"max_repos": 5},
         {"check_timeout_seconds": 3},
@@ -2115,7 +2115,7 @@ def test_a_malformed_fingerprint_under_another_policy_is_never_copied_into_a_rep
     b.export_credential(STORED)
     b.write_handoff("started", "")
     b.hand_off(
-        b.load_upstream(write_upstream(tmp_path, target="elsewhere")), "created", MINTED, MINTED, b.PendingMint()
+        b.load_upstream(write_upstream(tmp_path, credential_id="elsewhere")), "created", MINTED, MINTED, b.PendingMint()
     )
     with pytest.raises(b.BootstrapError, match="under another upstream policy, so nothing is stored"):
         b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)
