@@ -1904,6 +1904,7 @@ def test_every_download_pinned_in_the_repository_is_found_with_a_policy_entry():
         "examples/live-run/Dockerfile": 4,
         FETCH_GATEWAY: 3,
         ".github/workflows/image-scan.yml": 1,
+        ".github/workflows/pins.yml": 1,
         LOCK: 9,
     }
     assert verify_provenance.coverage_errors(found, verify_provenance.base_policy()) == []
