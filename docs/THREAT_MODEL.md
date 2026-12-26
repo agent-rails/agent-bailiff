@@ -162,7 +162,7 @@ Each entry names a threat and the mitigation for it. Short entries are in tables
   - The first echo also trips the credential's echo breaker, so later releases of that secret in the tenant are refused before the upstream acts.
   - See [DECISIONS.md](DECISIONS.md) D20 and D31.
 - Threat: An upstream puts the released credential where no response processor runs: JSON-RPC error text, an event-stream side message, or a non-200 status line, headers or body
-  - Mitigation: check-config requires a response transformation on the gateway. It keeps only the call's own result event, replaces any other answer with a JSON-RPC error whose message is `error text withheld`, and fails a non-200 answer so the gateway returns HTTP 503 `internal error`. This holds for a client that reaches the gateway directly too.
+  - Mitigation: check-config requires a response transformation on the gateway. It keeps only the call's own result event, replaces any other answer with a JSON-RPC error whose message is `error text withheld`, and fails a non-200 answer so the gateway returns HTTP 503 `internal error`. This holds for a client that reaches the gateway directly too, for the answer shapes tested in `tests/test_agentgateway_e2e.py` (D35).
   - A withheld error or a dropped side message is not recorded or alerted (#370).
   - See [DECISIONS.md](DECISIONS.md) D35.
 - Threat: A stored upstream token can do more than the bindings need, so a compromised upstream that receives it can too

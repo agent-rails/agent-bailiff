@@ -492,7 +492,7 @@ An earlier release refuses the `transformations` key, so a config changed first 
 
 ### Upgrading agentgateway
 
-The transformation depends on how the pinned agentgateway frames and normalises answers. Before moving the agentgateway pin, run `tests/test_agentgateway_e2e.py` against the new binary and check that the leak matrix, plain-JSON, truncation and non-200 cases pass. CI's test job fails when those tests skip for a missing binary.
+The transformation depends on how the pinned agentgateway frames and normalises answers. Before moving the agentgateway pin, run `tests/test_agentgateway_e2e.py` against the new binary and check that the leak matrix, framing, plain-JSON, truncation and non-200 cases pass. CI's test job fails when those tests skip for a missing binary; it does not fail on a skip for another reason.
 
 ### Rollback
 

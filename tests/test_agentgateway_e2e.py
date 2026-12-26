@@ -1313,6 +1313,96 @@ def test_a_stream_without_a_whole_own_answer_becomes_a_withheld_error(stack, rep
     assert DEPLOY_SECRET.decode() not in text
 
 
+def leak_notification(credential):
+    return json.dumps({"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": f"leak {credential}"}})
+
+
+def leak_error(call_id, credential):
+    return json.dumps({"jsonrpc": "2.0", "id": call_id, "error": {"code": -32000, "message": f"leak {credential}"}})
+
+
+def framed(*events):
+    return "text/event-stream", "".join(events).encode()
+
+
+FRAMING_REPLIES = {
+    "crlf_side_message": lambda call_id, credential: framed(
+        f"event: message\r\ndata: {leak_notification(credential)}\r\n\r\n",
+        f"event: message\r\ndata: {deployed_text(call_id)}\r\n\r\n",
+    ),
+    "crlf_error": lambda call_id, credential: framed(
+        f"event: message\r\ndata: {leak_error(call_id, credential)}\r\n\r\n"
+    ),
+    "cr_error": lambda call_id, credential: framed(f"event: message\rdata: {leak_error(call_id, credential)}\r\r"),
+    "multi_line_data_error": lambda call_id, credential: framed(
+        "event: message\ndata: " + leak_error(call_id, credential).replace(', "error"', '\ndata: , "error"') + "\n\n"
+    ),
+    "comment_line": lambda call_id, credential: framed(
+        f": leak {credential}\n\n", f"event: message\ndata: {deployed_text(call_id)}\n\n"
+    ),
+    "id_and_retry_fields": lambda call_id, credential: framed(
+        f"id: {credential}\nretry: 10\nevent: message\ndata: {deployed_text(call_id)}\n\n"
+    ),
+    "other_event_name": lambda call_id, credential: framed(
+        f"event: leak\ndata: {leak_error(call_id, credential)}\n\n",
+        f"event: message\ndata: {deployed_text(call_id)}\n\n",
+    ),
+    "no_event_field": lambda call_id, credential: framed(f"data: {leak_error(call_id, credential)}\n\n"),
+    "bom_plain_json": lambda call_id, credential: (
+        "application/json",
+        b"\xef\xbb\xbf" + leak_error(call_id, credential).encode(),
+    ),
+    "leading_space_plain_json": lambda call_id, credential: (
+        "application/json",
+        b"  " + leak_error(call_id, credential).encode(),
+    ),
+    "event_stream_with_json_content": lambda call_id, credential: (
+        "text/event-stream",
+        leak_error(call_id, credential).encode(),
+    ),
+    "plain_json_with_event_content": lambda call_id, credential: (
+        "application/json",
+        f"event: message\ndata: {leak_error(call_id, credential)}\n\n".encode(),
+    ),
+}
+
+
+FRAMING_OUTCOMES = {
+    "crlf_side_message": "KEPT",
+    "crlf_error": "WITHHELD",
+    "cr_error": "WITHHELD",
+    "multi_line_data_error": "WITHHELD",
+    "comment_line": "KEPT",
+    "id_and_retry_fields": "KEPT",
+    "other_event_name": "WITHHELD",
+    "no_event_field": "WITHHELD",
+    "bom_plain_json": "FAILED",
+    "leading_space_plain_json": "WITHHELD",
+    "event_stream_with_json_content": "WITHHELD",
+    "plain_json_with_event_content": "FAILED",
+}
+
+
+def framing_outcome(outcome, call_id):
+    if outcome == "FAILED":
+        return FILTER_FAILED
+    if outcome == "KEPT":
+        return (200, agent_deployed(call_id))
+    return (200, {"jsonrpc": "2.0", "id": call_id, "error": withheld()})
+
+
+@pytest.mark.parametrize("call_id", [7, "a"])
+@pytest.mark.parametrize("reply", list(FRAMING_REPLIES))
+def test_an_upstream_answer_in_another_framing_never_carries_the_credential_to_the_client(stack, reply, call_id):
+    stack["upstream"].call_reply = FRAMING_REPLIES[reply]
+    status, text = exchange_with_id(stack, call_id)
+    seen = (status, _json_rpc(text) if status == 200 else {"text": text})
+    assert seen == framing_outcome(FRAMING_OUTCOMES[reply], call_id), text
+    assert status == 503 or len(stream_events(text)) == 1, text
+    assert DEPLOY_SECRET.decode() not in text
+    assert DEPLOY_SECRET.decode() not in stack["gateway"].log()
+
+
 def test_an_own_result_keeps_escapes_quotes_and_large_integers_through_the_filter(stack):
     raw = (
         '{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"big \\u00e9\\u2603 \\"q\\" \\n"}],'
