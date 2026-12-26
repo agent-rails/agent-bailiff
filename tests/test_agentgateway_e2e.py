@@ -1398,7 +1398,9 @@ def test_an_upstream_answer_in_another_framing_never_carries_the_credential_to_t
     status, text = exchange_with_id(stack, call_id)
     seen = (status, _json_rpc(text) if status == 200 else {"text": text})
     assert seen == framing_outcome(FRAMING_OUTCOMES[reply], call_id), text
-    assert status == 503 or (text.startswith("event: message\ndata: {") and text.count("\n") == 3), text
+    assert status == 503 or (
+        text.startswith("event: message\ndata: {") and text.endswith("}\n\n") and text.count("\n") == 3
+    ), text
     assert DEPLOY_SECRET.decode() not in text
     assert DEPLOY_SECRET.decode() not in call_access_line(stack["gateway"])
     assert DEPLOY_SECRET.decode() not in stack["gateway"].log()
