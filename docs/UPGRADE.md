@@ -17,6 +17,7 @@
 - [Upstream origins](#upstream-origins)
 - [In-flight byte share](#in-flight-byte-share)
 - [Per-tenant response admission](#per-tenant-response-admission)
+- [Response transformation](#response-transformation)
 
 ## Result size caps
 
@@ -50,11 +51,11 @@ check-config now accepts a body limit in the gateway config, beside the access-l
 }
 ```
 
-`maxBufferSize` is the largest request or response body agentgateway buffers, in bytes. On agentgateway v1.8.1 (the response side is unchanged from v1.7.0) an upstream `tools/call` response body of exactly that size reaches the redactor; a body one byte larger is refused by the gateway before the redactor runs, and the agent receives HTTP 500 with the JSON-RPC error `-32603 failed to send message`. The upstream has already acted by then.
+`maxBufferSize` is the largest request or response body agentgateway buffers, in bytes. On agentgateway v1.8.1 (the response side is unchanged from v1.7.0) an upstream `tools/call` response body of exactly that size reaches the redactor; a body one byte larger is refused by the gateway before the redactor runs, and the agent receives HTTP 500 with the JSON-RPC error `-32603 failed to send message`. The upstream has already acted by then. With the [response transformation](#response-transformation) both answers become HTTP 503.
 
 - The only accepted value is 2097152 (2 MiB). It is the value agentgateway v1.8.1 uses when the key is absent, so adding the key changes no behaviour.
-- A config without `http` still passes.
-- Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}`.
+- From the [response transformation](#response-transformation) release the key is required; before it, a config without `http` passed.
+- Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be exactly {"maxBufferSize": 2097152}` (`must be absent or exactly` before that release).
 - The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused before any processor runs, with HTTP 403 `authorization failed` under the `authorization` rule of [MCP 2026-07-28](#mcp-2026-07-28) (HTTP 413 `request body too large` without it).
 
 ### Order
@@ -458,3 +459,41 @@ The redactor's 16 admission places are now shared by tenant. Each tenant has a s
 ### Rollback
 
 An earlier release shares the 16 places among all tenants. Nothing on disk or in the config changes.
+
+## Response transformation
+
+check-config now requires a response transformation in the gateway config, and requires the body limit to be written:
+
+```text
+mcp.policies.transformations must be exactly config_check.RESPONSE_TRANSFORMATIONS; without it an upstream's JSON-RPC error text, event-stream side messages and non-2xx status, headers and body reach a direct client unscanned
+frontendPolicies.http must be exactly {"maxBufferSize": 2097152}; the redactor and the response transformation are sized for a body of at most that many bytes
+```
+
+Set `mcp.policies.transformations` to the value of `agent_bailiff.adapters.agentgateway.config_check.RESPONSE_TRANSFORMATIONS` from the release you install, and `frontendPolicies.http` to `{"maxBufferSize": 2097152}`. The quickstart template and `examples/live-run` carry both. Print the value with:
+
+```sh
+python -c 'import json; from agent_bailiff.adapters.agentgateway.config_check import RESPONSE_TRANSFORMATIONS as t; print(json.dumps(t))'
+```
+
+What changes for a client (D35):
+
+- An upstream JSON-RPC error reaches the client with its code when the code is `-32001`, `-32022`, `-32600`, `-32601`, `-32602` or `-32603` and as `-32603` otherwise, always with the message `error text withheld` and without `data`. This includes redactor refusals and sheds, so the `response_*` reason and `guardrail check failed` are no longer in the answer. They stay in the docket and the custodian log.
+- Event-stream messages other than the call's own result are dropped, and progress messages no longer arrive while the call runs.
+- An upstream non-200 answer, the gateway's own 400 and 500 answers, a body over `maxBufferSize` and a stream cut by `responseIdleTimeout` reach the client as HTTP 503 `internal error`. A `tools/call` answered that way may have run upstream; the client reports `OutcomeUnknown("http_503")` and never resends it. Do not retry it above the client without reconciling the target. 403 answers are unchanged.
+- An upstream body close to 2 MiB can now get 503, since the gateway adds event framing before the transformation buffers it: 2,097,000 bytes passed and 2,097,151 bytes sometimes failed on v1.8.1.
+- The bailiff client and the stdio proxy already hid error text and side messages, so an agent using them sees the same outcomes, apart from the status codes above.
+
+### Order
+
+1. Upgrade agent-bailiff.
+2. Add the transformation and the `http` block to your `gateway.json` and restart the gateway.
+
+An earlier release refuses the `transformations` key, so a config changed first fails its check-config.
+
+### Upgrading agentgateway
+
+The transformation depends on how the pinned agentgateway frames and normalises answers. Before moving the agentgateway pin, run `tests/test_agentgateway_e2e.py` against the new binary and check that the leak matrix, plain-JSON, truncation and non-200 cases pass. CI's test job fails when those tests skip for a missing binary.
+
+### Rollback
+
+Remove `transformations` from `mcp.policies`, then install the earlier release. Error text and side messages then reach a client that reaches the gateway directly again ([D28](DECISIONS.md#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window)).
