@@ -12,6 +12,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,11 +37,12 @@ jobs:
         with:
           go-version-file: benchmarks/nativeload/go.mod
           cache: false
-      - run: pytest -q
+      - run: pytest -q -rs | tee "$RUNNER_TEMP/pytest.out"
         env:
           AGENT_BAILIFF_TEST_GO: "1"
           AGENT_BAILIFF_TEST_OTHER_USER: bailiff-other
           AW_030_VENV: ${{ runner.temp }}/aw030
+      - run: "! grep -q 'test_agentgateway_e2e.py.*binary not cached' \"$RUNNER_TEMP/pytest.out\""
 
   lock-exports:
     runs-on: ubuntu-latest

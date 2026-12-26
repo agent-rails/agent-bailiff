@@ -48,6 +48,7 @@ Contents:
 | D32 | [Per-tenant response admission and in-flight byte share](#d32-per-tenant-response-admission-and-in-flight-byte-share) |
 | D33 | [Refuse a repeat restart in the release webhook](#d33-refuse-a-repeat-restart-in-the-release-webhook) |
 | D34 | [Bind each gateway-bound service to one upstream origin](#d34-bind-each-gateway-bound-service-to-one-upstream-origin) |
+| D35 | [Withhold upstream error text and side messages at the gateway](#d35-withhold-upstream-error-text-and-side-messages-at-the-gateway) |
 
 ## Credits
 
@@ -351,7 +352,7 @@ Redacting keeps a result whose effect already happened; refusing it would hide t
 
 Redaction is best-effort suppression of the listed literal forms, not a containment boundary: a hex dump, re-wrapped base64, Unicode lookalikes and a value split across strings are not found. The control is short-lived, target-bound credentials; effector releases and short-lived upstream credentials remove the asset instead of the echo and stay preferred where a target supports them.
 
-JSON-RPC error text and event-stream side messages skip the response hook in agentgateway v1.8.1; see [THREAT_MODEL.md](THREAT_MODEL.md).
+JSON-RPC error text and event-stream side messages skip the response hook in agentgateway v1.8.1. The gateway's response transformation withholds both before any client sees them, but the redactor never scans them (D35).
 
 ## D21. Scopes pair tools with resources
 
@@ -621,7 +622,7 @@ agent-bailiff does not enforce that agents reach the gateway only through the ba
 - The client and the proxy report a JSON-RPC error as `OutcomeUnknown` without its text and skip stream messages for other ids.
 - A result that arrives after `inflight_ttl` is refused as `response_unmatched` and, within the limit in D27, recorded under decide's entry when the clearance verifies.
 
-A client that reaches the gateway directly, the agent's own uid included, can still read a credential that an upstream echoes in JSON-RPC error text or in an event-stream side message. An upstream can still act on a call whose result is later refused. Both are listed in [THREAT_MODEL.md](THREAT_MODEL.md#residual-risks).
+Revised 2026-12-26: a client that reaches the gateway directly, the agent's own uid included, no longer gets JSON-RPC error text or event-stream side messages; the gateway's response transformation withholds both (D35). An upstream can still act on a call whose result is later refused ([THREAT_MODEL.md](THREAT_MODEL.md#residual-risks)).
 
 ### Why
 
@@ -637,7 +638,7 @@ The control against an upstream that echoes its credential stays a short-lived, 
 
 ### Revisit when
 
-agentgateway ships response processing for errors and side messages (#177, tracked in #357); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
+agentgateway ships response processing for errors and side messages (#370); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
 
 ### Rejected
 
@@ -828,7 +829,7 @@ Matching is exact because a provider compares a secret byte for byte. Normalizin
 
 ### Not goals
 
-- Reflections the redactor never sees: JSON-RPC error text and event-stream side messages (D28), and forms D20 does not match.
+- Reflections the redactor never sees: JSON-RPC error text and event-stream side messages, which the gateway withholds without a record (D35), and forms D20 does not match.
 - Results already in flight when the breaker trips. They are redacted, not refused.
 - A release that passed the trip check before the trip row was written proceeds.
 - A hold, and a trip or record held pending, because the claims database could not be written (the ERROR log says `held pending`) or the trip or record could not be sealed (`was not written`), is lost by a restart before a release writes it, and the secret is released again until its next echo. This is an accepted risk; a durable marker is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
@@ -1001,6 +1002,72 @@ Keeping `--upstream-host` beside `--upstream` (two ways to approve, and the old 
 ### Revisit when
 
 A deployment needs two services on one origin (bind path); a deployment has enough services that one flag each is unwieldy (an owned file read by check-config); the gateway reloads config without check-config (#360).
+
+## D35. Withhold upstream error text and side messages at the gateway
+
+### Decision
+
+Decided 2026-12-26 under owner delegation (#357).
+
+check-config requires `mcp.policies.transformations` to be exactly `config_check.RESPONSE_TRANSFORMATIONS`, a CEL expression that agentgateway v1.8.1 runs on every response body after the response processors, and requires `frontendPolicies.http.maxBufferSize` to be written as 2,097,152. For each answer it:
+
+- Keeps the call's own result event (the one whose `id` equals the request's `id` and that has a `result`) and drops every other event, so side notifications and server-initiated requests do not reach the client.
+- Replaces any other answer, including a JSON-RPC error, with one JSON-RPC error for the request's `id` whose message is `error text withheld`. The code is kept when it is one of `-32001`, `-32022`, `-32600`, `-32601`, `-32602` or `-32603`, and is `-32603` otherwise; `data` is dropped.
+- Passes a plain JSON answer that is a bailiff refusal tool error unchanged. Request-phase refusals reach the transformation as plain JSON, not as an event.
+- Fails the expression on any upstream status other than 200, so the gateway answers HTTP 503 `internal error` and drops the upstream's reason phrase, headers and body.
+
+### Why
+
+D28 left one gap open: a client that reaches the gateway directly, the agent's own uid included, could read a credential an upstream echoed in JSON-RPC error text or in an event-stream side message. agentgateway v1.8.1 runs no response processor on either. agentgateway#4345, which would add that, was still open and unmerged on 2026-12-26. The transformation runs on every answer, so the redactor's scope (the call's own result) becomes the only part of the answer that reaches the client.
+
+Measured against the pinned binary on 2026-12-26 (`tests/test_agentgateway_e2e.py`):
+
+- An echo in error text, in a side notification or in a side request does not reach the client or the access log.
+- The gateway turns every upstream answer, plain JSON included, into one `event: message` event. It drops result keys it does not know and adds `resultType`.
+- It reads `7.0`, `7e0`, `-0` and an escaped `id` key as the request's id. The filter keeps those events and the redactor redacts them. A float id followed by a result, a `1e400` id, a duplicate `id` key, a second result, a result and an error in one message, a batch, a truncated event and an empty body never carry the credential to the client.
+- Other upstream framings were tested with a numeric and a string request id: CRLF and CR line endings, a `data:` field split over two lines, an SSE comment, `id:` and `retry:` fields, an event name other than `message`, an event without an `event:` field, a byte-order mark or leading spaces before plain JSON, and a body whose framing differs from its content type. Each ends as the own result with the side message dropped, a withheld error, or 503, and the credential reaches neither the client nor the gateway log. Shapes outside these tests, such as compressed bodies, were not tested; the claims above cover the tested shapes.
+- An echo in `structuredContent` or `_meta` is redacted and alerted as `credential_echo`.
+- Escapes, quotes and an integer larger than 2^64 in the own result pass through unchanged. Concurrent calls with the same id each get their own answer.
+
+### Not goals
+
+- Detection. CEL cannot count or alert, so a withheld error or a dropped side message leaves no record. An upstream non-200 leaves one gateway log line ending `transformation body expression failed: ...; original request failed: mcp: upstream error: <status> <canonical reason phrase>`. The upstream's own reason phrase is not logged. Tracked in #370.
+- Any answer other than this call's own response. An upstream that replays a credential released for an earlier call, in a later result or in a `tools/list` result, is not caught: the redactor matches only the credential released for the call it scans (#370).
+- Live progress. The gateway buffers the whole body before the transformation runs, so progress messages arrive with the result or not at all.
+
+### Limits
+
+- A `tools/call` answered with 503 may have run upstream. The client reports `OutcomeUnknown("http_503")` and never resends it (`tests/test_client.py`). Nothing above the client may retry it without first reconciling the target.
+- The gateway's own 400 and 500 answers become 503 `internal error`: params it cannot parse for `tasks/*` and similar methods, a body over `maxBufferSize`, and a stream cut by `responseIdleTimeout`, which now ends in 503 instead of a truncated body. Its 403 answers are unchanged. `logging/setLevel`, `resources/subscribe` and `completion/complete` get 503. Guardrail `method_refused` and every redactor refusal or shed reach the client as a JSON-RPC error with the kept code and withheld text, so the reason is no longer in the answer. It stays in the docket and the custodian log.
+- A `-32022` answer no longer carries `data.supported`, so the client's `GatewayError` cannot name the versions the upstream speaks. The gateway answers a client at another protocol version with 403 before any upstream (D30), so only an upstream that does not speak 2026-07-28 can send `-32022`.
+- The transformation buffers the processors' output, so a result the redactor grew past `maxBufferSize` gets 503 (`tests/test_agentgateway_e2e.py` returns 4 MiB from a processor).
+- The event framing adds bytes. An upstream body of half the limit passes, and a 2,097,000-byte body passed in the bench below. A body of exactly 2,097,152 bytes reaches the redactor and then gets 503, and so does one byte more. A 2,097,151-byte body got 503 twice and then 200 after a smaller call. That edge is observed, not explained, and not pinned.
+- Cost (`tests/test_response_filter_bench.py`, opt-in with `AGENT_BAILIFF_TEST_RESPONSE_FILTER_BENCH=1`, one run of 3 rounds per level, with the redactor, 2,097,000-byte results, gateway resident set sampled by pid), on 2026-12-26 on one arm64 Mac (macOS, `ps rss` every 10 ms) and in a `python:3.13.18-slim` container on the same machine's OrbStack Linux VM (`VmHWM`). Every call returned its result. One run on a shared host; latency differences between the arms are within run-to-run noise (the unfiltered arm was slower at 32 clients on macOS and at 64 on Linux).
+
+  | Clients | macOS filtered p50 / p95 / peak | macOS unfiltered | Linux filtered | Linux unfiltered |
+  | --- | --- | --- | --- | --- |
+  | 16 | 131.5 / 254.7 ms / 77.4 MiB | 106.2 / 196.3 ms / 65.6 MiB | 193.0 / 300.0 ms / 75.5 MiB | 188.9 / 297.0 ms / 69.9 MiB |
+  | 32 | 187.6 / 368.6 ms / 77.9 MiB | 217.7 / 434.8 ms / 71.3 MiB | 318.5 / 501.3 ms / 78.3 MiB | 310.4 / 488.0 ms / 68.1 MiB |
+  | 64 | 300.4 / 855.1 ms / 81.7 MiB | 225.2 / 705.8 ms / 73.7 MiB | 367.9 / 927.7 ms / 76.7 MiB | 441.2 / 1012.2 ms / 73.7 MiB |
+
+  The filter added 3 to 10 MiB to the gateway's peak. The quickstart's `mem_limit: 256m` was not changed; the peak under it in compose (`memory.peak`) was not measured.
+- Upgrading agentgateway: the leak matrix, the plain-JSON cases and the non-200 case in `tests/test_agentgateway_e2e.py` must pass against the new binary before the pin moves. They and the framing cases pin the framing, the id normalisation, the 200-only rule, the transformation running after the processors, 503 on an expression error and on a buffer overflow. CI's test job fails if those tests skip for a missing binary; a skip for any other reason does not fail it ([UPGRADE.md](UPGRADE.md#response-transformation)).
+
+### At 10 times the load
+
+Not measured past 64 concurrent calls. The gateway buffers each answer, up to `maxBufferSize`, before the transformation runs, and the transformation builds new strings from it, so the gateway's memory grows with concurrent large answers. At 640 concurrent 2 MiB answers that would be about 1,280 MiB of buffers alone, past the quickstart's 256 MiB `mem_limit`, so the kernel would be expected to kill the gateway, and every call in flight would end as `OutcomeUnknown` after the upstream acted; this was not run. A stream that keeps sending is not cut: `responseIdleTimeout` bounds only silence, and no total deadline applies once headers arrive, so a slow upstream can hold a buffer up to `maxBufferSize` for as long as it keeps writing (a non-goal here; the upstream has to be trusted to finish). Fix: size the gateway's memory limit from a peak measured at the deployment's expected concurrency, and bound concurrency at the gateway or in front of it; the redactor's 16 admission places already shed checks past that, but not the gateway's buffering.
+
+### Rejected
+
+- Passing some upstream statuses through. The upstream sets the status, reason phrase, headers and body, so any rule that let a gateway error through could be forged, and a passed answer would carry the upstream's reason phrase.
+- Keeping the error text when it holds no echo. CEL cannot run the redactor's match.
+- Waiting for agentgateway#4345. It has no release date, and the gap is open now.
+- Our own agentgateway patch. Same reasons as in D28.
+- Relying on the client and proxy alone (D28). Nothing makes an agent use them.
+
+### Revisit when
+
+agentgateway ships response processing for errors and side messages, so the redactor can scan and alert on them (#370). Live progress is needed. The pinned agentgateway changes how it frames or normalises answers.
 
 ## Deferred
 

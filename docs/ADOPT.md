@@ -436,8 +436,9 @@ $ docker compose --profile "*" down --volumes --remove-orphans
 - With `ca_file` in the upstream config, the gateway trusts only those certificates for the upstream, not the system roots.
 - The agent user can read its own key and `task.json`, so anything running as that user can make calls within the task until it expires or is revoked.
 - Echo redaction is best-effort suppression of literal forms in a call's own result, not a containment boundary.
-  - A form under 12 characters, such as a short Basic password, or a form with a NUL character, such as a Basic password with one (`put-credential` refuses either unless stored with `--accept-unredactable`), an echo split across strings or transformed, JSON-RPC error text and event-stream side messages are not redacted.
-  - The proxy never shows the model error text or side messages, but any client that reaches the gateway port directly, the agent user included, can read them.
+  - A form under 12 characters, such as a short Basic password, or a form with a NUL character, such as a Basic password with one (`put-credential` refuses either unless stored with `--accept-unredactable`), and an echo split across strings or transformed are not redacted.
+  - JSON-RPC error text and event-stream side messages are never scanned. The gateway's response transformation withholds them from every client, the agent user included, but records nothing when it does (D35).
+  - The redactor matches only the credential released for the call. An upstream that returns a credential from an earlier call is not caught (#370).
   - Prefer short-lived, target-bound credentials.
 - The first echo of a credential trips its echo breaker: the custodian refuses every later release of that secret in the tenant, under any credential, for good, with no setting to turn it off. Rotate the secret at the provider and store the new one. An upstream that echoes its credential by design cannot be bound. To recover, see [AGENTGATEWAY.md](AGENTGATEWAY.md#echo-breaker).
 
@@ -460,7 +461,7 @@ A gateway config with the redactor in front of a custodian without the response 
 
 `inflight_ttl` defaults to 180 s and the custodian refuses a value under 150 s: check-config caps the gateway's upstream timeouts at 120 s, and the entry must outlive the slowest non-streamed call by a margin of 30 s, or a slow call acts upstream and then fails as `response_unmatched`.
 
-An event stream held open past `inflight_ttl` is not covered: neither upstream timeout bounds a stream body, and `responseIdleTimeout` cuts only a stream that goes silent, not one that keeps sending messages (see AGENTGATEWAY.md).
+An event stream held open past `inflight_ttl` is not covered: neither upstream timeout bounds a stream body, and `responseIdleTimeout` cuts only a stream that goes silent, not one that keeps sending messages (see AGENTGATEWAY.md). A stream it cuts ends in HTTP 503, after the upstream may have acted.
 
 ### Sizing the in-flight bounds
 
@@ -492,7 +493,7 @@ The defaults (512 per tenant, 4096 entries, 8 MiB, 180 s) cover the worst case u
 
 A result that reaches the redactor is capped at 2 MiB before redaction and 4 MiB after it; over either cap it is refused as `response_oversize` after the upstream acted.
 
-A gateway at the accepted 2 MiB body limit answers HTTP 500 for a larger body before the redactor sees it ([AGENTGATEWAY.md](AGENTGATEWAY.md#response-check-order)).
+A gateway at the accepted 2 MiB body limit answers HTTP 503 for a larger body before the redactor sees it ([AGENTGATEWAY.md](AGENTGATEWAY.md#response-check-order)).
 
 The redacted result keeps the upstream's bytes outside the strings that held an echo and is returned as UTF-8; each redacted string is ASCII-escaped. A result under the input cap can therefore exceed the output cap only after redaction: a character outside the Basic Multilingual Plane in a redacted string is 4 bytes in UTF-8 and 12 bytes escaped, and a UTF-16 result grows when re-encoded as UTF-8.
 
