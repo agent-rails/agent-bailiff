@@ -176,7 +176,7 @@ def test_a_call_reaches_the_https_upstream_with_the_stored_credential(stack, pro
 
 def test_a_redirect_to_another_host_is_not_followed(stack, proxy):
     result = proxy.call("read_note", note=ALLOWED.rsplit("/", 1)[1])
-    assert result["content"][0]["text"].startswith("outcome_unknown: http_307;"), result
+    assert result["content"][0]["text"].startswith("outcome_unknown: http_503;"), result
     assert [call["tool"] for call in calls(stack, "tls-upstream")][-1] == "read_note"
     assert calls(stack, "tls-other") == []
 
