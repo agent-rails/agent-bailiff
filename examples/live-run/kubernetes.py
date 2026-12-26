@@ -251,6 +251,7 @@ class Cluster:
             "catalog_digest": CATALOGS[self.catalog].digest,
             "skew_seconds": 2,
             "max_clearance_lifetime": effector["max_clearance_lifetime"],
+            "restart_min_interval_seconds": 300,
         }
 
         def bundle(enforce: bool, phase: str) -> dict[str, Any]:

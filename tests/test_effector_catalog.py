@@ -5,7 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from agent_bailiff.effector.catalog import ALLOWED_CALLS, CatalogError, OperationCatalog, shipped_catalog
+from agent_bailiff.effector.catalog import (
+    ALLOWED_CALLS,
+    RESTARTED_AT,
+    CatalogError,
+    OperationCatalog,
+    restarted_at,
+    shipped_catalog,
+)
 
 SHIPPED = Path(__file__).resolve().parent.parent / "agent_bailiff" / "effector" / "catalogs" / "kubernetes.json"
 
@@ -95,6 +102,21 @@ def test_only_the_listed_calls_are_allowed():
         ("apps", "v1", "deployments", "scale", "get"),
         ("apps", "v1", "deployments", "scale", "patch"),
         ("apps", "v1", "deployments", None, "patch"),
+    }
+
+
+def test_every_write_is_classified_by_what_a_repeat_does():
+    def repeat(shape):
+        if shape.restarts:
+            return "new rollout, refused by the webhook within the restart interval"
+        if shape.body_argument == "replicas":
+            return "same absolute value, no further effect"
+        return None
+
+    writes = {shape.tool: repeat(shape) for key, shape in ALLOWED_CALLS.items() if key[4] not in ("get", "list")}
+    assert writes == {
+        "k8s.deployments.restart": "new rollout, refused by the webhook within the restart interval",
+        "k8s.deployments.scale": "same absolute value, no further effect",
     }
 
 
@@ -259,6 +281,13 @@ def test_restart_sets_time_and_operation_id_annotations():
             }
         },
     }
+
+
+@pytest.mark.parametrize("issued_at", [0, 1_800_000_001, 4_102_444_799])
+def test_the_shared_restarted_at_formatter_is_the_value_the_restart_writes(issued_at):
+    operation = OperationCatalog(with_restart()).operation("restart_deployment")
+    body = operation.call.body({"namespace": "staging", "name": "api"}, issued_at, "op-1")
+    assert body["spec"]["template"]["metadata"]["annotations"][RESTARTED_AT] == restarted_at(issued_at)
 
 
 def test_restart_takes_no_other_arguments():

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -66,12 +67,13 @@ def generate_manifests(
     serving_selector = template_labels if enforce and phase in {"register", "target"} else pod_labels
     config = dict(pins)
     config["enforce"] = enforce
+    pins_json = json.dumps(config, sort_keys=True)
     items: list[dict[str, Any]] = [
         {
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": {"name": NAME + "-pins", "namespace": namespace, "labels": labels},
-            "data": {"webhook.json": json.dumps(config, sort_keys=True)},
+            "data": {"webhook.json": pins_json},
         },
         {
             "apiVersion": "v1",
@@ -96,6 +98,7 @@ def generate_manifests(
                         "annotations": {
                             "bailiff.dev/catalog-digest": catalog.digest,
                             "bailiff.dev/enforce-mode": str(enforce).lower(),
+                            "bailiff.dev/pins-digest": hashlib.sha256(pins_json.encode()).hexdigest(),
                         },
                     },
                     "spec": {

@@ -46,6 +46,7 @@ Contents:
 | D30 | [Speak only MCP 2026-07-28 at the gateway](#d30-speak-only-mcp-2026-07-28-at-the-gateway) |
 | D31 | [Refuse releases of a credential an upstream reflected](#d31-refuse-releases-of-a-credential-an-upstream-reflected) |
 | D32 | [Per-tenant response admission and in-flight byte share](#d32-per-tenant-response-admission-and-in-flight-byte-share) |
+| D33 | [Refuse a repeat restart in the release webhook](#d33-refuse-a-repeat-restart-in-the-release-webhook) |
 | D34 | [Bind each gateway-bound service to one upstream origin](#d34-bind-each-gateway-bound-service-to-one-upstream-origin) |
 
 ## Credits
@@ -887,6 +888,47 @@ Weighted fair queuing or deficit round robin in front of admission (a queue hold
 ### Revisit when
 
 The victim loses calls in the stall arms with places and least-held slots in place (weighted queuing); victim calls are abandoned at the gateway's 10 s timeout while they wait for a slot, which 2 x `response_workers` identities that each send one stalling call already cause (a deadline-aware wait or a shorter scan deadline, #359; a per-tenant cap on scan slots would not help); a victim call waits well past 1 s for a slot while no tenant stalls (shorten `AGED_WAIT_SECONDS` or lengthen `GRANT_MEMORY_SECONDS`); a crashing tenant harms the victim (a restart charge); gRPC's limit loses victim calls before the handler (raise it, within the custodian's `pids_limit` and memory limit).
+
+## D33. Refuse a repeat restart in the release webhook
+
+Decided 2026-12-16 (#292).
+
+### Context
+
+A restart that returns `effector_outcome_unknown` may have landed. The agent mints a fresh nonce for each call, so a retry is a new operation with a new op-id and a new release, and before this decision the webhook admitted it and the Deployment rolled a second time. Restart is the only catalog write that is not convergent: scale sets an absolute replica count, so repeating it changes nothing, but each restart that lands writes a new `restartedAt` and starts a new rollout. Two tasks of one tenant restarting one Deployment are the same repeat without any retry. Exactly-once stays a non-goal (D8).
+
+### Decision
+
+The release webhook refuses a Bailiff restart when the stored Deployment's pod template (`oldObject`) has a `kubectl.kubernetes.io/restartedAt`, from any writer, less than `restart_min_interval_seconds` (W) before the new release's `iat`. W is a required pins key, an integer from 12 (release lifetime 10 s plus 2 s skew) to 86400. Validating admission runs inside the API server's update against the stored object and runs again on a conflict, so the check and the write are atomic: of four concurrent restarts with distinct releases exactly one landed in each of 20 rounds on OrbStack v1.36.5. The state is the Deployment itself; nothing new is stored, and an effector or webhook restart loses nothing.
+
+The restart change check runs first, so a change that is not a pure restart keeps `object_change_mismatch`. The same release applied again (stored op-id and `restartedAt` equal to this release's) is admitted. A stored op-id that matches this release's with any other `restartedAt`, or none, is `restart_annotation_invalid`: the stored object claims this operation, so admitting it would let a replay of the release roll the Deployment again after another writer changed the annotation. The match is not proof that this release landed. A second release for the same op-id, which Bailiff issues only if the state that claims each op-id once was lost or restored from an older backup, is refused the same way even after W; the recovery is a new operation, whose new op-id is checked against W as usual. A `restartedAt` that is not strict RFC 3339 or is more than 12 s after `iat` is `restart_annotation_invalid`, routed to security; one within W is `restart_too_recent`, with its own event and "no incident" action, routed to the operations log. The agent still gets `effector_kubernetes_403` with action `stop`. Restart's MCP `idempotentHint` is now false.
+
+### Why
+
+Only the API server sees, at commit time, whether the first restart landed, and the webhook already runs inside that update for every Bailiff write. The rule needs no store and covers retries, concurrent tasks and a stolen effector token with live releases alike.
+
+The agent cannot confirm a landing from the 403. An expired release, RBAC drift, a human restart and an unreadable annotation all give the same 403, so docs and proxy guidance say a refused repeat "may mean" the first restart landed, never that it did.
+
+### Not goals
+
+- Proving that a restart landed or finished. W bounds the retries of one release, not rollout completion: a restart after W is admitted while the previous rollout still runs. Set W above the target's normal rollout time.
+- Resolving the first operation's `outcome_unknown` in the ledger. The refusal is evidence, but decide has no trusted path to learn it.
+- Limiting scale, or how often a tenant restarts in general (rate limits cover that).
+- Holding the interval against other Deployment writers. It is stored in the Deployment's own `restartedAt`, so a principal with Deployment patch rights can backdate or remove it and the next Bailiff restart is admitted. That principal can already restart the Deployment directly; the interval bounds the agent, not other writers.
+
+### Rejected
+
+- An in-memory map in the effector of the last restart per Deployment: emptied by an effector restart, when a retry is most likely; cannot tell whether the first write landed, so it also refuses a retry of a write that never did; one effector instance only.
+- Effector reconcile: GET the Deployment, compare `restartedAt`, then patch with a `resourceVersion` precondition. One more request and a get grant per restart, a race closed only by the precondition, and a second copy of the rule beside the webhook.
+- Decide refusing an equivalent clearance: decide learns `outcome_unknown` only at clearance expiry and cannot see the target.
+- An idempotency key on the nonce (draft-ietf-httpapi-idempotency-key-header): it relies on the client reusing the key, and a retrying model mints a new one.
+- A CEL ValidatingAdmissionPolicy with the same rule: it can read `oldObject` and was used as a stand-in probe, but it would be a second verifier and a second event stream beside the webhook that already verifies the release and emits the denial events.
+- A distinct status message read by the effector as `effector_restart_too_recent`: the transports discard non-2xx bodies, so it needs a new parse path on an API-server body.
+- `spec.progressDeadlineSeconds` as W: a failure-detection deadline that workload owners set freely, not a repeat window.
+
+### Revisit when
+
+Agents or operators are measurably confused by the generic 403 after `outcome_unknown`; then add the distinct reason above.
 
 ## D34. Bind each gateway-bound service to one upstream origin
 

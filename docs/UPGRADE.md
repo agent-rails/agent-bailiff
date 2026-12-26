@@ -13,6 +13,7 @@
 - [Scan worker protocol](#scan-worker-protocol)
 - [MCP 2026-07-28](#mcp-2026-07-28)
 - [Echo breaker](#echo-breaker)
+- [Restart interval](#restart-interval)
 - [Upstream origins](#upstream-origins)
 - [In-flight byte share](#in-flight-byte-share)
 - [Per-tenant response admission](#per-tenant-response-admission)
@@ -326,6 +327,63 @@ The custodian now refuses releases of a credential after one of its results echo
 ### Rollback
 
 The earlier release ignores the `echo_trips` and `echoed_secrets` tables, so installing it turns enforcement off: a tripped credential is released again and its upstream can reflect it again. Stop the bindings `check-credentials` lists before downgrading, or accept that gap. No data migration is needed. After upgrading again, a trip whose stored secret changed meanwhile clears at the next release; a trip of the same secret stays, and every echoed-secret record still refuses its secret.
+## Restart interval
+
+The release webhook's pins now require `restart_min_interval_seconds`, an integer from 12 to 86400, and the webhook refuses a Bailiff restart of a Deployment restarted within that many seconds ([RELEASE_WEBHOOK.md](RELEASE_WEBHOOK.md#restart-interval), D33). There is no default. Pins without the key are refused: `agent-bailiff-webhook manifests` exits 2 with a usage error, and `serve` exits at start, so a webhook pod given the old pins crash-loops. Choose a value above the normal rollout time of the Deployments Bailiff restarts; `examples/live-run` uses 300.
+
+The generated pod template now carries `bailiff.dev/pins-digest`, the SHA-256 of the ConfigMap's `webhook.json`, so a pins change rolls the webhook pods. `agent-bailiff-webhook audit` now also compares the Deployment's `bailiff.dev/*` pod-template annotations with the generated ones, so a Deployment left on older pins is reported.
+
+During the rollout the webhook Service sends reviews to old and new pods together, and an old pod admits a restart without the interval check. The overlap lasts until the rollout completes; neither the interval nor any other Bailiff setting bounds it. In one run on OrbStack v1.36.5 with the generated 2 replicas, old and new pods both served reviews for about 12 s on the upgrade and about 12 s on the rollback below; that is one observation, not a bound, and a larger or slower cluster can take longer. So hold Bailiff writes for the change. Do not switch an Enforce webhook to Audit instead: Audit admits every Bailiff write without the webhook's checks, and returning to Enforce takes the two-phase switch again.
+
+Upgrade as a deployer, in stages:
+
+1. In Enforce, suspend and drain as in [Suspend and drain](#suspend-and-drain). In Audit the webhook refuses nothing, so the suspension is optional there.
+2. Add the key to the pins file and render the new release's manifests with the new image. In Audit mode render the full bundle; in Enforce render `--enforce --phase prepare` and `--enforce --phase target`.
+3. Apply the ConfigMap and the Deployment together, from that one bundle. A ConfigMap applied alone makes any old pod that restarts exit on the extra key, and a Deployment applied alone makes the new pods exit on the missing key; either way the old pods keep serving and the rollout does not complete.
+4. Wait for `kubectl rollout status deployment/bailiff-release-webhook`.
+5. Run `agent-bailiff-webhook audit` against the full bundle (Audit) or the target (Enforce) until it is clean. The rule protects only once every serving pod runs the new image with the new pins. The audit checks the ConfigMap, the pod-template digest, that the rollout converged and that every serving endpoint is a pod running the generated template; it infers, and cannot observe, which value the running pods loaded.
+6. Resume and read the resume back as in [Suspend and drain](#suspend-and-drain).
+
+### Rollback
+
+Suspend and drain as in [Suspend and drain](#suspend-and-drain), render the earlier release's manifests with its image and its pins, without the key, apply the ConfigMap and the Deployment together, wait for the rollout and a clean audit, and resume. Do not roll back the image alone: the earlier code refuses the extra key, so its pods exit at start and crash-loop. `maxUnavailable: 0` keeps the current pods serving and the rollout never completes, which the audit reports; if those pods are lost meanwhile, no webhook pod is ready and, in Enforce, every Bailiff write is refused until the pins match the image. After a rollback the rule is gone: a fresh release can again repeat a restart that landed after `effector_outcome_unknown`.
+
+### Suspend and drain
+
+A suspension stops new releases but does not cancel one already issued. The webhook admits a release until 10 s after its `iat` (`RELEASE_LIFETIME`), read on its own clock, which may differ from the custodian's by up to 2 s (`MAX_SKEW_SECONDS`), and an API server can still be waiting on a review for the webhook's 3 s timeout. So after suspending, read the suspension back and wait 15 s, 10 + 2 + 3, from that read-back. From then on every release issued before the suspension fails webhook verification at any pod, old or new. The 15 s does not mean that Kubernetes writes already admitted have finished: the API server can still be completing one after its review, and the effector bounds each socket operation of a call at 10 s, not the call as a whole. So before applying anything, confirm that no Bailiff write is still in flight: the Kubernetes API audit log shows a `ResponseComplete` stage for every request from a Bailiff synthetic user, and each Deployment those requests touched shows the state they wrote (`kubectl rollout status`).
+
+The suspension pauses Bailiff's own path: decide, the custodian and the effector refuse new calls. It does not stop a holder of a live release and an effector-capable Kubernetes token from sending that release to the API server directly; the drain only waits until every release issued before the suspension has expired, at old and new webhook pods alike.
+
+`control suspend` takes one signed docket line of an entry from a writer in control's pins, such as decide's; a grant is refused as `record_not_suspendable`. Any such entry will do: the suspension joins that entry's trace and stops every call. Select it as a docket reader, pinning every writer in the docket, since a line from an unpinned writer fails verification. Entry writers, such as decide, the custodian and control, take `--pin`; grant writers, such as an issuer's docket writer, take `--grant-pin`, one per grant writer. A grant writer passed as `--pin` fails with `wrong_record_type`, and one left out with `unknown_kid`. Then suspend and read back as decide's uid, which control runs as. `LEDGER` is decide's `ledger.path`:
+
+```
+(
+  set -eo pipefail
+  agent-bailiff docket verify --docket DOCKET --pin DECIDE_PIN --pin CUSTODIAN_PIN --pin CONTROL_PIN \
+    --grant-pin ISSUER_PIN --json \
+    | jq -r 'select(.writer == "DECIDE_NAME") | .token' | tail -n 1 > record
+  test -s record
+  agent-bailiff control suspend --config CONTROL --actor NAME --record record
+  cat LEDGER.suspension/suspended
+  sleep 15
+)
+```
+
+The suspension is in force when `control suspend` exits 0 with `"reason": "suspended"`, or `"already_suspended"` if one was in force already, and `cat` prints the suspension's `actor`, `at` and `trace_id`. The block's `sleep 15` times the 15 s from that `cat`, not from when the command was typed. When the block exits 0, confirm no Bailiff write is in flight, then apply.
+
+If the block exits nonzero, do not roll. The block runs in a subshell, so `set -e` stops it at the first failed command and exits with that command's status without closing an interactive shell. `test -s record` fails when the selection found no entry from decide, before `control suspend` runs.
+
+- Exit 1, `agent-bailiff control refused: ...`: this command changed nothing; read the state back, since a suspension from an earlier run may still be in force. Fix the cause, such as a malformed record (`record_malformed`) or one from a writer control does not pin, and run again.
+- Exit 3, `suspend was applied but its docket entry was not acknowledged`: state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome. Bailiff is suspended, and the docket may or may not hold an entry for it. Leave the suspension in place, restore the docket sink, and run the same commands again: `control suspend` exits 0 with `already_suspended` and records that outcome. The rerun's `sleep 15` starts from that read-back.
+
+Resume as decide's uid once the audit is clean:
+
+```
+agent-bailiff control resume --config CONTROL --actor NAME
+test ! -e LEDGER.suspension/suspended
+```
+
+Bailiff is resumed when `control resume` exits 0 with `"reason": "resumed"`, or `"not_suspended"` if nothing was suspended, and `test` exits 0. Exit 1: this command changed nothing; read the state back, then fix the cause and run again. Exit 3: state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome. The suspension was lifted, and the docket may or may not hold an entry for it: restore the docket sink and run `control resume` again, which records `not_suspended`.
 
 ## Upstream origins
 
