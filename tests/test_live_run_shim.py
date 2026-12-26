@@ -52,7 +52,7 @@ def test_shim_replays_a_logged_request(tmp_path):
     sent = json.loads(Path(state["request_log"]).read_text().splitlines()[-1])
     replayed = shim.replay(state, sent)
     assert replayed["isError"] is True
-    assert replayed["content"][0]["text"].startswith("gateway_error")
+    assert replayed["content"][0]["text"].startswith("outcome_unknown: transport: ConnectionRefusedError")
 
 
 def test_shim_logs_the_result_it_returns_for_each_sent_call(tmp_path):

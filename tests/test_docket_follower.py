@@ -3,7 +3,7 @@ import os
 import threading
 
 import pytest
-from test_docket import make_entry
+from test_docket import make_entry, refused_without_blocking
 from test_docket_report import WRITERS, Docket, cut, finish_cut
 
 from agent_bailiff.docket import segments as segments_module
@@ -69,6 +69,14 @@ def test_a_failing_handler_leaves_the_checkpoint_at_the_last_handled_batch(docke
         follow(docket, checkpoint, handle, batch_size=2)
     assert batches == [[1, 2]]
     assert load_checkpoint(checkpoint).entries == 2
+
+
+def test_load_refuses_a_fifo_checkpoint_without_waiting_for_a_writer(checkpoint):
+    os.mkfifo(checkpoint, 0o600)
+    raised = refused_without_blocking(checkpoint, lambda: load_checkpoint(checkpoint), PermissionError)
+    assert [str(error) for error in raised] == [
+        f"{checkpoint} must be a regular file owned by uid {os.geteuid()} with mode 0600"
+    ]
 
 
 def test_batch_size_must_be_positive(docket, checkpoint):

@@ -375,7 +375,7 @@ def _check_segment(docket_path: Path, directory_fd: int, segment: int, size: int
 
 def _sealed_by(docket_path: Path, directory_fd: int, size: int, sha256: str, reader_gid: int | None) -> bool:
     try:
-        fd = os.open(docket_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
+        fd = os.open(docket_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory_fd)
     except FileNotFoundError:
         return False
     try:

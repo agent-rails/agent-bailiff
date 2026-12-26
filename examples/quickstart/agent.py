@@ -229,14 +229,10 @@ def run_load(clients: int, calls: int) -> dict[str, Any]:
     }
 
 
-def raw_exchange(client: BailiffClient, context: ssl.SSLContext, call: PreparedCall) -> dict[str, Any]:
+def raw_exchange(context: ssl.SSLContext, call: PreparedCall) -> dict[str, Any]:
     call.consume()
     parts = urlsplit(GATEWAY_URL)
     headers = {"content-type": "application/json", "accept": "application/json, text/event-stream", **call.headers}
-    if client.protocol_version is not None:
-        headers["mcp-protocol-version"] = client.protocol_version
-    if client.session_id is not None:
-        headers["mcp-session-id"] = client.session_id
     connection = http.client.HTTPSConnection(
         parts.hostname or "", parts.port, timeout=RAW_TIMEOUT_SECONDS, context=context
     )
@@ -257,7 +253,7 @@ def run_raw() -> dict[str, Any]:
     try:
         client.list_tools()
         exchanges = [
-            {"case": case, **raw_exchange(client, context, client.prepare(SERVICE, name, arguments))}
+            {"case": case, **raw_exchange(context, client.prepare(SERVICE, name, arguments))}
             for case, name, arguments in RAW_CASES
         ]
     finally:

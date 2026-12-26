@@ -11,6 +11,13 @@
 - [GitHub sidecar certificate](#github-sidecar-certificate)
 - [Strict JSON byte decoding](#strict-json-byte-decoding)
 - [Scan worker protocol](#scan-worker-protocol)
+- [MCP 2026-07-28](#mcp-2026-07-28)
+- [Echo breaker](#echo-breaker)
+- [Restart interval](#restart-interval)
+- [Upstream origins](#upstream-origins)
+- [In-flight byte share](#in-flight-byte-share)
+- [Per-tenant response admission](#per-tenant-response-admission)
+- [Response transformation](#response-transformation)
 - [Scan filter](#scan-filter)
 
 ## Result size caps
@@ -45,12 +52,12 @@ check-config now accepts a body limit in the gateway config, beside the access-l
 }
 ```
 
-`maxBufferSize` is the largest request or response body agentgateway buffers, in bytes. On agentgateway v1.8.1 (the response side is unchanged from v1.7.0) an upstream `tools/call` response body of exactly that size reaches the redactor; a body one byte larger is refused by the gateway before the redactor runs, and the agent receives HTTP 500 with the JSON-RPC error `-32603 failed to send message`. The upstream has already acted by then.
+`maxBufferSize` is the largest request or response body agentgateway buffers, in bytes. On agentgateway v1.8.1 (the response side is unchanged from v1.7.0) an upstream `tools/call` response body of exactly that size reaches the redactor; a body one byte larger is refused by the gateway before the redactor runs, and the agent receives HTTP 500 with the JSON-RPC error `-32603 failed to send message`. The upstream has already acted by then. With the [response transformation](#response-transformation) both answers become HTTP 503.
 
 - The only accepted value is 2097152 (2 MiB). It is the value agentgateway v1.8.1 uses when the key is absent, so adding the key changes no behaviour.
-- A config without `http` still passes.
-- Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}`.
-- The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused with HTTP 413 and the text `request body too large`, before any processor runs.
+- From the [response transformation](#response-transformation) release the key is required; before it, a config without `http` passed.
+- Any other value, a non-integer value, or any other key under `http` fails check-config with `frontendPolicies.http must be exactly {"maxBufferSize": 2097152}` (`must be absent or exactly` before that release).
+- The agentgateway v1.8.1 schema describes the key as the "maximum request or response body size buffered by the frontend". A request body of 2,097,152 bytes reaches decide; one byte more is refused before any processor runs, with HTTP 403 `authorization failed` under the `authorization` rule of [MCP 2026-07-28](#mcp-2026-07-28) (HTTP 413 `request body too large` without it).
 
 ### Order
 
@@ -124,7 +131,7 @@ The custodian, `put-credential` and `check-credentials` add a nullable `exceptio
 ```console
 $ agent-bailiff custodian check-credentials --config /var/lib/bailiff/custodian/config.json
 {"credential_id": "notes-token", "problem": "credential cannot be redacted from results and has no accepted exception: ...", "target": "notes", "tenant": "quickstart"}
-agent-bailiff check-credentials: 1 would be refused at release; 3 stored
+agent-bailiff check-credentials: 1 would be refused at release (0 echo-tripped, 0 echo-retired); 3 stored
 ```
 
 Store each listed credential again with the new `put-credential`; the ones it refuses need a longer credential or `--accept-unredactable`. Run the check again until it exits 0. Exit 0 covers the stored credentials and the binding table only; the other release checks still run at release.
@@ -284,15 +291,223 @@ The custodian and its scan workers now exchange frames with a kind byte, and a w
 
 The custodian starts each worker from the installed package. If the package is replaced while the custodian runs, the next worker it starts speaks the new protocol, and every result sent to that worker is refused as `response_internal_error`. Restart the custodian after replacing the package. A container image replaced as a whole is not affected.
 
+## MCP 2026-07-28
+
+The client and the stdio proxy's gateway side now speak MCP 2026-07-28 only, with no `initialize` and no session (contract v2, [CLIENT.md](CLIENT.md#protocol)). check-config now requires this policy beside `mcpAuthorization`, and refuses a config without it:
+
+```json
+"authorization": {"rules": ["\"mcp-protocol-version\" in request.headers && request.headers[\"mcp-protocol-version\"] == \"2026-07-28\" && has(mcp.methodName) && !mcp.methodName.startsWith(\"notifications/\")"]}
+```
+
+agentgateway then answers with 403 every request without exactly one `mcp-protocol-version: 2026-07-28` header, every client notification and every message without a method, so a client from an earlier release can no longer reach the upstream. Decide now refuses `initialize` and `ping` with `method_refused`.
+
+### Order
+
+1. Check each upstream with `agent-bailiff routes probe` ([ADOPT.md](ADOPT.md#check-the-upstream)). An upstream that fails cannot serve calls after step 3.
+2. Upgrade every agent host's client and proxy. Against the pinned agentgateway v1.8.1, a 2026-07-28 `tools/call` reached the upstream once through a config without the rule (measured on 2026-12-23 by running `tests/test_agentgateway_e2e.py` with the rule removed; not pinned by a test).
+3. Upgrade agent-bailiff on the gateway host, add the `authorization` policy to `gateway.json` and restart the gateway.
+
+An earlier release refuses the `authorization` key, so the new config needs the new check-config. The quickstart template and `examples/live-run` already carry the policy, and the quickstart runs the probe as `upstream-check` on `up`.
+
+### Rollback
+
+Remove the `authorization` policy, then install the earlier release. Clients from the earlier release run the legacy handshake again, and agentgateway again sends its own `initialize` upstream ahead of their calls.
+
+## Echo breaker
+
+The custodian now refuses releases of a credential after one of its results echoed it (D31 in [DECISIONS.md](DECISIONS.md)). It is always on, with no config key. The agent sees `release_refused`; the docket entry carries the new reason `echo_breaker_open`.
+
+- The first start after upgrading writes the `echo_trips` and `echoed_secrets` tables, and the `echoed_secrets_by_tenant` index, into the claims database; each open adds any of them that is missing. A claims database the custodian cannot write stops it at start with an error that names the file; make it writable first.
+- An echo also burns the secret for its tenant: the `echoed_secrets` record refuses that secret under any credential of the tenant, as the new reason `echoed_secret_retired`, and no reset or command removes it. Rotation at the provider is the only remedy, so a secret the provider cannot rotate cannot be bound again in that tenant.
+- Before upgrading, search the docket for `credential_echo` alerts. Each credential named there trips on its next echo. Move an upstream that echoes its credential by design off bailiff credentials first ([ADOPT.md](ADOPT.md#requirements)).
+- A trip also trips every other credential of the tenant that holds the same secret.
+- After a trip, rotate the credential at the provider, then store the new secret with `custodian put-credential`. The next release clears the trip and records `reset/echo_breaker_reset`. `put-credential` refuses the echoed secret while its trip is live. It now opens the custodian's claims database read-write, so run it as the custodian's uid, which must own that file and its directory; run against a claims database the upgraded custodian has not opened yet, it creates the new tables in it. A row stored again with the same secret by other means keeps the trip and logs `re-stored the echoed secret`. Storing a different secret does not prove the old one was revoked at the provider; revoke it there. [AGENTGATEWAY.md](AGENTGATEWAY.md#echo-breaker) has the runbook.
+- `custodian check-credentials` lists the tripped credentials, and the stored credentials whose secret an echoed-secret record retires, and exits 1. It is the source of truth: a trip alert's parent entry can be missing if the echo alert was not written.
+- If the claims database cannot be written when a credential trips, every credential release is refused as `claims_unavailable` until it can. If the trip or record cannot be sealed, such as when the key encryption key backend fails, every release of that secret in the tenant is refused as `echo_breaker_open` until it can, and the ERROR log says `was not written`. A restart before either write succeeds loses the trip and the record; the ERROR log names the operation. `put-credential` cannot see that in-memory hold, so do not store secrets for that tenant until the write succeeds. A durable record of a failed write is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+- Replacing the key encryption key does not wrap the trip or record keys again. Every trip then reads `echo trip cannot be verified` and keeps refusing, every credential release of a tenant with an echoed-secret record is refused as `echo_breaker_open`, and `put-credential` refuses every secret of those tenants. After rotating at the provider, stop the custodian, delete the rows from `echo_trips` and `echoed_secrets` as the custodian's uid, and start it again. The docket does not record the delete; note it in your change record.
+
+### Rollback
+
+The earlier release ignores the `echo_trips` and `echoed_secrets` tables, so installing it turns enforcement off: a tripped credential is released again and its upstream can reflect it again. Stop the bindings `check-credentials` lists before downgrading, or accept that gap. No data migration is needed. After upgrading again, a trip whose stored secret changed meanwhile clears at the next release; a trip of the same secret stays, and every echoed-secret record still refuses its secret.
+## Restart interval
+
+The release webhook's pins now require `restart_min_interval_seconds`, an integer from 12 to 86400, and the webhook refuses a Bailiff restart of a Deployment restarted within that many seconds ([RELEASE_WEBHOOK.md](RELEASE_WEBHOOK.md#restart-interval), D33). There is no default. Pins without the key are refused: `agent-bailiff-webhook manifests` exits 2 with a usage error, and `serve` exits at start, so a webhook pod given the old pins crash-loops. Choose a value above the normal rollout time of the Deployments Bailiff restarts; `examples/live-run` uses 300.
+
+The generated pod template now carries `bailiff.dev/pins-digest`, the SHA-256 of the ConfigMap's `webhook.json`, so a pins change rolls the webhook pods. `agent-bailiff-webhook audit` now also compares the Deployment's `bailiff.dev/*` pod-template annotations with the generated ones, so a Deployment left on older pins is reported.
+
+During the rollout the webhook Service sends reviews to old and new pods together, and an old pod admits a restart without the interval check. The overlap lasts until the rollout completes; neither the interval nor any other Bailiff setting bounds it. In one run on OrbStack v1.36.5 with the generated 2 replicas, old and new pods both served reviews for about 12 s on the upgrade and about 12 s on the rollback below; that is one observation, not a bound, and a larger or slower cluster can take longer. So hold Bailiff writes for the change. Do not switch an Enforce webhook to Audit instead: Audit admits every Bailiff write without the webhook's checks, and returning to Enforce takes the two-phase switch again.
+
+Upgrade as a deployer, in stages:
+
+1. In Enforce, suspend and drain as in [Suspend and drain](#suspend-and-drain). In Audit the webhook refuses nothing, so the suspension is optional there.
+2. Add the key to the pins file and render the new release's manifests with the new image. In Audit mode render the full bundle; in Enforce render `--enforce --phase prepare` and `--enforce --phase target`.
+3. Apply the ConfigMap and the Deployment together, from that one bundle. A ConfigMap applied alone makes any old pod that restarts exit on the extra key, and a Deployment applied alone makes the new pods exit on the missing key; either way the old pods keep serving and the rollout does not complete.
+4. Wait for `kubectl rollout status deployment/bailiff-release-webhook`.
+5. Run `agent-bailiff-webhook audit` against the full bundle (Audit) or the target (Enforce) until it is clean. The rule protects only once every serving pod runs the new image with the new pins. The audit checks the ConfigMap, the pod-template digest, that the rollout converged and that every serving endpoint is a pod running the generated template; it infers, and cannot observe, which value the running pods loaded.
+6. Resume and read the resume back as in [Suspend and drain](#suspend-and-drain).
+
+### Rollback
+
+Suspend and drain as in [Suspend and drain](#suspend-and-drain), render the earlier release's manifests with its image and its pins, without the key, apply the ConfigMap and the Deployment together, wait for the rollout and a clean audit, and resume. Do not roll back the image alone: the earlier code refuses the extra key, so its pods exit at start and crash-loop. `maxUnavailable: 0` keeps the current pods serving and the rollout never completes, which the audit reports; if those pods are lost meanwhile, no webhook pod is ready and, in Enforce, every Bailiff write is refused until the pins match the image. After a rollback the rule is gone: a fresh release can again repeat a restart that landed after `effector_outcome_unknown`.
+
+### Suspend and drain
+
+A suspension stops new releases but does not cancel one already issued. The webhook admits a release until 10 s after its `iat` (`RELEASE_LIFETIME`), read on its own clock, which may differ from the custodian's by up to 2 s (`MAX_SKEW_SECONDS`), and an API server can still be waiting on a review for the webhook's 3 s timeout. So after suspending, read the suspension back and wait 15 s, 10 + 2 + 3, from that read-back. From then on every release issued before the suspension fails webhook verification at any pod, old or new. The 15 s does not mean that Kubernetes writes already admitted have finished: the API server can still be completing one after its review, and the effector bounds each socket operation of a call at 10 s, not the call as a whole. So before applying anything, confirm that no Bailiff write is still in flight: the Kubernetes API audit log shows a `ResponseComplete` stage for every request from a Bailiff synthetic user, and each Deployment those requests touched shows the state they wrote (`kubectl rollout status`).
+
+The suspension pauses Bailiff's own path: decide, the custodian and the effector refuse new calls. It does not stop a holder of a live release and an effector-capable Kubernetes token from sending that release to the API server directly; the drain only waits until every release issued before the suspension has expired, at old and new webhook pods alike.
+
+`control suspend` takes one signed docket line of an entry from a writer in control's pins, such as decide's; a grant is refused as `record_not_suspendable`. Any such entry will do: the suspension joins that entry's trace and stops every call. Select it as a docket reader, pinning every writer in the docket, since a line from an unpinned writer fails verification. Entry writers, such as decide, the custodian and control, take `--pin`; grant writers, such as an issuer's docket writer, take `--grant-pin`, one per grant writer. A grant writer passed as `--pin` fails with `wrong_record_type`, and one left out with `unknown_kid`. Then suspend and read back as decide's uid, which control runs as. `LEDGER` is decide's `ledger.path`:
+
+```
+(
+  set -eo pipefail
+  agent-bailiff docket verify --docket DOCKET --pin DECIDE_PIN --pin CUSTODIAN_PIN --pin CONTROL_PIN \
+    --grant-pin ISSUER_PIN --json \
+    | jq -r 'select(.writer == "DECIDE_NAME") | .token' | tail -n 1 > record
+  test -s record
+  agent-bailiff control suspend --config CONTROL --actor NAME --record record
+  cat LEDGER.suspension/suspended
+  sleep 15
+)
+```
+
+The suspension is in force when `control suspend` exits 0 with `"reason": "suspended"`, or `"already_suspended"` if one was in force already, and `cat` prints the suspension's `actor`, `at` and `trace_id`. The block's `sleep 15` times the 15 s from that `cat`, not from when the command was typed. When the block exits 0, confirm no Bailiff write is in flight, then apply.
+
+If the block exits nonzero, do not roll. The block runs in a subshell, so `set -e` stops it at the first failed command and exits with that command's status without closing an interactive shell. `test -s record` fails when the selection found no entry from decide, before `control suspend` runs.
+
+- Exit 1, `agent-bailiff control refused: ...`: this command changed nothing; read the state back, since a suspension from an earlier run may still be in force. Fix the cause, such as a malformed record (`record_malformed`) or one from a writer control does not pin, and run again.
+- Exit 3, `suspend was applied but its docket entry was not acknowledged`: state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome. Bailiff is suspended, and the docket may or may not hold an entry for it. Leave the suspension in place, restore the docket sink, and run the same commands again: `control suspend` exits 0 with `already_suspended` and records that outcome. The rerun's `sleep 15` starts from that read-back.
+
+Resume as decide's uid once the audit is clean:
+
+```
+agent-bailiff control resume --config CONTROL --actor NAME
+test ! -e LEDGER.suspension/suspended
+```
+
+Bailiff is resumed when `control resume` exits 0 with `"reason": "resumed"`, or `"not_suspended"` if nothing was suspended, and `test` exits 0. Exit 1: this command changed nothing; read the state back, then fix the cause and run again. Exit 3: state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome. The suspension was lifted, and the docket may or may not hold an entry for it: restore the docket sink and run `control resume` again, which records `not_suspended`.
+
+## Upstream origins
+
+check-config now binds each gateway-bound service to one origin. Pass `--upstream SERVICE=HOST:PORT` once for every gateway-bound service; check-config exits 1 when a service has no entry or its target's host and port differ from it:
+
+```text
+gateway-bound service 'notes' has no --upstream entry; name the one origin the custodian may release the service's credential to
+gateway-bound service 'notes' targets 'notes.example.com:443', but its --upstream entry is 'notes.example.com:8443'; the custodian would release the service's credential to that origin
+```
+
+Before, any `https` host passed, and the custodian would release the service's credential there.
+
+- Write PORT always, such as `notes=notes.example.com:443`; it is the port the gateway dials, 443 for an `https` URL without one. Bracket an IPv6 address: `ops=[::1]:8080`. A URL or a path is refused.
+- check-config also refuses a service named twice, an entry for a service no target names or for a catalog service, two entries on one listener (`localhost`, `localhost.localdomain`, `localhost4`, `localhost4.localdomain4`, `localhost6`, `localhost6.localdomain6`, `ip6-localhost`, `ip6-loopback`, names under `.localhost`, loopback addresses and the unspecified addresses `0.0.0.0` and `::` count as one listener per port), and an entry on a catalog target's listener. A catalog service takes no entry. The fold is a deliberate restriction: separate sockets such as `127.0.0.1:8080` and `[::1]:8080` are refused as one listener.
+- `--stack-host` and target hosts refuse an IPv4-mapped IPv6 address such as `::ffff:10.0.0.5`; write the IPv4 address instead.
+- `--stack-host` keeps its meaning, a host a private CA serves, but no longer approves a destination: a stack upstream needs an `--upstream` entry too.
+- A split target (`host`, `port`, `path`) must give all three, and its host must not carry a port. A target port with a leading zero, or a host that a URL parser reads as an integer IPv4 address such as `0x7f000001`, is refused.
+- A pre-release build had `--upstream-host HOST`; it is removed, and passing it exits 2. Replace each one with an `--upstream` entry per service.
+
+The custodian now releases a credential only on a call the gateway routed to the binding's `target`, and refuses any other with `binding_mismatch`. Set each credential binding's `target` to its gateway service name before upgrading; a binding whose target is any other label is refused on every call. Effector bindings are exempt. Quickstart bootstrap refuses an upstream config whose `target` differs from its `service`, and `examples/live-run` now binds target `ops`.
+
+In the quickstart, `gateway-check` passes `--upstream ${BAILIFF_UPSTREAM_SERVICE:-${UPSTREAM:-stub}}=${BAILIFF_UPSTREAM_ORIGIN:-stub-upstream:8443}`. With the bundled stub nothing changes. For any other upstream, set `BAILIFF_UPSTREAM_ORIGIN` in `.env` to the host and port in the upstream config's `url`, such as `BAILIFF_UPSTREAM_ORIGIN=notes.example.com:443`, and `BAILIFF_UPSTREAM_SERVICE` when the config's `service` differs from `UPSTREAM`. The bundled profiles need `BAILIFF_UPSTREAM_ORIGIN=gitea-mcp-tls:8443` or `github-mcp-tls:8443`. `gateway-init` refuses a pair that does not match the upstream config, naming the values to set. `BAILIFF_UPSTREAM_HOST` is no longer read.
+
+### Rollback
+
+Roll back the binary and the check-config arguments together.
+
+- To v0.1.0: it refuses `--upstream` as an unrecognized argument and exits 2. Drop every `--upstream` entry. The earlier quickstart `compose.yaml` does not pass it, and `BAILIFF_UPSTREAM_SERVICE` and `BAILIFF_UPSTREAM_ORIGIN` in `.env` are then unused. Binding targets that equal the service name work there unchanged.
+- To a pre-release build with `--upstream-host`: argparse reads `--upstream` as an abbreviation of `--upstream-host`, so check-config exits 1 with a misleading host error instead of 2. Replace each entry with `--upstream-host HOST`.
+
+## In-flight byte share
+
+Each tenant now gets a share of `inflight_max_bytes`, the bound on the credential header bytes the custodian holds for releases whose result has not returned:
+
+```text
+share = inflight_max_bytes x inflight_per_tenant // inflight_max
+```
+
+At the defaults (8 MiB, 512, 4096) the share is 1 MiB (1,048,576 bytes). A release that would take its tenant's held header bytes over the share is refused as `inflight_full` before the upstream acts, as a full entry count already was. Before, only the global `inflight_max_bytes` applied, so one tenant with large credentials could fill it and refuse every other tenant's releases. No config key is added or renamed.
+
+- A config sized as [ADOPT.md](ADOPT.md#sizing-the-in-flight-bounds) asks, with `inflight_max_bytes` at least `inflight_max` x the largest header value, sees no change: the share holds `inflight_per_tenant` of the largest values, so the entry count binds first.
+- A smaller `inflight_max_bytes` now refuses a tenant at its share. At the defaults, a tenant whose header values are 16 KiB holds 64 releases at once, not 512.
+- An effector binding's release holds the signed release token, up to 16,384 bytes, against the share. A share under 16 KiB refuses the largest tokens.
+- If the share is 0 (`inflight_max_bytes` x `inflight_per_tenant` < `inflight_max`), every release would be refused, so the custodian refuses to start with `the per-tenant in-flight byte share (...) is 0`. Such a config started on an earlier release, which had no share; raise `inflight_max_bytes` or `inflight_per_tenant` before upgrading. A share of 1 byte or more starts as before, including one under 64 KiB: credentials longer than the share are caught by `put-credential` and `check-credentials`, not at start. The custodian warns at start when the share is not below `inflight_max_bytes` (`inflight_per_tenant` >= `inflight_max`), which leaves no byte isolation between tenants.
+
+- `put-credential` refuses a credential longer than the share, naming `inflight_max_bytes`, `inflight_per_tenant` and `inflight_max`, and stores nothing. `check-credentials` reports a stored credential longer than the share as `secret exceeds per-tenant in-flight share (N bytes)`.
+
+The custodian does not check stored credentials against the share at start: a credential over it starts without a warning, and every release of it is refused `inflight_full`. Before upgrading, run `agent-bailiff custodian check-credentials --config PATH` with the new release against your custodian config, and raise `inflight_max_bytes` or `inflight_per_tenant` if it reports a credential over the share. Before any later change that lowers the share (a lower `inflight_max_bytes` or `inflight_per_tenant`, or a higher `inflight_max`), run `check-credentials --config` against the changed config and fix what it reports before you restart the custodian with it.
+
+### Rollback
+
+An earlier release has no per-tenant byte share and applies only the global `inflight_max_bytes`. The config needs no change either way.
+
+## Per-tenant response admission
+
+The redactor's 16 admission places are now shared by tenant. Each tenant has a share of 16 // `response_workers` places and may hold more only while a reserve of two shares stays free ([AGENTGATEWAY.md](AGENTGATEWAY.md#processor-sockets)). No config key is added or renamed.
+
+| `response_workers` | share | reserve | most places one tenant holds |
+| --- | --- | --- | --- |
+| 1 | 16 | 16 | 16 |
+| 2 | 8 | 16 | 8 |
+| 4 (default) | 4 | 8 | 8 |
+| 5 | 3 | 6 | 10 |
+| 8 | 2 | 4 | 12 |
+| 16 | 1 | 2 | 14 |
+
+- Before, one tenant could hold all 16 places. Now a tenant past its limit is refused with `RESOURCE_EXHAUSTED` and the detail `response check limit for the tenant reached` while other places are free, after the upstream acted. The agent sees the same JSON-RPC `-32603` as for any other shed, and the client reports `OutcomeUnknown`.
+- A deployment with one tenant that runs more than the last column's checks at once now sheds them. At the default 4 workers a lone tenant's 9th concurrent check is shed while 8 of the 16 places are free. The shed happens after the upstream acted, so the agent sees `-32603` for a call whose effect may have happened. Raising `response_workers` to 5, 8 or 16 raises the ceiling to 10, 12 or 14, within the memory budget in [Scan worker processes](AGENTGATEWAY.md#scan-worker-processes); 2 workers keep it at 8. Spreading the load across tenants also changes it, since each tenant has its own share.
+- The custodian logs these sheds in a new warning, at most once every 10 seconds, that starts `shed N response checks of tenants over their share` and names up to five tenants with their counts, from the first 16 tenants shed since the last warning; later tenants' sheds are counted together. The warning for a full limit is unchanged.
+- At `response_workers` 1 nothing changes, and the start warning now says tenants are not isolated.
+
+### Rollback
+
+An earlier release shares the 16 places among all tenants. Nothing on disk or in the config changes.
+
+## Response transformation
+
+check-config now requires a response transformation in the gateway config, and requires the body limit to be written:
+
+```text
+mcp.policies.transformations must be exactly config_check.RESPONSE_TRANSFORMATIONS; without it an upstream's JSON-RPC error text, event-stream side messages and non-2xx status, headers and body reach a direct client unscanned
+frontendPolicies.http must be exactly {"maxBufferSize": 2097152}; the redactor and the response transformation are sized for a body of at most that many bytes
+```
+
+Set `mcp.policies.transformations` to the value of `agent_bailiff.adapters.agentgateway.config_check.RESPONSE_TRANSFORMATIONS` from the release you install, and `frontendPolicies.http` to `{"maxBufferSize": 2097152}`. The quickstart template and `examples/live-run` carry both. Print the value with:
+
+```sh
+python -c 'import json; from agent_bailiff.adapters.agentgateway.config_check import RESPONSE_TRANSFORMATIONS as t; print(json.dumps(t))'
+```
+
+What changes for a client (D35):
+
+- An upstream JSON-RPC error reaches the client with its code when the code is `-32001`, `-32022`, `-32600`, `-32601`, `-32602` or `-32603` and as `-32603` otherwise, always with the message `error text withheld` and without `data`. This includes redactor refusals and sheds, so the `response_*` reason and `guardrail check failed` are no longer in the answer. They stay in the docket and the custodian log.
+- Event-stream messages other than the call's own result are dropped, and progress messages no longer arrive while the call runs.
+- An upstream non-200 answer, the gateway's own 400 and 500 answers, a body over `maxBufferSize` and a stream cut by `responseIdleTimeout` reach the client as HTTP 503 `internal error`. A `tools/call` answered that way may have run upstream; the client reports `OutcomeUnknown("http_503")` and never resends it. Do not retry it above the client without reconciling the target. 403 answers are unchanged.
+- An upstream body close to 2 MiB can now get 503, since the gateway adds event framing before the transformation buffers it: 2,097,000 bytes passed and 2,097,151 bytes sometimes failed on v1.8.1.
+- The bailiff client and the stdio proxy already hid error text and side messages, so an agent using them sees the same outcomes, apart from the status codes above.
+
+### Order
+
+1. Upgrade agent-bailiff.
+2. Add the transformation and the `http` block to your `gateway.json` and restart the gateway.
+
+An earlier release refuses the `transformations` key, so a config changed first fails its check-config.
+
+### Upgrading agentgateway
+
+The transformation depends on how the pinned agentgateway frames and normalises answers. Before moving the agentgateway pin, run `tests/test_agentgateway_e2e.py` against the new binary and check that the leak matrix, framing, plain-JSON, truncation and non-200 cases pass. CI's test job fails when those tests skip for a missing binary; it does not fail on a skip for another reason.
+
+### Rollback
+
+Remove `transformations` from `mcp.policies`, then install the earlier release. Error text and side messages then reach a client that reaches the gateway directly again ([D28](DECISIONS.md#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window)).
+
 ## Scan filter
 
-Each scan worker now serves one result and is then killed, and on Linux it installs a seccomp allowlist before it reads a result (D30). The custodian config needs a new key, `scan_workers_unconfined`. A config without it fails at start with `missing scan_workers_unconfined`.
+Each scan worker now serves one result and is then killed, and on Linux it installs a seccomp allowlist before it reads a result (D36). The custodian config needs a new key, `scan_workers_unconfined`. A config without it fails at start with `missing scan_workers_unconfined`.
 
 - On Linux 5.9 or later, add `"scan_workers_unconfined": false`. `agent-bailiff init` writes `false`.
 - Off Linux, on Linux before 5.9 and under amd64 emulation the filter cannot be installed or checked, and the custodian does not start unless the key is `true`. Workers then run without the filter, with the custodian's file access, and the custodian logs a warning at every start.
-- A worker start now comes with every result. A custodian that ran close to its CPU limit with reused workers may shed results at the 16 admission slots; see the start cost in D30.
+- A worker start now comes with every result. A custodian that ran close to its CPU limit with reused workers may shed results at the 16 admission slots; see the start cost in D36.
 - Run the shipped images, or compile the installed package to bytecode at build time, as they do. Without that a start took 88 to 132 ms of CPU on the CI runners.
-- On Linux with the filter on, workers are forked from one zygote instead of started (D30, amendment: zygote). A tenant whose results failed 3 scans in the last 60 s has its results refused as `response_internal_error` until the oldest failure is 60 s old, and one tenant runs at most 3 scans at once, so a deployment with one tenant uses 3 of the 4 workers.
+- On Linux with the filter on, workers are forked from one zygote instead of started (D36, amendment: zygote). A tenant whose results failed 3 scans in the last 60 s has its results refused as `response_internal_error` until the oldest failure is 60 s old, and one tenant runs at most 3 scans at once, so a deployment with one tenant uses 3 of the 4 workers.
 
 ### Rollback
 

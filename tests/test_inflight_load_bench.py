@@ -63,7 +63,7 @@ def default_map(clock, max_entries=DEFAULT_INFLIGHT_MAX):
 def fill(releases, prefix, count, tenants=1):
     for number in range(count):
         reservation = releases.reserve(f"{prefix}-{number}", f"tenant-{number % tenants}", HEADER_VALUE)
-        releases.commit(reservation, "release", ENTRY)
+        releases.commit(reservation, "release", ENTRY, None)
 
 
 def join_all(workers):
@@ -91,7 +91,7 @@ def contend(threads, occupancy):
                 began = time.perf_counter_ns()
                 reservation = releases.reserve(key, f"tenant-{index % 8}", HEADER_VALUE)
                 reserved = time.perf_counter_ns()
-                releases.commit(reservation, "release", ENTRY)
+                releases.commit(reservation, "release", ENTRY, None)
                 committed = time.perf_counter_ns()
                 assert releases.take(key) is not None
                 local_reserve.append((reserved - began) / 1e3)
@@ -167,7 +167,7 @@ def tenants_until_full():
         try:
             while True:
                 reservation = releases.reserve(f"{tenant}-{count}", f"tenant-{tenant}", HEADER_VALUE)
-                releases.commit(reservation, "release", ENTRY)
+                releases.commit(reservation, "release", ENTRY, None)
                 count += 1
         except InflightFull as full:
             accepted.append({"tenant": tenant, "accepted": count, "refusal": str(full)})
@@ -187,7 +187,7 @@ def bytes_cap_entries(value_bytes):
     try:
         while True:
             reservation = releases.reserve(str(count), "tenant-0", value)
-            releases.commit(reservation, "release", ENTRY)
+            releases.commit(reservation, "release", ENTRY, None)
             count += 1
     except InflightFull as full:
         return {"value_bytes": value_bytes, "accepted": count, "refusal": str(full)}

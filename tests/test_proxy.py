@@ -321,6 +321,12 @@ def test_an_unknown_outcome_is_sent_once_and_never_retried(proxy, task_file, key
     assert len(gateway.sent) == 1
 
 
+def test_an_unknown_outcome_says_a_refused_repeat_restart_only_may_mean_the_first_landed():
+    assert "a repeat restart of the same Deployment within the restart interval is refused" in OUTCOME_UNKNOWN
+    assert "that refusal may mean the first restart landed" in OUTCOME_UNKNOWN
+    assert "means a restart" not in OUTCOME_UNKNOWN
+
+
 def test_an_unreachable_gateway_is_gateway_unavailable(proxy, task_file, key_dir, gateway):
     issue(task_file, key_dir)
     gateway.outcome = GatewayError("the gateway did not answer after 3 attempts")

@@ -75,9 +75,9 @@ COSTS = CostTable(
     },
 )
 BINDINGS = (
-    TargetBinding(TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID),
-    TargetBinding(TENANT, "deploy.delete", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID),
-    TargetBinding(TENANT, "deploy.rollback", "env/staging/*", "deploy-api", "deploy.example", CUSTODIAN_ID),
+    TargetBinding(TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy", CUSTODIAN_ID),
+    TargetBinding(TENANT, "deploy.delete", "env/staging/*", "deploy-api", "deploy", CUSTODIAN_ID),
+    TargetBinding(TENANT, "deploy.rollback", "env/staging/*", "deploy-api", "deploy", CUSTODIAN_ID),
     TargetBinding(TENANT, "signer.withdraw", "wallet/*", "signer", "signer.example", SIGNER_CUSTODIAN_ID),
 )
 ARGS = {"service": "api", "replicas": 2}
@@ -358,7 +358,7 @@ def test_allowed_request_gets_a_clearance_that_decodes_to_the_operation(make_dec
     assert (clearance.tool, clearance.resource) == ("deploy.service", "env/staging/api")
     assert clearance.args_digest == args_digest(ARGS)
     assert clearance.cost == 1
-    assert (clearance.credential_id, clearance.target) == ("deploy-api", "deploy.example")
+    assert (clearance.credential_id, clearance.target) == ("deploy-api", "deploy")
     assert clearance.trace_id == "trace-1"
     assert clearance.entry_id == decision.entry_id
     assert ledger.reservation(TENANT, "task-1", op_id, NOW).state == "issued"
@@ -954,9 +954,7 @@ def test_args_snapshot_is_deeply_frozen():
 
 
 def test_clearance_audience_comes_from_the_target_binding(make_decider):
-    bindings = (
-        TargetBinding(TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", SIGNER_CUSTODIAN_ID),
-    )
+    bindings = (TargetBinding(TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy", SIGNER_CUSTODIAN_ID),)
     config = DeciderConfig(
         DECIDER_ID, "decide-1", frozenset({CUSTODIAN_ID, SIGNER_CUSTODIAN_ID}), MAX_PROOF_AGE, bindings, "decide"
     )
@@ -976,7 +974,7 @@ def test_binding_custodian_must_be_a_known_custodian():
     with pytest.raises(ValueError, match="custodian"):
         DeciderConfig(DECIDER_ID, "decide-1", frozenset({CUSTODIAN_ID}), MAX_PROOF_AGE, BINDINGS, "decide")
     with pytest.raises(ValueError, match="custodian"):
-        TargetBinding(TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", "")
+        TargetBinding(TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy", "")
 
 
 def test_failure_after_the_allow_entry_appends_a_linked_refusal(make_decider, ledger, docket_paths, client_options):

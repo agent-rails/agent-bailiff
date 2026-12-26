@@ -174,6 +174,31 @@ def decide_client(paths, **options):
     return make_client(paths, "decide", "decide-1", DECIDE_KEY, **options)
 
 
+def refused_without_blocking(fifo, operation, refusal):
+    raised = []
+
+    def attempt():
+        try:
+            operation()
+        except refusal as exc:
+            raised.append(exc)
+
+    opener = threading.Thread(target=attempt, daemon=True)
+    opener.start()
+    opener.join(5)
+    try:
+        assert not opener.is_alive()
+    finally:
+        if opener.is_alive():
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError as exc:
+                if exc.errno != errno.ENXIO:
+                    raise
+            opener.join(5)
+    return raised
+
+
 def send_raw(socket_path, payload):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(5)
@@ -1221,6 +1246,15 @@ def test_client_refuses_an_invalid_state_file(paths, content):
     assert error.value.reason == "state_invalid"
 
 
+def test_client_refuses_a_fifo_state_file_without_waiting_for_a_writer(paths):
+    state = state_dir(paths) / "decide.head"
+    os.mkfifo(state, 0o600)
+    raised = refused_without_blocking(state, lambda: decide_client(paths), DocketError)
+    assert [(error.reason, str(error)) for error in raised] == [
+        ("state_invalid", f"state_invalid: decide.head must be a 0600 file owned by uid {os.geteuid()}")
+    ]
+
+
 def test_client_refuses_an_unsafe_writer_name(paths):
     with pytest.raises(ValueError, match="writer"):
         make_client(paths, "../decide", "decide-1", DECIDE_KEY)
@@ -2227,6 +2261,21 @@ def test_start_refuses_a_docket_that_is_not_the_missing_segment(paths, start_sin
     content = lines(paths[0])
     paths[0].write_text("\n".join([content[0], content[2], content[1]]) + "\n")
     assert "segment 1 is missing and the docket is not it" in segment_refusal(start_sink)
+
+
+def test_a_fifo_docket_in_place_of_the_missing_segment_is_refused_without_waiting_for_a_writer(
+    paths, start_sink, workdir
+):
+    records = write_chain(paths, start_sink)
+    cut_first_segment(paths, records, rename=False)
+    paths[0].unlink()
+    os.mkfifo(paths[0], 0o600)
+    raised = refused_without_blocking(
+        paths[0], lambda: repair(paths[0], workdir / "torn.tail", WRITERS), PermissionError
+    )
+    assert [str(error) for error in raised] == [
+        f"{paths[0]} must be a regular file owned by uid {os.geteuid()} with mode 0600"
+    ]
 
 
 def test_start_refuses_an_invalid_manifest(paths, start_sink):

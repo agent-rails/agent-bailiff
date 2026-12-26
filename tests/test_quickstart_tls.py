@@ -53,7 +53,13 @@ def stack():
     root = Path(tempfile.mkdtemp(prefix="bailiff-tls-"))
     try:
         certs, upstreams = write_tls_files(root)
-        env = {"UPSTREAM": "tls", "BAILIFF_UPSTREAMS": str(upstreams), "BAILIFF_TEST_CERTS": str(certs)}
+        env = {
+            "UPSTREAM": "tls",
+            "BAILIFF_UPSTREAMS": str(upstreams),
+            "BAILIFF_UPSTREAM_SERVICE": "stub",
+            "BAILIFF_UPSTREAM_ORIGIN": "tls-upstream:8443",
+            "BAILIFF_TEST_CERTS": str(certs),
+        }
         with started(Stack(f"bailiff-qs-{uuid.uuid4().hex[:8]}", files=(OVERRIDE,), env=env)) as running:
             yield running
     finally:
@@ -66,8 +72,9 @@ def calls(stack, host):
     return [line for line in lines if line["method"] == "tools/call"]
 
 
-def point_gateway(stack, upstream):
+def point_gateway(stack, upstream, origin):
     stack.env["UPSTREAM"] = upstream
+    stack.env["BAILIFF_UPSTREAM_ORIGIN"] = origin
     stack.compose("run", "--rm", "--no-deps", "-T", "gateway-init")
     stack.compose("run", "--rm", "--no-deps", "-T", "gateway-check")
     stack.compose("restart", "gateway", timeout=RUN_TIMEOUT_SECONDS)
@@ -158,6 +165,7 @@ def test_a_client_without_the_install_ca_is_refused_before_sending_a_proof(stack
 
 def test_a_call_reaches_the_https_upstream_with_the_stored_credential(stack, proxy, secret):
     assert proxy.call("write_note", note="allowed", text="over tls") == {
+        "resultType": "complete",
         "content": [{"type": "text", "text": "wrote allowed"}],
         "isError": False,
     }
@@ -168,13 +176,13 @@ def test_a_call_reaches_the_https_upstream_with_the_stored_credential(stack, pro
 
 def test_a_redirect_to_another_host_is_not_followed(stack, proxy):
     result = proxy.call("read_note", note=ALLOWED.rsplit("/", 1)[1])
-    assert result["content"][0]["text"].startswith("outcome_unknown: http_307;"), result
+    assert result["content"][0]["text"].startswith("outcome_unknown: http_503;"), result
     assert [call["tool"] for call in calls(stack, "tls-upstream")][-1] == "read_note"
     assert calls(stack, "tls-other") == []
 
 
 def test_an_upstream_outside_the_configured_ca_is_refused(stack, adopter):
-    point_gateway(stack, "stranger")
+    point_gateway(stack, "stranger", "tls-stranger:8443")
     try:
         adopter.issue()
         stranger = Proxy(adopter, adopter.routes)
@@ -186,11 +194,11 @@ def test_an_upstream_outside_the_configured_ca_is_refused(stack, adopter):
         finally:
             stranger.close()
     finally:
-        point_gateway(stack, "tls")
+        point_gateway(stack, "tls", "tls-upstream:8443")
 
 
 def test_an_install_leaf_for_another_stack_name_is_refused(stack, adopter):
-    point_gateway(stack, "impostor")
+    point_gateway(stack, "impostor", "gitea-mcp-tls:8443")
     try:
         adopter.issue()
         impostor = Proxy(adopter, adopter.routes)
@@ -203,4 +211,4 @@ def test_an_install_leaf_for_another_stack_name_is_refused(stack, adopter):
         finally:
             impostor.close()
     finally:
-        point_gateway(stack, "tls")
+        point_gateway(stack, "tls", "tls-upstream:8443")

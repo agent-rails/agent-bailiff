@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hmac
 import json
 import math
 import re
@@ -50,7 +51,7 @@ def needles(header_value: str) -> tuple[str, ...]:
     if not header_value:
         raise ValueError("header value must be non-empty")
     found: set[str] = set()
-    for form in _forms(header_value):
+    for form in credential_forms(header_value):
         upper = quote(form, safe="")
         found.update((form, upper, PERCENT_ESCAPE.sub(_lower_escape, upper), quote_plus(form)))
         found.update(_base64_needles(form.encode("utf-8")))
@@ -62,7 +63,7 @@ def redaction_problem(header_value: str) -> str | None:
     parts = header_value.split(None, 1)
     if len(parts) == 2 and parts[0].lower() == "basic" and len(_basic_forms(parts[1])) != 2:
         return "its basic token is not base64 of a UTF-8 user:password"
-    forms = _forms(header_value)
+    forms = credential_forms(header_value)
     if any("\0" in form for form in forms):
         return "a form of it contains a NUL character"
     if any(len(form) < MIN_NEEDLE_LENGTH for form in forms if form):
@@ -157,7 +158,14 @@ def _keys_kept_apart(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return kept
 
 
-def _forms(header_value: str) -> list[str]:
+def forms_intersect(first: str, second: str) -> bool:
+    theirs = [form.encode("utf-8") for form in credential_forms(second) if form]
+    return any(
+        hmac.compare_digest(form.encode("utf-8"), other) for form in credential_forms(first) if form for other in theirs
+    )
+
+
+def credential_forms(header_value: str) -> list[str]:
     forms = [header_value]
     parts = header_value.split(None, 1)
     if len(parts) != 2:

@@ -30,6 +30,10 @@ RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"
 RESTART_OP = "bailiff.dev/restart-op"
 
 
+def restarted_at(issued_at: int) -> str:
+    return datetime.fromtimestamp(issued_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @dataclass(frozen=True)
 class CallShape:
     tool: str
@@ -99,12 +103,12 @@ class KubernetesCall:
         if self.restarts:
             if not isinstance(op_id, str) or not op_id:
                 raise ValueError("restart requires an op-id")
-            restarted = datetime.fromtimestamp(issued_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            annotations = {RESTARTED_AT: restarted_at(issued_at), RESTART_OP: op_id}
             return {
                 "apiVersion": f"{self.group}/{self.version}",
                 "kind": "Deployment",
                 "metadata": {"name": arguments["name"]},
-                "spec": {"template": {"metadata": {"annotations": {RESTARTED_AT: restarted, RESTART_OP: op_id}}}},
+                "spec": {"template": {"metadata": {"annotations": annotations}}},
             }
         if self.body_argument is None:
             return None

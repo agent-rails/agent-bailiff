@@ -5,6 +5,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -429,7 +430,7 @@ def test_a_stack_built_by_init_releases_once_and_control_revokes(root, ledger_di
     monkeypatch.setattr(run, "sink_euid", lambda: -1)
     sockets, _ = init_all(root, ledger_dir, capsys)
     binding = {"tenant": TENANT, "tool": "deploy.service", "resource": "env/staging/*"}
-    binding |= {"credential_id": "deploy-api", "target": "deploy.example"}
+    binding |= {"credential_id": "deploy-api", "target": "deploy"}
     edit(
         root / "decide" / "config.json",
         lambda doc: doc.update(
@@ -452,15 +453,15 @@ def test_a_stack_built_by_init_releases_once_and_control_revokes(root, ledger_di
     docket = DocketThread(load_docket(root / "docket" / "config.json"))
     decide = custodian = None
     try:
-        decide = run.start_decide(load_decide(root / "decide" / "config.json"))
+        decide = run.start_decide(load_decide(root / "decide" / "config.json"), threading.Event())
         sys.stdin = io.TextIOWrapper(io.BytesIO(SECRET))
         try:
             arguments = ["custodian", "put-credential", "--config", str(root / "custodian" / "config.json")]
-            arguments += ["--tenant", TENANT, "--credential-id", "deploy-api", "--target", "deploy.example"]
+            arguments += ["--tenant", TENANT, "--credential-id", "deploy-api", "--target", "deploy"]
             assert cli.main(arguments) == 0
         finally:
             sys.stdin = sys.__stdin__
-        custodian = run.start_custodian(load_custodian(root / "custodian" / "config.json"))
+        custodian = run.start_custodian(load_custodian(root / "custodian" / "config.json"), threading.Event())
         request = live()
         decided = check(sockets["decide"], call_message(request))
         assert decided.WhichOneof("result") == "pass", decided

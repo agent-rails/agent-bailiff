@@ -1,6 +1,8 @@
+import json
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -148,3 +150,76 @@ def test_a_duplicate_route_error_caps_the_echoed_names():
     with pytest.raises(ValueError) as raised:
         ToolRoutes.from_document({"routes": [route, route]})
     assert len(str(raised.value)) < 300
+
+
+OWNER_REPO_HEADERS = {"owner": "owner", "repo": "Repo-Name"}
+
+
+def test_a_document_route_maps_schema_arguments_to_parameter_headers():
+    route = document_route(headers=OWNER_REPO_HEADERS)
+    assert route.param_headers == (("owner", "owner"), ("repo", "Repo-Name"))
+    assert route.param_header_values({"owner": "Acme_Co", "repo": "My.Repo", "page": 2}) == (
+        ("mcp-param-owner", "Acme_Co"),
+        ("mcp-param-repo-name", "My.Repo"),
+    )
+
+
+def test_a_route_without_headers_sets_none():
+    assert document_route().param_headers == ()
+    assert document_route().param_header_values({"owner": "o", "repo": "r"}) == ()
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"headers": {"page": "page"}}, "must be a schema argument"),
+        ({"headers": {"owner": "owner"}, "schema": [], "resource": "gitea/user/self"}, "must be a schema argument"),
+        ({"headers": {"owner": "own_er"}}, "must match"),
+        ({"headers": {"owner": "o" * 65}}, "must match"),
+        ({"headers": {"owner": ""}}, "must match"),
+        ({"headers": {"owner": "own er"}}, "must match"),
+        ({"headers": {"owner": "ownér"}}, "must match"),
+        ({"headers": {"owner": "Name", "repo": "name"}}, "more than once, ignoring case"),
+        ({"headers": {"owner": 1}}, "must be a string"),
+        ({"headers": ["owner"]}, "must be an object"),
+    ],
+)
+def test_a_route_header_map_outside_the_format_is_refused(changes, match):
+    with pytest.raises(ValueError, match=match):
+        document_route(**changes)
+
+
+def test_a_route_header_name_may_be_64_characters():
+    assert document_route(headers={"owner": "o" * 64}).param_headers == (("owner", "o" * 64),)
+
+
+@pytest.mark.parametrize("headers", [{}, {"owner": "owner"}])
+def test_headers_on_a_route_without_a_schema_are_refused(headers):
+    route = {key: value for key, value in ROUTE.items() if key != "schema"}
+    document = {"routes": [{**route, "resource": "gitea/user/self", "headers": headers}]}
+    with pytest.raises(ValueError, match="headers need a route document schema"):
+        ToolRoutes.from_document(document)
+
+
+def test_a_catalog_route_carries_no_headers():
+    schema = (Argument("namespace", "label"),)
+    with pytest.raises(ValueError, match="headers need a route document schema"):
+        ToolRoute("k8s", "x", "k8s.x", "k8s/{namespace}/x", schema, True, (("namespace", "n"),))
+
+
+def test_an_absent_header_argument_raises_instead_of_dropping_the_header():
+    schema = (Argument("owner", "identifier"),)
+    route = ToolRoute("gitea", "x", "gitea.x", "gitea/{owner}", schema, False, (("owner", "owner"),))
+    with pytest.raises(ValueError, match="'owner' is not a str"):
+        route.param_header_values({})
+    with pytest.raises(ValueError, match="'owner' is not a str"):
+        route.param_header_values({"owner": 1})
+
+
+def test_the_quickstart_github_routes_map_owner_and_repo_to_headers():
+    path = Path(__file__).parent.parent / "examples" / "quickstart" / "upstreams" / "github-routes.json"
+    routes = ToolRoutes.from_document(json.loads(path.read_text()))
+    assert {route.name: route.param_headers for route in routes} == {
+        name: (("owner", "owner"), ("repo", "repo"))
+        for name in ("list_issues", "issue_read", "list_pull_requests", "pull_request_read")
+    }

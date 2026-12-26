@@ -40,7 +40,7 @@ Each component is meant to run as its own OS user. Decide, custodian and docket 
 ## What it does not protect
 
 - For credential bindings, the upstream MCP server receives the credential and is trusted. Catalog tools go to the effector instead; its limits are in [docs/EFFECTOR.md](docs/EFFECTOR.md).
-- Echo redaction is best-effort suppression of literal forms in the call's own result, not a containment boundary. JSON-RPC error text, event-stream side messages, forms under 12 characters such as short Basic passwords, and Basic passwords with a NUL character (both refused when stored, unless the owner accepts the exception), and transformed or split echoes are not redacted; see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+- Echo redaction is best-effort suppression of literal forms in the call's own result, not a containment boundary. JSON-RPC error text and event-stream side messages are not scanned; the gateway withholds them from every client without a record. Forms under 12 characters such as short Basic passwords, and Basic passwords with a NUL character (both refused when stored, unless the owner accepts the exception), and transformed or split echoes are not redacted; see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 - Root on the host can read every component's keys.
 - A completed effect is not undone.
 - Suspension is checked by decide before it issues a clearance and by the custodian just before it claims a release. A release that has already passed the custodian's check completes.
@@ -48,7 +48,7 @@ Each component is meant to run as its own OS user. Decide, custodian and docket 
 - Revocation works on a delegation link, a task, a tenant or a task root. There is no revocation of an agent key across every chain that uses it.
 - Control revokes the handles in a record signed by a pinned decide or custodian key. It checks that a tenant handle matches the record's tenant, but trusts that signer for the root and link bindings, so a compromised decide or custodian key can name any binding.
 - Deployment is single host: gateway, bailiff and upstreams on one Docker host or machine. Plain `http` is allowed only to the literal hosts `127.0.0.1` and `[::1]`; `localhost` is refused, and every other hop uses `https://`. The quickstart serves TLS with a per-install CA on every hop that carries a released credential or proof headers (D24 in [docs/DECISIONS.md](docs/DECISIONS.md)). Multi-host, mutual TLS and certificate rotation are not supported, and TLS adds no defence against prompt injection.
-- agentgateway v1.8.1 cannot check client notifications or the `initialize` handshake it sends upstream itself ahead of a stateless call ([#270](https://github.com/agent-rails/agent-bailiff/issues/270)). See [docs/AGENTGATEWAY.md](docs/AGENTGATEWAY.md) for this and the other adapter limits.
+- agentgateway v1.8.1 runs no processor on client notifications, so the gateway refuses them. It also refuses every request that is not MCP 2026-07-28, which has no `initialize` handshake, so an upstream must serve that protocol without a session and list its tools without a credential ([#270](https://github.com/agent-rails/agent-bailiff/issues/270)). check-config requires that refusal at startup only. See [docs/AGENTGATEWAY.md](docs/AGENTGATEWAY.md) for this and the other adapter limits.
 
 ## Packages
 
@@ -79,6 +79,14 @@ Built on [agent-warrant](https://github.com/agent-rails/agent-warrant) (task roo
 
 Install from PyPI with `uv tool install agent-bailiff==0.1.0`. To put an agent host in front of one MCP server, follow [docs/ADOPT.md](docs/ADOPT.md); to work on agent-bailiff itself, install from source (see Development).
 
+Releases after 0.1.0 carry SLSA build provenance for each wheel and sdist, signed by `release.yml` at the release tag. To check a file you downloaded from PyPI, replace `X.Y.Z` with its version and `SHA` with the full commit SHA the release tag points to (`git rev-parse vX.Y.Z^{commit}` in a clone), then run:
+
+```sh
+gh attestation verify agent_bailiff-X.Y.Z-py3-none-any.whl --repo agent-rails/agent-bailiff \
+  --signer-workflow agent-rails/agent-bailiff/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z --source-digest SHA --deny-self-hosted-runners
+```
+
 Check a gateway config before starting agentgateway. Run it as the custodian's user, because it reads the credential binding table:
 
 ```sh
@@ -89,10 +97,12 @@ python -m agent_bailiff.adapters.agentgateway check-config \
   --decide-socket /run/bailiff/decide/decide.sock \
   --custodian-socket /run/bailiff/custodian/custodian.sock \
   --redactor-socket /run/bailiff/custodian/redactor.sock \
-  --stack-host upstream.internal
+  --stack-host upstream.internal \
+  --upstream notes=mcp.example.com:443 \
+  --upstream build=upstream.internal:8443
 ```
 
-It refuses any config the processors cannot enforce, such as `failOpen`, a missing decide header allowlist, a custodian header filter, stateful mode, the wrong processor order, a missing redactor, missing or unbounded upstream timeouts or a TCP processor target. Name each upstream host a private CA serves with `--stack-host`, so an `https` target to it must set `backendTLS.root`; pass `--no-stack-hosts` instead when there is none. With neither, check-config refuses to run.
+It refuses any config the processors cannot enforce, such as `failOpen`, a missing decide header allowlist, a custodian header filter, stateful mode, the wrong processor order, a missing redactor, missing or unbounded upstream timeouts or a TCP processor target. Name each upstream host a private CA serves with `--stack-host`, so an `https` target to it must set `backendTLS.root`; pass `--no-stack-hosts` instead when there is none. With neither, check-config refuses to run. Bind each gateway-bound service to the one host and port its credential may go to with `--upstream SERVICE=HOST:PORT`; a service with no entry, or whose target reaches another host or port, is refused. At run time the custodian also refuses a release whose binding `target` is not the service the gateway routed the call to.
 
 Each component has its own commands, run as that component's uid:
 
@@ -122,7 +132,7 @@ Each component has its own commands, run as that component's uid:
 
 ```sh
 python3.13 -m venv .venv
-.venv/bin/python -m pip install --require-hashes -r requirements-ci.txt
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
 .venv/bin/ruff check && .venv/bin/ruff format --check && .venv/bin/mypy && .venv/bin/pytest -q
 ```
@@ -131,7 +141,7 @@ python3.13 -m venv .venv
 
 `generate_proto.sh` checks the sha256 of the vendored agentgateway `ExtMcp` proto (`adapters/agentgateway/proto/ext_mcp.proto`, v1.8.1, commit `b22a72a`, byte-identical to v1.7.0, Apache-2.0) and generates the Python stubs into `agent_bailiff/adapters/agentgateway/_proto`. The stubs are committed so a git install works without `grpcio-tools`; run the script after changing the proto, and the test suite fails when the committed stubs differ from a fresh run.
 
-The end-to-end tests run against the agentgateway v1.8.1 release binary. `adapters/agentgateway/scripts/fetch_gateway.sh` downloads it into `~/.cache/agent-bailiff`, checked against `adapters/agentgateway/agentgateway-v1.8.1.sha256`; without it those tests are skipped.
+The end-to-end tests run against the agentgateway v1.8.1 release binary. `adapters/agentgateway/scripts/fetch_gateway.sh` downloads it into `~/.cache/agent-bailiff`, checked against `adapters/agentgateway/agentgateway-v1.8.1.sha256`; without it those tests are skipped. Upstream does not sign this binary, so it is trusted by its sha256 alone; see [D12](docs/DECISIONS.md#d12-pinned-dependencies).
 
 ## License
 

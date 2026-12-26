@@ -13,19 +13,15 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from agent_bailiff.client import BailiffClient, GatewayError, OutcomeUnknown
-from agent_bailiff.client.client import (
-    PROTOCOL_VERSION,
-    SUPPORTED_PROTOCOL_VERSIONS,
-    Clock,
-    check_gateway_url,
-    system_clock,
-)
+from agent_bailiff.client.client import Clock, check_gateway_url, system_clock
 from agent_bailiff.proxy.agent_key import AgentKeyError, prune
 from agent_bailiff.proxy.guidance import GATEWAY_UNAVAILABLE, NO_TASK, OUTCOME_UNKNOWN, TASK_EXPIRED, mcp_result, text
 from agent_bailiff.proxy.task_state import NoTask, TaskState, TaskUnavailable, read_task_bytes
 from agent_bailiff.routes import ToolRoutes
 from agent_bailiff.strict_json import parse_strict_json
 
+HOST_PROTOCOL_VERSION = "2025-11-25"
+HOST_PROTOCOL_VERSIONS = frozenset({"2025-11-25", "2025-06-18"})
 MAX_LINE_BYTES = 1 << 20
 MAX_ROUTES_BYTES = 1 << 20
 MAX_DESCRIPTION_BYTES = 4096
@@ -271,7 +267,7 @@ def depth(value: object) -> int:
 
 def initialize_result(params: dict[str, Any]) -> dict[str, Any]:
     requested = params.get("protocolVersion")
-    version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
+    version = requested if requested in HOST_PROTOCOL_VERSIONS else HOST_PROTOCOL_VERSION
     return {"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO}
 
 

@@ -17,16 +17,23 @@ from urllib.parse import SplitResult
 from agent_warrant.ledger import STATES
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from agent_bailiff.client.contract import Holder, PreparedCall, TokenBytes, prepare_call
+from agent_bailiff.client.contract import (
+    METHOD_HEADER,
+    PROTOCOL_HEADER,
+    PROTOCOL_VERSION,
+    RESULT_TYPE_COMPLETE,
+    Holder,
+    PreparedCall,
+    TokenBytes,
+    prepare_call,
+    request_meta,
+)
+from agent_bailiff.client.event_lines import LineEndings
 from agent_bailiff.plain_http import PLAIN_HTTP_HOSTS, allows_plain_http, parse_transport_url
 from agent_bailiff.routes import ToolRoutes
 
-PROTOCOL_VERSION = "2025-11-25"
-SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2025-11-25", "2025-06-18"})
-SESSION_HEADER = "mcp-session-id"
-PROTOCOL_HEADER = "mcp-protocol-version"
-CLIENT_NAME = "agent-bailiff-client"
-CLIENT_VERSION = "1"
+UNSUPPORTED_PROTOCOL_VERSION = -32022
+RESULT_TYPE_INPUT_REQUIRED = "input_required"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 STREAM_CHUNK_BYTES = 64 * 1024
 SETUP_ATTEMPTS = 3
@@ -164,10 +171,6 @@ class _ResponseError(Exception):
     pass
 
 
-class _SessionExpired(Exception):
-    pass
-
-
 @dataclass(frozen=True)
 class _Exchange:
     status: int
@@ -206,9 +209,6 @@ class BailiffClient:
         self._jitter = jitter
         self._owner = threading.get_ident()
         self._connection: http.client.HTTPConnection | None = None
-        self._protocol: str | None = None
-        self._session: str | None = None
-        self._expired = False
         self._next_id = 1
         self._retries = 0
 
@@ -235,7 +235,6 @@ class BailiffClient:
     def send(self, call: PreparedCall) -> Outcome:
         self._check_thread()
         call.consume()
-        self._ensure_session()
         try:
             exchange = self._exchange(call.body, call.headers, call.request_id)
         except ssl.SSLCertVerificationError:
@@ -244,9 +243,6 @@ class BailiffClient:
         except (OSError, http.client.HTTPException, _ResponseError) as error:
             self._drop_connection()
             return OutcomeUnknown(f"transport: {type(error).__name__}")
-        if exchange.status == 404 and self._session is not None:
-            self._expire_session()
-            return OutcomeUnknown("session_expired")
         return classify(exchange)
 
     def call(self, service: str, name: str, arguments: dict[str, Any], traceparent: str | None = None) -> Outcome:
@@ -254,23 +250,13 @@ class BailiffClient:
 
     def list_tools(self) -> list[dict[str, Any]]:
         self._check_thread()
-        try:
-            return self._list_all_tools()
-        except _SessionExpired:
-            try:
-                return self._list_all_tools()
-            except _SessionExpired:
-                raise GatewayError("tools/list returned HTTP 404 after the session was initialized again") from None
-
-    def _list_all_tools(self) -> list[dict[str, Any]]:
-        self._ensure_session()
         tools: list[dict[str, Any]] = []
         names: set[str] = set()
         cursors: set[str] = set()
         params: dict[str, Any] = {}
         listed_bytes = 0
         for _ in range(MAX_TOOL_PAGES):
-            result = self._setup_request("tools/list", params)["result"]
+            result = self._request("tools/list", params)
             page = result.get("tools")
             if not isinstance(page, list) or not all(isinstance(tool, dict) for tool in page):
                 raise GatewayError("tools/list returned no tool list")
@@ -297,63 +283,21 @@ class BailiffClient:
         raise GatewayError(f"tools/list returned more than {MAX_TOOL_PAGES} pages")
 
     @property
-    def protocol_version(self) -> str | None:
-        return self._protocol
-
-    @property
     def retries(self) -> int:
         return self._retries
-
-    @property
-    def session_id(self) -> str | None:
-        return self._session
 
     def close(self) -> None:
         self._drop_connection()
 
-    def _ensure_session(self) -> None:
-        if self._protocol is not None:
-            return
-        if self._expired:
-            self._sleep(self._jitter() * BACKOFF_BASE_SECONDS)
-            self._expired = False
-        message = self._setup_request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
-            },
-        )
-        version = message.get("result", {}).get("protocolVersion")
-        if version not in SUPPORTED_PROTOCOL_VERSIONS:
-            self._session = None
-            raise GatewayError(f"the gateway negotiated an unsupported MCP protocol version: {str(version)[:32]!r}")
-        self._protocol = version
-        body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode()
-        try:
-            exchange = self._with_retries(lambda: self._exchange(body, {}, None))
-        except GatewayError:
-            self._reset_session()
-            raise
-        if exchange.status not in {200, 202}:
-            self._reset_session()
-            raise GatewayError(f"notifications/initialized returned HTTP {exchange.status}")
-
-    def _setup_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         request_id = self._take_id()
-        body = json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}).encode()
-        exchange = self._with_retries(lambda: self._exchange(body, {}, request_id))
-        if exchange.status == 404 and self._session is not None and method != "initialize":
-            self._expire_session()
-            raise _SessionExpired
-        if exchange.status != 200 or exchange.message is None:
-            raise GatewayError(f"{method} returned HTTP {exchange.status}")
-        if not isinstance(exchange.message.get("result"), dict):
-            raise GatewayError(f"{method} returned no result")
-        if method == "initialize":
-            self._session = exchange.headers.get(SESSION_HEADER)
-        return exchange.message
+        message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": {**params, "_meta": request_meta()}}
+        body = json.dumps(message).encode()
+        exchange = self._with_retries(lambda: self._exchange(body, {METHOD_HEADER: method}, request_id))
+        result = exchange.message.get("result") if exchange.message is not None else None
+        if exchange.status != 200 or not isinstance(result, dict):
+            raise GatewayError(request_failure(method, exchange))
+        return result
 
     def _with_retries(self, attempt: Callable[[], _Exchange]) -> _Exchange:
         for number in range(SETUP_ATTEMPTS):
@@ -378,12 +322,9 @@ class BailiffClient:
         headers = {
             "content-type": "application/json",
             "accept": "application/json, text/event-stream",
+            PROTOCOL_HEADER: PROTOCOL_VERSION,
             **extra,
         }
-        if self._protocol is not None:
-            headers[PROTOCOL_HEADER] = self._protocol
-        if self._session is not None:
-            headers[SESSION_HEADER] = self._session
         connection = self._connect()
         connection.request("POST", self._path, body, headers)
         response = connection.getresponse()
@@ -422,15 +363,6 @@ class BailiffClient:
         if self._connection is not None and self._connection.sock is not None:
             self._connection.sock.settimeout(seconds)
 
-    def _reset_session(self) -> None:
-        self._drop_connection()
-        self._session = None
-        self._protocol = None
-
-    def _expire_session(self) -> None:
-        self._reset_session()
-        self._expired = True
-
     def _take_id(self) -> int:
         request_id = self._next_id
         self._next_id += 1
@@ -449,12 +381,31 @@ def classify(exchange: _Exchange) -> Outcome:
         error = exchange.message.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         return OutcomeUnknown(f"jsonrpc_error_{code}" if isinstance(code, int) else "no_result")
+    result_type = result.get("resultType", RESULT_TYPE_COMPLETE)
+    if result_type == RESULT_TYPE_INPUT_REQUIRED:
+        return OutcomeUnknown("result_type_input_required")
+    if result_type != RESULT_TYPE_COMPLETE:
+        return OutcomeUnknown("result_type_unknown")
     reason = refusal_reason(result)
     if reason == NEEDS_APPROVAL:
         return NeedsApproval()
     if reason is not None:
         return Refused(reason)
     return Result(result)
+
+
+def request_failure(method: str, exchange: _Exchange) -> str:
+    error = exchange.message.get("error") if exchange.message is not None else None
+    if isinstance(error, dict) and error.get("code") == UNSUPPORTED_PROTOCOL_VERSION:
+        data = error.get("data")
+        supported = data.get("supported") if isinstance(data, dict) else None
+        return (
+            f"{method} returned HTTP {exchange.status}: the gateway does not support MCP {PROTOCOL_VERSION}; "
+            f"it supports {supported!r:.120}"
+        )
+    if exchange.status != 200:
+        return f"{method} returned HTTP {exchange.status}"
+    return f"{method} returned no result"
 
 
 def refusal_reason(result: Mapping[str, Any]) -> str | None:
@@ -492,6 +443,7 @@ def read_event_stream(
 ) -> dict[str, Any]:
     received = 0
     pending = b""
+    line_endings = LineEndings()
     data: list[str] = []
     while True:
         remaining = deadline - time.monotonic()
@@ -502,7 +454,7 @@ def read_event_stream(
         received += len(chunk)
         if received > MAX_RESPONSE_BYTES:
             raise _ResponseError("response too large")
-        lines = (pending + chunk).split(b"\n")
+        lines = (pending + line_endings.normalize(chunk)).split(b"\n")
         pending = lines.pop() if chunk else b""
         if not chunk:
             lines.append(b"")
@@ -516,7 +468,7 @@ def read_event_stream(
 
 def _event_line(line: bytes, data: list[str], request_id: int) -> dict[str, Any] | None:
     try:
-        text = line.decode("utf-8").rstrip("\r")
+        text = line.decode("utf-8")
     except UnicodeDecodeError:
         raise _ResponseError("an event was not UTF-8") from None
     if text:

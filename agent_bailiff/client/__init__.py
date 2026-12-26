@@ -1,6 +1,5 @@
 from agent_bailiff.client.client import (
     EFFECTOR_ERROR_ACTIONS,
-    PROTOCOL_VERSION,
     REFUSAL_REASONS,
     Action,
     BailiffClient,
@@ -13,7 +12,7 @@ from agent_bailiff.client.client import (
     effector_error_action,
     refusal_action,
 )
-from agent_bailiff.client.contract import CONTRACT_VERSION, Holder, PreparedCall
+from agent_bailiff.client.contract import CONTRACT_VERSION, PROTOCOL_VERSION, Holder, PreparedCall
 
 __all__ = [
     "CONTRACT_VERSION",

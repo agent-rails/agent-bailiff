@@ -60,7 +60,7 @@ def test_a_revoke_after_decide_allowed_stops_the_release_at_the_custodian(
     decision = make_decider().check(request, NOW)
     assert decision.allowed
     control.revoke(line_for(workdir, "decide", "allow"), level, "ops", NOW)
-    assert make_custodian().release(decision.clearance, request, NOW + 1) == Refused("chain_invalid")
+    assert make_custodian().release(decision.clearance, request, "deploy", NOW + 1) == Refused("chain_invalid")
     assert [entry for entry in custodian_entries(workdir) if entry.decision == "release"] == []
 
 
@@ -68,7 +68,9 @@ def test_a_canary_alert_record_revokes_its_task(make_decider, make_custodian, co
     root = make_root()
     decider = make_decider()
     canary = make_request(root, tool="deploy.canary")
-    assert make_custodian().release(decider.check(canary, NOW).clearance, canary, NOW + 1) == Refused("canary")
+    assert make_custodian().release(decider.check(canary, NOW).clearance, canary, "deploy", NOW + 1) == Refused(
+        "canary"
+    )
     control.revoke(line_for(workdir, "custodian", "alert"), "task", "ops", NOW + 2)
     later = make_request(root, nonce="n-2")
     assert decider.check(later, NOW + 2).reason == "chain_invalid"
@@ -77,7 +79,7 @@ def test_a_canary_alert_record_revokes_its_task(make_decider, make_custodian, co
 def test_a_call_without_a_revoke_is_still_released(make_decider, make_custodian, workdir):
     request = make_request()
     decision = make_decider().check(request, NOW)
-    assert isinstance(make_custodian().release(decision.clearance, request, NOW + 1), Released)
+    assert isinstance(make_custodian().release(decision.clearance, request, "deploy", NOW + 1), Released)
 
 
 def test_a_suspend_after_decide_allowed_stops_the_release_until_resume(
@@ -88,7 +90,7 @@ def test_a_suspend_after_decide_allowed_stops_the_release_until_resume(
     assert decision.allowed
     control.suspend(line_for(workdir, "decide", "allow"), "ops", NOW)
     custodian = make_custodian(suspension=SuspensionView(suspension_dir, os.geteuid(), os.getegid()))
-    assert custodian.release(decision.clearance, request, NOW + 1) == Refused("suspended")
+    assert custodian.release(decision.clearance, request, "deploy", NOW + 1) == Refused("suspended")
     assert [entry.reason for entry in custodian_entries(workdir) if entry.decision == "refuse"] == ["suspended"]
     control.resume("ops", NOW + 1)
-    assert isinstance(custodian.release(decision.clearance, request, NOW + 2), Released)
+    assert isinstance(custodian.release(decision.clearance, request, "deploy", NOW + 2), Released)

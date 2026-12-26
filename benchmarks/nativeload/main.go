@@ -37,9 +37,15 @@ type plan struct {
 type output struct {
 	Calls     map[string][][3]any `json:"calls"`
 	Client    map[string][3]int64 `json:"client"`
+	Bytes     map[string]int      `json:"bytes"`
 	Exhausted map[string]int      `json:"exhausted"`
 	Failures  []string            `json:"failures"`
 }
+
+const (
+	legacyProtocol = "2025-11-25"
+	modernProtocol = "2026-07-28"
+)
 
 var refusals = map[string]bool{}
 
@@ -177,19 +183,25 @@ func upstream(args []string) {
 type client struct {
 	url      string
 	http     *http.Client
+	modern   bool
 	protocol string
 	session  string
 	nextID   int
 }
 
-func newClient(url string) *client {
+func newClient(url string, protocol string) *client {
 	transport := &http.Transport{
 		MaxIdleConnsPerHost: 1,
 		MaxConnsPerHost:     1,
 		DisableCompression:  true,
 		ForceAttemptHTTP2:   false,
 	}
-	return &client{url: url, http: &http.Client{Transport: transport, Timeout: 60 * time.Second}, nextID: 1}
+	c := &client{url: url, http: &http.Client{Transport: transport, Timeout: 60 * time.Second}, nextID: 1}
+	if protocol == modernProtocol {
+		c.modern = true
+		c.protocol = modernProtocol
+	}
+	return c
 }
 
 func (c *client) post(body []byte, extra map[string]string, trace *httptrace.ClientTrace) (*http.Response, []byte, error) {
@@ -242,9 +254,18 @@ func message(resp *http.Response, data []byte) map[string]json.RawMessage {
 }
 
 func (c *client) setup() error {
+	if !c.modern {
+		if err := c.handshake(); err != nil {
+			return err
+		}
+	}
+	return c.listTools()
+}
+
+func (c *client) handshake() error {
 	c.nextID++
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1000000 + c.nextID, "method": "initialize", "params": map[string]any{
-		"protocolVersion": "2025-11-25", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "nativeload", "version": "1"},
+		"protocolVersion": legacyProtocol, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "nativeload", "version": "1"},
 	}})
 	resp, data, err := c.post(body, nil, nil)
 	if err != nil {
@@ -259,12 +280,24 @@ func (c *client) setup() error {
 	}
 	c.protocol = result.ProtocolVersion
 	c.session = resp.Header.Get("mcp-session-id")
-	if _, _, err := c.post([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`), nil, nil); err != nil {
-		return err
+	_, _, err = c.post([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`), nil, nil)
+	return err
+}
+
+func (c *client) listTools() error {
+	params := map[string]any{}
+	var extra map[string]string
+	if c.modern {
+		params["_meta"] = map[string]any{
+			"io.modelcontextprotocol/protocolVersion":    c.protocol,
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+			"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "nativeload", "version": "1"},
+		}
+		extra = map[string]string{"mcp-method": "tools/list"}
 	}
 	c.nextID++
-	body, _ = json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1000000 + c.nextID, "method": "tools/list", "params": map[string]any{}})
-	resp, data, err = c.post(body, nil, nil)
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1000000 + c.nextID, "method": "tools/list", "params": params})
+	resp, _, err := c.post(body, extra, nil)
 	if err != nil {
 		return err
 	}
@@ -312,7 +345,12 @@ func load(args []string) {
 	flags := flag.NewFlagSet("load", flag.ExitOnError)
 	planPath := flags.String("plan", "", "")
 	outPath := flags.String("out", "", "")
+	protocol := flags.String("protocol", legacyProtocol, "")
 	flags.Parse(args)
+	if *protocol != legacyProtocol && *protocol != modernProtocol {
+		fmt.Fprintf(os.Stderr, "-protocol must be %s or %s, not %q\n", legacyProtocol, modernProtocol, *protocol)
+		os.Exit(2)
+	}
 	raw, err := os.ReadFile(*planPath)
 	if err != nil {
 		panic(err)
@@ -321,7 +359,7 @@ func load(args []string) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		panic(err)
 	}
-	out := output{Calls: map[string][][3]any{}, Client: map[string][3]int64{}, Exhausted: map[string]int{}, Failures: []string{}}
+	out := output{Calls: map[string][][3]any{}, Client: map[string][3]int64{}, Bytes: map[string]int{}, Exhausted: map[string]int{}, Failures: []string{}}
 	var mu sync.Mutex
 	total := 0
 	for _, g := range p.Groups {
@@ -342,7 +380,7 @@ func load(args []string) {
 					out.Failures = append(out.Failures, err.Error())
 					mu.Unlock()
 				}
-				c := newClient(p.URL)
+				c := newClient(p.URL, *protocol)
 				file, err := os.Open(path)
 				if err == nil {
 					defer file.Close()
@@ -378,6 +416,7 @@ func load(args []string) {
 					mu.Lock()
 					out.Calls[g.Name] = append(out.Calls[g.Name], [3]any{r.Ticket, outcome, float64(elapsed) / 1e6})
 					out.Client[r.Ticket] = [3]int64{began.UnixNano(), written, began.Add(elapsed).UnixNano()}
+					out.Bytes[r.Ticket] = len(data)
 					mu.Unlock()
 					if g.Pause > 0 {
 						time.Sleep(time.Duration(g.Pause * float64(time.Second)))

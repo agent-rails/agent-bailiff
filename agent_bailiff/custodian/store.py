@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import os
 import sqlite3
@@ -14,7 +16,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from agent_bailiff.custodian.backend import BackendError, KeyBackend
-from agent_bailiff.custodian.echo import redaction_problem
+from agent_bailiff.custodian.echo import credential_forms, forms_intersect, redaction_problem
 from agent_bailiff.custodian.files import (
     BUSY_TIMEOUT_SECONDS,
     OwnedFileError,
@@ -30,6 +32,8 @@ NONCE_BYTES = 12
 STORE_LABEL = "credential store"
 STORE_BUSY = "credential store is busy; retry"
 READ_WAIT_SECONDS = 1
+MAX_SECRET_BYTES = 65536
+SCAN_BATCH = 1000
 UNREDACTABLE = "unredactable"
 BROADER = "broader"
 EXCEPTIONS = frozenset({UNREDACTABLE, BROADER})
@@ -46,6 +50,13 @@ CREATE TABLE credentials (
 );
 """
 ADD_EXCEPTION = "ALTER TABLE credentials ADD COLUMN exception TEXT"
+SEAL_VERSION = 1
+TRIP_KEY_BYTES = 32
+TRIP_MAC_BYTES = 32
+MAX_TRIP_MACS = 4
+TRIP_MAC_TAG = b"agent-bailiff/echo-trip-mac/v1\x00"
+TRIP_PURPOSE = "echo-trip"
+SECRET_PURPOSE = "echoed-secret"
 
 logger = logging.getLogger(__name__)
 
@@ -62,10 +73,36 @@ class UnredactableCredential(ValueError):
     pass
 
 
+class TripSealInvalid(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class TripSeal:
+    version: int
+    wrapped_key: bytes = field(repr=False)
+    macs: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class OpenedSecret:
+    key: bytes = field(repr=False)
+    macs: bytes = field(repr=False)
+
+    def matches(self, value: str) -> bool:
+        stored, current = _mac_blocks(self.macs), _mac_blocks(_trip_macs(self.key, value))
+        return any(hmac.compare_digest(mac, other) for mac in stored for other in current)
+
+    def covers(self, value: str) -> bool:
+        stored, current = _mac_blocks(self.macs), _mac_blocks(_trip_macs(self.key, value))
+        return all(any(hmac.compare_digest(mac, other) for mac in stored) for other in current)
+
+
 @dataclass(frozen=True)
 class StoredCredential:
     secret: bytes = field(repr=False)
     exceptions: frozenset[str]
+    generation: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -80,6 +117,8 @@ class CredentialProblem:
 class CredentialCheck:
     checked: int
     problems: tuple[CredentialProblem, ...]
+    tripped: int = 0
+    retired: int = 0
 
 
 def encode_exceptions(exceptions: frozenset[str]) -> str | None:
@@ -104,15 +143,63 @@ def decode_exceptions(value: str | None) -> frozenset[str]:
 
 
 def credential_context(tenant: str, credential_id: str, target: str, exceptions: frozenset[str] = frozenset()) -> bytes:
-    for name, value in (("tenant", tenant), ("credential_id", credential_id), ("target", target)):
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"{name} must be a non-empty str")
+    _require_identifiers(tenant, credential_id, target)
     fields = {"tenant": tenant, "credential_id": credential_id, "target": target}
     encoded = encode_exceptions(exceptions)
     if encoded is not None:
         fields["exception"] = encoded
     context: bytes = canonicalize(fields)
     return context
+
+
+def trip_context(tenant: str, credential_id: str, target: str, version: int, macs_sha256: bytes) -> bytes:
+    _require_identifiers(tenant, credential_id, target)
+    fields = {
+        "purpose": TRIP_PURPOSE,
+        "seal_version": version,
+        "macs_sha256": macs_sha256.hex(),
+        "tenant": tenant,
+        "credential_id": credential_id,
+        "target": target,
+    }
+    context: bytes = canonicalize(fields)
+    return context
+
+
+def secret_context(tenant: str, version: int, macs_sha256: bytes) -> bytes:
+    if not isinstance(tenant, str) or not tenant:
+        raise ValueError("tenant must be a non-empty str")
+    fields = {
+        "purpose": SECRET_PURPOSE,
+        "seal_version": version,
+        "macs_sha256": macs_sha256.hex(),
+        "tenant": tenant,
+    }
+    context: bytes = canonicalize(fields)
+    return context
+
+
+def _check_seal(seal: TripSeal) -> None:
+    if seal.version != SEAL_VERSION:
+        raise TripSealInvalid(f"seal version {seal.version!r} is not known")
+    if len(seal.macs) % TRIP_MAC_BYTES or not 1 <= len(seal.macs) // TRIP_MAC_BYTES <= MAX_TRIP_MACS:
+        raise TripSealInvalid("seal does not hold 1 to 4 MACs")
+
+
+def _trip_macs(key: bytes, value: str) -> bytes:
+    forms = {form.encode("utf-8") for form in credential_forms(value) if form}
+    inputs = (TRIP_MAC_TAG + len(form).to_bytes(4, "big") + form for form in forms)
+    return b"".join(sorted(hmac.new(key, data, hashlib.sha256).digest() for data in inputs))
+
+
+def _require_identifiers(tenant: str, credential_id: str, target: str) -> None:
+    for name, value in (("tenant", tenant), ("credential_id", credential_id), ("target", target)):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{name} must be a non-empty str")
+
+
+def _mac_blocks(macs: bytes) -> list[bytes]:
+    return [macs[start : start + TRIP_MAC_BYTES] for start in range(0, len(macs), TRIP_MAC_BYTES)]
 
 
 def header_value(secret: bytes) -> str | None:
@@ -157,9 +244,11 @@ class CredentialStore:
         *,
         accept_unredactable: bool = False,
         accept_broader: bool = False,
-    ) -> None:
+    ) -> bytes:
         if not isinstance(secret, bytes) or not secret:
             raise ValueError("secret must be non-empty bytes")
+        if len(secret) > MAX_SECRET_BYTES:
+            raise ValueError(f"secret is longer than {MAX_SECRET_BYTES} bytes")
         value = header_value(secret)
         if value is None:
             raise ValueError("secret must be printable ASCII with no leading or trailing space or tab")
@@ -204,8 +293,128 @@ class CredentialStore:
                 target,
                 BROADER,
             )
+        return nonce
+
+    def delete_generation(self, tenant: str, credential_id: str, target: str, generation: bytes) -> bool:
+        with self._lock:
+            self._pinned.check()
+            try:
+                deleted = self._connection.execute(
+                    "DELETE FROM credentials WHERE tenant = ? AND credential_id = ? AND target = ? AND nonce = ?",
+                    (tenant, credential_id, target, generation),
+                ).rowcount
+            except sqlite3.Error as exc:
+                raise_database_error(f"cannot write the {STORE_LABEL} at {self._pinned.path}", exc)
+        return deleted == 1
 
     def get(self, tenant: str, credential_id: str, target: str) -> StoredCredential:
+        stored = self._read_one(tenant, credential_id, target)
+        if stored is None:
+            raise CredentialUnavailable("no credential is stored for this binding")
+        return stored
+
+    def current(self, tenant: str, credential_id: str, target: str) -> tuple[bytes, str] | None:
+        stored = self._read_one(tenant, credential_id, target)
+        if stored is None:
+            return None
+        value = header_value(stored.secret)
+        if value is None:
+            raise CredentialUnavailable("credential is not printable ASCII with no leading or trailing space or tab")
+        return stored.generation, value
+
+    def generations(self, keys: Iterable[tuple[str, str, str]]) -> dict[tuple[str, str, str], bytes]:
+        wanted = sorted(set(keys))
+        found: dict[tuple[str, str, str], bytes] = {}
+        for start in range(0, len(wanted), SCAN_BATCH):
+            batch = wanted[start : start + SCAN_BATCH]
+            try:
+                with self._read_lock():
+                    self._pinned.check()
+                    rows = self._connection.execute(
+                        "SELECT tenant, credential_id, target, nonce FROM credentials "
+                        f"WHERE (tenant, credential_id, target) IN (VALUES {', '.join(['(?, ?, ?)'] * len(batch))})",
+                        [part for key in batch for part in key],
+                    ).fetchall()
+            except (sqlite3.Error, OwnedFileError) as exc:
+                raise _read_refusal(exc) from None
+            found.update(((tenant, credential_id, target), nonce) for tenant, credential_id, target, nonce in rows)
+        return found
+
+    def seal_trip(self, tenant: str, credential_id: str, target: str, value: str) -> TripSeal:
+        key = os.urandom(TRIP_KEY_BYTES)
+        macs = _trip_macs(key, value)
+        context = trip_context(tenant, credential_id, target, SEAL_VERSION, hashlib.sha256(macs).digest())
+        return TripSeal(SEAL_VERSION, self._backend.wrap(key, context), macs)
+
+    def matches_trip(self, tenant: str, credential_id: str, target: str, value: str, seal: TripSeal) -> bool:
+        _check_seal(seal)
+        context = trip_context(tenant, credential_id, target, seal.version, hashlib.sha256(seal.macs).digest())
+        stored, current = self._macs_of(seal, context, value)
+        return any(hmac.compare_digest(mac, other) for mac in stored for other in current)
+
+    def seal_secret(self, tenant: str, value: str) -> TripSeal:
+        key = os.urandom(TRIP_KEY_BYTES)
+        macs = _trip_macs(key, value)
+        context = secret_context(tenant, SEAL_VERSION, hashlib.sha256(macs).digest())
+        return TripSeal(SEAL_VERSION, self._backend.wrap(key, context), macs)
+
+    def matches_secret(self, tenant: str, value: str, seal: TripSeal) -> bool:
+        return self.open_secret(tenant, seal).matches(value)
+
+    def covers_secret(self, tenant: str, value: str, seal: TripSeal) -> bool:
+        return self.open_secret(tenant, seal).covers(value)
+
+    def open_secret(self, tenant: str, seal: TripSeal) -> OpenedSecret:
+        _check_seal(seal)
+        context = secret_context(tenant, seal.version, hashlib.sha256(seal.macs).digest())
+        return OpenedSecret(self._backend.unwrap(seal.wrapped_key, context), seal.macs)
+
+    def _macs_of(self, seal: TripSeal, context: bytes, value: str) -> tuple[list[bytes], list[bytes]]:
+        key = self._backend.unwrap(seal.wrapped_key, context)
+        return _mac_blocks(seal.macs), _mac_blocks(_trip_macs(key, value))
+
+    def same_secret_trips(
+        self, tenant: str, value: str, skip: tuple[str, str, str], after: tuple[str, str] | None = None
+    ) -> tuple[tuple[tuple[tuple[str, str, str], bytes, TripSeal], ...], tuple[str, str] | None]:
+        cursor = "" if after is None else "AND (credential_id, target) > (?, ?) "
+        try:
+            with self._read_lock():
+                self._pinned.check()
+                rows = self._connection.execute(
+                    "SELECT credential_id, target, wrapped_dek, nonce, ciphertext, exception FROM credentials "
+                    f"WHERE tenant = ? {cursor}ORDER BY credential_id, target LIMIT ?",
+                    (tenant, *(after or ()), SCAN_BATCH),
+                ).fetchall()
+        except (sqlite3.Error, OwnedFileError) as exc:
+            raise _read_refusal(exc) from None
+        last = (rows[-1][0], rows[-1][1]) if len(rows) == SCAN_BATCH else None
+        trips = []
+        for credential_id, target, wrapped, nonce, ciphertext, exception in rows:
+            key = (tenant, credential_id, target)
+            if key == skip or not _well_typed(credential_id, target, wrapped, nonce, ciphertext, exception):
+                continue
+            try:
+                stored = self._decrypt(tenant, credential_id, target, wrapped, nonce, ciphertext, exception)
+            except CredentialUnavailable:
+                continue
+            stored_value = header_value(stored.secret)
+            if stored_value is None or not forms_intersect(stored_value, value):
+                continue
+            trips.append((key, stored.generation, self.seal_trip(tenant, credential_id, target, stored_value)))
+        return tuple(trips), last
+
+    def stored_keys(self) -> tuple[tuple[str, str, str], ...]:
+        try:
+            with self._read_lock():
+                self._pinned.check()
+                rows = self._connection.execute(
+                    "SELECT tenant, credential_id, target FROM credentials ORDER BY tenant, credential_id, target"
+                ).fetchall()
+        except (sqlite3.Error, OwnedFileError) as exc:
+            raise _read_refusal(exc) from None
+        return tuple((tenant, credential_id, target) for tenant, credential_id, target in rows)
+
+    def _read_one(self, tenant: str, credential_id: str, target: str) -> StoredCredential | None:
         try:
             with self._read_lock():
                 self._pinned.check()
@@ -217,10 +426,10 @@ class CredentialStore:
         except (sqlite3.Error, OwnedFileError) as exc:
             raise _read_refusal(exc) from None
         if row is None:
-            raise CredentialUnavailable("no credential is stored for this binding")
+            return None
         return self._decrypt(tenant, credential_id, target, *row)
 
-    def check(self, required: Iterable[tuple[str, str, str]] = ()) -> CredentialCheck:
+    def check(self, required: Iterable[tuple[str, str, str]] = (), byte_share: int | None = None) -> CredentialCheck:
         try:
             with self._read_lock():
                 self._pinned.check()
@@ -232,7 +441,7 @@ class CredentialStore:
             raise _read_refusal(exc) from None
         problems = []
         for row in rows:
-            problem = self._row_problem(*row)
+            problem = self._row_problem(*row, byte_share=byte_share)
             if problem is not None:
                 problems.append(problem)
         stored = {tuple(row[:3]) for row in rows}
@@ -265,6 +474,8 @@ class CredentialStore:
         nonce: object,
         ciphertext: object,
         exception: object,
+        *,
+        byte_share: int | None,
     ) -> CredentialProblem | None:
         if not (
             isinstance(tenant, str)
@@ -278,7 +489,9 @@ class CredentialStore:
             return CredentialProblem(
                 _shown(tenant), _shown(credential_id), _shown(target), "credential row is malformed"
             )
-        problem = self._release_problem(tenant, credential_id, target, wrapped, nonce, ciphertext, exception)
+        problem = self._release_problem(
+            tenant, credential_id, target, wrapped, nonce, ciphertext, exception, byte_share
+        )
         return None if problem is None else CredentialProblem(tenant, credential_id, target, problem)
 
     def _release_problem(
@@ -290,6 +503,7 @@ class CredentialStore:
         nonce: bytes,
         ciphertext: bytes,
         exception: str | None,
+        byte_share: int | None,
     ) -> str | None:
         try:
             stored = self._decrypt(tenant, credential_id, target, wrapped, nonce, ciphertext, exception)
@@ -298,6 +512,10 @@ class CredentialStore:
         value = header_value(stored.secret)
         if value is None:
             return "credential is not printable ASCII with no leading or trailing space or tab"
+        if len(stored.secret) > MAX_SECRET_BYTES:
+            return f"secret is longer than {MAX_SECRET_BYTES} bytes"
+        if byte_share is not None and len(stored.secret) > byte_share:
+            return f"secret exceeds per-tenant in-flight share ({byte_share} bytes)"
         problem = redaction_problem(value)
         if problem is not None and UNREDACTABLE not in stored.exceptions:
             return f"credential cannot be redacted from results and has no accepted exception: {problem}"
@@ -320,7 +538,7 @@ class CredentialStore:
             plaintext: bytes = AESGCM(dek).decrypt(nonce, ciphertext, context)
         except (BackendError, InvalidTag, ValueError):
             raise CredentialUnavailable("credential does not decrypt under its binding") from None
-        return StoredCredential(plaintext, exceptions)
+        return StoredCredential(plaintext, exceptions, nonce)
 
     def close(self) -> None:
         with self._lock:
@@ -352,6 +570,14 @@ def _read_refusal(exc: sqlite3.Error | OwnedFileError) -> CredentialUnavailable:
 
 def _has_exception_column(connection: sqlite3.Connection) -> bool:
     return "exception" in {row[1] for row in connection.execute("PRAGMA table_info(credentials)")}
+
+
+def _well_typed(
+    credential_id: object, target: object, wrapped: object, nonce: object, ciphertext: object, exception: object
+) -> bool:
+    texts = isinstance(credential_id, str) and isinstance(target, str)
+    blobs = isinstance(wrapped, bytes) and isinstance(nonce, bytes) and isinstance(ciphertext, bytes)
+    return texts and blobs and (exception is None or isinstance(exception, str))
 
 
 def _shown(value: object) -> str:

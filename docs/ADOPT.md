@@ -6,7 +6,7 @@ The agent gets a short-lived task: a scope, a budget and an expiry, bound to a k
 
 The server receives the credential on every allowed call. If it echoes the credential in a call's result, the custodian replaces it with `[redacted by agent-bailiff]` before the agent sees the result; it cannot do that for error messages, short credentials or transformed echoes, so the server must still be trusted with the credential.
 
-Linux and macOS only.
+Linux and macOS only. On macOS, google-re2 publishes wheels for macOS 15 and later only; on macOS 13 or 14, pip builds it from source, which needs a C++ toolchain, Abseil and pybind11.
 
 ## Two users
 
@@ -80,6 +80,7 @@ The agent user must still be able to search every one of those directories, or t
 - The upstream: one Streamable HTTP MCP server that takes one static credential in one request header.
   - It is served at an `https://` URL; a server you add to the stack must serve TLS itself, with its CA as `ca_file`, since the gateway reaches no upstream over plain http.
   - stdio and SSE servers, OAuth token refresh and more than one upstream are not supported.
+  - Do not bind a credential to an upstream that returns it in results. The first such result refuses every later release of that secret in the tenant until a different secret is stored (D31 in [DECISIONS.md](DECISIONS.md)).
 
 ## 1. Install
 
@@ -128,11 +129,11 @@ As the operator, from `examples/quickstart`:
 
 ```console
 $ mkdir -p -m 0755 "$HOME/bailiff/tasks"
-$ printf 'UPSTREAM=notes\nBAILIFF_UPSTREAMS=%s\nBAILIFF_TASK_DIR=%s\n' "$HOME/bailiff/upstreams" "$HOME/bailiff/tasks" > .env
+$ printf 'UPSTREAM=notes\nBAILIFF_UPSTREAMS=%s\nBAILIFF_UPSTREAM_ORIGIN=notes.example.com:443\nBAILIFF_TASK_DIR=%s\n' "$HOME/bailiff/upstreams" "$HOME/bailiff/tasks" > .env
 $ docker compose up --build --detach --wait
 ```
 
-Compose reads `.env` from this directory for every later command. Without these variables it falls back to the bundled stub upstream and `./tasks` without an error, so keep the file.
+Compose reads `.env` from this directory for every later command. Without these variables it falls back to the bundled stub upstream and `./tasks` without an error, so keep the file. `BAILIFF_UPSTREAM_ORIGIN` is the host and port in the upstream config's `url`, 443 when the `url` gives none: `gateway-check` binds the `notes` service to that one origin and refuses a gateway config that targets any other, so change it whenever you change the `url`. `gateway-init` refuses a value that does not match the config. When the config's `service` differs from `UPSTREAM`, also set `BAILIFF_UPSTREAM_SERVICE` to it.
 
 The gateway listens on `127.0.0.1:18090` (`GATEWAY_PORT`) over TLS, with a certificate from a CA the stack makes on its first `up` (see the quickstart's [Certificates](../examples/quickstart/README.md#certificates)). Any local user can connect to that port, but a call goes through only with a valid task and the agent's key.
 
@@ -284,6 +285,17 @@ It routes nothing on its own: every resource in the draft is empty, and decide r
   - A fixed resource such as `notes/all` scopes only by tool.
   - A template filled from named arguments, such as `notes/{note}` with `"schema": [{"name": "note", "kind": "identifier"}]`, scopes per object.
   - Arguments that do not build the resource reach the upstream unchecked.
+- Keep each `headers` map the generator drafted. It comes from the tool's `x-mcp-header` annotations (MCP 2026-07-28): the custodian sets `mcp-param-<header>` from each mapped argument on a released call, and the resource must use exactly those arguments as placeholders. The generator says so on stderr for each such route.
+
+### Check the upstream
+
+The gateway refuses every request that is not MCP 2026-07-28, so the upstream must answer that protocol without a session. Check it, and that its annotations match the edited routes, before applying them:
+
+```console
+$ agent-bailiff routes probe --url https://notes.example.com/mcp --routes draft-routes.json --service notes
+```
+
+The probe sends one uncredentialed `tools/list`. Until its `--timeout` runs out it retries a refused connection and HTTP 502, 503 or 504, the answers a proxy gives while the server behind it is still starting. It fails on any other HTTP status than 200, a JSON-RPC error, an `Mcp-Session-Id`, a listing page whose `resultType` is missing or not `complete` (2026-07-28 servers must send it), a routed tool the upstream does not list, or annotations that differ from a route's `headers`. `--timeout` does not interrupt a host name lookup in progress: a resolver that does not answer holds the probe until the system resolver gives up, and the probe then fails at once if `--timeout` has run out (#358). An upstream that requires a credential on every request needs a sidecar that answers `tools/list` without one, as the quickstart's `github-mcp-tls` does. The quickstart runs the same check as `upstream-check` on every `docker compose up`; re-run it whenever the upstream's version changes.
 
 ### Apply the routes
 
@@ -424,9 +436,11 @@ $ docker compose --profile "*" down --volumes --remove-orphans
 - With `ca_file` in the upstream config, the gateway trusts only those certificates for the upstream, not the system roots.
 - The agent user can read its own key and `task.json`, so anything running as that user can make calls within the task until it expires or is revoked.
 - Echo redaction is best-effort suppression of literal forms in a call's own result, not a containment boundary.
-  - A form under 12 characters, such as a short Basic password, or a form with a NUL character, such as a Basic password with one (`put-credential` refuses either unless stored with `--accept-unredactable`), an echo split across strings or transformed, JSON-RPC error text and event-stream side messages are not redacted.
-  - The proxy never shows the model error text or side messages, but any client that reaches the gateway port directly, the agent user included, can read them.
+  - A form under 12 characters, such as a short Basic password, or a form with a NUL character, such as a Basic password with one (`put-credential` refuses either unless stored with `--accept-unredactable`), and an echo split across strings or transformed are not redacted.
+  - JSON-RPC error text and event-stream side messages are never scanned. The gateway's response transformation withholds them from every client, the agent user included, but records nothing when it does (D35).
+  - The redactor matches only the credential released for the call. An upstream that returns a credential from an earlier call is not caught (#370).
   - Prefer short-lived, target-bound credentials.
+- The first echo of a credential trips its echo breaker: the custodian refuses every later release of that secret in the tenant, under any credential, for good, with no setting to turn it off. Rotate the secret at the provider and store the new one. An upstream that echoes its credential by design cannot be bound. To recover, see [AGENTGATEWAY.md](AGENTGATEWAY.md#echo-breaker).
 
 ## Upgrading to echo redaction
 
@@ -447,7 +461,7 @@ A gateway config with the redactor in front of a custodian without the response 
 
 `inflight_ttl` defaults to 180 s and the custodian refuses a value under 150 s: check-config caps the gateway's upstream timeouts at 120 s, and the entry must outlive the slowest non-streamed call by a margin of 30 s, or a slow call acts upstream and then fails as `response_unmatched`.
 
-An event stream held open past `inflight_ttl` is not covered: neither upstream timeout bounds a stream body, and `responseIdleTimeout` cuts only a stream that goes silent, not one that keeps sending messages (see AGENTGATEWAY.md).
+An event stream held open past `inflight_ttl` is not covered: neither upstream timeout bounds a stream body, and `responseIdleTimeout` cuts only a stream that goes silent, not one that keeps sending messages (see AGENTGATEWAY.md). A stream it cuts ends in HTTP 503, after the upstream may have acted.
 
 ### Sizing the in-flight bounds
 
@@ -457,7 +471,9 @@ The custodian checks three bounds independently on every release, and any full b
 
 - `inflight_per_tenant` at least 2 x that tenant's peak untaken outcomes per second x `inflight_ttl`.
 - `inflight_max` at least the peak entries held by calls in progress, plus 2 x the peak untaken outcomes per second across all tenants x `inflight_ttl`, plus headroom. `inflight_per_tenant` is one tenant's share of it.
-- `inflight_max_bytes` at least `inflight_max` x the largest credential header value in bytes. It counts only the UTF-8 bytes of the credential header values and has no per-tenant share. It is not a memory budget or an isolation boundary (#150).
+- `inflight_max_bytes` at least `inflight_max` x the largest credential header value in bytes. It counts only the UTF-8 bytes of the credential header values (for an effector binding, the signed release token, up to 16,384 bytes). It is not a memory budget (#150).
+
+Each tenant also gets a byte share of `inflight_max_bytes`: `inflight_max_bytes` x `inflight_per_tenant` // `inflight_max`, 1 MiB (1,048,576 bytes) at the defaults. A release that would take its tenant's held header bytes over the share is refused as `inflight_full`, so a tenant with large credentials cannot fill the byte bound and refuse every other tenant. Sized by the rule above, the share holds `inflight_per_tenant` of the largest header values and never binds before the tenant's entry count. A smaller share holds fewer: 64 values of 16 KiB at the defaults. A share under 16 KiB refuses the largest effector release tokens. The custodian refuses to start when the share is 0, which would refuse every release, and logs a warning at start when it is not below `inflight_max_bytes`, which gives no byte isolation. A credential exactly at the share leaves room for one release of it in flight per tenant at a time. `put-credential` refuses a credential longer than the share, and `check-credentials` reports a stored one; the custodian does not check stored credentials at start, so run `check-credentials` against a changed config before restarting with a lower share.
 
 Raising one bound alone does not admit the worst case.
 
@@ -477,7 +493,7 @@ The defaults (512 per tenant, 4096 entries, 8 MiB, 180 s) cover the worst case u
 
 A result that reaches the redactor is capped at 2 MiB before redaction and 4 MiB after it; over either cap it is refused as `response_oversize` after the upstream acted.
 
-A gateway at the accepted 2 MiB body limit answers HTTP 500 for a larger body before the redactor sees it ([AGENTGATEWAY.md](AGENTGATEWAY.md#response-check-order)).
+A gateway at the accepted 2 MiB body limit answers HTTP 503 for a larger body before the redactor sees it ([AGENTGATEWAY.md](AGENTGATEWAY.md#response-check-order)).
 
 The redacted result keeps the upstream's bytes outside the strings that held an echo and is returned as UTF-8; each redacted string is ASCII-escaped. A result under the input cap can therefore exceed the output cap only after redaction: a character outside the Basic Multilingual Plane in a redacted string is 4 bytes in UTF-8 and 12 bytes escaped, and a UTF-16 result grows when re-encoded as UTF-8.
 

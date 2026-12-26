@@ -208,7 +208,7 @@ def connect_owned(path: Path, label: str, schema: str | None) -> tuple[sqlite3.C
 def _open_owned(path: Path, label: str, flags: int) -> int:
     _check_parent(path, label)
     try:
-        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as exc:
         raise OwnedFileError(f"cannot open the {label}: {exc.strerror}") from None
     info = os.fstat(fd)

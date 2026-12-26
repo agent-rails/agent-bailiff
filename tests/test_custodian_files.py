@@ -2,6 +2,7 @@ import errno
 import os
 import sqlite3
 import stat
+import threading
 
 import pytest
 
@@ -12,7 +13,9 @@ from agent_bailiff.custodian.files import (
     connect_owned,
     create_owned,
     database_is_busy,
+    pin_owned,
     raise_database_error,
+    read_owned,
     replace_at,
     stage_at,
 )
@@ -295,6 +298,34 @@ def test_only_a_busy_or_locked_primary_code_is_busy(code, busy):
 
 def test_an_error_without_a_code_is_not_busy():
     assert database_is_busy(sqlite3.OperationalError("database is locked")) is False
+
+
+@pytest.mark.parametrize("open_owned", [lambda path: read_owned(path, LABEL, 64), lambda path: pin_owned(path, LABEL)])
+def test_a_fifo_at_an_owned_path_is_refused_without_waiting_for_a_writer(directory, open_owned):
+    fifo = directory / "fifo"
+    os.mkfifo(fifo, 0o600)
+    raised = []
+
+    def attempt():
+        try:
+            open_owned(fifo)
+        except OwnedFileError as exc:
+            raised.append(str(exc))
+
+    opener = threading.Thread(target=attempt, daemon=True)
+    opener.start()
+    opener.join(5)
+    try:
+        assert not opener.is_alive()
+    finally:
+        if opener.is_alive():
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError as exc:
+                if exc.errno != errno.ENXIO:
+                    raise
+            opener.join(5)
+    assert raised == [f"the {LABEL} is not a regular file"]
 
 
 def test_a_connection_that_cannot_open_names_the_path_without_the_sqlite_message(directory, monkeypatch):

@@ -16,15 +16,14 @@ NAME=agentgateway-$PLATFORM
 SUM=$(grep "  $NAME\$" "$PINS" | cut -d' ' -f1)
 CACHE=${AGENT_BAILIFF_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/agent-bailiff}/agentgateway/$VERSION
 mkdir -p "$CACHE"
-cd "$CACHE"
-if echo "$SUM  $NAME" | shasum -a 256 -c - >/dev/null 2>&1; then
+if echo "$SUM  $CACHE/$NAME" | shasum -a 256 -c - >/dev/null 2>&1; then
 	echo "$CACHE/$NAME"
 	exit 0
 fi
-download=$(mktemp "$NAME.XXXXXX")
+download=$(mktemp "$CACHE/$NAME.XXXXXX")
 trap 'rm -f "$download"' EXIT
 curl --proto '=https' --tlsv1.2 -fsSL -o "$download" "https://github.com/agentgateway/agentgateway/releases/download/$VERSION/$NAME"
 echo "$SUM  $download" | shasum -a 256 -c - >/dev/null
 chmod 0755 "$download"
-mv "$download" "$NAME"
+mv "$download" "$CACHE/$NAME"
 echo "$CACHE/$NAME"

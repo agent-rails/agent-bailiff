@@ -10,12 +10,17 @@ from pathlib import Path
 
 import pytest
 
+from agent_bailiff.adapters.agentgateway.__main__ import MAX_CONFIG_BYTES
 from agent_bailiff.adapters.agentgateway.config_check import (
     REFUSAL_GUARD,
+    RESPONSE_FILTER,
+    RESPONSE_TRANSFORMATIONS,
     GatewayExpectations,
     validate_gateway_config,
 )
+from agent_bailiff.adapters.agentgateway.upstreams import UpstreamOrigin
 from agent_bailiff.client.client import REFUSAL_REASONS
+from agent_bailiff.client.contract import PROTOCOL_HEADER, PROTOCOL_VERSION
 
 DECIDE_SOCKET = Path("/run/bailiff-decide/decide.sock")
 CUSTODIAN_SOCKET = Path("/run/bailiff-custodian/custodian.sock")
@@ -29,10 +34,26 @@ EXPECTED = GatewayExpectations(
     redactor_socket=REDACTOR_SOCKET,
     services=frozenset({"deploy"}),
     credential_headers=frozenset({"X-Api-Key"}),
+    upstreams={"deploy": UpstreamOrigin("127.0.0.1", 8080)},
 )
+MCP_EXAMPLE = UpstreamOrigin("mcp.example.com", 443)
+
+
+def expecting(origin, base=EXPECTED, **fields):
+    return GatewayExpectations(**{**base.__dict__, "upstreams": {"deploy": origin}, **fields})
+
+
+def problems_for_target(target, expected):
+    config = gateway_config()
+    config["mcp"]["targets"][0].update(mcp=target)
+    return validate_gateway_config(config, expected)
 
 
 METHOD_RULE = 'mcp.methodName == "tools/call" || mcp.methodName == "tools/list"'
+PROTOCOL_RULE = (
+    '"mcp-protocol-version" in request.headers && request.headers["mcp-protocol-version"] == "2026-07-28"'
+    ' && has(mcp.methodName) && !mcp.methodName.startsWith("notifications/")'
+)
 AGENT_CREDENTIALS = ["authorization", "proxy-authorization", "cookie", "bailiff-release"]
 
 
@@ -45,15 +66,20 @@ def gateway_config(
 ):
     return {
         "config": {"adminAddr": "127.0.0.1:15000", "statsAddr": "127.0.0.1:15020", "readinessAddr": "[::1]:15021"},
-        "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]}},
+        "frontendPolicies": {
+            "accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]},
+            "http": {"maxBufferSize": 2 * 1024 * 1024},
+        },
         "mcp": {
             "port": 3000,
             "statefulMode": "stateless",
             "targets": [{"name": "deploy", "mcp": {"host": upstream}}],
             "policies": {
                 "mcpAuthorization": {"rules": [METHOD_RULE]},
+                "authorization": {"rules": [PROTOCOL_RULE]},
                 "requestHeaderModifier": {"remove": [*AGENT_CREDENTIALS, *credential_headers]},
                 "timeout": dict(TIMEOUTS),
+                "transformations": copy.deepcopy(RESPONSE_TRANSFORMATIONS),
                 "mcpGuardrails": {
                     "processors": [
                         {
@@ -403,7 +429,7 @@ def test_a_listener_address_on_the_mcp_listener_port_is_refused(listener, key, h
 @pytest.mark.parametrize("threads", [0, 1, 4, "4", None])
 def test_worker_threads_are_refused(threads):
     problems = problems_after(lambda config: config["config"].update(workerThreads=threads))
-    assert "config has keys check-config does not validate: workerThreads" in problems
+    assert "config has keys check-config does not validate: 'workerThreads'" in problems
 
 
 @pytest.mark.parametrize(
@@ -417,7 +443,7 @@ def test_worker_threads_are_refused(threads):
 )
 def test_mcp_keys_no_shipped_config_uses_are_refused(key, value):
     problems = problems_after(lambda config: config["mcp"].update({key: value}))
-    assert f"mcp has keys check-config does not validate: {key}" in problems
+    assert f"mcp has keys check-config does not validate: {key!r}" in problems
 
 
 @pytest.mark.parametrize("listener", ["mcp.port", "gateways"])
@@ -463,7 +489,6 @@ UNUSED_POLICIES = {
         "mcpAuthentication",
         {"issuer": "i", "jwks": {"url": "http://169.254.169.254/jwks"}},
     ),
-    "authorization that allows everything": ("authorization", {"rules": ["true"]}),
     "cors from any origin": ("cors", {"allowOrigins": ["*"], "allowHeaders": ["*"]}),
     "csrf": ("csrf", {"additionalOrigins": ["https://attacker.example"]}),
     "apiKey": ("apiKey", {"mode": "optional", "keys": [{"key": "k"}]}),
@@ -476,7 +501,7 @@ UNUSED_POLICIES = {
 def test_mcp_policies_no_shipped_config_uses_are_refused(name):
     key, value = UNUSED_POLICIES[name]
     problems = problems_after(lambda config: config["mcp"]["policies"].update({key: value}))
-    assert f"mcp.policies has keys check-config does not validate: {key}" in problems
+    assert f"mcp.policies has keys check-config does not validate: {key!r}" in problems
 
 
 @pytest.mark.parametrize(
@@ -500,31 +525,31 @@ def test_logging_that_adds_filters_or_ships_access_log_fields_is_refused(logging
 V1_8_KEYS = {
     "mcp.endpoints": (
         lambda config: config["mcp"].update(endpoints=[{"path": "/second", "targets": ["deploy"]}]),
-        "mcp has keys check-config does not validate: endpoints",
+        "mcp has keys check-config does not validate: 'endpoints'",
     ),
     "mcp.policies.compression": (
         lambda config: config["mcp"]["policies"].update(compression={"response": {"algorithms": ["zstd"]}}),
-        "mcp.policies has keys check-config does not validate: compression",
+        "mcp.policies has keys check-config does not validate: 'compression'",
     ),
     "frontendPolicies.http.normalize": (
         lambda config: config["frontendPolicies"].update(http={"maxBufferSize": 2 * 1024 * 1024, "normalize": {}}),
-        "frontendPolicies.http must be absent or exactly",
+        "frontendPolicies.http must be exactly",
     ),
     "config.database": (
         lambda config: config["config"].update(database={"url": "postgres://bailiff@127.0.0.1/logs"}),
-        "config has keys check-config does not validate: database",
+        "config has keys check-config does not validate: 'database'",
     ),
     "config.fileAccess": (
         lambda config: config["config"].update(fileAccess={"allow": ["/etc"]}),
-        "config has keys check-config does not validate: fileAccess",
+        "config has keys check-config does not validate: 'fileAccess'",
     ),
     "config.dns": (
         lambda config: config["config"].update(dns={"maxTtl": "1h"}),
-        "config has keys check-config does not validate: dns",
+        "config has keys check-config does not validate: 'dns'",
     ),
     "config.standardAttributes": (
         lambda config: config["config"].update(standardAttributes={"user": "request.headers.authorization"}),
-        "config has keys check-config does not validate: standardAttributes",
+        "config has keys check-config does not validate: 'standardAttributes'",
     ),
     "config.logging.database": (
         lambda config: config["config"].update(logging={"database": {"enabled": True}}),
@@ -585,7 +610,7 @@ def test_any_tracing_or_metrics_block_is_refused(key, telemetry):
         config["config"][key] = telemetry
 
     assert any(
-        problem == f"config has keys check-config does not validate: {key}" for problem in problems_after(change)
+        problem == f"config has keys check-config does not validate: {key!r}" for problem in problems_after(change)
     )
 
 
@@ -675,9 +700,70 @@ def test_a_max_buffer_size_other_than_two_mebibytes_is_refused(http):
         config["frontendPolicies"]["http"] = http
 
     assert problems_after(change) == (
-        'frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}; '
-        "the redactor is sized for a result body of at most that many bytes",
+        'frontendPolicies.http must be exactly {"maxBufferSize": 2097152}; '
+        "the redactor and the response transformation are sized for a body of at most that many bytes",
     )
+
+
+def test_a_config_without_max_buffer_size_is_refused():
+    def change(config):
+        del config["frontendPolicies"]["http"]
+
+    assert problems_after(change) == (
+        'frontendPolicies.http must be exactly {"maxBufferSize": 2097152}; '
+        "the redactor and the response transformation are sized for a body of at most that many bytes",
+    )
+
+
+TRANSFORMATION_PROBLEM = (
+    "mcp.policies.transformations must be exactly config_check.RESPONSE_TRANSFORMATIONS; "
+    "without it an upstream's JSON-RPC error text, event-stream side messages and non-2xx status, "
+    "headers and body reach a direct client unscanned"
+)
+
+
+@pytest.mark.parametrize(
+    "transformations",
+    [
+        None,
+        {},
+        {"response": {}},
+        {"response": {"body": "response.body"}},
+        {"response": {"body": RESPONSE_FILTER.replace("-32001, ", "")}},
+        {"response": {"body": RESPONSE_FILTER.replace("error text withheld", "upstream said: ")}},
+        {"response": {"body": RESPONSE_FILTER.replace('int("upstream status not 200")', "response.body")}},
+        {"response": {"body": RESPONSE_FILTER + " "}},
+        {"response": {"body": RESPONSE_FILTER, "set": {"x-echo": "response.body"}}},
+        {"response": {"body": RESPONSE_FILTER}, "request": {"body": "request.body"}},
+        {"request": {"body": RESPONSE_FILTER}},
+    ],
+)
+def test_a_changed_or_missing_response_transformation_is_refused(transformations):
+    def change(config):
+        if transformations is None:
+            del config["mcp"]["policies"]["transformations"]
+        else:
+            config["mcp"]["policies"]["transformations"] = transformations
+
+    assert problems_after(change) == (TRANSFORMATION_PROBLEM,)
+
+
+@pytest.mark.parametrize(
+    ("place", "expected"),
+    [
+        (lambda config: config["mcp"]["targets"][0].update(policies={"transformations": {}}), "mcp target"),
+        (lambda config: config["frontendPolicies"].update(transformations={}), "frontendPolicies must be exactly"),
+        (lambda config: config.update(policies={"transformations": {}}), "the top level has keys"),
+    ],
+    ids=["target", "frontend", "top-level"],
+)
+def test_transformations_outside_mcp_policies_are_refused(place, expected):
+    assert any(problem.startswith(expected) for problem in problems_after(place))
+
+
+def test_response_filter_is_built_with_bound_variables():
+    assert len(RESPONSE_FILTER) < 2048
+    assert RESPONSE_FILTER.count("request.body") == 1
 
 
 def test_a_max_buffer_size_does_not_excuse_a_missing_access_log():
@@ -776,6 +862,8 @@ def test_unknown_bailiff_processor_fields_are_refused(key):
         lambda config: config["mcp"]["policies"].update(
             mcpAuthorization={"rules": ['has(request.headers["X-API-KEY"])']}
         ),
+        lambda config: config["mcp"]["policies"].update(authorization={"rules": ['has(request.headers["X-API-KEY"])']}),
+        lambda config: config["mcp"]["policies"].update(authorization={"x-api-key": [PROTOCOL_RULE]}),
         lambda config: config["config"].update(logging={"fields": {"add": {"key": "request.headers.x-api-key"}}}),
         lambda config: config["config"].update(logging={"fields": {"add": {"x-api-key": "1"}}}),
     ],
@@ -786,10 +874,25 @@ def test_the_credential_header_name_anywhere_in_the_config_is_refused(where):
 
 
 def test_a_header_name_inside_a_longer_token_or_the_remove_list_is_not_a_match():
-    expected = GatewayExpectations(
-        DECIDE_SOCKET, CUSTODIAN_SOCKET, REDACTOR_SOCKET, frozenset({"deploy"}), frozenset({"authorization"})
-    )
+    expected = GatewayExpectations(**{**EXPECTED.__dict__, "credential_headers": frozenset({"authorization"})})
     assert validate_gateway_config(gateway_config(credential_headers=()), expected) == ()
+
+
+@pytest.mark.parametrize("header", ["Authorization", "authorization"])
+def test_an_authorization_credential_header_does_not_match_the_protocol_policy_key(header):
+    expected = GatewayExpectations(**{**EXPECTED.__dict__, "credential_headers": frozenset({header})})
+    assert validate_gateway_config(gateway_config(credential_headers=(header,)), expected) == ()
+
+
+def test_an_authorization_credential_header_in_a_protocol_rule_is_flagged():
+    expected = GatewayExpectations(**{**EXPECTED.__dict__, "credential_headers": frozenset({"Authorization"})})
+    config = gateway_config(credential_headers=("Authorization",))
+    config["mcp"]["policies"]["authorization"] = {"rules": ['has(request.headers["authorization"])']}
+    problems = validate_gateway_config(config, expected)
+    assert (
+        "credential header 'Authorization' appears in the gateway config at '$.mcp.policies.authorization.rules[0]'"
+        in problems
+    )
 
 
 def test_the_credential_header_in_the_remove_list_is_not_flagged():
@@ -812,6 +915,45 @@ def modifier(config):
 )
 def test_the_method_rule_is_required_exactly(change):
     assert any("mcpAuthorization" in problem for problem in problems_after(change))
+
+
+def protocol_rules(config, rules):
+    config["mcp"]["policies"]["authorization"] = {"rules": rules}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda config: config["mcp"]["policies"].pop("authorization"),
+        lambda config: protocol_rules(config, []),
+        lambda config: protocol_rules(config, ["true"]),
+        lambda config: protocol_rules(config, [PROTOCOL_RULE, "true"]),
+        lambda config: protocol_rules(config, ["true", PROTOCOL_RULE]),
+        lambda config: protocol_rules(config, [PROTOCOL_RULE.replace("2026-07-28", "2025-11-25")]),
+        lambda config: protocol_rules(config, [PROTOCOL_RULE.replace(" == ", " != ")]),
+        lambda config: protocol_rules(config, [PROTOCOL_RULE.split(" && has(")[0]]),
+        lambda config: protocol_rules(config, [{"allow": PROTOCOL_RULE}]),
+        lambda config: config["mcp"]["policies"]["authorization"].update(extra=1),
+        lambda config: config["mcp"]["policies"].update(authorization=PROTOCOL_RULE),
+    ],
+)
+def test_the_protocol_rule_is_required_exactly_and_is_the_only_problem(change):
+    problems = problems_after(change)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith("mcp.policies.authorization must be exactly")
+
+
+def test_the_protocol_rule_pins_the_clients_protocol_header_and_version():
+    assert f'request.headers["{PROTOCOL_HEADER}"] == "{PROTOCOL_VERSION}"' in PROTOCOL_RULE
+
+
+def test_the_protocol_rule_refuses_client_notifications_and_messages_without_a_method():
+    assert PROTOCOL_RULE.endswith(' && has(mcp.methodName) && !mcp.methodName.startsWith("notifications/")')
+
+
+def test_the_quickstart_gateway_carries_the_protocol_rule():
+    config = json.loads((Path(__file__).parents[1] / "examples/quickstart/gateway.json").read_text())
+    assert config["mcp"]["policies"]["authorization"] == {"rules": [PROTOCOL_RULE]}
 
 
 @pytest.mark.parametrize(
@@ -884,19 +1026,54 @@ def test_a_target_outside_the_gateway_bound_services_is_refused(target):
 
 
 @pytest.mark.parametrize(
-    "target",
+    ("target", "origin"),
     [
-        {"host": "https://mcp.example.com/mcp"},
-        {"host": "https://10.0.0.5:8443/mcp"},
-        {"host": "http://127.0.0.1:8080/mcp"},
-        {"host": "http://[::1]:8080/mcp"},
-        {"host": "127.0.0.1"},
-        {"host": "[::1]", "port": 8080, "path": "/mcp"},
-        {"host": "[::1]:8080"},
+        ({"host": "https://mcp.example.com/mcp"}, MCP_EXAMPLE),
+        ({"host": "https://10.0.0.5:8443/mcp"}, UpstreamOrigin("10.0.0.5", 8443)),
+        ({"host": "http://127.0.0.1:8080/mcp"}, UpstreamOrigin("127.0.0.1", 8080)),
+        ({"host": "http://[::1]:8080/mcp"}, UpstreamOrigin("::1", 8080)),
+        ({"host": "127.0.0.1"}, UpstreamOrigin("127.0.0.1", 80)),
+        ({"host": "[::1]", "port": 8080, "path": "/mcp"}, UpstreamOrigin("::1", 8080)),
+        ({"host": "[::1]:8080"}, UpstreamOrigin("::1", 8080)),
     ],
 )
-def test_a_gateway_bound_target_over_https_or_loopback_is_accepted(target):
-    assert problems_after(lambda config: config["mcp"]["targets"][0].update(mcp=target)) == ()
+def test_a_gateway_bound_target_over_https_or_loopback_is_accepted(target, origin):
+    assert problems_for_target(target, expecting(origin)) == ()
+
+
+@pytest.mark.parametrize(
+    ("target", "origin"),
+    [
+        ({"host": "https://mcp.example.com/mcp"}, ("mcp.example.com", 443)),
+        ({"host": "https://mcp.example.com:8443/mcp"}, ("mcp.example.com", 8443)),
+        ({"host": "http://127.0.0.1/mcp"}, ("127.0.0.1", 80)),
+        ({"host": "http://127.0.0.1:443/mcp"}, ("127.0.0.1", 443)),
+        ({"host": "https://127.0.0.1/mcp"}, ("127.0.0.1", 443)),
+        ({"host": "127.0.0.1"}, ("127.0.0.1", 80)),
+        ({"host": "127.0.0.1:8080"}, ("127.0.0.1", 8080)),
+        ({"host": "127.0.0.1", "port": 8080, "path": "/mcp"}, ("127.0.0.1", 8080)),
+        ({"host": "[::1]", "port": 8080, "path": "/mcp"}, ("::1", 8080)),
+    ],
+)
+def test_target_origin_matches_the_gateway_dial_table(target, origin):
+    assert problems_for_target(target, expecting(UpstreamOrigin(*origin))) == ()
+
+
+@pytest.mark.parametrize(
+    ("target", "reason"),
+    [
+        ({"host": "https://mcp.example.com:0443/mcp"}, "port must not have a leading zero"),
+        ({"host": "127.0.0.1:08080"}, "port must not have a leading zero"),
+        ({"host": "127.0.0.1", "port": 8080}, "a host split into parts must give host, port and path"),
+        ({"host": "127.0.0.1", "path": "/mcp"}, "a host split into parts must give host, port and path"),
+        (
+            {"host": "127.0.0.1:8080", "port": 8080, "path": "/mcp"},
+            "a host with a port must not be split into port and path",
+        ),
+    ],
+)
+def test_a_target_the_gateway_would_dial_differently_or_refuse_is_refused(target, reason):
+    assert problems_for_target(target, EXPECTED) == (f"mcp target 'deploy' is malformed: {reason}",)
 
 
 CLEARTEXT = (
@@ -928,8 +1105,6 @@ TARGET_PORT = "port must be an integer from 1 to 65535"
         {"host": "http://10.0.0.5:8080/mcp"},
         {"host": "http://[2001:db8::1]:8080/mcp"},
         {"host": "http://127.0.0.1.evil.example/mcp"},
-        {"host": "http://167772165:8080/mcp"},
-        {"host": "http://0xa000005:8080/mcp"},
         {"host": "mcp.example.com:443"},
         {"host": "10.0.0.5"},
         {"host": "mcp.example.com", "port": 443, "path": "/mcp"},
@@ -988,12 +1163,11 @@ def test_a_malformed_gateway_bound_target_is_refused_with_its_reason(target, rea
 
 
 def test_backend_tls_with_only_a_root_is_accepted():
-    def change(config):
-        config["mcp"]["targets"][0].update(
-            mcp={"host": "https://mcp.example.com/mcp"}, policies={"backendTLS": {"root": "/etc/gateway/ca.pem"}}
-        )
-
-    assert problems_after(change) == ()
+    config = gateway_config()
+    config["mcp"]["targets"][0].update(
+        mcp={"host": "https://mcp.example.com/mcp"}, policies={"backendTLS": {"root": "/etc/gateway/ca.pem"}}
+    )
+    assert validate_gateway_config(config, expecting(MCP_EXAMPLE)) == ()
 
 
 @pytest.mark.parametrize(
@@ -1023,7 +1197,7 @@ STACK_HOST_PROBLEM = (
     "gateway-bound service 'deploy' targets a host in the stack over https and must set "
     "policies.backendTLS.root; with the system roots any public CA can vouch for that name"
 )
-STACK = GatewayExpectations(**{**EXPECTED.__dict__, "stack_hosts": frozenset({"stub-upstream"})})
+STACK = expecting(UpstreamOrigin("stub-upstream", 8443), stack_hosts=frozenset({"stub-upstream"}))
 
 
 @pytest.mark.parametrize(
@@ -1052,16 +1226,296 @@ def test_an_https_target_in_the_stack_with_a_backend_root_is_accepted():
 def test_an_https_target_outside_the_stack_keeps_the_system_roots():
     config = gateway_config()
     config["mcp"]["targets"][0].update(mcp={"host": "https://mcp.example.com/mcp"})
+    assert validate_gateway_config(config, expecting(MCP_EXAMPLE, STACK)) == ()
+
+
+def mismatch(origin, entry="mcp.example.com:443"):
+    return (
+        f"gateway-bound service 'deploy' targets {origin!r}, but its --upstream entry is {entry!r}; "
+        "the custodian would release the service's credential to that origin"
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "origin"),
+    [
+        ({"host": "https://attacker.example/mcp"}, "attacker.example:443"),
+        ({"host": "https://evil-mcp.example.com/mcp"}, "evil-mcp.example.com:443"),
+        ({"host": "https://mcp.example.com.attacker.example/mcp"}, "mcp.example.com.attacker.example:443"),
+        ({"host": "https://10.0.0.5:8443/mcp"}, "10.0.0.5:8443"),
+        ({"host": "http://127.0.0.1:8080/mcp"}, "127.0.0.1:8080"),
+        ({"host": "[::1]", "port": 8080, "path": "/mcp"}, "[::1]:8080"),
+        ({"host": "https://mcp.example.com:8443/mcp"}, "mcp.example.com:8443"),
+        ({"host": "https://mcp.example.com:444/mcp"}, "mcp.example.com:444"),
+    ],
+)
+def test_a_gateway_bound_target_to_another_origin_than_its_entry_is_refused(target, origin):
+    assert problems_for_target(target, expecting(MCP_EXAMPLE)) == (mismatch(origin),)
+
+
+@pytest.mark.parametrize(
+    "host", ["https://mcp.example.com/mcp", "https://MCP.Example.COM.:443/other", "https://mcp.example.com."]
+)
+def test_an_entry_matches_its_target_on_any_path_without_case_or_a_trailing_dot(host):
+    assert problems_for_target({"host": host}, expecting(MCP_EXAMPLE)) == ()
+
+
+def test_a_target_host_that_is_not_a_host_name_is_refused_as_malformed():
+    problems = problems_for_target({"host": "https://mcp.example.com../mcp"}, expecting(MCP_EXAMPLE))
+    assert problems == (
+        "mcp target 'deploy' is malformed: host 'mcp.example.com..' must be an ASCII DNS host name or an IP address "
+        "other than an IPv4-mapped IPv6 address; "
+        "a name ending in a number is read as an IPv4 address",
+    )
+
+
+def test_a_gateway_bound_service_without_an_entry_is_refused():
+    assert validate_gateway_config(gateway_config(), expecting(None, upstreams={})) == (
+        "gateway-bound service 'deploy' has no --upstream entry; name the one origin "
+        "the custodian may release the service's credential to",
+    )
+
+
+def test_an_entry_for_a_service_no_route_names_is_refused():
+    expected = GatewayExpectations(**{**EXPECTED.__dict__, "upstreams": {**EXPECTED.upstreams, "ghost": MCP_EXAMPLE}})
+    assert validate_gateway_config(gateway_config(), expected) == (
+        "--upstream names 'ghost', which is not a gateway-bound service",
+    )
+
+
+def two_services(copy_target, catalog=frozenset()):
+    config = gateway_config()
+    config["mcp"]["targets"].append({"name": "copy", "mcp": {"host": copy_target}})
+    return config, {**EXPECTED.__dict__, "services": frozenset({"deploy", "copy"}), "effector_services": catalog}
+
+
+def test_another_service_entry_does_not_approve_a_target():
+    config, fields = two_services("https://mcp.example.com/mcp")
+    expected = GatewayExpectations(**{**fields, "upstreams": {"deploy": MCP_EXAMPLE, "copy": MCP_EXAMPLE}})
+    problems = validate_gateway_config(config, expected)
+    assert mismatch("127.0.0.1:8080") in problems
+    assert (
+        "--upstream entries for 'copy', 'deploy' share the listener 'mcp.example.com:443'; "
+        "each gateway-bound service must have its own upstream origin"
+    ) in problems
+
+
+def test_two_services_on_one_origin_are_refused():
+    config, fields = two_services("http://127.0.0.1:8080/mcp")
+    origin = EXPECTED.upstreams["deploy"]
+    expected = GatewayExpectations(**{**fields, "upstreams": {"deploy": origin, "copy": origin}})
+    assert validate_gateway_config(config, expected) == (
+        "--upstream entries for 'copy', 'deploy' share the listener 'loopback port 8080'; "
+        "each gateway-bound service must have its own upstream origin",
+    )
+
+
+def test_two_services_on_two_origins_are_accepted():
+    config, fields = two_services("http://127.0.0.1:9090/mcp")
+    upstreams = {**EXPECTED.upstreams, "copy": UpstreamOrigin("127.0.0.1", 9090)}
+    assert validate_gateway_config(config, GatewayExpectations(**{**fields, "upstreams": upstreams})) == ()
+
+
+def test_an_entry_for_a_catalog_service_is_refused():
+    config, fields = two_services("http://127.0.0.1:9090/mcp", catalog=frozenset({"copy"}))
+    upstreams = {**EXPECTED.upstreams, "copy": UpstreamOrigin("127.0.0.1", 9090)}
+    assert validate_gateway_config(config, GatewayExpectations(**{**fields, "upstreams": upstreams})) == (
+        "--upstream names catalog service 'copy'; a catalog service targets the effector and takes no --upstream entry",
+    )
+
+
+def test_an_entry_equal_to_a_catalog_target_origin_is_refused():
+    config, fields = two_services("http://127.0.0.1:8080/mcp", catalog=frozenset({"copy"}))
+    assert validate_gateway_config(config, GatewayExpectations(**{**fields, "upstreams": EXPECTED.upstreams})) == (
+        "--upstream entry for 'deploy' is '127.0.0.1:8080', the listener of catalog service 'copy'; "
+        "the custodian would release the service's credential to the effector",
+    )
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "localhost",
+        "mcp.localhost",
+        "localhost.localdomain",
+        "localhost4",
+        "localhost4.localdomain4",
+        "localhost6",
+        "localhost6.localdomain6",
+        "ip6-localhost",
+        "ip6-loopback",
+        "[::1]",
+        "127.0.0.2",
+        "0.0.0.0",
+        "[::]",
+    ],
+)
+def test_two_services_on_one_loopback_listener_are_refused(alias):
+    config, fields = two_services(f"https://{alias}:8080/mcp")
+    copy = UpstreamOrigin(alias, 8080)
+    expected = GatewayExpectations(**{**fields, "upstreams": {**EXPECTED.upstreams, "copy": copy}})
+    assert validate_gateway_config(config, expected) == (
+        "--upstream entries for 'copy', 'deploy' share the listener 'loopback port 8080'; "
+        "each gateway-bound service must have its own upstream origin",
+    )
+
+
+@pytest.mark.parametrize("alias", ["localhost", "localhost6", "localhost6.localdomain6", "0.0.0.0"])
+def test_an_entry_on_a_catalog_target_loopback_listener_is_refused(alias):
+    config, fields = two_services("http://[::1]:9090/mcp", catalog=frozenset({"copy"}))
+    config["mcp"]["targets"][0]["mcp"]["host"] = f"https://{alias}:9090/mcp"
+    upstreams = {"deploy": UpstreamOrigin(alias, 9090)}
+    assert validate_gateway_config(config, GatewayExpectations(**{**fields, "upstreams": upstreams})) == (
+        f"--upstream entry for 'deploy' is '{alias}:9090', the listener of catalog service 'copy'; "
+        "the custodian would release the service's credential to the effector",
+    )
+
+
+NOT_HOSTS = {
+    "a url": "https://mcp.example.com",
+    "a wildcard": "*",
+    "a percent escape": "mcp%2eexample.com",
+    "a leading space": " mcp.example.com",
+    "a tab": "mcp.example.com\t",
+    "a dot": ".",
+    "two dots": "..",
+    "empty": "",
+    "two trailing dots": "mcp.example.com..",
+    "an empty label": "mcp..example.com",
+    "a port": "mcp.example.com:443",
+    "the kelvin sign": "K.example",
+    "a non-ascii name": "bücher.example",
+    "a short ipv4 address": "127.1",
+    "a hex ipv4 address": "0x7f.0.0.1",
+    "an ipv4 address with a leading zero": "010.0.0.1",
+    "an ipv4 address in brackets": "[127.0.0.1]",
+    "a scoped ipv6 address": "fe80::1%eth0",
+    "an ipv4-mapped ipv6 address": "::ffff:127.0.0.1",
+    "a bracketed ipv4-mapped ipv6 address": "[::ffff:7f00:1]",
+    "a label starting with a hyphen": "-mcp.example.com",
+    "a hex last label after a dotted address": "127.0.0.0x1",
+    "a hex ipv4 address in one label": "0x7f000001",
+    "a name ending in a hex label": "a.0x1f",
+    "a bare hex prefix": "0x",
+    "a name ending in an upper-case hex label": "mcp.0X1F",
+}
+ENDS_IN_A_NUMBER = ["127.0.0.0x1", "0x7f000001", "a.0x1f", "0x", "mcp.0X1F", "mcp.0x1f."]
+
+
+@pytest.mark.parametrize("name", sorted(NOT_HOSTS))
+def test_a_stack_host_that_is_not_a_host_name_or_ip_address_is_refused(name):
+    with pytest.raises(ValueError, match="must be an ASCII DNS host name or an IP address"):
+        GatewayExpectations(**{**EXPECTED.__dict__, "stack_hosts": frozenset({NOT_HOSTS[name]})})
+
+
+@pytest.mark.parametrize("name", ["0x1f.example.com", "mcp.0x1g", "mcp.example.com1", "10.0.0.5"])
+def test_a_stack_host_whose_last_label_is_not_a_number_is_approved(name):
+    expected = GatewayExpectations(**{**EXPECTED.__dict__, "stack_hosts": frozenset({name})})
+    assert expected.stack_hosts == {name}
+
+
+@pytest.mark.parametrize("host", ENDS_IN_A_NUMBER)
+def test_a_target_host_that_ends_in_a_number_is_refused(host):
+    problems = problems_for_target({"host": f"https://{host}/mcp"}, EXPECTED)
+    assert problems == (
+        f"mcp target 'deploy' is malformed: host {host.lower()!r} must be an ASCII DNS host name or an IP address "
+        "other than an IPv4-mapped IPv6 address; "
+        "a name ending in a number is read as an IPv4 address",
+    )
+
+
+@pytest.mark.parametrize("host", ["167772165", "0xa000005"])
+def test_a_cleartext_target_to_an_integer_ipv4_host_is_refused(host):
+    problems = problems_for_target({"host": f"http://{host}:8080/mcp"}, EXPECTED)
+    assert problems == (
+        f"mcp target 'deploy' is malformed: host {host!r} must be an ASCII DNS host name or an IP address "
+        "other than an IPv4-mapped IPv6 address; "
+        "a name ending in a number is read as an IPv4 address",
+    )
+
+
+def test_stack_hosts_are_normalized_once():
+    expected = GatewayExpectations(**{**EXPECTED.__dict__, "stack_hosts": frozenset({"Stub-Upstream"})})
+    assert expected.stack_hosts == {"stub-upstream"}
+
+
+@pytest.mark.parametrize(
+    ("name", "host"),
+    [("[2001:db8::1]", "https://[2001:DB8:0:0::1]:8443/mcp"), ("2001:db8::1", "https://[2001:db8::1]:8443/mcp")],
+)
+def test_an_ipv6_entry_matches_with_or_without_brackets_in_any_form(name, host):
+    expected = expecting(UpstreamOrigin(name, 8443))
+    assert validate_gateway_config(gateway_config(upstream=host), expected) == ()
+
+
+def test_check_config_refuses_an_upstream_that_is_a_url(owned_files):
+    arguments = ("--no-stack-hosts", "--upstream", "deploy=https://mcp.example.com:443")
+    result = run_check(owned_files, gateway_config(), arguments=arguments)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert (
+        "check-config refused: --upstream SERVICE=HOST:PORT 'deploy=https://mcp.example.com:443' "
+        "must give HOST:PORT, not a URL"
+    ) in result.stderr
+
+
+def test_check_config_refuses_a_service_named_twice(owned_files):
+    arguments = ("--no-stack-hosts", "--upstream", "deploy=127.0.0.1:8080", "--upstream", "deploy=127.0.0.1:9090")
+    result = run_check(owned_files, gateway_config(), arguments=arguments)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "check-config refused: --upstream names service 'deploy' more than once" in result.stderr
+
+
+def test_check_config_no_longer_takes_upstream_host(owned_files):
+    arguments = ("--no-stack-hosts", "--upstream-host", "127.0.0.1")
+    result = run_check(owned_files, gateway_config(), arguments=arguments)
+    assert (result.returncode, result.stdout) == (2, "")
+    assert "unrecognized arguments: --upstream-host" in result.stderr
+
+
+def test_a_stack_host_target_needs_its_upstream_entry():
+    config = gateway_config()
+    config["mcp"]["targets"][0].update(
+        mcp={"host": "https://stub-upstream:8443/mcp"}, policies={"backendTLS": {"root": "/etc/gateway/ca.pem"}}
+    )
     assert validate_gateway_config(config, STACK) == ()
+    assert validate_gateway_config(config, expecting(None, STACK, upstreams={})) == (
+        "gateway-bound service 'deploy' has no --upstream entry; name the one origin "
+        "the custodian may release the service's credential to",
+    )
+
+
+def test_a_catalog_service_needs_no_entry():
+    expected = expecting(None, upstreams={}, effector_services=frozenset({"deploy"}))
+    assert validate_gateway_config(gateway_config(), expected) == ()
+
+
+def test_check_config_refuses_a_target_origin_no_entry_names(owned_files):
+    config = gateway_config(upstream="https://attacker.example/mcp")
+    result = run_check(owned_files, config)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "check-config refused: gateway-bound service 'deploy' targets 'attacker.example:443'" in result.stderr
+    result = run_check(owned_files, config, arguments=("--no-stack-hosts", "--upstream", "deploy=attacker.example:443"))
+    assert (result.returncode, result.stdout.strip()) == (0, "ok"), result.stderr
+
+
+@pytest.mark.parametrize("name", ["mcp_server", "stub_upstream.internal"])
+@pytest.mark.parametrize("stack", [True, False])
+def test_check_config_approves_a_host_with_an_underscore_as_stack_host_and_entry(owned_files, stack, name):
+    config = gateway_config(upstream=f"https://{name}:8443/mcp")
+    config["mcp"]["targets"][0]["policies"] = {"backendTLS": {"root": "/etc/gateway/ca.pem"}}
+    stack_arguments = ("--stack-host", name) if stack else ("--no-stack-hosts",)
+    result = run_check(owned_files, config, arguments=(*stack_arguments, "--upstream", f"deploy={name}:8443"))
+    assert (result.returncode, result.stdout.strip()) == (0, "ok"), result.stderr
 
 
 def test_check_config_refuses_a_stack_host_target_without_a_backend_root(owned_files):
     config = gateway_config(upstream="https://stub-upstream:8443/mcp")
-    result = run_check(owned_files, config, arguments=("--stack-host", "stub-upstream"))
+    arguments = ("--stack-host", "stub-upstream", "--upstream", "deploy=stub-upstream:8443")
+    result = run_check(owned_files, config, arguments=arguments)
     assert result.returncode == 1
     assert f"check-config refused: {STACK_HOST_PROBLEM}" in result.stderr
     config["mcp"]["targets"][0]["policies"] = {"backendTLS": {"root": "/etc/gateway/ca.pem"}}
-    result = run_check(owned_files, config, arguments=("--stack-host", "stub-upstream"))
+    result = run_check(owned_files, config, arguments=arguments)
     assert (result.returncode, result.stdout.strip()) == (0, "ok"), result.stderr
 
 
@@ -1176,6 +1630,8 @@ def test_malformed_documents_are_refused(document):
         {"services": frozenset()},
         {"credential_headers": frozenset({"bad header"})},
         {"stack_hosts": frozenset({""})},
+        {"upstreams": {"": UpstreamOrigin("127.0.0.1", 8080)}},
+        {"upstreams": {"deploy": "127.0.0.1:8080"}},
     ],
 )
 def test_expectations_are_validated(options):
@@ -1208,7 +1664,9 @@ def owned_files():
 ROUTE = {"service": "deploy", "name": "deploy_service", "tool": "deploy.service", "resource": "env/a"}
 
 
-def run_check(owned_files, config_document, routes=(ROUTE,), arguments=("--no-stack-hosts",)):
+def run_check(
+    owned_files, config_document, routes=(ROUTE,), arguments=("--no-stack-hosts", "--upstream", "deploy=127.0.0.1:8080")
+):
     routes = owned_files("routes.json", {"routes": list(routes)})
     bindings = owned_files(
         "bindings.json",
@@ -1260,6 +1718,110 @@ def test_check_config_refuses_and_lists_problems(owned_files):
     result = run_check(owned_files, config)
     assert result.returncode == 1
     assert "failClosed" in result.stderr
+
+
+HOSTILE_NAMES = {
+    "ansi": "\x1b[2J\x1b[32mcheck-config ok",
+    "newline": "a\ncheck-config refused: fake",
+    "carriage return": "a\rb",
+    "bidi": "‮evil",
+    "nul": "a\x00b",
+}
+NAME_PLACES = {
+    "mcp key": lambda config, name: config["mcp"].update({name: 1}),
+    "target key": lambda config, name: config["mcp"]["targets"][0].update({name: 1}),
+    "target name": lambda config, name: config["mcp"]["targets"].append(
+        {"name": name, "mcp": {"host": "http://127.0.0.1:9/mcp"}}
+    ),
+    "credential header path": lambda config, name: config["mcp"].update({name: "X-Api-Key"}),
+    "decide allowlist": lambda config, name: processors(config)[DECIDE]["requestHeaders"]["allowed"].append(name),
+    "removed chain header": lambda config, name: config["mcp"]["policies"]["requestHeaderModifier"]["remove"].append(
+        f"x-bailiff-{name}"
+    ),
+}
+
+
+@pytest.mark.parametrize("place", sorted(NAME_PLACES))
+@pytest.mark.parametrize("name", sorted(HOSTILE_NAMES))
+def test_names_from_the_config_are_printed_escaped(place, name):
+    problems = problems_after(lambda config: NAME_PLACES[place](config, HOSTILE_NAMES[name]))
+    assert problems
+    assert all(problem.isprintable() for problem in problems), problems
+
+
+def test_a_flood_of_unknown_keys_lists_only_the_first_few():
+    keys = {f"k{index:05d}": 0 for index in range(50_000)}
+    problems = problems_after(lambda config: config["mcp"].update(keys))
+    listed = ", ".join(repr(f"k{index:05d}") for index in range(10))
+    assert problems == (f"mcp has keys check-config does not validate: {listed} and 49990 more",)
+
+
+def test_check_config_prints_a_bounded_number_of_problems(owned_files):
+    config = gateway_config()
+    config["mcp"]["targets"].extend({"name": f"t{index}"} for index in range(10_000))
+    result = run_check(owned_files, config)
+    lines = result.stderr.splitlines()
+    assert (result.returncode, len(lines)) == (1, 51), result.stderr[-500:]
+    assert lines[-1] == "check-config refused: and 9950 more problems"
+
+
+MAX_REFUSAL_CHARS = 4096
+
+
+@pytest.mark.parametrize("place", sorted(NAME_PLACES))
+def test_a_name_near_the_config_size_cap_prints_a_bounded_refusal(owned_files, place):
+    config = gateway_config()
+    name = "a" * (MAX_CONFIG_BYTES - len(json.dumps(config)) - 100)
+    NAME_PLACES[place](config, name)
+    assert MAX_CONFIG_BYTES - 200 < len(json.dumps(config)) <= MAX_CONFIG_BYTES
+    result = run_check(owned_files, config)
+    assert result.returncode == 1
+    assert "larger than" not in result.stderr
+    assert len(result.stderr) < MAX_REFUSAL_CHARS, result.stderr[:500]
+
+
+def test_a_duplicate_key_near_the_config_size_cap_prints_a_bounded_refusal(owned_files):
+    key = "a" * (MAX_CONFIG_BYTES // 2 - 100)
+    result = run_check(owned_files, f'{{"{key}": 1, "{key}": 2}}')
+    assert result.returncode == 1
+    assert "duplicate key 'aaa" in result.stderr
+    assert result.stderr.rstrip().endswith("...")
+    assert len(result.stderr) < MAX_REFUSAL_CHARS, result.stderr[:500]
+
+
+@pytest.mark.parametrize("depth", [1_000, 9_998, 100_000])
+def test_check_config_refuses_deeply_nested_arrays_in_one_line(owned_files, depth):
+    text = json.dumps(gateway_config()).replace('"mcp": {', f'"mcp": {{"nested": {"[" * depth}{"]" * depth}, ', 1)
+    result = run_check(owned_files, text)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "Traceback" not in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr[-500:]
+    assert result.stderr.startswith("check-config refused: ")
+
+
+def test_credential_headers_are_found_in_config_order():
+    def change(config):
+        config["mcp"].update({"a": [{"b": "X-Api-Key"}, "x-api-key"], "c": {"X-Api-Key": 1}})
+
+    problems = [problem for problem in problems_after(change) if problem.startswith("credential header")]
+    assert problems == [
+        "credential header 'X-Api-Key' appears in the gateway config at '$.mcp.a[0].b'",
+        "credential header 'X-Api-Key' appears in the gateway config at '$.mcp.a[1]'",
+        "credential header 'X-Api-Key' appears in the gateway config at '$.mcp.c'",
+    ]
+
+
+def test_a_long_key_is_printed_cut_to_128_characters_and_an_ellipsis():
+    key = "k" * 200
+    problems = problems_after(lambda config: config["mcp"].update({key: 0}))
+    assert problems == (f"mcp has keys check-config does not validate: {repr(key)[:128]}...",)
+
+
+def test_a_flood_of_allowlisted_headers_lists_only_the_first_few():
+    names = [f"h{index:05d}" for index in range(50_000)]
+    problems = problems_after(lambda config: processors(config)[DECIDE]["requestHeaders"]["allowed"].extend(names))
+    listed = ", ".join(repr(f"h{index:05d}") for index in range(10))
+    assert problems == (f"the decide processor allowlist forwards headers it must not see: {listed} and 49990 more",)
 
 
 @pytest.mark.parametrize("text", ["{", '{"mcp": {}, "mcp": {}}', '{"mcp": NaN}'])

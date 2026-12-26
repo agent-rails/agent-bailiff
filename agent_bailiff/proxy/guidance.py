@@ -25,7 +25,9 @@ TASK_EXPIRED = (
 NO_TASK = "no_task: no task has been issued to this agent and nothing was sent; stop and ask the user to issue one"
 OUTCOME_UNKNOWN = (
     "the call was sent but its outcome is unknown, so it may have taken effect; "
-    "do not retry it; check the target's state or tell the user"
+    "do not retry it; check the target's state or tell the user; "
+    "a repeat restart of the same Deployment within the restart interval is refused, "
+    "and that refusal may mean the first restart landed"
 )
 GATEWAY_UNAVAILABLE = (
     "gateway_unavailable: the gateway did not answer and the call was not sent; "

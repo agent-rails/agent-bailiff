@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from agent_warrant.identity import encode_public_key
 from agent_warrant.scope import entry_covers
+from agentgateway_expectations import upstream_origin
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -45,6 +46,7 @@ from agent_bailiff.custodian.store import CredentialStore
 from agent_bailiff.docket.client import DocketError
 from agent_bailiff.keys import load_signing_key
 from agent_bailiff.routes import ToolRoutes
+from agent_bailiff.upstream_probe import UpstreamProbeFailed
 
 
 def test_a_probe_that_returns_ok_is_allowed():
@@ -302,6 +304,8 @@ def test_the_quickstart_gateway_config_passes_check_config(name):
         redactor_socket=b.SOCKETS["redactor"],
         services=frozenset({upstream.target}),
         credential_headers=frozenset({upstream.credential_header}),
+        stack_hosts=b.UPSTREAM_HOSTS,
+        upstreams={upstream.service: upstream_origin(upstream.url)},
     )
     assert validate_gateway_config(b.gateway_document(upstream), expected) == ()
 
@@ -332,13 +336,73 @@ def test_init_gateway_creates_keeps_and_updates_the_config(tmp_path, monkeypatch
     monkeypatch.setattr(b, "GATEWAY_CA", tmp_path / "ca.pem")
     monkeypatch.setattr(b, "GATEWAY_CONFIG", tmp_path / "gateway.json")
     monkeypatch.setattr(b, "UPSTREAM_FILE", b.QUICKSTART_UPSTREAMS / "stub.json")
+    monkeypatch.setattr(b, "UPSTREAM_ENTRY", "stub=stub-upstream:8443")
     assert b.init_gateway() == "created"
     assert (tmp_path / "gateway.json").stat().st_mode & 0o777 == 0o644
     assert b.init_gateway() == "kept"
     monkeypatch.setattr(b, "UPSTREAM_FILE", GITEA_UPSTREAM)
+    monkeypatch.setattr(b, "UPSTREAM_ENTRY", "gitea=gitea-mcp-tls:8443")
     assert b.init_gateway() == "updated"
     written = json.loads((tmp_path / "gateway.json").read_text())
     assert written["mcp"]["targets"][0]["mcp"]["host"] == "https://gitea-mcp-tls:8443/mcp"
+
+
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        (None, "BAILIFF_UPSTREAM_ENTRY must name the gateway-check --upstream entry"),
+        ("stub=stub-upstream:8443", "gateway-check --upstream is stub=stub-upstream:8443, but "),
+        ("gitea=stub-upstream:8443", "gateway-check --upstream is gitea=stub-upstream:8443, but "),
+        ("gitea=gitea-mcp-tls:443", "BAILIFF_UPSTREAM_SERVICE=gitea and BAILIFF_UPSTREAM_ORIGIN=gitea-mcp-tls:8443"),
+        ("gitea=https://gitea-mcp-tls:8443", "BAILIFF_UPSTREAM_ENTRY: --upstream SERVICE=HOST:PORT"),
+    ],
+)
+def test_init_gateway_refuses_an_upstream_entry_that_does_not_match_the_upstream_file(
+    tmp_path, monkeypatch, entry, problem
+):
+    monkeypatch.setattr(b, "GATEWAY_CONFIG", tmp_path / "gateway.json")
+    monkeypatch.setattr(b, "UPSTREAM_FILE", GITEA_UPSTREAM)
+    monkeypatch.setattr(b, "UPSTREAM_ENTRY", entry)
+    with pytest.raises(b.BootstrapError, match=re.escape(problem)):
+        b.init_gateway()
+    assert not (tmp_path / "gateway.json").exists()
+
+
+def test_init_gateway_accepts_the_upstream_origin_in_any_canonical_form(tmp_path, monkeypatch):
+    (tmp_path / "install.pem").write_bytes(pem(issue_certificate("quickstart install ca")[0]))
+    monkeypatch.setattr(b, "INSTALL_CA", tmp_path / "install.pem")
+    monkeypatch.setattr(b, "GATEWAY_CA", tmp_path / "ca.pem")
+    monkeypatch.setattr(b, "GATEWAY_CONFIG", tmp_path / "gateway.json")
+    monkeypatch.setattr(b, "UPSTREAM_FILE", GITEA_UPSTREAM)
+    monkeypatch.setattr(b, "UPSTREAM_ENTRY", "gitea=GITEA-MCP-TLS.:8443")
+    assert b.init_gateway() == "created"
+
+
+def test_the_upstream_check_probes_the_upstream_url_with_the_install_ca_and_its_routes(monkeypatch):
+    probes = []
+    monkeypatch.setattr(b, "UPSTREAM_FILE", GITEA_UPSTREAM)
+    monkeypatch.setattr(b, "probe_upstream", lambda *arguments: probes.append((*arguments, time.monotonic())))
+    assert b.main(["upstream"]) == 0
+    upstream = b.load_upstream(GITEA_UPSTREAM)
+    [(url, cafile, routes, service, deadline, now)] = probes
+    assert (url, cafile, service) == (upstream.url, str(b.INSTALL_CA), upstream.service)
+    assert {route.name for route in routes} == {route["name"] for route in upstream.routes}
+    assert now < deadline <= now + b.UPSTREAM_CHECK_SECONDS
+
+
+def test_a_failed_upstream_check_refuses_with_the_escaped_problems(monkeypatch, capsys):
+    def fail(*_):
+        raise UpstreamProbeFailed("annotation_mismatch", ("tool 'issue_read' argument 'owner' lacks x-mcp-header",))
+
+    monkeypatch.setattr(b, "UPSTREAM_FILE", GITEA_UPSTREAM)
+    monkeypatch.setattr(b, "probe_upstream", fail)
+    assert b.main(["upstream"]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == (
+        "bootstrap upstream refused: https://gitea-mcp-tls:8443/mcp failed the 2026-07-28 tools/list check: "
+        "annotation_mismatch; tool 'issue_read' argument 'owner' lacks x-mcp-header\n"
+    )
 
 
 @pytest.mark.parametrize(
@@ -357,6 +421,7 @@ def test_an_upstream_url_is_https(tmp_path, url):
         ({"service": ""}, "service must be a non-empty ASCII printable string"),
         ({"credential_id": "gitea token"}, "credential_id must be a non-empty ASCII printable string"),
         ({"target": 7}, "target must be a non-empty ASCII printable string"),
+        ({"target": "other"}, "target must equal service"),
         ({"service": "k8s"}, r"k8s\.\* tools are routed only from their catalog"),
         ({"url": "http://mcp-server:8080/mcp"}, "url must be https://<host>"),
         ({"url": "http://mcp.example.com:8080/mcp"}, "url must be https://<host>"),
@@ -368,6 +433,7 @@ def test_an_upstream_url_is_https(tmp_path, url):
         ({"url": "https://user:secret@mcp.example.com/mcp"}, "no credentials, query or fragment"),
         ({"url": "https://mcp.example.com/mcp?key=1"}, "no credentials, query or fragment"),
         ({"url": "https://mcp.example.com:99999/mcp"}, "url Port out of range"),
+        ({"url": "https://mcp.example.com:0/mcp"}, "url port must be from 1 to 65535"),
         ({"url": "http://localhost:15000/"}, "must not name the stack's own localhost"),
         ({"url": "http://gateway:8080/mcp"}, "must not name the stack's own gateway"),
         ({"url": "http://custodian:8080/mcp"}, "must not name the stack's own custodian"),
@@ -610,6 +676,7 @@ def test_init_gateway_writes_keeps_and_removes_the_ca(tmp_path, monkeypatch):
     monkeypatch.setattr(b, "GATEWAY_CONFIG", tmp_path / "gateway.json")
     monkeypatch.setattr(b, "GATEWAY_CA", tmp_path / "ca.pem")
     monkeypatch.setattr(b, "UPSTREAM_FILE", write_ca(upstreams, pem(ca)))
+    monkeypatch.setattr(b, "UPSTREAM_ENTRY", "gitea=mcp.example.com:443")
     assert b.init_gateway() == "created"
     assert (tmp_path / "ca.pem").read_bytes() == pem(ca)
     assert (tmp_path / "ca.pem").stat().st_mode & 0o777 == 0o644
@@ -634,6 +701,7 @@ def test_ca_file_install_is_read_only_when_the_gateway_config_is_written(tmp_pat
     monkeypatch.setattr(b, "GATEWAY_CONFIG", tmp_path / "gateway.json")
     monkeypatch.setattr(b, "GATEWAY_CA", tmp_path / "ca.pem")
     monkeypatch.setattr(b, "UPSTREAM_FILE", b.QUICKSTART_UPSTREAMS / "stub.json")
+    monkeypatch.setattr(b, "UPSTREAM_ENTRY", "stub=stub-upstream:8443")
     with pytest.raises(b.BootstrapError, match="cannot open .*absent.pem"):
         b.init_gateway()
     assert not (tmp_path / "gateway.json").exists()
@@ -1920,7 +1988,7 @@ def test_credential_put_refuses_a_check_made_under_another_upstream(pair, tmp_pa
     b.export_credential(STORED)
     b.write_handoff("started", "")
     b.hand_off(
-        b.load_upstream(write_upstream(tmp_path, target="elsewhere")),
+        b.load_upstream(write_upstream(tmp_path, credential_id="elsewhere")),
         "created",
         MINTED,
         fingerprint(MINTED),
@@ -1936,7 +2004,7 @@ def test_credential_put_reports_a_kept_check_under_another_upstream_unsaved(pair
     b.export_credential(STORED)
     b.write_handoff("started", "")
     b.hand_off(
-        b.load_upstream(write_upstream(tmp_path, target="elsewhere")),
+        b.load_upstream(write_upstream(tmp_path, credential_id="elsewhere")),
         "kept",
         STORED,
         fingerprint(STORED),
@@ -2000,7 +2068,6 @@ def test_a_kept_credential_checked_under_another_policy_retires_nothing(pair, gi
     "changes",
     [
         {"credential_id": "another-token"},
-        {"target": "elsewhere"},
         {"binding_resource": "gitea/repos/other/*"},
         {"max_repos": 5},
         {"check_timeout_seconds": 3},
@@ -2085,7 +2152,7 @@ def test_a_malformed_fingerprint_under_another_policy_is_never_copied_into_a_rep
     b.export_credential(STORED)
     b.write_handoff("started", "")
     b.hand_off(
-        b.load_upstream(write_upstream(tmp_path, target="elsewhere")), "created", MINTED, MINTED, b.PendingMint()
+        b.load_upstream(write_upstream(tmp_path, credential_id="elsewhere")), "created", MINTED, MINTED, b.PendingMint()
     )
     with pytest.raises(b.BootstrapError, match="under another upstream policy, so nothing is stored"):
         b.store_handed_off(b.load_upstream(GITEA_UPSTREAM), STORED)

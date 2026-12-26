@@ -36,15 +36,21 @@ Contents:
 | D20 | [Credential echo redaction at the custodian](#d20-credential-echo-redaction-at-the-custodian) |
 | D21 | [Scopes pair tools with resources](#d21-scopes-pair-tools-with-resources) |
 | D22 | [Credential checks at provisioning](#d22-credential-checks-at-provisioning) |
-| D23 | [Python images raise libzstd1, OpenSSL and glibc to a floor](#d23-python-images-raise-libzstd1-openssl-and-glibc-to-a-floor) |
+| D23 | [Python images raise libzstd1, OpenSSL, glibc and shadow to a floor](#d23-python-images-raise-libzstd1-openssl-glibc-and-shadow-to-a-floor) |
 | D24 | [Channel authentication on the single host](#d24-channel-authentication-on-the-single-host) |
 | D25 | [Provider privilege check before a credential is stored](#d25-provider-privilege-check-before-a-credential-is-stored) |
 | D26 | [A bounded wait on the credential store](#d26-a-bounded-wait-on-the-credential-store) |
 | D27 | [Response admission: claim, then size, then slot](#d27-response-admission-claim-then-size-then-slot) |
 | D28 | [Echoes outside the result, and streams past the in-flight window](#d28-echoes-outside-the-result-and-streams-past-the-in-flight-window) |
 | D29 | [Scan call results in worker processes](#d29-scan-call-results-in-worker-processes) |
-| D30 | [One result per scan worker, under a seccomp allowlist](#d30-one-result-per-scan-worker-under-a-seccomp-allowlist) |
-| D30, amendment: zygote | [Scan workers forked from a zygote](#d30-amendment-zygote) |
+| D30 | [Speak only MCP 2026-07-28 at the gateway](#d30-speak-only-mcp-2026-07-28-at-the-gateway) |
+| D31 | [Refuse releases of a credential an upstream reflected](#d31-refuse-releases-of-a-credential-an-upstream-reflected) |
+| D32 | [Per-tenant response admission and in-flight byte share](#d32-per-tenant-response-admission-and-in-flight-byte-share) |
+| D33 | [Refuse a repeat restart in the release webhook](#d33-refuse-a-repeat-restart-in-the-release-webhook) |
+| D34 | [Bind each gateway-bound service to one upstream origin](#d34-bind-each-gateway-bound-service-to-one-upstream-origin) |
+| D35 | [Withhold upstream error text and side messages at the gateway](#d35-withhold-upstream-error-text-and-side-messages-at-the-gateway) |
+| D36 | [One result per scan worker, under a seccomp allowlist](#d36-one-result-per-scan-worker-under-a-seccomp-allowlist) |
+| D36, amendment: zygote | [Scan workers forked from a zygote](#d36-amendment-zygote) |
 
 ## Credits
 
@@ -177,9 +183,46 @@ With suspension checked only at decide, a clearance issued just before a suspens
 
 Runtime dependencies are pinned exactly. CI installs only from a hash lock. The agentgateway proto and release binary are fetched at a pinned commit and version and checked by sha256, not vendored.
 
+Every pinned image, checksum-pinned download and npm package has an entry in `.github/upstream-signers.toml`, which names the signer its upstream release pipeline uses or marks it unsigned. The `pins` workflow runs `scripts/verify_provenance.py` from the merge commit's first parent:
+
+- Pull requests: each changed signed pin is checked with cosign against the signer named in the base policy (`--mode pr`). A changed unsigned image is probed and fails if upstream now signs it; a new image may enter as unsigned this way without a base entry. Any other changed pin missing from the base or head policy fails.
+- Weekly: every pin must have an entry, and up to five unsigned image pins, rotating by week, are probed for a new signature (`--mode weekly`). Unchanged signed pins are not re-verified: the digest cannot change, and a keyless signature has no revocation list to check.
+- Manual dispatch: every pin must have an entry, and every signed pin is verified (`--mode all`).
+
+Upstream signers, as of the date each was checked:
+
+| Upstream | Kind | Signer or reason unsigned | Checked (UTC) | Revisit when |
+| --- | --- | --- | --- | --- |
+| `ghcr.io/agentgateway/agentgateway` | image | `agentgateway/agentgateway` `release.yml` at the tag, GitHub Actions issuer | 2026-12-16 | upstream renames its release workflow |
+| `ghcr.io/github/github-mcp-server` | image | `github/github-mcp-server` `docker-publish.yml` at the tag, GitHub Actions issuer | 2026-12-16 | upstream renames its publish workflow |
+| `registry.k8s.io/pause` | image | `krel-trust@k8s-releng-prod.iam.gserviceaccount.com`, Google issuer | 2026-12-16 | Kubernetes release signing changes |
+| `dl.k8s.io/release` | blob | `krel-staging@k8s-releng-prod.iam.gserviceaccount.com`, Google issuer, `.sig` and `.cert` | 2026-12-16 | upstream publishes a bundle, or cosign drops `--signature`/`--certificate` |
+| `github.com/aquasecurity/trivy/releases/download` | blob | `aquasecurity/trivy` `reusable-release.yaml` at the tag, GitHub Actions issuer, `.sigstore.json` | 2026-12-16 | upstream renames its release workflow |
+| `github.com/sigstore/cosign/releases/download` | blob | `keyless@projectsigstore.iam.gserviceaccount.com`, Google issuer, `.sigstore.json` | 2026-12-17 | cosign release signing changes |
+| `docker.io/library/python` | image | Docker Official Image; no cosign signature, only unsigned build provenance | 2026-12-16 | the weekly probe finds a signature |
+| `docker.io/library/node` | image | Docker Official Image; no cosign signature, only unsigned build provenance | 2026-12-16 | the weekly probe finds a signature |
+| `docker.io/library/busybox` | image | Docker Official Image; no cosign signature, only unsigned build provenance | 2026-12-16 | the weekly probe finds a signature |
+| `docker.io/gitea/gitea` | image | no cosign signature published | 2026-12-16 | the weekly probe finds a signature |
+| `docker.gitea.com/gitea-mcp-server` | image | no cosign signature published | 2026-12-16 | the weekly probe finds a signature |
+| `docker.io/jaegertracing/jaeger` | image | no cosign signature published | 2026-12-16 | the weekly probe finds a signature |
+| `github.com/agentgateway/agentgateway/releases/download` | blob | release binaries carry no signature or attestation; the signed image holds a different build | 2026-12-16 | upstream attests its release binaries |
+| `@anthropic-ai/claude-code`, `@anthropic-ai/claude-code-darwin-arm64`, `@anthropic-ai/claude-code-darwin-x64`, `@anthropic-ai/claude-code-linux-arm64`, `@anthropic-ai/claude-code-linux-arm64-musl`, `@anthropic-ai/claude-code-linux-x64`, `@anthropic-ai/claude-code-linux-x64-musl`, `@anthropic-ai/claude-code-win32-arm64`, `@anthropic-ai/claude-code-win32-x64` | npm | registry signatures only, no publisher provenance (`dist.attestations` is null) | 2026-12-16 | the registry lists attestations for a published version |
+
+Identities were recorded as first observed, so a wrong one stays wrong until reviewed. Unsigned pins are trusted by digest and tag match only.
+
+A new signed upstream, and a new unsigned download or npm package, needs a policy-first pull request: add the entry alone, merge it, then add the pin. A new unsigned image can be added with its pin, because the pull request probes it.
+
+The owner bypasses the required check (break-glass) when:
+
+- upstream renames its signing workflow or identity, until a policy-first pull request records the new one;
+- a signed image or download becomes unsigned, or a signed pin is dropped from the policy;
+- a revert restores a digest whose `.sig` upstream has since deleted.
+
+A weekly probe that hits a transient registry error reads as "no signature found" (cosign exit 10), so an image that starts signing can go unnoticed until the rotation next reaches it.
+
 ### Why
 
-Supply-chain integrity, and no copied gateway code.
+Supply-chain integrity, and no copied gateway code. A digest proves the bytes did not change after review; the signer check proves the digest was signed by the identity recorded for that upstream (its release workflow at the tag, or its signing service account). It is not build provenance.
 
 ## D13. A Bailiff-owned effector for infrastructure operations
 
@@ -301,6 +344,8 @@ A result with no matching entry, a size over 2 MiB, unreadable JSON or a redacte
 
 check-config requires the processor order decide, custodian, redactor, refusal guard, and `requestTimeout`, `backendRequestTimeout` and any `responseIdleTimeout` of at most 120 s.
 
+Since D31 the first echo also trips the credential's echo breaker, and the custodian refuses its later releases until a different secret is stored.
+
 ### Why
 
 An upstream can return the credential it received, and the result goes to the agent. Only the custodian holds the plaintext, and the gateway's response hook is the one place the result passes before any caller sees it.
@@ -309,7 +354,7 @@ Redacting keeps a result whose effect already happened; refusing it would hide t
 
 Redaction is best-effort suppression of the listed literal forms, not a containment boundary: a hex dump, re-wrapped base64, Unicode lookalikes and a value split across strings are not found. The control is short-lived, target-bound credentials; effector releases and short-lived upstream credentials remove the asset instead of the echo and stay preferred where a target supports them.
 
-JSON-RPC error text and event-stream side messages skip the response hook in agentgateway v1.8.1; see [THREAT_MODEL.md](THREAT_MODEL.md).
+JSON-RPC error text and event-stream side messages skip the response hook in agentgateway v1.8.1. The gateway's response transformation withholds both before any client sees them, but the redactor never scans them (D35).
 
 ## D21. Scopes pair tools with resources
 
@@ -361,23 +406,27 @@ Binding the exception into the encryption context means a write to the store fil
 
 Tokens of other schemes stay opaque: the redactor knows no structure in them, so a short field inside a longer token is neither matched nor checked. See [UPGRADE.md](UPGRADE.md) for stores written by an earlier release.
 
-## D23. Python images raise libzstd1, OpenSSL and glibc to a floor
+## D23. Python images raise libzstd1, OpenSSL, glibc and shadow to a floor
 
 ### Decision
 
-Every python image stage first runs `apt-get install --only-upgrade` for `libzstd1`, `libssl3t64`, `openssl`, `openssl-provider-legacy`, `libc6` and `libc-bin`, and fails the build unless `libzstd1` is at least `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), each OpenSSL package is at least `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709) and each glibc package is at least `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1). It then runs `apt-get dist-clean` as the base does.
+The floors live in one table, `deploy/debian/floors.txt`: one row per package with its floor, the advisories it fixes and a recheck date. Every python image stage first runs `deploy/debian/upgrade.sh` on that table, which runs `apt-get install --only-upgrade` for every package in it and fails the build unless each is at least its floor: `libzstd1` at `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), `libssl3t64`, `openssl` and `openssl-provider-legacy` at `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709), `libc6` and `libc-bin` at `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1), and `login.defs` and `passwd` at `1:4.17.5-0+deb13u1` (CVE-2026-150246, DSA-6714-1). It then runs `apt-get dist-clean` as the base does.
 
-A test requires the step directly after each python `FROM`, and the image scan reads the installed versions in each built image and fails below a floor.
+A test requires the step directly after each python `FROM` and refuses a floor written into an image file. The image scan copies `/var/lib/dpkg/status` out of each built image without running it, reads each package in the table from that file with the runner's `dpkg-query`, and fails below a floor, on a package that is missing or not fully installed, or when the file is a link. The image still writes that file itself, as it does for trivy; the control on what an image file may do is code-owner review of `**/Dockerfile*`, and of `/deploy/debian/` for the table.
+
+A test fails once a row's recheck date has passed or is more than 31 days away, the same window as `.trivyignore.yaml`. At the recheck, retire the row if the rule below holds, and otherwise move the date.
 
 No image carries a JAR today. The scan runs with `--skip-java-db-update`, which makes trivy fail if one appears; then add the Java DB download to the database job (about 1 GB per cache entry, measured in run 45931977588).
 
-The step upgrades only packages the image scan flags at HIGH or above; other pending Debian security updates in the base (for example `passwd` and `login.defs` as of 2026-12-06) are left to the base image.
+The step upgrades only packages the image scan flags at HIGH or above; other pending Debian security updates in the base are left to the base image.
 
 Remove a package from the step once every python stage pins a base digest whose installed version of it is at or above its floor, checked in the built image.
 
+The `purls` in a `.trivyignore.yaml` entry do not narrow it for a finding without a PURL: trivy 0.76.2 matches such a finding regardless of `purls` (`pkg/result/ignore.go` lines 118 to 120), so only the literal path scopes it, and on 2026-12-17 every Go finding in the live-run image's kubectl carries a PURL.
+
 ### Why
 
-The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. On 2026-12-09 the tag still resolves to that digest, which ships glibc `2.41-12+deb13u5`. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
+The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. On 2026-12-09 the tag still resolves to that digest, which ships glibc `2.41-12+deb13u5`. On 2026-12-17 it still does, and ships `login.defs` and `passwd` `1:4.17.4-2`. On 2026-12-23 the tag moved to `8ecf205d`, which ships every floor version on amd64 and arm64 (checked with `dpkg-query` on 2026-12-26); retiring the floors is a separate change. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
 
 It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway` binaries carry their own zstd, which this does not change.
 
@@ -556,7 +605,7 @@ Results beyond the 16 slots are shed after the upstream acted; each has already 
 
 ### Not goals
 
-- Fairness between tenants. Admission is one budget of 16 for all tenants, so one tenant's slow scans can shed another tenant's results. A per-tenant share was planned and dropped: in the planning bench of 2026-11-29, with real scans, the noisy tenant never held more than one slot at a time, so the share did not bind, and the victim's refusals came from gRPC's concurrent-call limit before the handler ran. A bench through agentgateway on 2026-12-02 timed each stage of a call ([AGENTGATEWAY.md](AGENTGATEWAY.md#credential-echo-redaction)): as deployed, the victim's delay lay between the upstream writing its answer and the redactor's handler starting, the last mark recorded for each lost victim call was the upstream's write, and the handler's 16-slot limit shed nothing, so a share of 4 or more of those slots would not have bound. Where the results were lost was not traced. With the relay bypassed the noisy tenant filled all 16 slots in one of three runs, so a per-tenant share is not ruled out there; it stays open on #150.
+- Fairness between tenants, superseded by D32. A per-tenant share was first planned and dropped: in the planning bench of 2026-11-29, with real scans, the noisy tenant never held more than one slot at a time, so the share did not bind, and the victim's refusals came from gRPC's concurrent-call limit before the handler ran. A bench through agentgateway on 2026-12-02 timed each stage of a call ([AGENTGATEWAY.md](AGENTGATEWAY.md#credential-echo-redaction)): as deployed, the victim's delay lay between the upstream writing its answer and the redactor's handler starting, the last mark recorded for each lost victim call was the upstream's write, and the handler's 16-slot limit shed nothing, so a share of 4 or more of those slots would not have bound. Where the results were lost was not traced. With the relay bypassed the noisy tenant filled all 16 slots in one of three runs, so a per-tenant share was not ruled out there. Later arms whose noisy results stall or crash the scan worker showed one tenant's results shedding another's at the 16 places (D32), which adds the share.
 - A docket record for a shed or abandoned result. The entry is freed, the shed and abandon counts are logged at most once every 10 seconds, and the docket gets no entry naming the operation. The client reports `OutcomeUnknown`.
 - A docket record for every unmatched result. The record is best-effort: a result refused while 4 records are being written leaves no entry naming its operation, and because a clean result writes no entry either, the docket cannot show which released calls were refused this way. The count line and the client's `OutcomeUnknown` are the only traces.
 - Bounding a hung docket sink. A refusal's append runs on the calling thread before the refusal returns. A sink that does not answer holds up to 4 unmatched records, up to 32 input `response_oversize` records, which are appended before admission, and every scan-path refusal, and with them the scan workers. The docket client's timeout (5 seconds by default) applies to each blocking socket call and is not a deadline for an append: an append connects, sends and reads in a loop, fetches the head first when it has none and again after a chain refusal, and waits for one client lock with no timeout. A sink that keeps answering slowly, and the queue on the lock, therefore have no overall bound.
@@ -575,7 +624,7 @@ agent-bailiff does not enforce that agents reach the gateway only through the ba
 - The client and the proxy report a JSON-RPC error as `OutcomeUnknown` without its text and skip stream messages for other ids.
 - A result that arrives after `inflight_ttl` is refused as `response_unmatched` and, within the limit in D27, recorded under decide's entry when the clearance verifies.
 
-A client that reaches the gateway directly, the agent's own uid included, can still read a credential that an upstream echoes in JSON-RPC error text or in an event-stream side message. An upstream can still act on a call whose result is later refused. Both are listed in [THREAT_MODEL.md](THREAT_MODEL.md#residual-risks).
+Revised 2026-12-26: a client that reaches the gateway directly, the agent's own uid included, no longer gets JSON-RPC error text or event-stream side messages; the gateway's response transformation withholds both (D35). An upstream can still act on a call whose result is later refused ([THREAT_MODEL.md](THREAT_MODEL.md#residual-risks)).
 
 ### Why
 
@@ -591,7 +640,7 @@ The control against an upstream that echoes its credential stays a short-lived, 
 
 ### Revisit when
 
-agentgateway ships response processing for errors and side messages (#177); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
+agentgateway ships response processing for errors and side messages (#370); it adds a listener or a deadline that can enforce either boundary; or a deployment runs the proxy under a uid the agent cannot use.
 
 ### Rejected
 
@@ -603,7 +652,7 @@ Client certificates on the agent listener today (the agent holds the key); a cus
 
 The custodian no longer parses a call result in its own interpreter unless an echo is in one of its keys. `response_workers` (default 4, at most 16) exec'd worker processes strict-parse each result and return its keys and strings joined by NUL; the custodian searches those bytes for the released credential's forms (D20). Only on a match does it ask the same worker to locate the result's strings of at least 12 characters, check that table and replace the strings that hold an echo in the upstream's bytes (see Locate on an echo below). The forms never leave the custodian. A worker failure refuses the result as `response_internal_error` by the deadline; the failed worker is killed and the next result to take its slot starts a new one, so the failing call does not hold an admission slot for a restart. In the custodian each result has one 5 s deadline that covers the wait for a worker, any replacement start, the scan and any locate request; a result with less than 300 ms left starts no replacement and is refused. The deadline is soft: the child's spawn and the kill and reap of a failed child are not timed, measured at most 18 ms late on one host. Workers start with an empty environment, `cwd` `/`, no inherited descriptors, a 5 s deadline per result, and on Linux a 256 MiB address-space cap and `oom_score_adj` 1000; each scans a probe result before it takes one. [AGENTGATEWAY.md](AGENTGATEWAY.md#scan-worker-processes) has the operating details, upgrade and rollback.
 
-Workers share the custodian's trust domain: same uid, so a parser exploit can open the key file and the credential store, and every worker sees every tenant's results. The process boundary stops accidental inheritance only. Keeping the forms out of the worker and checking its locate table guard against a faulty worker, not a compromised one, which can read the credential store directly. D30 supersedes this paragraph on Linux: each worker serves one result under a seccomp allowlist.
+Workers share the custodian's trust domain: same uid, so a parser exploit can open the key file and the credential store, and every worker sees every tenant's results. The process boundary stops accidental inheritance only. Keeping the forms out of the worker and checking its locate table guard against a faulty worker, not a compromised one, which can read the credential store directly. D36 supersedes this paragraph on Linux: each worker serves one result under a seccomp allowlist.
 
 ### Why
 
@@ -645,14 +694,14 @@ What a lying worker can do: given a truthful first reply, a lying table can only
 
 In the two-tenant bench with the credential echoed in every noisy result (macOS, 2026-12-09, 4 workers, through the relay, 6 runs per arm, 3 of them interleaved), the victim's release p99 was 123 to 746 ms after against 723 to 1,540 ms before, and lower after in each interleaved pair; the noisy tenant completed 83 to 419 results per run after against 30 to 159 before. The noisy scan p50 did not move consistently (176 to 1,219 ms after, 384 to 1,300 ms before). The host load average was 13 to 123, so these runs are not comparable with the tables above, and no arm met the bar.
 
-At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted (#150). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load; a per-binding breaker is #259.
+At 10 times the echo rate the four workers, each doing two parses per echoed result, saturate first, and the 16 admission slots then shed results after the upstream acted, the echoing tenant's first once it is past its share (D32). Raising `response_workers` moves the limit to the custodian's GIL, where the splice of a 2 MiB result with one echo took 14 to 102 ms with the echo in a value and up to 119 ms with the echo in a key, against 117 to 405 ms for the earlier rewrite (best of 3 per shape on the shapes in D27, macOS, 2026-12-09, host load average 9 to 10). Before the scan for the opening quote, the same shapes took 0.3 to 71 ms and up to 104 ms; the scan of the text before an echo costs up to about 32 ms of that on 2 MiB. An upstream that echoes the credential in every result is a leak to act on, not only a load. Since D31 an echoing credential costs one burst: the results already in flight plus one scan of its tenant's stored credentials per stored generation (about 100 to 140 ms per 10,000 rows, measured on macOS 2026-12-16 and on Linux 2026-12-19, both under load), after which its releases are refused before the upstream acts.
 
 The splice does work for each string it replaces, so a result where every string holds an echo costs more than one echo among many strings. On a 2 MiB array of 74,898 strings (macOS, 2026-12-09, host load average 12 to 13, best of 7, 3 runs each), the splice took 194 to 196 ms with an echo in every string against 93 ms for the earlier rewrite, and 36 ms with one echo against 67 to 68 ms. Profiling showed most of the first spent searching each echoed string again for every form after the count had found it. The splice now searches the joined strings once and marks each string from those matches, which brought it to 150 to 151 ms with an echo in every string, still slower than the earlier rewrite's 94 ms, and 57 ms with one echo, against 71 ms, after the scan for the opening quote. Its heap peak with an echo in every string rose from 36 to 40 MiB. No bound or cutoff is set for the number of echoed strings; that is the owner's decision. These figures are from macOS only; Docker was not answering on the host, so there is no Linux measurement.
 
 ### Not goals
 
-- Fairness between tenants (#150).
-- A per-binding echo circuit breaker (#259); it changes D20's contract.
+- Fairness between tenants beyond the shares in D32.
+- Load from results without an echo, and sizing `response_workers` for it (#272). D31 bounds only the work an echoing credential causes.
 
 ### Rejected
 
@@ -660,9 +709,369 @@ More scan slots on threads (the scan holds the GIL, so 2 slots gave no gain on 2
 
 ### Revisit when
 
-Each result pays for a worker start (D30). On Linux with the filter on, workers are now forked from a zygote (D30, amendment: zygote), which was built when the quickstart load run shed calls at 32 clients with started workers. Start more than one zygote, each forking for a share of the workers, when the fork-lock wait p99 in the custodian's `scan worker stats` line passes 50 ms, or the sustained result rate passes half of the measured rate of one zygote (D30, amendment: zygote). The zygote must never hold a key, a credential or a result: every worker inherits its memory.
+Each result pays for a worker start (D36). On Linux with the filter on, workers are now forked from a zygote (D36, amendment: zygote), which was built when the quickstart load run shed calls at 32 clients with started workers. Start more than one zygote, each forking for a share of the workers, when the fork-lock wait p99 in the custodian's `scan worker stats` line passes 50 ms, or the sustained result rate passes half of the measured rate of one zygote (D36, amendment: zygote). The zygote must never hold a key, a credential or a result: every worker inherits its memory.
 
-## D30. One result per scan worker, under a seccomp allowlist
+## D30. Speak only MCP 2026-07-28 at the gateway
+
+### Decision
+
+The client speaks MCP 2026-07-28 only: no `initialize`, no session, `_meta` and the `mcp-protocol-version`, `mcp-method` and `mcp-name` headers on every request (contract v2, [CLIENT.md](CLIENT.md#protocol)). check-config requires an agentgateway `authorization` rule that answers with 403, before decide or the upstream sees it, any request without exactly one `mcp-protocol-version: 2026-07-28` header, any client notification and any message without a method ([AGENTGATEWAY.md](AGENTGATEWAY.md#mcp-protocol-version)). Decide passes only `tools/list` untouched and refuses `initialize` and `ping`.
+
+A route may carry a `headers` map from schema arguments to header names. On a released `tools/call` the custodian sets `mcp-param-<header>` from the call body and no agent-sent `mcp-param-*` reaches the upstream on a request. `agent-bailiff routes generate` drafts the map from `x-mcp-header` annotations, and `agent-bailiff routes probe` checks an upstream before deploy; the quickstart runs the same check as `upstream-check` before the gateway starts.
+
+Upstream requirement: an upstream behind the gateway must serve 2026-07-28 without a session and answer `tools/list` without the agent's credential, directly or through a sidecar such as the quickstart's `github-mcp-tls`. The probe fails an upstream that answers with HTTP other than 200, a JSON-RPC error, an `Mcp-Session-Id`, a listing without `resultType: complete`, or annotations that differ from the routes. Re-run the probe on every upstream pin change.
+
+### Why
+
+For a stateless `tools/call` at `2025-06-18` or `2025-11-25` without a session, agentgateway v1.8.1 sends its own `initialize` and `notifications/initialized` upstream first; neither passes decide, and a call cost three upstream round trips. Under 2026-07-28 a call is one round trip and every request the client causes passes decide. Measured against the pinned v1.8.1 binary (`tests/test_agentgateway_e2e.py`): legacy requests, missing, duplicated, comma-joined or future version headers, and GET or DELETE without the header get 403 and reach neither decide nor the upstream; a 2026-07-28 `tools/call` reaches the upstream once, as the only request. Client notifications and client JSON-RPC responses run no processor in v1.8.1; without the notification and method terms they reached the upstream with the agent's `mcp-param-*` and `x-bailiff-*` headers. With them, each gets 403 and reaches neither decide nor the upstream. The client sends neither.
+
+The predecide bench gained a 2026-07-28 arm and keeps the legacy arm, whose gateway config fails check-config. The two arms were not compared: on 2026-12-23 three runs of the 2026-07-28 arm on a host shared with other agents failed the contention thresholds in two runs, so no numbers are recorded here.
+
+### Not goals
+
+- N1 residual: the rule is config and check-config runs at startup only. agentgateway v1.8.1 reloads its watched config file, and a write that drops the rule takes effect without a restart (measured once while planning, not pinned by a test). Validating the rule on every rollout and reload is tracked in #360.
+- N2: answers to server-initiated requests (`elicitation/create`, `sampling/createMessage`) cannot reach an upstream through the gateway, since the rule refuses every message without a method. Supporting them needs a processor hook for client responses, which v1.8.1 lacks.
+- N3 residual: a lenient upstream that also answers legacy requests passes the probe (no `server/discover` check); an upstream upgraded after deploy is caught only when the probe runs again; the quickstart check gates `up`, not `docker compose restart`.
+- N4: HTTP 400 and 403 on `tools/call` stay `OutcomeUnknown`, since gateway-origin and upstream-origin codes look the same.
+- N5: the stdio proxy and the live-run shim keep the host side of their MCP sessions as before; only the gateway side moved to 2026-07-28.
+- N6: the probe sends no credential. An upstream that requires a credential on every request, such as github-mcp-server v2.3.0 reached directly (401), cannot be checked without a sidecar. A credentialed probe is rejected, since passing a token through is forbidden by the MCP security best practices.
+- N7: the probe's `--timeout` does not bound a host name lookup in progress; the system resolver's own timeout does. Bounding it would mean resolving in a separate thread and connecting by address while keeping the host name for TLS, for a one-shot command an operator or the quickstart runs before deploy. If `--timeout` has run out by the time a lookup returns, the probe fails at once (`tests/test_upstream_probe.py`). The quickstart runs the probe unattended before the gateway starts, so a hanging resolver delays that start; a bounded lookup is tracked in #358.
+
+### Rejected
+
+Keeping the legacy handshake and checking the gateway's own `initialize` (agentgateway v1.8.1 runs no processor on it); a `server/discover` call in the probe (the listing and annotation check already decide whether a call can be served).
+
+## D31. Refuse releases of a credential an upstream reflected
+
+### Decision
+
+The first call result in which the redactor finds an echo of a released credential (D20) trips that credential's echo breaker. The breaker is keyed by the stored credential, `(tenant, credential_id, target)`, and each trip row also by the generation it tripped, so a trip of an older generation that commits late never replaces a newer one. The same echo also trips every other stored credential of the tenant that holds the same secret: one with a form (D20) equal to a form of the echoed value, under any scheme or Basic user. Credentials of other tenants are never tripped.
+
+The echo also burns the secret for the tenant. The custodian writes an echoed-secret record, sealed like a trip but with no credential key, to the `echoed_secrets` table of its claims database. Every later credential release of the tenant whose stored secret shares a form with a record is refused as `echoed_secret_retired`, under any credential id or target, and `put-credential` refuses that secret for the tenant. A record is never cleared: no reset, release or command removes it. Rotating the secret at the provider and storing the new one is the remedy.
+
+On an echo the custodian:
+
+1. Holds the echoed value in memory for the tenant (see below), then seals a trip for the echoed credential and, unless a record of the tenant already covers every form of the value, an echoed-secret record (see Seal format below). If a record of the tenant cannot be verified, or the tenant already has 1,024 records, it writes neither and keeps the hold. It writes both to the claims database in one transaction, and drops the hold when that transaction commits.
+2. Only after that commit, reads the tenant's other stored credentials in batches of 1,000 rows, ordered by credential id and target. It seals a trip for each one that holds the same secret and writes each batch's trips in one transaction.
+3. Records the `alert/credential_echo` entry, then one `alert/echo_breaker_tripped` entry for the echo, however many credentials it tripped, whose `parent_entry` is that echo alert. A repeat echo whose credential's trip is already written or held writes its own pair too, so every `credential_echo` of a stored credential the echo trips has a trip alert. An echo of a credential that is no longer stored, or whose stored secret has changed, trips nothing and writes only its `credential_echo`.
+4. Logs one ERROR for the echo, naming the tenant, the credential id and target of at most 10 tripped credentials, and the count of the rest.
+
+The hold is keyed by the tenant and the echoed value, not by the stored row, and the custodian takes it before it seals anything. While it is held, every credential release of the tenant whose stored secret shares a form with the held value is refused as `echo_breaker_open`, whatever row holds it. A hold drops only when its trip and record commit. Storing a different secret under the row, and then the echoed one again, does not drop it.
+
+If the claims database cannot be written, the trips and the record are held pending in memory, and the hold stays. Every credential release then first writes them, and while it cannot, the custodian refuses every credential release as `claims_unavailable`. The pending set holds at most 4,096 trips and records across tenants. A tenant whose trip or record does not fit is refused as `claims_unavailable` until the pending set is written, logged once.
+
+If the trip or the record cannot be sealed or written for another reason, such as a failing key encryption key backend, the custodian logs `was not written` and keeps the hold. Each later credential release of the tenant tries to seal and write it again. A tenant holds at most 256 values. An echo past them that also fails to commit has no hold, so the custodian refuses every credential release of that tenant as `claims_unavailable` until it restarts, logged once.
+
+At each credential release the custodian checks, after it decrypts the credential and before it checks suspension, reserves or claims:
+
+| Stored credential | Result |
+|---|---|
+| Its secret shares a form with a held echo of the tenant | Refused as `echo_breaker_open`. |
+| A trip of the stored row's generation | Refused as `echo_breaker_open`, recorded once per operation. |
+| Stored again with the secret of any trip | That trip moves to the new row, the custodian logs `re-stored the echoed secret` once, and the release is refused as `echo_breaker_open`. |
+| Its secret matches an echoed-secret record of the tenant | Refused as `echoed_secret_retired`, recorded once per operation, logged with `holds a secret an upstream echoed`. |
+| Stored again with a secret no trip and no record matches | The release records one `reset/echo_breaker_reset` entry, then clears every trip of the credential in one transaction, and proceeds. If the docket does not acknowledge the entry, the trips stay and the release is refused as `docket_unavailable`. If the entry is acknowledged but the trips cannot be cleared, the release is refused as `claims_unavailable`, and later releases do not record the reset again until the set of trip generations changes. |
+| Not tripped, and no record matches | Released as before. |
+| Any trip or record seal cannot be verified | Refused as `echo_breaker_open`, logged as `cannot be verified`. |
+
+The agent sees the generic `release_refused`, as for every refusal at release. A stored row's generation is its AES-GCM nonce, which changes on every `put-credential`, including one of the same secret; it is only the fast path, and the MAC compare decides every clear. Each process unwraps each record of a tenant once into a per-tenant index of opened records, so the first releases of C stored credentials against B records cost B unwraps, not C times B; a record that cannot be unwrapped stays out of the index and refuses the tenant's releases until it can. Each stored credential then matches the index once per generation, and then only the records added since.
+
+`put-credential` reads the claims database and refuses a secret that matches a trip or an echoed-secret record of the same tenant, with `put-credential refused: the secret matches credential ... whose echo breaker tripped` or `put-credential refused: the secret was echoed by an upstream (entry ...) and is retired`. While a trip or record of the tenant cannot be verified it refuses every secret of that tenant, since it cannot tell whether the secret is the echoed one. After it stores the secret it checks again. If the secret now matches, or the check fails, it deletes the row it wrote, unless another `put-credential` has replaced it, logs that nothing is stored for the credential, and exits with the refusal. If that delete fails, it logs both errors and exits 1 with `put-credential refused: the secret was echoed while it was stored or could not be checked after (...), and removing it failed (...); it may still be stored`, naming the credential to rotate and delete by hand. A same-secret row stored by other means keeps its trip, as in the table, and its record refuses it.
+
+A late echo, of a secret the store has since replaced with a different one, does not trip that credential; it logs a WARNING and still trips the tenant's other credentials that hold the echoed secret. Each process scans a tenant for the same secret at most once per stored credential and generation; the record of scans holds at most `inflight_max` entries.
+
+`custodian check-credentials` (D22) lists every trip that still refuses, a trip that cannot be verified, and a trip of a deleted credential, and exits 1 if there is any. A trip whose stored secret has changed is not listed, since its next release clears it. The command is the source of truth for trips: a trip alert's parent can be missing when the echo alert was not written. It also checks each stored credential not listed already against the echoed-secret records of its tenant, opening each record once, and lists one whose secret a record retires, with its alert entry; while a record of the tenant cannot be verified it lists every stored credential of that tenant. Its summary counts both, as `(T echo-tripped, R echo-retired)`.
+
+The breaker is always on, with no config key. Effector releases (D13) carry no credential and are not covered.
+
+### Seal format
+
+Seal version 1. Each trip has its own random 32-byte key.
+
+- The MAC input for one form is `b"agent-bailiff/echo-trip-mac/v1\x00"`, then the length of the form's UTF-8 bytes as 4 bytes big-endian, then those bytes. The MAC is HMAC-SHA256 under the trip key.
+- The forms are the non-empty values D20 matches: the header value, the token after the scheme, and a Basic credential's `user:pass` and password. A form's role is not in the input, so the token of `Bearer X` matches the password of `Basic user:X`. Equal forms are taken once.
+- The unit a trip and a burn retire is the secret material, not the account: for Basic it is the password. Echoing `Basic alice:P` retires every credential of the tenant whose stored secret has `P` as a form, `Basic bob:P` included, though the two may authenticate different accounts. This is by design: the echoed password is exposed whoever it belongs to. A burn never crosses tenants.
+- A Basic token is matched as stored. An unpadded or URL-safe base64 token of the same `user:pass` has no form in common with the padded one, so it is neither tripped nor retired by its echo. `put-credential` refuses such a token unless `--accept-unredactable` is passed (see D22); canonicalising Basic tokens at put time is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+- `macs` is the distinct MACs, sorted bytewise and concatenated: 1 to 4 blocks of 32 bytes.
+- The trip key is wrapped by the key encryption key backend under the canonical JSON context `{purpose: "echo-trip", seal_version, macs_sha256, tenant, credential_id, target}`, where `macs_sha256` is the hex SHA-256 of `macs`. It cannot equal a credential's context, which has no `purpose`.
+- A trip matches when any stored MAC equals any MAC of the current value's forms, compared in constant time.
+- Forms are compared as their exact UTF-8 bytes, in the same-secret scan and in the MACs: no Unicode normalization, case folding or trimming. A stored header value is printable ASCII (D22), so only a Basic token's decoded user and password can hold other characters.
+- A seal with another version, a malformed `macs`, or a changed `macs`, version or identifier fails the unwrap or the version check and cannot be verified, so the trip stays. A row whose columns have the wrong types is read as a claims database fault: the release is refused as `claims_unavailable`.
+
+An `echo_trips` row holds the generation, seal version, wrapped key, `macs`, the trip time and the trip alert's entry id. It holds no plaintext and no unkeyed hash, so a copy of the claims database without the key encryption key gives no offline guessing oracle.
+
+An echoed-secret record uses the same seal with its own random key, wrapped under the context `{purpose: "echoed-secret", seal_version, macs_sha256, tenant}`, which names no credential and cannot equal a trip's or a credential's context. An `echoed_secrets` row holds the tenant, seal version, wrapped key, `macs`, the echo time and the echo alert's entry id, and the same no-oracle property holds. A release or `put-credential` matches a record when any MAC of the value's forms equals a stored MAC. An echo adds no record when a record of the tenant already holds a MAC for every form of the value, so the records of a tenant are at most the distinct echoed secrets. While any record of the tenant cannot be verified, the echo adds no record: its commit fails, the hold stays and the secret stays refused. A tenant holds at most 1,024 records; an echo that would add one past them is not committed, logged with `echoed-secret records; a new echoed secret was not recorded`, and its hold stays.
+
+### Why
+
+An echo shows that this upstream has a reflection primitive for this credential. Redaction (D20) is best-effort, so the custodian stops supplying the secret rather than relying on catching every later reflection. The release is the one point before the upstream acts, so refusing there also saves the upstream call and the scan of its result.
+
+The breaker latches on the first echo. A circuit breaker with a failure count and a half-open probe suits transient faults, where a probe is harmless; here the probe would send the credential to the upstream that reflected it.
+
+The key is the stored credential, the asset that was reflected. Keying by binding would leave the credential releasable through another tool. Keying by target would let an agent that can make the upstream echo deny every tenant's credential for that target.
+
+Only a different secret clears a trip. Storing the same secret again changes the generation but not the secret, so the clear compares MACs.
+
+A trip alone would retire the row, not the secret: once a different secret reset the row, the echoed one could be stored again under it, or under a new credential id, and be released. The echoed-secret record carries no row key, so no reset reaches it. It has no retirement command because a retired secret is one the upstream has already seen; only rotation at the provider makes it safe, and rotation yields a new secret the record does not match.
+
+The hold is keyed by value for the same reason, and taken before sealing so that a release racing a slow or failing seal meets it. A hold that dropped when the row changed would let the echoed secret, stored again after another one, be released before its record existed. The reset goes through the store because the trip lives in the custodian's trust domain: control runs as decide's uid and cannot write the claims database, and a reset file decide can write would let decide lift a custodian control (D2). A separate reset command cannot write a docket entry while the custodian runs (one writer per process, [DOCKET.md](DOCKET.md#one-client-per-writer)), so the running custodian records the reset at the release that clears it.
+
+A per-trip key wrapped by the existing backend adds no long-lived key.
+
+Matching is exact because a provider compares a secret byte for byte. Normalizing would treat secrets the provider tells apart as one: storing a new secret that normalizes to the echoed one would not clear the trip, and another credential holding a different secret would be tripped. A reflection in another normal form is a redaction miss (D20), not a breaker input.
+
+### Limits
+
+- Any task of a tenant that can make an upstream echo can force a provider rotation of that secret across the tenant. It cannot trip another tenant's credentials.
+- An upstream that echoes its credential by design cannot be bound ([ADOPT.md](ADOPT.md#limits)). There is no opt-out.
+- The MAC compare proves that the stored value changed, not that the provider revoked the old secret. Revoke it at the provider.
+- The first reflection is not prevented: the credential has already reached the upstream, its logs and anything before the gateway. The breaker is automated containment that acts before anyone observes the echo and only stops repeats. NIST AI RMF 1.0's MANAGE function assumes a human response to an observed risk; this decision does not map the breaker there.
+- Replacing the key encryption key does not wrap the trip keys again. Every trip then cannot be verified and keeps refusing, and storing a new secret does not clear it, since a trip that cannot be verified must not clear or a same-secret store would too. Every echoed-secret record of the tenant then cannot be verified either, and every credential release of that tenant is refused as `echo_breaker_open`. Recovery is deleting the rows by hand, which the docket does not record ([UPGRADE.md](UPGRADE.md#echo-breaker)).
+- A burned secret stays refused for its tenant for the life of the claims database. A secret the provider never rotated, such as a fixed API key, cannot be bound again in that tenant.
+
+### Not goals
+
+- Reflections the redactor never sees: JSON-RPC error text and event-stream side messages, which the gateway withholds without a record (D35), and forms D20 does not match.
+- Results already in flight when the breaker trips. They are redacted, not refused.
+- A release that passed the trip check before the trip row was written proceeds.
+- A hold, and a trip or record held pending, because the claims database could not be written (the ERROR log says `held pending`) or the trip or record could not be sealed (`was not written`), is lost by a restart before a release writes it, and the secret is released again until its next echo. This is an accepted risk; a durable marker is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+- `put-credential` runs in its own process and cannot see the custodian's holds. Only while the custodian's key encryption key backend or claims database write is failing, so that the record is not written, it can accept the held secret under any credential of the tenant. The running custodian still refuses its releases by the hold; a restart before the record commits loses the hold, and the stored secret is released ([#344](https://github.com/agent-rails/agent-bailiff/issues/344)).
+- A tenant blocked past its 256 holds stays refused until the custodian restarts, even after the backend recovers, and the restart loses its holds as above.
+- The sibling scan runs only after the echoed credential's trip and record commit. When that commit fails, the other credentials holding the secret are refused by the hold and then by the record, but get no trip: neither the trip alert nor `check-credentials` names them.
+- A held echo that a later release writes gets no new alert; the echo's alerts were written at the echo.
+- A crash before the echoed credential's trip commits records no trip and no echo alert. A crash after it and before the alerts leaves trips the docket does not show; the batches not yet written are tripped only by a later echo of the secret.
+- A scan that fails part way keeps the trips of the batches written before it. The custodian logs that the rows were not checked, and a later echo of the secret scans them again.
+- Each further echo of a tripped credential writes another trip alert, whether its trip is written or held.
+- A credential stored again between the check before the commit and the commit keeps a trip at a stale generation; its next release clears it by MAC compare and records a reset.
+- The same secret stored under another tenant.
+- More than one custodian: trips are per claims database (D24).
+
+### At 10 times the load
+
+Every echo state is bounded, each row or entry at most 128 bytes of MACs and one wrapped key:
+
+- Echoed-secret records: at most 1,024 per tenant, and at most the distinct secrets ever echoed in the tenant, since an echo whose forms a record already covers adds none. An echo past the cap, or while a record cannot be verified, adds none and is held.
+- Trip rows: at most 4 generations per stored credential. Writing a fifth deletes the oldest by insertion order; the record keeps refusing the secret they held.
+- Trips and records held pending for the claims database: at most 4,096 across tenants; past that the tenant is refused, not held.
+- Holds: at most 256 values per tenant; past that the tenant is refused until a restart.
+- The per-process records of checked secrets, breaker locks and pending resets: one entry per credential binding, since only a bound credential is released or checked; tenant locks and opened records, one entry per tenant of the bindings. None is evicted. The opened echoed-secret records: at most 1,024 per tenant, two 32-byte values each.
+
+The trip check and reset lock one stored credential, and the echo's own commit locks one tenant, so no breaker lock is shared between tenants. The claims database is shared: `ClaimsStore` runs every read and write on one connection under one lock (`custodian/claims.py`), so each batch of trips an echo writes holds another tenant's denial check and claim until it commits. During the 100,000-credential echo below, another tenant's release took 150 ms at p99 and at most 296 ms, against 3.6 ms at p50 when idle.
+
+The trip check runs before the in-flight reservation, so a release it refuses takes none of the tenant's in-flight entries or byte share (D32). The echo's trip work runs in the redactor's handler while the echoing result holds one of its tenant's admission places and scan slots (D32), so the echoing tenant spends its own share; calls already waiting for a slot wait for it.
+
+A release adds one indexed lookup in the claims database: 6.7 µs p50 and 10.1 µs p99 on a 10,000-row table, against 357 and 744 µs for the claim insert (macOS, 2026-12-16). The trip MAC work runs only when the generation differs, once per store. Each process unwraps each echoed-secret record of a tenant once, then reads only the records added since; a stored credential matches the opened records once per generation.
+
+The tenant scan costs about 100 to 140 ms per 10,000 stored credentials, holding the GIL: 99 to 120 ms on macOS (2026-12-16, load average 11 to 29), and a median of 127 to 139 ms, 121 to 160 ms over 21 runs, on Linux (2026-12-19, aarch64 OrbStack VM, Python 3.13.18, SQLite 3.46.1, VM load average 7, host load average 46 to 56). At 100,000 credentials in one tenant the batched scan takes 1.07 to 1.11 s over 101 batches, a 10.5 ms median and at most 25 ms per batch (macOS, Apple M1 Max, Python 3.13.15, 2026-12-19). Batches bound the store read lock and each claims transaction to one batch, not the total: the scan still runs on the response path that found the echo, holds the GIL for that time and stalls other tenants' scans. Moving it to a background worker after the own trip commits is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344). No tenant near 10,000 credentials is known.
+
+When every credential of the tenant holds the echoed secret, the echo writes one trip per credential. From the echo to the alerts that took 509 ms for 10,000 credentials and 6.2 s for 100,000, writing 10,001 and 100,001 trips. Another tenant's credential release took 3.6 ms at p50 when idle. During the 10,000-credential echo it took 27 ms at p50 and 46 ms at p99. During the 100,000-credential echo it took 30 ms at p50, 150 ms at p99 and at most 296 ms. Before the per-credential locks and the batched generation lookup, the same runs took 634 ms and 15.2 s, with the other tenant at 33 ms and 103 ms p50. These runs used macOS on an Apple M1 Max, Python 3.13.15 and SQLite 3.53.1 at load average 12 to 23 (2026-12-21). The echoing call's result waits for the whole echo; extrapolating linearly, not measured, about 160,000 credentials holding one secret would reach the gateway's 10 s processor timeout.
+
+Each new call for a tripped credential writes one refuse entry, as any refused release does; the client stops on `release_refused` and does not retry it.
+
+### Rejected
+
+A failure count and window, as code constants or config keys (more reflections per credential; every existing custodian config would need the new keys); a timed or half-open reset (the probe resends the credential); refusing results instead of releases (the upstream has already acted, and the credential keeps going to it); a reset through control or a new reset command (see Why); a distinct reason for the agent (confirms a reflection probe to a hijacked agent); a command that retires or restores an echoed secret (it would make a secret the upstream has seen releasable again; rotation is the remedy); clearing the echoed-secret record with the trip (the echoed secret could be stored again after a reset); a long-lived MAC key, a key derived from the key encryption key, or an unkeyed hash (a new long-lived secret, or an offline guessing oracle).
+
+## D32. Per-tenant response admission and in-flight byte share
+
+### Decision
+
+Decided 2026-12-16 under owner delegation (#272).
+
+Response admission keeps D27's order and its 16 places, and shares the places by the tenant of the in-flight entry the result claimed (`admission.TenantPlaces`). Each tenant has a share K = 16 // `response_workers` (4 at the default 4). A tenant holding fewer than K places is admitted while any place is free; a tenant at or above K is admitted only while that leaves a reserve of min(2K, 16) places free. A call the share refuses is shed with `RESOURCE_EXHAUSTED` and the detail `response check limit for the tenant reached`, and counted in its own warning, at most once every 10 seconds, naming up to five tenants with their counts. Between warnings the count keeps the names of at most the first 16 tenants shed; sheds of any later tenant are counted together as one number, so 10,000 tenant ids shed in one interval keep 16 names, and a tenant first shed after 16 others in the same interval is not named.
+
+A freed scan slot goes to the waiting call whose tenant holds the fewest slots, ties broken by the tenant's most recent grant (a tenant with none goes first), then by arrival (`admission.FairSlots`). A call that has waited `AGED_WAIT_SECONDS` (1 s) goes before every call that has waited less; such calls are ordered the same way among themselves. A tenant's most recent grant is kept for `GRANT_MEMORY_SECONDS` (10 s, the gateway's timeout) after it stops holding and waiting for slots, for at most `GRANT_MEMORY_TENANTS` (1024) such tenants, oldest forgotten first. A call checks that its caller still waits before each wait and again at the grant; one whose caller has gone gives the slot back and is aborted `CANCELLED` without a scan. Waiters are woken on each release and poll every 0.1 s.
+
+Each tenant also has a share of `inflight_max_bytes`: `inflight_max_bytes` x `inflight_per_tenant` // `inflight_max`, 1 MiB at the defaults. A release over it is refused as `inflight_full` before the upstream acts. `put-credential` refuses a credential longer than the share, `check-credentials` reports a stored one, and `CredentialStore.put` refuses a secret over 64 KiB. The custodian refuses to start when the share is 0 and warns at start when it is not below `inflight_max_bytes`.
+
+The echo breaker (D31) checks a release before the reservation, so a release it refuses holds none of the tenant's in-flight entries or bytes, and no result of it can claim an admission place. A byte share refusal comes after that check and neither trips nor resets the breaker. An echo's trip writes, sibling scan and alerts run in the redactor's handler after the scan, while the echoing result holds a place and a scan slot of its tenant, so they count against that tenant's share.
+
+No config key is added. gRPC's limit of 32 concurrent calls on the redactor stays (see Why). Upgrade and rollback are in [UPGRADE.md](UPGRADE.md#per-tenant-response-admission).
+
+### Why
+
+With one budget, a tenant whose results stall or crash the scan worker held every place and scan slot, and other tenants' results were shed after their upstreams acted. Measured 2026-12-23 through agentgateway (`tests/test_redactor_gateway_load_bench.py`, tenant arms), one run per arm on macOS arm64 with 10 cores while other work held the host's load average between 14 and 270, so these are observations, not bounds. The victim ran 2 clients with 64 KiB results; each noisy tenant ran 20 clients whose results stall a scan worker until its 5 s deadline, unless named otherwise. Victim calls: ok of all, shed, and p99.
+
+| Arm | One budget | Places (K and reserve) | Places and least-held slots |
+|---|---|---|---|
+| one stalling tenant | 5 of 615, 607 shed, 9.8 s | 11 of 13, 0 shed, 10.1 s | 21 of 21, 0 shed, 5.1 s |
+| two stalling tenants | 1 of 321, 318 shed | 14 of 14, 0 shed, 10.1 s | 16 of 16, 0 shed, 6.7 s |
+| three stalling tenants | 1 of 144, 140 shed | 9 of 12, 0 shed, 10.1 s | 30 of 30, 0 shed, 5.6 s |
+| eight stalling tenants | 1 of 78, 77 shed | 1 of 79, 78 shed | 3 of 81, 78 shed |
+| one crashing tenant | 16 of 25, 8 shed, 8.3 s | 242 of 242, 0.84 s | 255 of 255, 0.93 s |
+| 4 workers, borrower and one within its share | 4 of 622, 616 shed | 11 of 14, 0 shed, 10.2 s | 19 of 19, 0 shed, 5.2 s |
+| 8 workers, borrower and one within its share | 12 of 409, 396 shed | 22 of 22, 0 shed | 38 of 38, 0 shed, 5.9 s |
+| 8 workers, borrower and two within their share | 10 of 702, 692 shed | 21 of 82, 61 shed | 37 of 74, 37 shed |
+
+The calls missing from "ok" with 0 shed were abandoned by the gateway at its 10 s timeout while they waited for a scan slot; least-held hand-off removed them. Normal load with 4 tenants of 4 clients and 8 of 2, and one tenant of 8 to 32 clients at 4 and 16 workers, shed nothing.
+
+The share is fixed by `response_workers`, not by the number of active tenants: a share of 16 // (active + 1) shed 69% of attempts at normal load in a model with places idle. Borrowing keeps a lone tenant's throughput: without it a lone tenant lost 76% of its calls at 8 workers and 92% at 16 in a scaled-time harness. The reserve is two shares because one borrower plus one tenant within its share then still leave a victim its whole share; a reserve of one share lost 83 of 97 victim calls at 8 workers in the same harness.
+
+The byte share follows the sizing in [ADOPT.md](ADOPT.md#sizing-the-in-flight-bounds): a config with `inflight_max_bytes` at least `inflight_max` x the largest header value never meets it before the entry count. Before, one tenant with 16 KiB header values filled the 8 MiB map with 512 entries and refused every tenant.
+
+gRPC's 32-call limit refuses a call before the handler, tenant-blind and unlogged, and such a call keeps its in-flight entry until `inflight_ttl`. Raising it to 64 was planned only if 32 lost victim calls there, and only within half the quickstart custodian's limits (`pids_limit` 128, memory 768 MiB). With the handler at 16, in a fresh container per arm (`test_redactor_grpc_core_limit_apart_from_admission`, 2026-12-23, one run per arm, same loaded host), no victim call that ran upstream lacked a handler mark at 32, 64 or 128, beside 64 noisy clients with results just under 2 MiB or 20 stalling clients. At 32 the custodian container peaked at 61 pids and 296 MiB, so the limit stays at 32.
+
+### Not goals
+
+- Latency. A slot is not taken back from a running scan, so a call waits for the scans ahead of it. With every slot running a scan that stalls to the 5 s scan deadline and N calls ahead of it waiting, a call waits about (1 + ceil(N / `response_workers`)) x 5 s: in a probe of `admission.FairSlots` on 2026-12-24 at 4 workers it waited 4.96, 9.90 and 14.85 s behind 0, 4 and 8 waiting calls. So 2 x `response_workers` tenant identities that each send one stalling call (8 at the default) bring a victim call to about the gateway's 10 s timeout, and more pass it. A per-tenant cap on scan slots would not change this, since each identity holds one slot (#359). The 5 s scan deadline does not bound how long a slot is held: an echo that trips the breaker (D31) holds its slot after the scan for the trip work, measured from the echo to the alerts at 509 ms for 10,000 and 6.2 s for 100,000 stored credentials that hold the echoed secret (D31, 2026-12-21), so each such echo ahead of a call adds that to its wait. Moving the trip work off the response path is tracked in [#344](https://github.com/agent-rails/agent-bailiff/issues/344).
+- Isolation at `response_workers` 1, where the share is all 16 places; the start warning says so.
+- Order within the first second of a wait. A tenant first seen, or idle for 10 s, looks never granted and goes before a tenant with a grant at equal slots held. Until 2026-12-24 the grant was forgotten as soon as a tenant held and waited for nothing, so any tenant that sent one call at a time looked never granted. In a probe of `admission.FairSlots` on 2026-12-24, before calls waiting 1 s went first, 4 tenant identities (`response_workers` at the default) that each sent one call at a time kept such a call waiting 12 s, past the gateway's 10 s timeout, whether or not its tenant still held another slot. Now it is passed this way for at most 1 s: in the same probe it was granted after 1.00 to 1.01 s with 4 or 5 such tenants. A call whose tenant holds no slot is then passed only by calls that have waited 1 s of tenants that hold none and were granted no later than its tenant. A call whose tenant holds one or more can still be passed by calls that have waited 1 s of tenants that hold fewer, until its tenant's own held scans end, at most one scan deadline (5 s) after its tenant's other calls were granted, plus the trip work of any echo among them that trips the breaker (D31, #344).
+- A promise beyond the arithmetic: a tenant within its share keeps it against two other tenants when one borrows, and against 16 // K - 1 others when none borrows. With a borrower and two tenants within their share at 8 workers the victim lost half its calls, and with `response_workers` or more noisy tenants (eight at 4 workers) it lost nearly all.
+- Loss before the handler: in agentgateway, the relay and gRPC's queue (#287).
+- A distinct signal for a shed. The agent sees the same `-32603` for every shed (#92); the warnings are the operator's signal.
+- A per-tenant charge for scan worker restarts. A crashing tenant's restarts are bounded by its places and slots; a per-pool restart budget measured worse (#228).
+
+### Rejected
+
+Weighted fair queuing or deficit round robin in front of admission (a queue holds gRPC threads, and no measurement showed the counts insufficient); a semaphore per tenant (a registry with unbounded keys); a fixed share without borrowing, a reserve of one share, and an adaptive share (Why); a new config key for the share or the reserve (every existing config would fail to load); refusing at start a byte share from 1 byte to under 64 KiB (refuses configs that follow ADOPT.md and work; a share of 0 refuses every release and is refused at start); a distinct JSON-RPC code for a shed (an upstream can forge it, #92); ordering calls waiting over 1 s by arrival alone (the waiting calls of a tenant stalling every slot then go before a victim holding none: in a probe with 2 slots and 2 s stalls the victim waited 8.0 s against 2.0 s, and with 5 s stalls it had no slot after 12 s against 5.0 s); ordering calls waiting over 1 s by slots held and arrival without the grant (a tenant whose only slot freed held none, so its older calls went before a victim holding none: with 4 tenants each running one 5 s stalled scan and two queued calls, the victim waited 10.0 s against 5.0 s).
+
+### Revisit when
+
+The victim loses calls in the stall arms with places and least-held slots in place (weighted queuing); victim calls are abandoned at the gateway's 10 s timeout while they wait for a slot, which 2 x `response_workers` identities that each send one stalling call already cause (a deadline-aware wait or a shorter scan deadline, #359; a per-tenant cap on scan slots would not help); a victim call waits well past 1 s for a slot while no tenant stalls (shorten `AGED_WAIT_SECONDS` or lengthen `GRANT_MEMORY_SECONDS`); a crashing tenant harms the victim (a restart charge); gRPC's limit loses victim calls before the handler (raise it, within the custodian's `pids_limit` and memory limit).
+
+## D33. Refuse a repeat restart in the release webhook
+
+Decided 2026-12-16 (#292).
+
+### Context
+
+A restart that returns `effector_outcome_unknown` may have landed. The agent mints a fresh nonce for each call, so a retry is a new operation with a new op-id and a new release, and before this decision the webhook admitted it and the Deployment rolled a second time. Restart is the only catalog write that is not convergent: scale sets an absolute replica count, so repeating it changes nothing, but each restart that lands writes a new `restartedAt` and starts a new rollout. Two tasks of one tenant restarting one Deployment are the same repeat without any retry. Exactly-once stays a non-goal (D8).
+
+### Decision
+
+The release webhook refuses a Bailiff restart when the stored Deployment's pod template (`oldObject`) has a `kubectl.kubernetes.io/restartedAt`, from any writer, less than `restart_min_interval_seconds` (W) before the new release's `iat`. W is a required pins key, an integer from 12 (release lifetime 10 s plus 2 s skew) to 86400. Validating admission runs inside the API server's update against the stored object and runs again on a conflict, so the check and the write are atomic: of four concurrent restarts with distinct releases exactly one landed in each of 20 rounds on OrbStack v1.36.5. The state is the Deployment itself; nothing new is stored, and an effector or webhook restart loses nothing.
+
+The restart change check runs first, so a change that is not a pure restart keeps `object_change_mismatch`. The same release applied again (stored op-id and `restartedAt` equal to this release's) is admitted. A stored op-id that matches this release's with any other `restartedAt`, or none, is `restart_annotation_invalid`: the stored object claims this operation, so admitting it would let a replay of the release roll the Deployment again after another writer changed the annotation. The match is not proof that this release landed. A second release for the same op-id, which Bailiff issues only if the state that claims each op-id once was lost or restored from an older backup, is refused the same way even after W; the recovery is a new operation, whose new op-id is checked against W as usual. A `restartedAt` that is not strict RFC 3339 or is more than 12 s after `iat` is `restart_annotation_invalid`, routed to security; one within W is `restart_too_recent`, with its own event and "no incident" action, routed to the operations log. The agent still gets `effector_kubernetes_403` with action `stop`. Restart's MCP `idempotentHint` is now false.
+
+### Why
+
+Only the API server sees, at commit time, whether the first restart landed, and the webhook already runs inside that update for every Bailiff write. The rule needs no store and covers retries, concurrent tasks and a stolen effector token with live releases alike.
+
+The agent cannot confirm a landing from the 403. An expired release, RBAC drift, a human restart and an unreadable annotation all give the same 403, so docs and proxy guidance say a refused repeat "may mean" the first restart landed, never that it did.
+
+### Not goals
+
+- Proving that a restart landed or finished. W bounds the retries of one release, not rollout completion: a restart after W is admitted while the previous rollout still runs. Set W above the target's normal rollout time.
+- Resolving the first operation's `outcome_unknown` in the ledger. The refusal is evidence, but decide has no trusted path to learn it.
+- Limiting scale, or how often a tenant restarts in general (rate limits cover that).
+- Holding the interval against other Deployment writers. It is stored in the Deployment's own `restartedAt`, so a principal with Deployment patch rights can backdate or remove it and the next Bailiff restart is admitted. That principal can already restart the Deployment directly; the interval bounds the agent, not other writers.
+
+### Rejected
+
+- An in-memory map in the effector of the last restart per Deployment: emptied by an effector restart, when a retry is most likely; cannot tell whether the first write landed, so it also refuses a retry of a write that never did; one effector instance only.
+- Effector reconcile: GET the Deployment, compare `restartedAt`, then patch with a `resourceVersion` precondition. One more request and a get grant per restart, a race closed only by the precondition, and a second copy of the rule beside the webhook.
+- Decide refusing an equivalent clearance: decide learns `outcome_unknown` only at clearance expiry and cannot see the target.
+- An idempotency key on the nonce (draft-ietf-httpapi-idempotency-key-header): it relies on the client reusing the key, and a retrying model mints a new one.
+- A CEL ValidatingAdmissionPolicy with the same rule: it can read `oldObject` and was used as a stand-in probe, but it would be a second verifier and a second event stream beside the webhook that already verifies the release and emits the denial events.
+- A distinct status message read by the effector as `effector_restart_too_recent`: the transports discard non-2xx bodies, so it needs a new parse path on an API-server body.
+- `spec.progressDeadlineSeconds` as W: a failure-detection deadline that workload owners set freely, not a repeat window.
+
+### Revisit when
+
+Agents or operators are measurably confused by the generic 403 after `outcome_unknown`; then add the distinct reason above.
+
+## D34. Bind each gateway-bound service to one upstream origin
+
+### Decision
+
+Decided 2026-12-25 under owner delegation (#331).
+
+check-config takes `--upstream SERVICE=HOST:PORT`, repeatable, in place of the pre-release `--upstream-host HOST`. Every gateway-bound service needs exactly one entry, and its target passes only when its canonical host and the port agentgateway dials equal the entry. PORT is always written. Two entries may not share a listener (`localhost`, `localhost.localdomain`, `localhost4`, `localhost4.localdomain4`, `localhost6`, `localhost6.localdomain6`, `ip6-localhost`, `ip6-loopback`, names under `.localhost`, loopback addresses and the unspecified addresses `0.0.0.0` and `::` count as one per port), an entry may not be on a catalog target's listener, an IPv4-mapped IPv6 address is refused, and an entry for an unknown or catalog service is refused. `--stack-host` keeps only its private-CA meaning.
+
+The custodian releases a credential binding only on a call the gateway routed to the binding's `target` service (`binding_mismatch` otherwise). The custodian processor passes the routed service, `service_names[0]` of the call, which the gateway sets from its routing; the agent picks a service only by calling a tool the gateway routes there and cannot set it apart from that routing. An effector binding is exempt: its target is a cluster label, and its release is a token signed over the catalog digest and credential id that only the effector holding the key redeems, so no secret leaves the custodian.
+
+In the quickstart, `gateway-check` and `gateway-init` read one compose value built from `BAILIFF_UPSTREAM_SERVICE` and `BAILIFF_UPSTREAM_ORIGIN`, and `gateway-init` refuses one that does not match the upstream config. That check is usability: the operator sets both.
+
+### Why
+
+The unit a bearer credential is meant for is an origin, and the grant is per credential, so a fleet-wide host list let service A's target name service B's host, or another port on a named host, and the custodian released A's credential there. check-config is the only place the service-to-destination map is checked: the custodian never sees the destination URL. A per-service map in check-config's arguments keeps the existing trust split (whoever sets the arguments chooses destinations; the config writer cannot).
+
+The map alone did not tie a credential to a service. A binding resolves by tenant, tool and resource, so with one tool routed on two services and a binding `repo/*` covering both, a call routed to the second service released the first service's credential to the second upstream (reproduced on 089c232 before the change). A static check of tool-to-service sets could not close it; comparing the binding's target with the routed service at release does, in O(1) per call, and holds when the gateway config is reloaded.
+
+The port rule mirrors agentgateway v1.8.1 as measured on 2026-12-25: a URL dials its port, else 443 for `https` and 80 for `http`; a bare host dials 80 and a bare `host:port` that port; a split target without a path is refused by the gateway. A default port in the flag was dropped, since loopback `http` on 80 and `https` on 443 would both pass a bare host.
+
+### Not goals
+
+- The scheme and path. An origin that routes by path can hand the header on, and an `http` and an `https` target to one loopback host and port pass the same entry; cleartext is already limited to loopback.
+- Name resolution: a name that resolves elsewhere, or two DNS names for one server, is not caught. Only the loopback names listed above are folded; other hosts-file aliases are not. The fold is a deliberate restriction: separate sockets such as `127.0.0.1:8080` and `[::1]:8080` are refused as one listener.
+- A config edited or reloaded after the check ([#360](https://github.com/agent-rails/agent-bailiff/issues/360)). The release-time service check still holds then; the origin check does not.
+- A file form of the map. One flag per service suffices for the deployments in this repo.
+
+### Rejected
+
+Keeping `--upstream-host` beside `--upstream` (two ways to approve, and the old one reopens the gap); the map in the binding table or routes file (moves the choice to the custodian data writer and couples its schema to the gateway's shape); deriving the quickstart entry from the upstream config inside check-config (the config writer would choose the destination); a static tool-to-service check (does not close the wildcard case above); binding the path (the same server receives the header either way); an escape hatch for two services on one origin (none needed yet; would be per-path binding).
+
+### Revisit when
+
+A deployment needs two services on one origin (bind path); a deployment has enough services that one flag each is unwieldy (an owned file read by check-config); the gateway reloads config without check-config (#360).
+
+## D35. Withhold upstream error text and side messages at the gateway
+
+### Decision
+
+Decided 2026-12-26 under owner delegation (#357).
+
+check-config requires `mcp.policies.transformations` to be exactly `config_check.RESPONSE_TRANSFORMATIONS`, a CEL expression that agentgateway v1.8.1 runs on every response body after the response processors, and requires `frontendPolicies.http.maxBufferSize` to be written as 2,097,152. For each answer it:
+
+- Keeps the call's own result event (the one whose `id` equals the request's `id` and that has a `result`) and drops every other event, so side notifications and server-initiated requests do not reach the client.
+- Replaces any other answer, including a JSON-RPC error, with one JSON-RPC error for the request's `id` whose message is `error text withheld`. The code is kept when it is one of `-32001`, `-32022`, `-32600`, `-32601`, `-32602` or `-32603`, and is `-32603` otherwise; `data` is dropped.
+- Passes a plain JSON answer that is a bailiff refusal tool error unchanged. Request-phase refusals reach the transformation as plain JSON, not as an event.
+- Fails the expression on any upstream status other than 200, so the gateway answers HTTP 503 `internal error` and drops the upstream's reason phrase, headers and body.
+
+### Why
+
+D28 left one gap open: a client that reaches the gateway directly, the agent's own uid included, could read a credential an upstream echoed in JSON-RPC error text or in an event-stream side message. agentgateway v1.8.1 runs no response processor on either. agentgateway#4345, which would add that, was still open and unmerged on 2026-12-26. The transformation runs on every answer, so the redactor's scope (the call's own result) becomes the only part of the answer that reaches the client.
+
+Measured against the pinned binary on 2026-12-26 (`tests/test_agentgateway_e2e.py`):
+
+- An echo in error text, in a side notification or in a side request does not reach the client or the access log.
+- The gateway turns every upstream answer, plain JSON included, into one `event: message` event. It drops result keys it does not know and adds `resultType`.
+- It reads `7.0`, `7e0`, `-0` and an escaped `id` key as the request's id. The filter keeps those events and the redactor redacts them. A float id followed by a result, a `1e400` id, a duplicate `id` key, a second result, a result and an error in one message, a batch, a truncated event and an empty body never carry the credential to the client.
+- Other upstream framings were tested with a numeric and a string request id: CRLF and CR line endings, a `data:` field split over two lines, an SSE comment, `id:` and `retry:` fields, an event name other than `message`, an event without an `event:` field, a byte-order mark or leading spaces before plain JSON, and a body whose framing differs from its content type. Each ends as the own result with the side message dropped, a withheld error, or 503, and the credential reaches neither the client nor the gateway log. Shapes outside these tests, such as compressed bodies, were not tested; the claims above cover the tested shapes.
+- An echo in `structuredContent` or `_meta` is redacted and alerted as `credential_echo`.
+- Escapes, quotes and an integer larger than 2^64 in the own result pass through unchanged. Concurrent calls with the same id each get their own answer.
+
+### Not goals
+
+- Detection. CEL cannot count or alert, so a withheld error or a dropped side message leaves no record. An upstream non-200 leaves one gateway log line ending `transformation body expression failed: ...; original request failed: mcp: upstream error: <status> <canonical reason phrase>`. The upstream's own reason phrase is not logged. Tracked in #370.
+- Any answer other than this call's own response. An upstream that replays a credential released for an earlier call, in a later result or in a `tools/list` result, is not caught: the redactor matches only the credential released for the call it scans (#370).
+- Live progress. The gateway buffers the whole body before the transformation runs, so progress messages arrive with the result or not at all.
+
+### Limits
+
+- A `tools/call` answered with 503 may have run upstream. The client reports `OutcomeUnknown("http_503")` and never resends it (`tests/test_client.py`). Nothing above the client may retry it without first reconciling the target.
+- The gateway's own 400 and 500 answers become 503 `internal error`: params it cannot parse for `tasks/*` and similar methods, a body over `maxBufferSize`, and a stream cut by `responseIdleTimeout`, which now ends in 503 instead of a truncated body. Its 403 answers are unchanged. `logging/setLevel`, `resources/subscribe` and `completion/complete` get 503. Guardrail `method_refused` and every redactor refusal or shed reach the client as a JSON-RPC error with the kept code and withheld text, so the reason is no longer in the answer. It stays in the docket and the custodian log.
+- A `-32022` answer no longer carries `data.supported`, so the client's `GatewayError` cannot name the versions the upstream speaks. The gateway answers a client at another protocol version with 403 before any upstream (D30), so only an upstream that does not speak 2026-07-28 can send `-32022`.
+- The transformation buffers the processors' output, so a result the redactor grew past `maxBufferSize` gets 503 (`tests/test_agentgateway_e2e.py` returns 4 MiB from a processor).
+- The event framing adds bytes. An upstream body of half the limit passes, and a 2,097,000-byte body passed in the bench below. A body of exactly 2,097,152 bytes reaches the redactor and then gets 503, and so does one byte more. A 2,097,151-byte body got 503 twice and then 200 after a smaller call. That edge is observed, not explained, and not pinned.
+- Cost (`tests/test_response_filter_bench.py`, opt-in with `AGENT_BAILIFF_TEST_RESPONSE_FILTER_BENCH=1`, one run of 3 rounds per level, with the redactor, 2,097,000-byte results, gateway resident set sampled by pid), on 2026-12-26 on one arm64 Mac (macOS, `ps rss` every 10 ms) and in a `python:3.13.18-slim` container on the same machine's OrbStack Linux VM (`VmHWM`). Every call returned its result. One run on a shared host; latency differences between the arms are within run-to-run noise (the unfiltered arm was slower at 32 clients on macOS and at 64 on Linux).
+
+  | Clients | macOS filtered p50 / p95 / peak | macOS unfiltered | Linux filtered | Linux unfiltered |
+  | --- | --- | --- | --- | --- |
+  | 16 | 131.5 / 254.7 ms / 77.4 MiB | 106.2 / 196.3 ms / 65.6 MiB | 193.0 / 300.0 ms / 75.5 MiB | 188.9 / 297.0 ms / 69.9 MiB |
+  | 32 | 187.6 / 368.6 ms / 77.9 MiB | 217.7 / 434.8 ms / 71.3 MiB | 318.5 / 501.3 ms / 78.3 MiB | 310.4 / 488.0 ms / 68.1 MiB |
+  | 64 | 300.4 / 855.1 ms / 81.7 MiB | 225.2 / 705.8 ms / 73.7 MiB | 367.9 / 927.7 ms / 76.7 MiB | 441.2 / 1012.2 ms / 73.7 MiB |
+
+  The filter added 3 to 10 MiB to the gateway's peak. The quickstart's `mem_limit: 256m` was not changed; the peak under it in compose (`memory.peak`) was not measured.
+- Upgrading agentgateway: the leak matrix, the plain-JSON cases and the non-200 case in `tests/test_agentgateway_e2e.py` must pass against the new binary before the pin moves. They and the framing cases pin the framing, the id normalisation, the 200-only rule, the transformation running after the processors, 503 on an expression error and on a buffer overflow. CI's test job fails if those tests skip for a missing binary; a skip for any other reason does not fail it ([UPGRADE.md](UPGRADE.md#response-transformation)).
+
+### At 10 times the load
+
+Not measured past 64 concurrent calls. The gateway buffers each answer, up to `maxBufferSize`, before the transformation runs, and the transformation builds new strings from it, so the gateway's memory grows with concurrent large answers. At 640 concurrent 2 MiB answers that would be about 1,280 MiB of buffers alone, past the quickstart's 256 MiB `mem_limit`, so the kernel would be expected to kill the gateway, and every call in flight would end as `OutcomeUnknown` after the upstream acted; this was not run. A stream that keeps sending is not cut: `responseIdleTimeout` bounds only silence, and no total deadline applies once headers arrive, so a slow upstream can hold a buffer up to `maxBufferSize` for as long as it keeps writing (a non-goal here; the upstream has to be trusted to finish). Fix: size the gateway's memory limit from a peak measured at the deployment's expected concurrency, and bound concurrency at the gateway or in front of it; the redactor's 16 admission places already shed checks past that, but not the gateway's buffering.
+
+### Rejected
+
+- Passing some upstream statuses through. The upstream sets the status, reason phrase, headers and body, so any rule that let a gateway error through could be forged, and a passed answer would carry the upstream's reason phrase.
+- Keeping the error text when it holds no echo. CEL cannot run the redactor's match.
+- Waiting for agentgateway#4345. It has no release date, and the gap is open now.
+- Our own agentgateway patch. Same reasons as in D28.
+- Relying on the client and proxy alone (D28). Nothing makes an agent use them.
+
+### Revisit when
+
+agentgateway ships response processing for errors and side messages, so the redactor can scan and alert on them (#370). Live progress is needed. The pinned agentgateway changes how it frames or normalises answers.
+
+## D36. One result per scan worker, under a seccomp allowlist
 
 ### Decision
 
@@ -704,7 +1113,7 @@ Compiling at build time cut the worker module's import to 13.2 and 14.2 ms and a
 | quickstart | 308,547,912 B | 329,415,071 B (+6.8%) | 267 to 1,009 |
 | live-run | 1,277,224,637 B | 1,298,041,335 B (+1.6%) | 1,877 to 2,513 |
 
-The margin is thin, and the load run is not reliably green. With precompiled single-use workers it passed in 4 of 6 jobs: commits dcfb87f, 8bef35a and 4b4e262 (filter on, run 49862563903: 52.3 calls a second at 16 clients and 39.0 at 32, every call a result) and one job of run 49803275180 (filter not yet on: 63.3 at 16, 47.6 at 32). It failed in the other job of run 49803275180 (42.3 at 16, 32.1 at 32) and in run 49868790952 at commit 5f231f2 (27.2 at 32), each time with 1 of 640 calls at 32 clients ending as `OutcomeUnknown`; in the second the custodian logged it as shed at the 16-check limit. The load run was kept and the zygote built (D30, amendment: zygote).
+The margin is thin, and the load run is not reliably green. With precompiled single-use workers it passed in 4 of 6 jobs: commits dcfb87f, 8bef35a and 4b4e262 (filter on, run 49862563903: 52.3 calls a second at 16 clients and 39.0 at 32, every call a result) and one job of run 49803275180 (filter not yet on: 63.3 at 16, 47.6 at 32). It failed in the other job of run 49803275180 (42.3 at 16, 32.1 at 32) and in run 49868790952 at commit 5f231f2 (27.2 at 32), each time with 1 of 640 calls at 32 clients ending as `OutcomeUnknown`; in the second the custodian logged it as shed at the 16-check limit. The load run was kept and the zygote built (D36, amendment: zygote).
 
 The scan-filter job measures a confined pool of 4 single-use workers, 4 client threads scanning small results back to back, in the quickstart image on 4-CPU GitHub runners (run 49868790952, 2026-12-16; `tests/test_scan_worker_start_bench.py`):
 
@@ -713,11 +1122,11 @@ The scan-filter job measures a confined pool of 4 single-use workers, 4 client t
 | amd64 | 118.9 | 32.7 ms | 3.89 | 21.9 and 22.7 ms |
 | arm64 | 147.1 | 26.8 ms | 3.94 | 24.6 and 25.3 ms |
 
-CPU per result counts the bench process and every reaped worker, and includes the start, the probe, the scan and the exit. With all 4 cores busy, the rate is the cores divided by the CPU per result: start cost, not the scan, bounds single-use throughput. The same bench on the OrbStack host above, three runs, gave 175.9 to 186.5 results a second at 20.0 to 21.9 ms of CPU each. Workers forked from a zygote, and the zygote's own start of 30.8 to 36.3 ms of CPU, which runs outside the fork lock, are measured in D30, amendment: zygote.
+CPU per result counts the bench process and every reaped worker, and includes the start, the probe, the scan and the exit. With all 4 cores busy, the rate is the cores divided by the CPU per result: start cost, not the scan, bounds single-use throughput. The same bench on the OrbStack host above, three runs, gave 175.9 to 186.5 results a second at 20.0 to 21.9 ms of CPU each. Workers forked from a zygote, and the zygote's own start of 30.8 to 36.3 ms of CPU, which runs outside the fork lock, are measured in D36, amendment: zygote.
 
 ### At 10 times the load
 
-At 16 clients the load run reached 52.3 calls a second with the filter on, which at 26.8 to 32.7 ms of CPU per result is 1.4 to 1.7 cores of worker starts. At 10 times that rate the starts alone need 14 to 17 cores; the custodian host saturates first, and the 16 admission slots then shed results after the upstream acted. The fix is the zygote (D30, amendment: zygote), not more workers or slots, which add CPU demand on a host already saturated.
+At 16 clients the load run reached 52.3 calls a second with the filter on, which at 26.8 to 32.7 ms of CPU per result is 1.4 to 1.7 cores of worker starts. At 10 times that rate the starts alone need 14 to 17 cores; the custodian host saturates first, and the 16 admission slots then shed results after the upstream acted. The fix is the zygote (D36, amendment: zygote), not more workers or slots, which add CPU demand on a host already saturated.
 
 ### Not goals
 
@@ -732,15 +1141,15 @@ At 16 clients the load run reached 52.3 calls a second with the filter on, which
 
 A sidecar with its own uid (see Why); returning `EPERM` for unlisted calls (see Why); synchronizing the filter to other threads with `SECCOMP_FILTER_FLAG_TSYNC` (the worker requires one thread instead); one tenant per worker (keeps the channel between one tenant's results); more workers or a higher admission limit for the start cost (the host was already saturated); relaxing the load test.
 
-## D30, amendment: zygote
+## D36, amendment: zygote
 
 ### Decision
 
-On Linux with the filter on (D30), the custodian starts one zygote, a clean Python process that forks the single-use scan workers, instead of starting each worker from a new interpreter. `scan_workers_unconfined` and every platform other than Linux keep the started workers of D30, with no zygote. There is no fallback from the zygote to started workers: a zygote that does not start stops the custodian's start, and while no zygote runs results are refused as `response_internal_error`.
+On Linux with the filter on (D36), the custodian starts one zygote, a clean Python process that forks the single-use scan workers, instead of starting each worker from a new interpreter. `scan_workers_unconfined` and every platform other than Linux keep the started workers of D36, with no zygote. There is no fallback from the zygote to started workers: a zygote that does not start stops the custodian's start, and while no zygote runs results are refused as `response_internal_error`.
 
-- The zygote is started like a worker (`python -I`, empty environment, `cwd` `/`) with stdin, stdout and stderr on `/dev/null` and one end of a `SOCK_SEQPACKET` socket pair as its only other descriptor. It imports `scan_worker`, `scan_filter` and `core_dumps` and no custodian module, applies the worker limits (D29, D30) and the 8 codecs, checks `Threads: 1` and sends a ready frame with its limits, which the custodian compares as for a worker. It installs no filter.
+- The zygote is started like a worker (`python -I`, empty environment, `cwd` `/`) with stdin, stdout and stderr on `/dev/null` and one end of a `SOCK_SEQPACKET` socket pair as its only other descriptor. It imports `scan_worker`, `scan_filter` and `core_dumps` and no custodian module, applies the worker limits (D29, D36) and the 8 codecs, checks `Threads: 1` and sends a ready frame with its limits, which the custodian compares as for a worker. It installs no filter.
 - For each worker the custodian makes two pipes and sends the zygote the byte `F` with the worker's two ends (`SCM_RIGHTS`). Anything else, a truncated message, or ends that are not pipes, makes the zygote exit 70. The zygote never reads or writes the pipes and closes its copies before it replies. It checks `Threads: 1` again, forks an intermediate that closes the control socket and forks the worker, writes the worker's pid back, and exits; the zygote reaps the intermediate and replies with the pid, or 0 when a fork failed.
-- The custodian sets `PR_SET_CHILD_SUBREAPER`, so the worker becomes its child. The worker moves the pipes to 0 and 1, closes every descriptor from 3 to the hard `RLIMIT_NOFILE`, installs the filter and sends its ready frame, which now carries its pid. The custodian refuses a pid that is not its own unreaped child (`waitid` with `WNOWAIT`), a pid it already tracks, and a ready frame with another pid; it then checks the limits, the filter count and the probe as in D30. It waits for, signals and reaps a forked worker only through a pidfd (Linux 5.3; `P_PIDFD` 5.4; D30 already needs 5.9). The result's bytes are written only after the ready frame, after the fork.
+- The custodian sets `PR_SET_CHILD_SUBREAPER`, so the worker becomes its child. The worker moves the pipes to 0 and 1, closes every descriptor from 3 to the hard `RLIMIT_NOFILE`, installs the filter and sends its ready frame, which now carries its pid. The custodian refuses a pid that is not its own unreaped child (`waitid` with `WNOWAIT`), a pid it already tracks, and a ready frame with another pid; it then checks the limits, the filter count and the probe as in D36. It waits for, signals and reaps a forked worker only through a pidfd (Linux 5.3; `P_PIDFD` 5.4; D36 already needs 5.9). The result's bytes are written only after the ready frame, after the fork.
 - One fork lock serializes requests to the zygote. The caller's deadline bounds both the wait for the lock and the wait for the reply, so every caller returns by its deadline. The zygote has a fixed 2 s (`START_DEADLINE`) to reply once `F` is sent. A caller whose deadline comes first gets a refusal and the zygote is kept; the next fork first takes the late reply within its own deadline and sweeps, which kills the late worker. The zygote is killed and replaced only on end of file, a readable zygote pidfd, a short or bad reply or the fixed timeout. A builder thread starts the next zygote after 0.125 s, doubling to at most 2 s while starts fail or zygotes die; the doubling resets only after 8 forks in a row succeed, so a zygote killed after every fork still backs off to 2 s.
 - Rotation. 128 forks and 60 s are rotation triggers, not limits: whichever comes first, checked before each fork, asks for a new zygote, and the fork that finds it still uses the current one. The limits are 256 forks and 120 s: past either, the old zygote's forks are refused as overload until the new one is swapped in, counted as `forks_refused_past_limit`. A payload failure (a death, the filter, bad framing, a reply over its cap, a failed probe) asks for a rotation, at most one a second; later requests wait and are merged. A failure seen against the generation being swapped in asks again once that build ends, and a failure rotation is counted only when a build starts. One builder thread starts the new zygote outside the fork lock while forks continue on the old one, then swaps it in under the lock. Idle workers forked from an older zygote are killed at the swap, and a replacement forked before the swap is killed when it is borrowed. The old zygote gets end of file and is killed if it has not exited within 0.2 s.
 - Overload. A deadline passed while waiting for the tenant's slot, an idle worker, the fork lock, the fork reply, a worker's ready frame or a worker's reply is overload, not a payload failure: the scan is refused as before, the refusal is counted in the stats line as `overloaded_scans`, and it charges no tenant and asks for no rotation.
@@ -761,9 +1170,9 @@ A worker forked from the zygote holds what the zygote holds, measured in the qui
 
 ### Why
 
-D30's start cost bounded single-use throughput: with all 4 cores busy, the rate was the cores divided by the CPU per result. The quickstart load run then shed 1 of 640 calls at 32 clients in 2 of 7 branch jobs after precompiling, against 30 of 30 green on main, and relaxing the load run was rejected. A started worker's floor is the interpreter: `python -I -c pass` took 7.7 to 7.9 ms of CPU and `-I -S` 5.4 to 5.7 ms on the arm64 host, so trimming imports could not reach a fork.
+D36's start cost bounded single-use throughput: with all 4 cores busy, the rate was the cores divided by the CPU per result. The quickstart load run then shed 1 of 640 calls at 32 clients in 2 of 7 branch jobs after precompiling, against 30 of 30 green on main, and relaxing the load run was rejected. A started worker's floor is the interpreter: `python -I -c pass` took 7.7 to 7.9 ms of CPU and `-I -S` 5.4 to 5.7 ms on the arm64 host, so trimming imports could not reach a fork.
 
-The zygote keeps every D30 property: one result per worker, the same filter installed by each worker before its ready frame, `Threads: 1`, the filter count of one more than the custodian's, and `scan_workers_unconfined` as before. The zygote is not filtered: it needs `fork`, `recvmsg`, `dup2` and `waitid`, so a third allowlist on two architectures, and its filter would make a worker's count two more than the custodian's. It never parses a result; its only input is the custodian's end of the socket pair, and a worker holds no descriptor to it and cannot call `socket`, `kill` or `ptrace`. Reaching the zygote needs the custodian's socket, so the custodian already taken.
+The zygote keeps every D36 property: one result per worker, the same filter installed by each worker before its ready frame, `Threads: 1`, the filter count of one more than the custodian's, and `scan_workers_unconfined` as before. The zygote is not filtered: it needs `fork`, `recvmsg`, `dup2` and `waitid`, so a third allowlist on two architectures, and its filter would make a worker's count two more than the custodian's. It never parses a result; its only input is the custodian's end of the socket pair, and a worker holds no descriptor to it and cannot call `socket`, `kill` or `ptrace`. Reaching the zygote needs the custodian's socket, so the custodian already taken.
 
 Unconfined workers keep the started path because an unfiltered worker shares the zygote's uid and could signal it. That also covers amd64 emulation, where filters cannot be installed and pidfd calls were reported to fail with `ENOSYS`.
 
@@ -792,19 +1201,19 @@ A zygote start took 30.8 to 36.3 ms of CPU on the arm64 host. It runs outside th
 
 ### At 10 times the load
 
-At 10 times 37.3 calls a second (D30), 373 results a second, forked workers need 1.1 to 2.1 cores at the CI runners' 3.08 to 5.51 ms of CPU per result, where started workers needed 10 to 12.2. What breaks first is the single zygote, which forks one worker at a time: with 4 workers it reached 453.3 results a second on the arm64 runner and 817.0 on amd64, with cores left idle, so 373 is near the arm64 ceiling of about 453 a second. Past that ceiling callers wait on the fork lock until their deadlines; those refusals are counted as `overloaded_scans` and charge no tenant and ask for no rotation, so overload neither locks tenants out nor churns zygotes. The fix is sharding: more than one zygote, each with its own fork lock and control socket forking for a fixed share of the workers, its own rotation and backoff, and one sweep that knows every zygote's workers. It is not built, since one zygote meets the measured load; the trigger is in D29's Revisit when. Admission stays at 16 checks with the same shed path.
+At 10 times 37.3 calls a second (D36), 373 results a second, forked workers need 1.1 to 2.1 cores at the CI runners' 3.08 to 5.51 ms of CPU per result, where started workers needed 10 to 12.2. What breaks first is the single zygote, which forks one worker at a time: with 4 workers it reached 453.3 results a second on the arm64 runner and 817.0 on amd64, with cores left idle, so 373 is near the arm64 ceiling of about 453 a second. Past that ceiling callers wait on the fork lock until their deadlines; those refusals are counted as `overloaded_scans` and charge no tenant and ask for no rotation, so overload neither locks tenants out nor churns zygotes. The fix is sharding: more than one zygote, each with its own fork lock and control socket forking for a fixed share of the workers, its own rotation and backoff, and one sweep that knows every zygote's workers. It is not built, since one zygote meets the measured load; the trigger is in D29's Revisit when. Admission stays at 16 checks with the same shed path.
 
 ### Not goals
 
 - A measured pids budget. Estimated from reviewed figures, not under load: 19 idle threads, up to 32 gRPC threads, one replacement thread per worker and the builder, 56 at 4 workers; processes: the workers, the zygote, a starting and a closing zygote, one intermediate and one unregistered worker, 9; about 65 of the quickstart's 128. Each stray goes at the next sweep.
 - The sweep's cost on a host or the live-run. `/proc` lists every pid the custodian can see, so outside a container the sweep reads every host process under the fork lock, at each rotation. The stats line records the longest sweep.
-- amd64 emulation. pidfd calls were reported to fail with `ENOSYS` there; it runs unconfined (D30), so it uses started workers.
+- amd64 emulation. pidfd calls were reported to fail with `ENOSYS` there; it runs unconfined (D36), so it uses started workers.
 - Native amd64 outside CI, GKE Container-Optimized OS and containerd's default seccomp profile. Not tested.
 - The tenant budget (3 a minute) and the failure-rotation cap (one a second) were chosen, not measured. A tenant whose results really do break the parser is refused for up to 60 s. A result that keeps its worker busy past the deadline is overload, so it charges no tenant and asks for no rotation: a tenant can hold a worker for a full deadline on each scan, at most 3 at once, without being refused. One tenant runs at most 3 scans at once, so a deployment with one tenant uses 3 of the 4 workers; its other results wait for a slot within their deadline.
 
 ### Rejected
 
-A pool of started workers kept ahead or more replacement threads (same CPU per result, and started workers already held 3.9 of 4 cores); trimming imports or `-S` (5.4 to 7.9 ms floor); `multiprocessing` forkserver (pickling across the boundary, a `__main__` preload, a filesystem listener socket and a resource tracker, and the forkserver reaps, so the custodian loses the exit status); a `clone` with `CLONE_PARENT` through ctypes (skips CPython's at-fork hooks); one fork, with the zygote reaping and reporting the status (another protocol, and orphans still reach the custodian at rotation); a filtered zygote (see Why); forking the custodian (D29); one worker reused per tenant (keeps the channel between one tenant's results, D30); a `waitid(P_ALL, WNOWAIT)` peek to find strays (see Why); fewer clients or a higher shed limit in the load run.
+A pool of started workers kept ahead or more replacement threads (same CPU per result, and started workers already held 3.9 of 4 cores); trimming imports or `-S` (5.4 to 7.9 ms floor); `multiprocessing` forkserver (pickling across the boundary, a `__main__` preload, a filesystem listener socket and a resource tracker, and the forkserver reaps, so the custodian loses the exit status); a `clone` with `CLONE_PARENT` through ctypes (skips CPython's at-fork hooks); one fork, with the zygote reaping and reporting the status (another protocol, and orphans still reach the custodian at rotation); a filtered zygote (see Why); forking the custodian (D29); one worker reused per tenant (keeps the channel between one tenant's results, D36); a `waitid(P_ALL, WNOWAIT)` peek to find strays (see Why); fewer clients or a higher shed limit in the load run.
 
 ## Deferred
 

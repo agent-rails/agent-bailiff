@@ -56,7 +56,7 @@ BINDINGS = [
         "tool": tool,
         "resource": resource.rsplit("/", 1)[0] + "/*",
         "credential_id": "deploy-api",
-        "target": "deploy.example",
+        "target": "deploy",
     }
     for tool, resource in CALLS.values()
 ]

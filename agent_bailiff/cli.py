@@ -33,8 +33,9 @@ from agent_bailiff.client import BailiffClient, GatewayError
 from agent_bailiff.control.control import LEVELS, ControlRefused, ControlUnrecorded, Outcome
 from agent_bailiff.core_dumps import turn_off_dumping
 from agent_bailiff.custodian.backend import BackendError
+from agent_bailiff.custodian.claims import ClaimsUnavailable
 from agent_bailiff.custodian.files import OwnedFileError
-from agent_bailiff.custodian.store import CredentialUnavailable, UnredactableCredential
+from agent_bailiff.custodian.store import MAX_SECRET_BYTES, CredentialUnavailable, UnredactableCredential
 from agent_bailiff.docket.archiver import ArchiveMismatch, ArchiverLocked, DocketArchiver
 from agent_bailiff.docket.client import DocketError
 from agent_bailiff.docket.grants import INVALID_GRANT, GrantReport, grant_header, grant_json_row, grant_table_row
@@ -74,7 +75,7 @@ from agent_bailiff.proxy.agent_key import AgentKeyError, generate_agent_key
 from agent_bailiff.proxy.authority import SharedAuthority, check_two_user
 from agent_bailiff.proxy.server import StdioProxy, Stop, load_routes, read_routes
 from agent_bailiff.proxy.task_state import NoTask, TaskState, TaskUnavailable
-from agent_bailiff.route_generation import MAX_TOOLS_BYTES, generate_routes, write_new
+from agent_bailiff.route_generation import HEADER_ANNOTATION, MAX_TOOLS_BYTES, generate_routes, write_new
 from agent_bailiff.routes import ToolRoutes
 from agent_bailiff.service import run
 from agent_bailiff.service.init import (
@@ -108,6 +109,12 @@ from agent_bailiff.task.issue import (
     issue_task,
     write_task_file,
 )
+from agent_bailiff.upstream_probe import (
+    DEFAULT_PROBE_SECONDS,
+    MAX_PROBE_SECONDS,
+    UpstreamProbeFailed,
+    probe_upstream,
+)
 
 PROG = "agent-bailiff"
 EXIT_REFUSED = 1
@@ -119,7 +126,6 @@ EXIT_NO_CREDENTIAL = 2
 EXIT_LEDGER_MISMATCH = 5
 TASK_ROLE_FLAGS = {DECIDE_HOP: "--decide-pin", CUSTODIAN_HOP: "--custodian-pin", CONTROL_HOP: "--control-pin"}
 GRANT_ROLE_FLAGS = {DECIDE_HOP: "--decide-pin"}
-MAX_SECRET_BYTES = 65536
 CREDENTIAL_CHECK_GRACE_SECONDS = 1.0
 FINGERPRINT_DIGITS = frozenset("0123456789abcdef")
 TORN_TAIL_HINT = "an append may still be in progress, so run again; if it stays, see Torn tail repair in docs/DOCKET.md"
@@ -373,7 +379,9 @@ def _parser() -> argparse.ArgumentParser:
             )
             put.set_defaults(handler=_put_credential)
             check = component.add_parser(
-                "check-credentials", help="list stored credentials the custodian would refuse to release"
+                "check-credentials",
+                help="list stored credentials the custodian would refuse to release, echo-tripped and echo-retired "
+                "ones included",
             )
             check.add_argument("--config", type=Path, required=True)
             check.set_defaults(handler=_check_credentials)
@@ -491,6 +499,21 @@ def _add_routes(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     generate.add_argument("--service", required=True, help="the gateway service these tools belong to")
     generate.add_argument("--out", type=Path, required=True, help="route table to create; never overwritten")
     generate.set_defaults(handler=_routes_generate)
+    probe = actions.add_parser(
+        "probe",
+        help="check that an upstream answers an uncredentialed MCP 2026-07-28 tools/list matching the route headers",
+    )
+    probe.add_argument("--url", required=True, help="the upstream MCP URL the gateway forwards to")
+    probe.add_argument("--routes", type=Path, required=True, help="the route table the gateway's processors load")
+    probe.add_argument("--service", required=True, help="the gateway service whose routes this upstream serves")
+    probe.add_argument("--ca-file", help="CA bundle for an https upstream URL")
+    probe.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_PROBE_SECONDS,
+        help="seconds the whole probe may take with retries, except a host name lookup in progress",
+    )
+    probe.set_defaults(handler=_routes_probe)
 
 
 def _add_task_source(parser: argparse.ArgumentParser) -> None:
@@ -662,28 +685,28 @@ def _run_decide(args: argparse.Namespace) -> int:
     stop = _stop_on_signals()
     try:
         turn_off_dumping()
-        service = run.start_decide(load_decide(args.config))
+        service = run.start_decide(load_decide(args.config), stop)
     except STARTUP_ERRORS as exc:
         return _refused("decide", exc)
     try:
         service.serve(stop)
     finally:
         service.close()
-    return 0
+    return _served("decide", service.failure())
 
 
 def _run_custodian(args: argparse.Namespace) -> int:
     stop = _stop_on_signals()
     try:
         turn_off_dumping()
-        service = run.start_custodian(load_custodian(args.config))
+        service = run.start_custodian(load_custodian(args.config), stop)
     except STARTUP_ERRORS as exc:
         return _refused("custodian", exc)
     try:
         stop.wait()
     finally:
         service.close()
-    return 0
+    return _served("custodian", service.failure())
 
 
 def _run_effector(args: argparse.Namespace) -> int:
@@ -1085,12 +1108,42 @@ def _routes_generate(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         return _refused("routes generate", exc)
     for item in rejected:
-        print(f"{PROG} routes generate: rejected {item.name!r}: {item.reason}", file=sys.stderr)
+        print(f"{PROG} routes generate: rejected {item.name!r:.80}: {item.reason}", file=sys.stderr)
+    for route in document["routes"]:
+        if "headers" in route:
+            placeholders = " and ".join(f"{{{argument['name']}}}" for argument in route["schema"])
+            print(
+                f"{PROG} routes generate: route {route['name']!r:.80} maps {HEADER_ANNOTATION} arguments to headers;"
+                f" its resource must use exactly {placeholders}",
+                file=sys.stderr,
+            )
     print(
         f"{PROG} routes generate: wrote {len(document['routes'])} route(s) to {args.out}; fill each resource",
         file=sys.stderr,
     )
     return EXIT_REFUSED if rejected else 0
+
+
+def _routes_probe(args: argparse.Namespace) -> int:
+    if not 0 < args.timeout <= MAX_PROBE_SECONDS:
+        return _refused("routes probe", f"--timeout must be more than 0 and at most {MAX_PROBE_SECONDS} seconds")
+    deadline = time.monotonic() + args.timeout
+    try:
+        routes = load_routes(read_routes(args.routes))
+        probe_upstream(args.url, args.ca_file, routes, args.service, deadline)
+    except UpstreamProbeFailed as failure:
+        print(f"{PROG} routes probe failed: {failure.reason}", file=sys.stderr)
+        for problem in failure.problems:
+            print(f"{PROG} routes probe: {problem}", file=sys.stderr)
+        return EXIT_REFUSED
+    except (OSError, ValueError) as exc:
+        return _refused("routes probe", exc)
+    print(
+        f"{PROG} routes probe: {args.url!r:.80} lists every {args.service!r:.80} route"
+        " with matching x-mcp-header annotations",
+        file=sys.stderr,
+    )
+    return 0
 
 
 def _task_issue(args: argparse.Namespace) -> int:
@@ -1200,13 +1253,16 @@ def _expire_credential_check(_signum: int, _frame: object) -> None:
 def _check_credentials(args: argparse.Namespace) -> int:
     try:
         check = run.check_credentials(load_custodian(args.config))
-    except (CredentialUnavailable, *STARTUP_ERRORS) as exc:
+    except (CredentialUnavailable, ClaimsUnavailable, *STARTUP_ERRORS) as exc:
         return _refused("check-credentials", exc)
     for problem in check.problems:
         print(json.dumps(dataclasses.asdict(problem), sort_keys=True))
     if check.problems:
-        found = len(check.problems)
-        print(f"{PROG} check-credentials: {found} would be refused at release; {check.checked} stored", file=sys.stderr)
+        found = (
+            f"{len(check.problems)} would be refused at release "
+            f"({check.tripped} echo-tripped, {check.retired} echo-retired)"
+        )
+        print(f"{PROG} check-credentials: {found}; {check.checked} stored", file=sys.stderr)
         return EXIT_REFUSED
     print(f"{PROG} check-credentials: none would be refused at release; {check.checked} stored", file=sys.stderr)
     return 0
@@ -1297,6 +1353,13 @@ def _stop_on_signals() -> threading.Event:
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda _signum, _frame: stop.set())
     return stop
+
+
+def _served(command: str, failure: str | None) -> int:
+    if failure is None:
+        return 0
+    print(f"{PROG} {command} failed: {failure}", file=sys.stderr)
+    return 1
 
 
 def _refused(command: str, exc: BaseException | str) -> int:

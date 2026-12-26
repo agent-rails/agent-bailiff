@@ -1,5 +1,7 @@
 name: bailiff-quickstart
 
+x-upstream-entry: &upstream-entry ${BAILIFF_UPSTREAM_SERVICE:-${UPSTREAM:-stub}}=${BAILIFF_UPSTREAM_ORIGIN:-stub-upstream:8443}
+
 x-bailiff: &bailiff
   image: localhost/agent-bailiff-quickstart:dev
   pull_policy: never
@@ -340,6 +342,9 @@ services:
     <<: [*bailiff, *once, *offline]
     user: "10003:10003"
     command: ["/app/quickstart/bootstrap.py", "gateway"]
+    environment:
+      BAILIFF_UPSTREAM: /etc/bailiff/upstreams/${UPSTREAM:-stub}.json
+      BAILIFF_UPSTREAM_ENTRY: *upstream-entry
     volumes:
       - *upstreams
       - gateway-config:/var/lib/bailiff/gateway
@@ -541,6 +546,8 @@ services:
       - gitea-mcp-tls
       - --stack-host
       - github-mcp-tls
+      - --upstream
+      - *upstream-entry
     volumes:
       - custodian-data:/var/lib/bailiff/custodian:ro
       - gateway-config:/var/lib/bailiff/gateway:ro
@@ -549,6 +556,32 @@ services:
         condition: service_completed_successfully
       gateway-init:
         condition: service_completed_successfully
+
+  upstream-check:
+    <<: [*bailiff, *once]
+    user: "10018:10018"
+    command: ["/app/quickstart/bootstrap.py", "upstream"]
+    networks: [upstream, egress]
+    volumes:
+      - *upstreams
+      - certs-public:/var/lib/bailiff/certs/public:ro
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+      stub-upstream:
+        condition: service_started
+      gitea-mcp-tls:
+        condition: service_started
+        required: false
+      gitea-mcp:
+        condition: service_started
+        required: false
+      github-mcp-tls:
+        condition: service_started
+        required: false
+      github-mcp:
+        condition: service_started
+        required: false
 
   gateway:
     image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
@@ -573,6 +606,8 @@ services:
       certs:
         condition: service_completed_successfully
       gateway-check:
+        condition: service_completed_successfully
+      upstream-check:
         condition: service_completed_successfully
       decide:
         condition: service_healthy

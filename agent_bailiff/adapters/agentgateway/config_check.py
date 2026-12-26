@@ -4,13 +4,16 @@ import json
 import re
 import urllib.parse
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from agent_bailiff.adapters.agentgateway.processors import CLEARANCE_KEY
+from agent_bailiff.adapters.agentgateway.upstreams import NOT_A_HOST, UpstreamOrigin, canonical_host
 from agent_bailiff.chain_headers import CALL_HEADERS, REQUIRED_HEADERS, TRACEPARENT_HEADER
 from agent_bailiff.client.client import REFUSAL_REASONS
+from agent_bailiff.client.contract import PROTOCOL_HEADER, PROTOCOL_VERSION
 from agent_bailiff.custodian.bindings import HEADER_NAME
 from agent_bailiff.custodian.config import MAX_UPSTREAM_TIMEOUT
 from agent_bailiff.custodian.release import RELEASE_HEADER
@@ -29,7 +32,9 @@ LOGGING_LEVELS = ("error", "warn", "info")
 LOGGING_FORMATS = ("text", "json")
 MCP_KEYS = frozenset({"port", "targets", "policies", "statefulMode", "dnsRebindingProtection"})
 DEFAULT_MCP_PORT = 3000
-MCP_POLICY_KEYS = frozenset({"mcpGuardrails", "mcpAuthorization", "timeout", "requestHeaderModifier"})
+MCP_POLICY_KEYS = frozenset(
+    {"mcpGuardrails", "mcpAuthorization", "authorization", "timeout", "requestHeaderModifier", "transformations"}
+)
 TARGET_KEYS = frozenset({"name", "mcp", "sse", "stdio", "openapi", "policies"})
 TARGET_POLICY_KEYS = frozenset({"backendTLS"})
 TARGET_TLS_KEYS = frozenset({"root"})
@@ -45,21 +50,34 @@ MAX_UPSTREAM_TIMEOUT_MS = MAX_UPSTREAM_TIMEOUT * 1000
 DURATION = re.compile(r"([1-9][0-9]{0,8})(ms|s|m)")
 DURATION_UNIT_MS = {"ms": 1, "s": 1000, "m": 60_000}
 METHOD_RULE = 'mcp.methodName == "tools/call" || mcp.methodName == "tools/list"'
+PROTOCOL_RULE = (
+    f'"{PROTOCOL_HEADER}" in request.headers && request.headers["{PROTOCOL_HEADER}"] == "{PROTOCOL_VERSION}"'
+    ' && has(mcp.methodName) && !mcp.methodName.startsWith("notifications/")'
+)
 AGENT_CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", RELEASE_HEADER})
 CHAIN_HEADER_PREFIX = "x-bailiff-"
 REMOVE_PATH = "$.mcp.policies.requestHeaderModifier.remove"
+PROTOCOL_POLICY_KEY = ("$.mcp.policies", "authorization")
 CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
 SESSION_LOG_FIELD = "agentgateway.session"
+DEFAULT_PORTS = {"http": 80, "https": 443}
+LEADING_ZERO_PORT = re.compile(r":0[0-9]*$")
+MAX_LISTED_KEYS = 10
+MAX_SHOWN_CHARS = 128
 
-REFUSAL_SHAPE = (
-    "has(mcp.result.isError) && mcp.result.isError == true"
-    " && has(mcp.result.content) && size(mcp.result.content) == 1"
-    " && has(mcp.result.content[0].text) && mcp.result.content[0].text in "
-    + "["
-    + ", ".join(f"'{reason}'" for reason in sorted(REFUSAL_REASONS))
-    + "]"
-)
+_REFUSAL_REASON_LIST = "[" + ", ".join(f"'{reason}'" for reason in sorted(REFUSAL_REASONS)) + "]"
+
+
+def _refusal_shape(result: str) -> str:
+    return (
+        f"has({result}.isError) && {result}.isError == true"
+        f" && has({result}.content) && size({result}.content) == 1"
+        f" && has({result}.content[0].text) && {result}.content[0].text in {_REFUSAL_REASON_LIST}"
+    )
+
+
+REFUSAL_SHAPE = _refusal_shape("mcp.result")
 REQUEST_ONLY_PHASES = frozenset({"request", "off"})
 RESPONSE_ONLY_PHASES = frozenset({"response", "off"})
 REFUSAL_GUARD = {
@@ -68,6 +86,51 @@ REFUSAL_GUARD = {
     "condition": REFUSAL_SHAPE,
     "reject": "the upstream answer has the shape of a bailiff refusal",
 }
+
+EVENT_FRAME = "event: message\ndata: "
+KEPT_ERROR_CODES = (-32001, -32022, -32600, -32601, -32602, -32603)
+WITHHELD_ERROR_CODE = -32603
+WITHHELD_ERROR_TEXT = "error text withheld"
+_FRAME = json.dumps(EVENT_FRAME)
+_EVENT_END = json.dumps("\n\n")
+_OWN_EVENTS = (
+    f"[string(response.body).split({_EVENT_END}).filter(e, e.startsWith({_FRAME})"
+    f" && [json(e.substring({len(EVENT_FRAME)}))].exists(m, has(m.id) && m.id == rid))]"
+)
+_OWN_MESSAGE = f"json(own[0].substring({len(EVENT_FRAME)}))"
+_CODE_OF_M = (
+    f"has(m.error) && has(m.error.code) && m.error.code in {list(KEPT_ERROR_CODES)}"
+    f" ? m.error.code : {WITHHELD_ERROR_CODE}"
+)
+
+
+def _withheld(code: str) -> str:
+    return (
+        f'toJson({{"jsonrpc": "2.0", "id": rid, "error": {{"code": {code},'
+        f' "message": {json.dumps(WITHHELD_ERROR_TEXT)}}}}})'
+    )
+
+
+_KEPT_EVENT_CODE = f"size(own) == 1 ? [{_OWN_MESSAGE}].map(m, {_CODE_OF_M})[0] : {WITHHELD_ERROR_CODE}"
+_EVENT_STREAM = (
+    f"{_OWN_EVENTS}.map(own, size(own) == 1 && [{_OWN_MESSAGE}].exists(m, has(m.result))"
+    f" ? own[0] + {_EVENT_END} : {_FRAME} + {_withheld(_KEPT_EVENT_CODE)} + {_EVENT_END})[0]"
+)
+_REFUSAL = (
+    'toJson({"jsonrpc": "2.0", "id": rid, "result": {"resultType": "complete",'
+    ' "content": [{"type": "text", "text": m.result.content[0].text}], "isError": true}})'
+)
+_OWN_M = "has(m.id) && m.id == rid"
+_PLAIN_JSON = (
+    f"[json(string(response.body))].map(m, {_OWN_M} && has(m.result) && {_refusal_shape('m.result')}"
+    f" ? {_REFUSAL} : {_withheld(f'{_OWN_M} ? ({_CODE_OF_M}) : {WITHHELD_ERROR_CODE}')})[0]"
+)
+RESPONSE_FILTER = (
+    f'response.code == 200 ? [json(request.body).id].map(rid, string(response.body).startsWith("{{")'
+    f" ? {_PLAIN_JSON} : {_EVENT_STREAM})[0]"
+    ' : int("upstream status not 200")'
+)
+RESPONSE_TRANSFORMATIONS = {"response": {"body": RESPONSE_FILTER}}
 
 
 @dataclass(frozen=True)
@@ -79,6 +142,7 @@ class GatewayExpectations:
     credential_headers: frozenset[str]
     effector_services: frozenset[str] = frozenset()
     stack_hosts: frozenset[str] = frozenset()
+    upstreams: Mapping[str, UpstreamOrigin] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         sockets = (self.decide_socket, self.custodian_socket, self.redactor_socket)
@@ -91,8 +155,12 @@ class GatewayExpectations:
             raise ValueError("services must be a non-empty set of non-empty str")
         if not all(isinstance(item, str) and HEADER_NAME.fullmatch(item) for item in self.credential_headers):
             raise ValueError("credential_headers must be HTTP field names")
-        if not all(isinstance(item, str) and item for item in self.stack_hosts):
-            raise ValueError("stack_hosts must be a set of non-empty str")
+        object.__setattr__(self, "stack_hosts", frozenset(_approved_host(name) for name in self.stack_hosts))
+        if not all(isinstance(name, str) and name for name in self.upstreams):
+            raise ValueError("upstreams must be keyed by non-empty service names")
+        if not all(isinstance(origin, UpstreamOrigin) for origin in self.upstreams.values()):
+            raise ValueError("upstreams must map each service to an UpstreamOrigin")
+        object.__setattr__(self, "upstreams", MappingProxyType(dict(self.upstreams)))
 
 
 def validate_gateway_config(document: object, expected: GatewayExpectations) -> tuple[str, ...]:
@@ -232,14 +300,12 @@ def _check_access_log(problems: list[str], frontend: object) -> None:
 
 
 def _check_body_limit(problems: list[str], frontend: object) -> None:
-    if not isinstance(frontend, dict) or "http" not in frontend:
-        return
-    http = frontend["http"]
+    http = frontend.get("http") if isinstance(frontend, dict) else None
     size = http.get("maxBufferSize") if isinstance(http, dict) else None
     if not isinstance(http, dict) or set(http) != {"maxBufferSize"} or type(size) is not int or size != MAX_BUFFER_SIZE:
         problems.append(
-            f'frontendPolicies.http must be absent or exactly {{"maxBufferSize": {MAX_BUFFER_SIZE}}}; '
-            "the redactor is sized for a result body of at most that many bytes"
+            f'frontendPolicies.http must be exactly {{"maxBufferSize": {MAX_BUFFER_SIZE}}}; '
+            "the redactor and the response transformation are sized for a body of at most that many bytes"
         )
 
 
@@ -254,66 +320,110 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
             continue
         name = target["name"]
         if name in seen:
-            problems.append(f"mcp target {name!r} is defined more than once")
+            problems.append(f"mcp target {_shown(name)} is defined more than once")
         seen[name] = target
-        _only_keys(problems, f"mcp target {name!r}", target, TARGET_KEYS)
+        _only_keys(problems, f"mcp target {_shown(name)}", target, TARGET_KEYS)
         policies = target.get("policies", {})
         if not isinstance(policies, dict):
-            problems.append(f"mcp target {name!r} policies must be an object")
+            problems.append(f"mcp target {_shown(name)} policies must be an object")
         else:
-            _only_keys(problems, f"mcp target {name!r} policies", policies, TARGET_POLICY_KEYS)
+            _only_keys(problems, f"mcp target {_shown(name)} policies", policies, TARGET_POLICY_KEYS)
             if "backendTLS" in policies:
                 _check_backend_tls(problems, name, policies["backendTLS"])
     for name in sorted(set(seen) - expected.services):
         problems.append(
-            f"mcp target {name!r} is not a gateway-bound service; check-config validates the transport "
+            f"mcp target {_shown(name)} is not a gateway-bound service; check-config validates the transport "
             "only of services the routes name, so this target's transport is not checked"
         )
+    catalog_listeners: dict[str, str] = {}
     for service in sorted(expected.services):
         target = seen.get(service)
         if target is None:
-            problems.append(f"gateway-bound service {service!r} has no mcp target")
+            problems.append(f"gateway-bound service {_shown(service)} has no mcp target")
             continue
         transport = [key for key in ("mcp", "sse", "stdio", "openapi") if key in target]
         if transport != ["mcp"] or not isinstance(target["mcp"], dict):
             problems.append(
-                f"gateway-bound service {service!r} must be an HTTP mcp target; "
+                f"gateway-bound service {_shown(service)} must be an HTTP mcp target; "
                 "stdio, sse and openapi upstreams cannot carry the released header"
             )
             continue
-        _only_keys(problems, f"mcp target {service!r} mcp", target["mcp"], HTTP_TARGET_KEYS)
+        _only_keys(problems, f"mcp target {_shown(service)} mcp", target["mcp"], HTTP_TARGET_KEYS)
         try:
             url = _parse_target_host(target["mcp"])
+            origin = _target_origin(target["mcp"], url)
         except ValueError as exc:
-            problems.append(f"mcp target {service!r} is malformed: {exc}")
+            problems.append(f"mcp target {_shown(service)} is malformed: {exc}")
             continue
         host = url.hostname or ""
+        entry = expected.upstreams.get(service)
         if service in expected.effector_services:
+            catalog_listeners.setdefault(origin.listener, service)
             if url.scheme != "http" or host not in LOOPBACK_HOSTS:
                 problems.append(
-                    f"catalog service {service!r} must target the effector over http on {PLAIN_HTTP_HOSTS}; "
+                    f"catalog service {_shown(service)} must target the effector over http on {PLAIN_HTTP_HOSTS}; "
                     "releases and clearances must not leave the host"
                 )
         elif url.scheme != "https" and not allows_plain_http(host):
             problems.append(
-                f"gateway-bound service {service!r} must target https, or http only on {PLAIN_HTTP_HOSTS}; "
+                f"gateway-bound service {_shown(service)} must target https, or http only on {PLAIN_HTTP_HOSTS}; "
                 "a host without a scheme is http, and the released credential must not cross the network in cleartext"
             )
-        elif _is_stack_host(host, expected.stack_hosts) and not _has_backend_root(target):
+        elif _names_host(host, expected.stack_hosts) and not _has_backend_root(target):
             problems.append(
-                f"gateway-bound service {service!r} targets a host in the stack over https and must set "
+                f"gateway-bound service {_shown(service)} targets a host in the stack over https and must set "
                 "policies.backendTLS.root; with the system roots any public CA can vouch for that name"
+            )
+        elif entry is None:
+            problems.append(
+                f"gateway-bound service {_shown(service)} has no --upstream entry; name the one origin "
+                "the custodian may release the service's credential to"
+            )
+        elif origin != entry:
+            problems.append(
+                f"gateway-bound service {_shown(service)} targets {_shown(str(origin))}, but its --upstream entry "
+                f"is {_shown(str(entry))}; the custodian would release the service's credential to that origin"
+            )
+    _check_upstream_entries(problems, expected, catalog_listeners)
+
+
+def _check_upstream_entries(
+    problems: list[str], expected: GatewayExpectations, catalog_listeners: Mapping[str, str]
+) -> None:
+    services_by_listener: dict[str, list[str]] = {}
+    for service, origin in sorted(expected.upstreams.items()):
+        if service not in expected.services:
+            problems.append(f"--upstream names {_shown(service)}, which is not a gateway-bound service")
+            continue
+        if service in expected.effector_services:
+            problems.append(
+                f"--upstream names catalog service {_shown(service)}; a catalog service targets the effector "
+                "and takes no --upstream entry"
+            )
+            continue
+        services_by_listener.setdefault(origin.listener, []).append(service)
+        catalog = catalog_listeners.get(origin.listener)
+        if catalog is not None:
+            problems.append(
+                f"--upstream entry for {_shown(service)} is {_shown(str(origin))}, the listener of catalog service "
+                f"{_shown(catalog)}; the custodian would release the service's credential to the effector"
+            )
+    for listener, services in services_by_listener.items():
+        if len(services) > 1:
+            problems.append(
+                f"--upstream entries for {_listed(services)} share the listener {_shown(listener)}; "
+                "each gateway-bound service must have its own upstream origin"
             )
 
 
 def _check_backend_tls(problems: list[str], name: str, backend_tls: object) -> None:
     if not isinstance(backend_tls, dict):
-        problems.append(f"mcp target {name!r} policies.backendTLS must be an object with a root")
+        problems.append(f"mcp target {_shown(name)} policies.backendTLS must be an object with a root")
         return
-    _only_keys(problems, f"mcp target {name!r} policies.backendTLS", backend_tls, TARGET_TLS_KEYS)
+    _only_keys(problems, f"mcp target {_shown(name)} policies.backendTLS", backend_tls, TARGET_TLS_KEYS)
     root = backend_tls.get("root")
     if not isinstance(root, str) or not root:
-        problems.append(f"mcp target {name!r} policies.backendTLS root must be a non-empty string")
+        problems.append(f"mcp target {_shown(name)} policies.backendTLS root must be a non-empty string")
 
 
 def _parse_target_host(target: Mapping[str, Any]) -> urllib.parse.SplitResult:
@@ -323,11 +433,29 @@ def _parse_target_host(target: Mapping[str, Any]) -> urllib.parse.SplitResult:
     has_scheme = "://" in host
     if has_scheme and ("port" in target or "path" in target):
         raise ValueError("a host with a scheme must not be split into port and path")
+    if not has_scheme and ("port" in target or "path" in target) and not ("port" in target and "path" in target):
+        raise ValueError("a host split into parts must give host, port and path")
     if "port" in target and not _is_valid_target_port(target["port"]):
         raise ValueError("port must be an integer from 1 to 65535")
     if "path" in target and not _is_valid_target_path(target["path"]):
         raise ValueError("path must start with a single / and hold only RFC 3986 path characters")
-    return parse_transport_url(host, bare_host=not has_scheme)
+    url = parse_transport_url(host, bare_host=not has_scheme)
+    if LEADING_ZERO_PORT.search(url.netloc):
+        raise ValueError("port must not have a leading zero")
+    if "port" in target and url.port is not None:
+        raise ValueError("a host with a port must not be split into port and path")
+    return url
+
+
+def _target_origin(target: Mapping[str, Any], url: urllib.parse.SplitResult) -> UpstreamOrigin:
+    host = canonical_host(url.hostname or "")
+    if host is None:
+        raise ValueError(
+            f"host {_shown(url.hostname)} {NOT_A_HOST}; a name ending in a number is read as an IPv4 address"
+        )
+    if "port" in target:
+        return UpstreamOrigin(host, target["port"])
+    return UpstreamOrigin(host, url.port or DEFAULT_PORTS[url.scheme])
 
 
 def _is_valid_target_port(port: object) -> bool:
@@ -338,8 +466,19 @@ def _is_valid_target_path(path: object) -> bool:
     return isinstance(path, str) and TARGET_PATH.fullmatch(path) is not None
 
 
-def _is_stack_host(host: str, stack_hosts: frozenset[str]) -> bool:
-    return host.rstrip(".") in {name.lower().rstrip(".") for name in stack_hosts}
+def _names_host(host: str, names: frozenset[str]) -> bool:
+    canonical = canonical_host(host)
+    return canonical is not None and canonical in names
+
+
+def _approved_host(name: object) -> str:
+    host = canonical_host(name) if isinstance(name, str) else None
+    if host is None:
+        raise ValueError(
+            f"--stack-host {_shown(name)} {NOT_A_HOST}, "
+            "without a scheme, port or path; write an internationalized host in its IDNA form"
+        )
+    return host
 
 
 def _has_backend_root(target: Mapping[str, Any]) -> bool:
@@ -356,8 +495,16 @@ def _check_policies(problems: list[str], policies: object, expected: GatewayExpe
     _only_keys(problems, "mcp.policies", policies, MCP_POLICY_KEYS)
     if policies.get("mcpAuthorization") != {"rules": [METHOD_RULE]}:
         problems.append(f"mcp.policies.mcpAuthorization must be exactly {{'rules': [{METHOD_RULE!r}]}}")
+    if policies.get("authorization") != {"rules": [PROTOCOL_RULE]}:
+        problems.append(f"mcp.policies.authorization must be exactly {{'rules': [{PROTOCOL_RULE!r}]}}")
     _check_header_modifier(problems, policies.get("requestHeaderModifier"), expected.credential_headers)
     _check_timeouts(problems, policies.get("timeout"))
+    if policies.get("transformations") != RESPONSE_TRANSFORMATIONS:
+        problems.append(
+            "mcp.policies.transformations must be exactly config_check.RESPONSE_TRANSFORMATIONS; "
+            "without it an upstream's JSON-RPC error text, event-stream side messages and non-2xx status, "
+            "headers and body reach a direct client unscanned"
+        )
     guardrails = policies.get("mcpGuardrails")
     if (
         not isinstance(guardrails, dict)
@@ -486,9 +633,9 @@ def _check_header_filter(problems: list[str], label: str, header_filter: object)
         return
     _only_keys(problems, f"the {label} processor requestHeaders", header_filter, HEADER_FILTER_KEYS)
     names = {name.lower() for name in allowed}
-    extra = sorted(name for name in allowed if name.lower() not in CALL_HEADERS)
+    extra = [name for name in allowed if name.lower() not in CALL_HEADERS]
     if extra:
-        problems.append(f"the {label} processor allowlist forwards headers it must not see: {', '.join(extra)}")
+        problems.append(f"the {label} processor allowlist forwards headers it must not see: {_listed(extra)}")
     missing = sorted(REQUIRED_HEADERS - names)
     if missing:
         problems.append(f"the {label} processor allowlist is missing {', '.join(missing)}")
@@ -496,9 +643,9 @@ def _check_header_filter(problems: list[str], label: str, header_filter: object)
     if not isinstance(disallowed, list) or not all(isinstance(name, str) for name in disallowed):
         problems.append(f"the {label} processor requestHeaders disallowed must be a list of names")
         return
-    dropped = sorted(name for name in disallowed if name.lower() in CALL_HEADERS)
+    dropped = [name for name in disallowed if name.lower() in CALL_HEADERS]
     if dropped:
-        problems.append(f"the {label} processor disallowed list drops chain headers: {', '.join(dropped)}")
+        problems.append(f"the {label} processor disallowed list drops chain headers: {_listed(dropped)}")
 
 
 def _check_header_modifier(problems: list[str], modifier: object, credential_headers: frozenset[str]) -> None:
@@ -511,19 +658,19 @@ def _check_header_modifier(problems: list[str], modifier: object, credential_hea
     ):
         problems.append('mcp.policies.requestHeaderModifier must be exactly {"remove": [header names]}')
         return
-    invalid = sorted(repr(name) for name in remove if not HEADER_NAME.fullmatch(name))
+    invalid = [name for name in remove if not HEADER_NAME.fullmatch(name)]
     if invalid:
         problems.append(
-            f"mcp.policies.requestHeaderModifier remove has entries that are not field names: {', '.join(invalid)}"
+            f"mcp.policies.requestHeaderModifier remove has entries that are not field names: {_listed(invalid)}"
         )
     names = {name.lower() for name in remove}
     required = AGENT_CREDENTIAL_HEADERS | {name.lower() for name in credential_headers}
     missing = sorted(required - names)
     if missing:
         problems.append(f"mcp.policies.requestHeaderModifier remove is missing {', '.join(missing)}")
-    chain = sorted(name for name in names if name.startswith(CHAIN_HEADER_PREFIX) or name == TRACEPARENT_HEADER)
+    chain = [name for name in names if name.startswith(CHAIN_HEADER_PREFIX) or name == TRACEPARENT_HEADER]
     if chain:
-        problems.append(f"mcp.policies.requestHeaderModifier must not remove chain headers: {', '.join(chain)}")
+        problems.append(f"mcp.policies.requestHeaderModifier must not remove chain headers: {_listed(chain)}")
 
 
 def _check_credential_headers(problems: list[str], document: object, headers: frozenset[str]) -> None:
@@ -532,26 +679,38 @@ def _check_credential_headers(problems: list[str], document: object, headers: fr
         for header in sorted(headers)
     }
     for path, text in _strings(document, "$"):
-        if path.startswith(f"{REMOVE_PATH}["):
+        if path.startswith(f"{REMOVE_PATH}[") or (path, text) == PROTOCOL_POLICY_KEY:
             continue
         for header, pattern in patterns.items():
             if pattern.search(text):
-                problems.append(f"credential header {header} appears in the gateway config at {path}")
+                problems.append(f"credential header {_shown(header)} appears in the gateway config at {_shown(path)}")
 
 
-def _strings(value: object, path: str) -> Iterator[tuple[str, str]]:
-    if isinstance(value, str):
-        yield path, value
-    elif isinstance(value, dict):
-        for key, inner in value.items():
-            yield path, str(key)
-            yield from _strings(inner, f"{path}.{key}")
-    elif isinstance(value, list):
-        for index, inner in enumerate(value):
-            yield from _strings(inner, f"{path}[{index}]")
+def _strings(document: object, root: str) -> Iterator[tuple[str, str]]:
+    pending: list[tuple[object, str]] = [(document, root)]
+    while pending:
+        value, path = pending.pop()
+        if isinstance(value, str):
+            yield path, value
+        elif isinstance(value, dict):
+            children = [entry for key, inner in value.items() for entry in ((str(key), path), (inner, f"{path}.{key}"))]
+            pending.extend(reversed(children))
+        elif isinstance(value, list):
+            pending.extend(reversed([(inner, f"{path}[{index}]") for index, inner in enumerate(value)]))
 
 
 def _only_keys(problems: list[str], label: str, mapping: Mapping[str, Any], allowed: frozenset[str]) -> None:
-    unknown = sorted(str(key) for key in mapping if key not in allowed)
+    unknown = [str(key) for key in mapping if key not in allowed]
     if unknown:
-        problems.append(f"{label} has keys check-config does not validate: {', '.join(unknown)}")
+        problems.append(f"{label} has keys check-config does not validate: {_listed(unknown)}")
+
+
+def _listed(names: list[str]) -> str:
+    shown = sorted(_shown(name) for name in names)
+    more = f" and {len(shown) - MAX_LISTED_KEYS} more" if len(shown) > MAX_LISTED_KEYS else ""
+    return ", ".join(shown[:MAX_LISTED_KEYS]) + more
+
+
+def _shown(value: object) -> str:
+    text = repr(value)
+    return text if len(text) <= MAX_SHOWN_CHARS else f"{text[:MAX_SHOWN_CHARS]}..."

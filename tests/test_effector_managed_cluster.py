@@ -325,6 +325,7 @@ def refuse_then_die(work: Path, docket: Path) -> None:
         type("Running", (), {"suspended": False})(),
         KillAfterAck(),
         gate,
+        lambda: NOW + 2,
     )
     effector.call(scale_params(), release_for(), NOW + 2)
     print("survived", flush=True)

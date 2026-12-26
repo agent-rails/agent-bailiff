@@ -61,8 +61,8 @@ class FakeCustodian:
         self.result = result or Released("X-Api-Key", "secret-value", op_id="op", entry_id="entry")
         self.calls = []
 
-    def release(self, clearance_token, request, now):
-        self.calls.append((clearance_token, request, now))
+    def release(self, clearance_token, request, service, now):
+        self.calls.append((clearance_token, request, service, now))
         return self.result
 
 
@@ -78,11 +78,10 @@ def result_kind(result):
     return result.WhichOneof("result")
 
 
-@pytest.mark.parametrize("method", ["initialize", "ping", "tools/list"])
-def test_decide_passes_the_allowed_session_methods_untouched(method):
+def test_decide_passes_a_tool_listing_untouched():
     decider = FakeDecider()
     result = DecideProcessor(decider, ROUTES, clock=lambda: NOW).check_request(
-        ext_mcp_pb2.McpRequest(method=method, service_names=["deploy"])
+        ext_mcp_pb2.McpRequest(method="tools/list", service_names=["deploy"])
     )
     assert result_kind(result) == "pass"
     assert not result.HasField("metadata") and not result.HasField("header_mutation")
@@ -92,6 +91,9 @@ def test_decide_passes_the_allowed_session_methods_untouched(method):
 @pytest.mark.parametrize(
     "method",
     [
+        "initialize",
+        "ping",
+        "notifications/initialized",
         "prompts/get",
         "prompts/list",
         "resources/read",
@@ -182,8 +184,8 @@ def test_custodian_release_sets_the_credential_header_and_strips_chain_headers()
     assert [(item.key, item.value) for item in result.header_mutation.set] == [("X-Api-Key", b"secret-value")]
     assert sorted(result.header_mutation.remove) == sorted([*AGENT_HEADERS, "x-other-key"])
     assert not result.HasField("metadata")
-    [(token, request, now)] = custodian.calls
-    assert (token, request, now) == ("clearance.token", read_call(message(), ROUTES), NOW)
+    [(token, request, service, now)] = custodian.calls
+    assert (token, request, service, now) == ("clearance.token", read_call(message(), ROUTES), "deploy", NOW)
 
 
 AGENT_EXTRA_HEADERS = (
@@ -250,16 +252,21 @@ def test_custodian_refuses_an_unreadable_call_without_releasing():
     assert custodian.calls == []
 
 
-GATEWAY_ROUTES = ToolRoutes([ToolRoute("deploy", "deploy_service", "deploy.service", "env/staging/api")])
+GATEWAY_ROUTES = ToolRoutes(
+    [
+        ToolRoute("deploy", "deploy_service", "deploy.service", "env/staging/api"),
+        ToolRoute("other.example", "deploy_web", "deploy.service", "env/staging/web"),
+    ]
+)
 
 
-def gateway_call(request: OperationRequest, *, metadata=None):
+def gateway_call(request: OperationRequest, *, metadata=None, service="deploy", name="deploy_service"):
     headers = {
         "x-bailiff-task-root": request.task_root,
         "x-bailiff-leaf-proof": request.leaf_proof,
         "x-bailiff-nonce": request.nonce,
     }
-    call = message(params={"name": "deploy_service", "arguments": request.args}, headers=headers)
+    call = message(params={"name": name, "arguments": request.args}, headers=headers, services=(service,))
     if metadata is not None:
         call.metadata_context.CopyFrom(metadata)
     return call
@@ -289,6 +296,25 @@ def test_a_decide_clearance_releases_the_credential_once_through_both_processors
     assert (release[0].trace_id, release[0].op_id) == (decide_allow[0].trace_id, decide_allow[0].op_id)
 
 
+def test_a_credential_bound_to_one_service_is_not_released_on_a_call_routed_to_another(
+    make_decider, make_custodian, workdir
+):
+    request = make_request(trace_id="", resource="env/staging/web")
+    decide = DecideProcessor(make_decider(), GATEWAY_ROUTES, clock=lambda: NOW)
+    custodian = CustodianProcessor(
+        make_custodian(), GATEWAY_ROUTES, frozenset({"Authorization"}), clock=lambda: NOW + 1
+    )
+    decided = decide.check_request(gateway_call(request, service="other.example", name="deploy_web"))
+    assert result_kind(decided) == "pass", decided
+    refused = custodian.check_request(
+        gateway_call(request, metadata=decided.metadata, service="other.example", name="deploy_web")
+    )
+    assert (result_kind(refused), refused.error.reason) == ("error", "release_refused")
+    assert not refused.HasField("header_mutation")
+    [refusal] = custodian_entries(workdir)
+    assert (refusal.decision, refusal.reason) == ("refuse", "binding_mismatch")
+
+
 def test_a_clearance_for_other_arguments_is_refused_by_the_custodian(make_decider, make_custodian):
     request = make_request(trace_id="")
     other = make_request(trace_id="", args={"service": "api", "replicas": 3}, nonce="n-2")
@@ -315,6 +341,103 @@ def test_custodian_never_removes_the_header_it_releases():
 def test_custodian_processor_needs_valid_credential_header_names(headers):
     with pytest.raises(ValueError):
         CustodianProcessor(FakeCustodian(), ROUTES, headers)
+
+
+PARAM_ROUTES = ToolRoutes.from_document(
+    {
+        "routes": [
+            {
+                "service": "github",
+                "name": "issue_read",
+                "tool": "github.issue_read",
+                "resource": "repo/{owner}/{repo}",
+                "schema": [{"name": "owner", "kind": "identifier"}, {"name": "repo", "kind": "identifier"}],
+                "headers": {"owner": "owner", "repo": "Repo-Name"},
+            }
+        ]
+    }
+)
+PARAM_CALL = {"name": "issue_read", "arguments": {"owner": "octo", "repo": "hello", "issue_number": 7}}
+
+
+def param_call(extra_headers=(), method="tools/call"):
+    request = with_clearance(message(params=PARAM_CALL, services=("github",), extra_headers=extra_headers))
+    request.method = method
+    return request
+
+
+def test_custodian_sets_parameter_headers_from_the_released_call_arguments():
+    custodian = FakeCustodian()
+    result = CustodianProcessor(custodian, PARAM_ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        param_call()
+    )
+    assert result_kind(result) == "pass"
+    assert [(item.key, item.value) for item in result.header_mutation.set] == [
+        ("X-Api-Key", b"secret-value"),
+        ("mcp-param-owner", b"octo"),
+        ("mcp-param-repo-name", b"hello"),
+    ]
+    assert not [name for name in result.header_mutation.remove if name.startswith("mcp-param-")]
+    assert len(custodian.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "agent_headers",
+    [
+        (("Mcp-Param-Owner", b"evil"),),
+        (("MCP-PARAM-OWNER", b"evil"),),
+        (("mcp-param-owner", b"evil"), ("mcp-param-owner", b"evil2")),
+    ],
+)
+def test_agent_parameter_headers_are_overwritten_by_the_custodian_value(agent_headers):
+    result = CustodianProcessor(FakeCustodian(), PARAM_ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        param_call(agent_headers)
+    )
+    released = [(item.key, item.value) for item in result.header_mutation.set]
+    assert ("mcp-param-owner", b"octo") in released
+    assert "mcp-param-owner" not in result.header_mutation.remove
+
+
+@pytest.mark.parametrize("method", ["tools/call", "tools/list"])
+def test_agent_parameter_headers_the_route_does_not_set_are_removed(method):
+    agent_headers = (("Mcp-Param-Issue", b"1"), ("mcp-param-x", b"y"))
+    result = CustodianProcessor(FakeCustodian(), PARAM_ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        param_call(agent_headers, method)
+    )
+    assert {"mcp-param-issue", "mcp-param-x"} <= set(result.header_mutation.remove)
+
+
+def test_a_route_without_headers_sets_only_the_credential():
+    result = CustodianProcessor(FakeCustodian(), ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        with_clearance(message(extra_headers=(("mcp-param-service", b"evil"),)))
+    )
+    assert [item.key for item in result.header_mutation.set] == ["X-Api-Key"]
+    assert "mcp-param-service" in result.header_mutation.remove
+
+
+class UncheckedRoute:
+    tool = "github.issue_read"
+
+    def resource_for(self, arguments):
+        return "repo/octo/hello"
+
+    def param_header_values(self, arguments):
+        raise ValueError("the header argument 'owner' is not a str in the call")
+
+
+class UncheckedRoutes:
+    def route(self, service, name):
+        return UncheckedRoute()
+
+
+def test_a_header_argument_the_route_did_not_check_refuses_before_release():
+    custodian = FakeCustodian()
+    result = CustodianProcessor(custodian, UncheckedRoutes(), CREDENTIAL_HEADERS, clock=lambda: NOW).check_request(
+        param_call()
+    )
+    assert (result_kind(result), result.error.reason) == ("error", "internal_error")
+    assert not result.HasField("header_mutation")
+    assert custodian.calls == []
 
 
 CLAIMED = object()
@@ -446,8 +569,9 @@ def test_a_released_credential_echoed_in_the_call_result_is_redacted(make_decide
     result = check_response(redactor, response)
     assert result_kind(result) == "mutated"
     assert json.loads(result.mutated)["content"][0]["text"] == f"sent {MARKER}"
-    release, alert = custodian_entries(workdir)
+    release, alert, trip_alert = custodian_entries(workdir)
     assert (alert.decision, alert.reason, alert.parent_entry) == ("alert", "credential_echo", release.entry_id)
+    assert (trip_alert.reason, trip_alert.parent_entry) == ("echo_breaker_tripped", alert.entry_id)
 
 
 class ActiveContext:
@@ -461,7 +585,7 @@ class ActiveContext:
 def admission_after_release(make_custodian, issue, monkeypatch):
     request, token = issue()
     custodian = make_custodian()
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     scans = []
     scan_response = custodian.scan_response
 
@@ -483,7 +607,7 @@ def text_body(size):
 
 def test_an_oversize_body_is_refused_after_the_claim_and_before_the_slot(make_custodian, issue, workdir, monkeypatch):
     custodian, token, scans, admission = admission_after_release(make_custodian, issue, monkeypatch)
-    assert admission._admitted.acquire(blocking=False)
+    assert admission._places.take("another-tenant") is None
     response = call_response(clearance=token, body=text_body(MAX_RESULT_BYTES + 1))
     result = admission.check_response(response, ActiveContext())
     assert (result_kind(result), result.error.reason) == ("error", "response_oversize")

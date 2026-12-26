@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from agentgateway_expectations import upstream_origin
 from test_issue_certs import certs_module
 from test_quickstart_rule import rule_module
 from test_quickstart_stack import b
@@ -21,6 +22,7 @@ EGRESS = {
     "gitea-mcp-spike": {"spike"},
     "gateway": {"egress"},
     "github-mcp-tls": {"egress"},
+    "upstream-check": {"egress"},
 }
 PUBLISHED = {"jaeger", "gitea-mcp-spike", "gateway"}
 GATEWAY_IMAGE = re.compile(r"ghcr\.io/agentgateway/agentgateway(:[^@/]+)?(@[^@/]+)?")
@@ -40,6 +42,7 @@ CERT_VOLUMES = {
 CERT_MOUNTS = {
     "certs": {(volume, False) for volume in CERT_VOLUMES},
     "cert-watch": {("certs-public", True)},
+    "upstream-check": {("certs-public", True)},
     "gateway-init": {("certs-public", True)},
     "gateway": {("certs-gateway", True)},
     "agent": {("certs-public", True)},
@@ -48,7 +51,7 @@ CERT_MOUNTS = {
     "github-mcp-tls": {("certs-github-mcp-tls", True)},
     "baseline": {("certs-public", True)},
 }
-OWN_UIDS = ("certs", "cert-watch", "gitea-mcp-tls", "gitea-mcp", "github-mcp-tls", "github-mcp")
+OWN_UIDS = ("certs", "cert-watch", "upstream-check", "gitea-mcp-tls", "gitea-mcp", "github-mcp-tls", "github-mcp")
 KEY_GIDS = {f"certs-{leaf}": str(settings.gid) for leaf, settings in certs_module.SERVICES.items()}
 STUB_LEAF = f"{CERTS}/stub-upstream/current/stub-upstream"
 SIDECAR_LEAF = f"{CERTS}/gitea-mcp-tls/current/gitea-mcp-tls"
@@ -68,7 +71,7 @@ def config():
     return json.loads(result.stdout)
 
 
-def test_only_jaeger_the_spike_the_gateway_and_the_github_sidecar_reach_a_routable_network(config):
+def test_only_jaeger_the_spike_the_gateway_the_upstream_check_and_the_github_sidecar_reach_a_routable_network(config):
     internal = {name for name, network in config["networks"].items() if network.get("internal")}
     routable = {
         name: set(service.get("networks", {})) - internal
@@ -126,6 +129,37 @@ def test_the_gateway_depends_on_a_profile_upstream_only_when_its_profile_runs(co
         name: {"condition": "service_completed_successfully", "required": False}
         for name in ("bootstrap", "credential-put")
     }
+
+
+def test_the_gateway_requires_the_upstream_check(config):
+    assert config["services"]["gateway"]["depends_on"]["upstream-check"] == {
+        "condition": "service_completed_successfully",
+        "required": True,
+    }
+
+
+def test_the_upstream_check_probes_the_configured_upstream_once_on_the_gateway_upstream_networks(config):
+    service = config["services"]["upstream-check"]
+    assert "profiles" not in service
+    assert service["restart"] == "no"
+    assert service["command"] == ["/app/quickstart/bootstrap.py", "upstream"]
+    assert service["environment"] == config["services"]["decide-init"]["environment"]
+    assert service["networks"].keys() == {"upstream", "egress"}
+    assert set(service["networks"]) == set(config["services"]["gateway"]["networks"]) - {"edge"}
+    assert {(volume["target"], volume["read_only"]) for volume in service["volumes"]} == {
+        ("/etc/bailiff/upstreams", True),
+        (f"{CERTS}/public", True),
+    }
+
+
+def test_the_upstream_check_waits_for_a_profile_sidecar_only_when_its_profile_runs(config):
+    depends = config["services"]["upstream-check"]["depends_on"]
+    assert depends["certs"] == {"condition": "service_completed_successfully", "required": True}
+    assert depends["stub-upstream"] == {"condition": "service_started", "required": True}
+    assert {name: depends[name] for name in (*GITEA_ONLY[1:3], *GITHUB_ONLY)} == {
+        name: {"condition": "service_started", "required": False} for name in (*GITEA_ONLY[1:3], *GITHUB_ONLY)
+    }
+    assert depends.keys() == {"certs", "stub-upstream", *GITEA_ONLY[1:3], *GITHUB_ONLY}
 
 
 HANDOFF = "/run/bailiff/credential-handoff"
@@ -248,10 +282,14 @@ def test_the_rule_pins_the_same_writers_as_the_docket_readers():
     assert rule_module.GRANT_PIN == b.GRANT_PIN
 
 
-def test_the_gateway_reads_its_config_read_only(config):
-    for name in ("gateway", "gateway-check"):
-        mounts = {volume["source"]: volume for volume in config["services"][name]["volumes"]}
-        assert mounts["gateway-config"]["read_only"] is True
+def test_only_gateway_init_writes_the_gateway_config(config):
+    readers = set()
+    for name, service in config["services"].items():
+        mounts = {volume["source"]: volume for volume in service.get("volumes", [])}
+        if "gateway-config" in mounts and name != "gateway-init":
+            assert mounts["gateway-config"].get("read_only") is True, name
+            readers.add(name)
+    assert {"gateway", "gateway-check"} <= readers
 
 
 def test_no_agentgateway_service_sets_an_environment(config):
@@ -317,6 +355,55 @@ def test_the_gateway_check_names_every_processor_socket(config):
 
 def test_the_gateway_check_requires_a_backend_root_for_every_upstream_in_the_stack(config):
     assert flag_values(config["services"]["gateway-check"]["command"], "--stack-host") == b.UPSTREAM_HOSTS
+
+
+UPSTREAM_ENTRY_VARIABLES = ("UPSTREAM", "BAILIFF_UPSTREAM_SERVICE", "BAILIFF_UPSTREAM_ORIGIN")
+
+
+def rendered_upstream_entries(**variables):
+    environment = {key: value for key, value in os.environ.items() if key not in UPSTREAM_ENTRY_VARIABLES}
+    result = subprocess.run(
+        ["docker", "compose", "--file", str(COMPOSE_FILE), "--profile", "*", "config", "--format", "json"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+        env={**environment, **variables},
+    )
+    services = json.loads(result.stdout)["services"]
+    command = services["gateway-check"]["command"]
+    assert command.count("--upstream") == 1
+    return command[command.index("--upstream") + 1], services["gateway-init"]["environment"]["BAILIFF_UPSTREAM_ENTRY"]
+
+
+@pytest.mark.parametrize(
+    ("variables", "entry"),
+    [
+        ({}, "stub=stub-upstream:8443"),
+        ({"UPSTREAM": "gitea", "BAILIFF_UPSTREAM_ORIGIN": "gitea-mcp-tls:8443"}, "gitea=gitea-mcp-tls:8443"),
+        (
+            {"UPSTREAM": "x", "BAILIFF_UPSTREAM_SERVICE": "docs", "BAILIFF_UPSTREAM_ORIGIN": "notes.example.com:443"},
+            "docs=notes.example.com:443",
+        ),
+    ],
+)
+def test_the_gateway_check_and_gateway_init_see_the_same_upstream_entry(variables, entry):
+    assert rendered_upstream_entries(**variables) == (entry, entry)
+
+
+@pytest.mark.parametrize("name", ["gitea.json", "github.json", "stub.json"])
+def test_each_bundled_upstream_names_the_origin_its_profile_documents(name):
+    upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / name)
+    service = name.removesuffix(".json")
+    assert upstream.service == service
+    assert (
+        str(upstream_origin(upstream.url))
+        == {
+            "stub": "stub-upstream:8443",
+            "gitea": "gitea-mcp-tls:8443",
+            "github": "github-mcp-tls:8443",
+        }[service]
+    )
 
 
 def test_every_tls_upstream_the_install_ca_signs_is_a_stack_host():
@@ -535,8 +622,7 @@ def test_the_github_sidecar_config_is_the_gitea_one_with_its_own_leaf_backend_an
     assert transformations == {
         "conditional": [
             {
-                "condition": "!has(request.headers.authorization) && json(request.body).method in "
-                "['initialize', 'notifications/initialized', 'ping', 'tools/list']",
+                "condition": "!has(request.headers.authorization) && json(request.body).method == 'tools/list'",
                 "request": {"set": {"authorization": "'Bearer ghs_placeholder'"}},
             }
         ]

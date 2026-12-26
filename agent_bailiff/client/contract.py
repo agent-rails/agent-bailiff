@@ -22,7 +22,15 @@ from agent_bailiff.chain_headers import (
 from agent_bailiff.decide.identity import request_digest
 from agent_bailiff.routes import ToolRoutes
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2
+PROTOCOL_VERSION = "2026-07-28"
+PROTOCOL_HEADER = "mcp-protocol-version"
+METHOD_HEADER = "mcp-method"
+NAME_HEADER = "mcp-name"
+RESULT_TYPE_COMPLETE = "complete"
+CALL_METHOD = "tools/call"
+CLIENT_NAME = "agent-bailiff-client"
+CLIENT_VERSION = "1"
 NONCE_BYTES = 16
 TRACE_ID_BYTES = 16
 PARENT_ID_BYTES = 8
@@ -84,6 +92,14 @@ class PreparedCall:
         self._sent = True
 
 
+def request_meta() -> dict[str, Any]:
+    return {
+        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
+    }
+
+
 def new_traceparent(token_bytes: TokenBytes) -> str:
     trace_id = token_bytes(TRACE_ID_BYTES)
     parent_id = token_bytes(PARENT_ID_BYTES)
@@ -118,6 +134,9 @@ def prepare_call(
     digest = request_digest(route.tool, resource, arguments, nonce)
     proof = prove_leaf(holder.leaf, holder.key, now, audience=holder.audience, request_digest=digest)
     headers = {
+        PROTOCOL_HEADER: PROTOCOL_VERSION,
+        METHOD_HEADER: CALL_METHOD,
+        NAME_HEADER: name,
         TASK_ROOT_HEADER: holder.task_root,
         LEAF_PROOF_HEADER: proof.encode(),
         NONCE_HEADER: nonce,
@@ -128,8 +147,8 @@ def prepare_call(
     message = {
         "jsonrpc": "2.0",
         "id": request_id,
-        "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
+        "method": CALL_METHOD,
+        "params": {"name": name, "arguments": arguments, "_meta": request_meta()},
     }
     body = json.dumps(message, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
     return PreparedCall(request_id, route.tool, resource, nonce, headers, body)
