@@ -60,11 +60,14 @@ def test_the_upgrade_guide_derives_the_drain_from_the_release_constants():
     assert f"the webhook's {TIMEOUT_SECONDS} s timeout" in text
 
 
-def drain_blocks():
+def drain_section():
     text = (ROOT / "docs/UPGRADE.md").read_text()
     start = text.index("### Suspend and drain")
-    section = text[start : text.index("\n## ", start)]
-    return re.findall(r"```\n(.*?)```", section, re.DOTALL)
+    return text[start : text.index("\n## ", start)]
+
+
+def drain_blocks():
+    return re.findall(r"```\n(.*?)```", drain_section(), re.DOTALL)
 
 
 def drain_commands():
@@ -123,7 +126,7 @@ def test_the_upgrade_guide_does_not_call_the_drain_a_completion_of_admitted_writ
 
 
 def test_the_upgrade_guide_gives_each_control_exit_code_its_effect():
-    section = (ROOT / "docs/UPGRADE.md").read_text().split("### Suspend and drain")[1]
+    section = drain_section()
     assert section.count("this command changed nothing; read the state back") == 2
     uncertain = "state change applied, acknowledgement uncertain; read back and rerun for a recorded outcome"
     assert section.count(uncertain) == 2
