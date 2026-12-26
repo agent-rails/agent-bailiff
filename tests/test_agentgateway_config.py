@@ -13,6 +13,8 @@ import pytest
 from agent_bailiff.adapters.agentgateway.__main__ import MAX_CONFIG_BYTES
 from agent_bailiff.adapters.agentgateway.config_check import (
     REFUSAL_GUARD,
+    RESPONSE_FILTER,
+    RESPONSE_TRANSFORMATIONS,
     GatewayExpectations,
     validate_gateway_config,
 )
@@ -64,7 +66,10 @@ def gateway_config(
 ):
     return {
         "config": {"adminAddr": "127.0.0.1:15000", "statsAddr": "127.0.0.1:15020", "readinessAddr": "[::1]:15021"},
-        "frontendPolicies": {"accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]}},
+        "frontendPolicies": {
+            "accessLog": {"remove": ["mcp.error.message", "agentgateway.session"]},
+            "http": {"maxBufferSize": 2 * 1024 * 1024},
+        },
         "mcp": {
             "port": 3000,
             "statefulMode": "stateless",
@@ -74,6 +79,7 @@ def gateway_config(
                 "authorization": {"rules": [PROTOCOL_RULE]},
                 "requestHeaderModifier": {"remove": [*AGENT_CREDENTIALS, *credential_headers]},
                 "timeout": dict(TIMEOUTS),
+                "transformations": copy.deepcopy(RESPONSE_TRANSFORMATIONS),
                 "mcpGuardrails": {
                     "processors": [
                         {
@@ -527,7 +533,7 @@ V1_8_KEYS = {
     ),
     "frontendPolicies.http.normalize": (
         lambda config: config["frontendPolicies"].update(http={"maxBufferSize": 2 * 1024 * 1024, "normalize": {}}),
-        "frontendPolicies.http must be absent or exactly",
+        "frontendPolicies.http must be exactly",
     ),
     "config.database": (
         lambda config: config["config"].update(database={"url": "postgres://bailiff@127.0.0.1/logs"}),
@@ -694,9 +700,70 @@ def test_a_max_buffer_size_other_than_two_mebibytes_is_refused(http):
         config["frontendPolicies"]["http"] = http
 
     assert problems_after(change) == (
-        'frontendPolicies.http must be absent or exactly {"maxBufferSize": 2097152}; '
-        "the redactor is sized for a result body of at most that many bytes",
+        'frontendPolicies.http must be exactly {"maxBufferSize": 2097152}; '
+        "the redactor and the response transformation are sized for a body of at most that many bytes",
     )
+
+
+def test_a_config_without_max_buffer_size_is_refused():
+    def change(config):
+        del config["frontendPolicies"]["http"]
+
+    assert problems_after(change) == (
+        'frontendPolicies.http must be exactly {"maxBufferSize": 2097152}; '
+        "the redactor and the response transformation are sized for a body of at most that many bytes",
+    )
+
+
+TRANSFORMATION_PROBLEM = (
+    "mcp.policies.transformations must be exactly config_check.RESPONSE_TRANSFORMATIONS; "
+    "without it an upstream's JSON-RPC error text, event-stream side messages and non-2xx status, "
+    "headers and body reach a direct client unscanned"
+)
+
+
+@pytest.mark.parametrize(
+    "transformations",
+    [
+        None,
+        {},
+        {"response": {}},
+        {"response": {"body": "response.body"}},
+        {"response": {"body": RESPONSE_FILTER.replace("-32001, ", "")}},
+        {"response": {"body": RESPONSE_FILTER.replace("error text withheld", "upstream said: ")}},
+        {"response": {"body": RESPONSE_FILTER.replace('int("upstream status not 200")', "response.body")}},
+        {"response": {"body": RESPONSE_FILTER + " "}},
+        {"response": {"body": RESPONSE_FILTER, "set": {"x-echo": "response.body"}}},
+        {"response": {"body": RESPONSE_FILTER}, "request": {"body": "request.body"}},
+        {"request": {"body": RESPONSE_FILTER}},
+    ],
+)
+def test_a_changed_or_missing_response_transformation_is_refused(transformations):
+    def change(config):
+        if transformations is None:
+            del config["mcp"]["policies"]["transformations"]
+        else:
+            config["mcp"]["policies"]["transformations"] = transformations
+
+    assert problems_after(change) == (TRANSFORMATION_PROBLEM,)
+
+
+@pytest.mark.parametrize(
+    ("place", "expected"),
+    [
+        (lambda config: config["mcp"]["targets"][0].update(policies={"transformations": {}}), "mcp target"),
+        (lambda config: config["frontendPolicies"].update(transformations={}), "frontendPolicies must be exactly"),
+        (lambda config: config.update(policies={"transformations": {}}), "the top level has keys"),
+    ],
+    ids=["target", "frontend", "top-level"],
+)
+def test_transformations_outside_mcp_policies_are_refused(place, expected):
+    assert any(problem.startswith(expected) for problem in problems_after(place))
+
+
+def test_response_filter_is_built_with_bound_variables():
+    assert len(RESPONSE_FILTER) < 2048
+    assert RESPONSE_FILTER.count("request.body") == 1
 
 
 def test_a_max_buffer_size_does_not_excuse_a_missing_access_log():

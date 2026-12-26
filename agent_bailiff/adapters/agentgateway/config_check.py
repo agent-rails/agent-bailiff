@@ -32,7 +32,9 @@ LOGGING_LEVELS = ("error", "warn", "info")
 LOGGING_FORMATS = ("text", "json")
 MCP_KEYS = frozenset({"port", "targets", "policies", "statefulMode", "dnsRebindingProtection"})
 DEFAULT_MCP_PORT = 3000
-MCP_POLICY_KEYS = frozenset({"mcpGuardrails", "mcpAuthorization", "authorization", "timeout", "requestHeaderModifier"})
+MCP_POLICY_KEYS = frozenset(
+    {"mcpGuardrails", "mcpAuthorization", "authorization", "timeout", "requestHeaderModifier", "transformations"}
+)
 TARGET_KEYS = frozenset({"name", "mcp", "sse", "stdio", "openapi", "policies"})
 TARGET_POLICY_KEYS = frozenset({"backendTLS"})
 TARGET_TLS_KEYS = frozenset({"root"})
@@ -64,14 +66,18 @@ LEADING_ZERO_PORT = re.compile(r":0[0-9]*$")
 MAX_LISTED_KEYS = 10
 MAX_SHOWN_CHARS = 128
 
-REFUSAL_SHAPE = (
-    "has(mcp.result.isError) && mcp.result.isError == true"
-    " && has(mcp.result.content) && size(mcp.result.content) == 1"
-    " && has(mcp.result.content[0].text) && mcp.result.content[0].text in "
-    + "["
-    + ", ".join(f"'{reason}'" for reason in sorted(REFUSAL_REASONS))
-    + "]"
-)
+_REFUSAL_REASON_LIST = "[" + ", ".join(f"'{reason}'" for reason in sorted(REFUSAL_REASONS)) + "]"
+
+
+def _refusal_shape(result: str) -> str:
+    return (
+        f"has({result}.isError) && {result}.isError == true"
+        f" && has({result}.content) && size({result}.content) == 1"
+        f" && has({result}.content[0].text) && {result}.content[0].text in {_REFUSAL_REASON_LIST}"
+    )
+
+
+REFUSAL_SHAPE = _refusal_shape("mcp.result")
 REQUEST_ONLY_PHASES = frozenset({"request", "off"})
 RESPONSE_ONLY_PHASES = frozenset({"response", "off"})
 REFUSAL_GUARD = {
@@ -80,6 +86,51 @@ REFUSAL_GUARD = {
     "condition": REFUSAL_SHAPE,
     "reject": "the upstream answer has the shape of a bailiff refusal",
 }
+
+EVENT_FRAME = "event: message\ndata: "
+KEPT_ERROR_CODES = (-32001, -32022, -32600, -32601, -32602, -32603)
+WITHHELD_ERROR_CODE = -32603
+WITHHELD_ERROR_TEXT = "error text withheld"
+_FRAME = json.dumps(EVENT_FRAME)
+_EVENT_END = json.dumps("\n\n")
+_OWN_EVENTS = (
+    f"[string(response.body).split({_EVENT_END}).filter(e, e.startsWith({_FRAME})"
+    f" && [json(e.substring({len(EVENT_FRAME)}))].exists(m, has(m.id) && m.id == rid))]"
+)
+_OWN_MESSAGE = f"json(own[0].substring({len(EVENT_FRAME)}))"
+_CODE_OF_M = (
+    f"has(m.error) && has(m.error.code) && m.error.code in {list(KEPT_ERROR_CODES)}"
+    f" ? m.error.code : {WITHHELD_ERROR_CODE}"
+)
+
+
+def _withheld(code: str) -> str:
+    return (
+        f'toJson({{"jsonrpc": "2.0", "id": rid, "error": {{"code": {code},'
+        f' "message": {json.dumps(WITHHELD_ERROR_TEXT)}}}}})'
+    )
+
+
+_KEPT_EVENT_CODE = f"size(own) == 1 ? [{_OWN_MESSAGE}].map(m, {_CODE_OF_M})[0] : {WITHHELD_ERROR_CODE}"
+_EVENT_STREAM = (
+    f"{_OWN_EVENTS}.map(own, size(own) == 1 && [{_OWN_MESSAGE}].exists(m, has(m.result))"
+    f" ? own[0] + {_EVENT_END} : {_FRAME} + {_withheld(_KEPT_EVENT_CODE)} + {_EVENT_END})[0]"
+)
+_REFUSAL = (
+    'toJson({"jsonrpc": "2.0", "id": rid, "result": {"resultType": "complete",'
+    ' "content": [{"type": "text", "text": m.result.content[0].text}], "isError": true}})'
+)
+_OWN_M = "has(m.id) && m.id == rid"
+_PLAIN_JSON = (
+    f"[json(string(response.body))].map(m, {_OWN_M} && has(m.result) && {_refusal_shape('m.result')}"
+    f" ? {_REFUSAL} : {_withheld(f'{_OWN_M} ? ({_CODE_OF_M}) : {WITHHELD_ERROR_CODE}')})[0]"
+)
+RESPONSE_FILTER = (
+    f'response.code == 200 ? [json(request.body).id].map(rid, string(response.body).startsWith("{{")'
+    f" ? {_PLAIN_JSON} : {_EVENT_STREAM})[0]"
+    ' : int("upstream status not 200")'
+)
+RESPONSE_TRANSFORMATIONS = {"response": {"body": RESPONSE_FILTER}}
 
 
 @dataclass(frozen=True)
@@ -249,14 +300,12 @@ def _check_access_log(problems: list[str], frontend: object) -> None:
 
 
 def _check_body_limit(problems: list[str], frontend: object) -> None:
-    if not isinstance(frontend, dict) or "http" not in frontend:
-        return
-    http = frontend["http"]
+    http = frontend.get("http") if isinstance(frontend, dict) else None
     size = http.get("maxBufferSize") if isinstance(http, dict) else None
     if not isinstance(http, dict) or set(http) != {"maxBufferSize"} or type(size) is not int or size != MAX_BUFFER_SIZE:
         problems.append(
-            f'frontendPolicies.http must be absent or exactly {{"maxBufferSize": {MAX_BUFFER_SIZE}}}; '
-            "the redactor is sized for a result body of at most that many bytes"
+            f'frontendPolicies.http must be exactly {{"maxBufferSize": {MAX_BUFFER_SIZE}}}; '
+            "the redactor and the response transformation are sized for a body of at most that many bytes"
         )
 
 
@@ -450,6 +499,12 @@ def _check_policies(problems: list[str], policies: object, expected: GatewayExpe
         problems.append(f"mcp.policies.authorization must be exactly {{'rules': [{PROTOCOL_RULE!r}]}}")
     _check_header_modifier(problems, policies.get("requestHeaderModifier"), expected.credential_headers)
     _check_timeouts(problems, policies.get("timeout"))
+    if policies.get("transformations") != RESPONSE_TRANSFORMATIONS:
+        problems.append(
+            "mcp.policies.transformations must be exactly config_check.RESPONSE_TRANSFORMATIONS; "
+            "without it an upstream's JSON-RPC error text, event-stream side messages and non-2xx status, "
+            "headers and body reach a direct client unscanned"
+        )
     guardrails = policies.get("mcpGuardrails")
     if (
         not isinstance(guardrails, dict)

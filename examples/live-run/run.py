@@ -25,7 +25,7 @@ from agent_warrant.task_root import issue_task_root
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
-from agent_bailiff.adapters.agentgateway.config_check import PROTOCOL_RULE, REFUSAL_GUARD
+from agent_bailiff.adapters.agentgateway.config_check import PROTOCOL_RULE, REFUSAL_GUARD, RESPONSE_TRANSFORMATIONS
 from agent_bailiff.docket.entry import Entry, decode_record
 from agent_bailiff.docket.report import verify_docket
 from agent_bailiff.docket.sink import build_kid_index
@@ -352,6 +352,7 @@ class Deployment:
                         ]
                     },
                     "timeout": {"requestTimeout": "30s", "backendRequestTimeout": "30s"},
+                    "transformations": RESPONSE_TRANSFORMATIONS,
                     "mcpGuardrails": {
                         "processors": [
                             {

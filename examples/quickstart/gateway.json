@@ -50,6 +50,11 @@
         "requestTimeout": "30s",
         "backendRequestTimeout": "30s"
       },
+      "transformations": {
+        "response": {
+          "body": "response.code == 200 ? [json(request.body).id].map(rid, string(response.body).startsWith(\"{\") ? [json(string(response.body))].map(m, has(m.id) && m.id == rid && has(m.result) && has(m.result.isError) && m.result.isError == true && has(m.result.content) && size(m.result.content) == 1 && has(m.result.content[0].text) && m.result.content[0].text in ['already_done', 'already_issued', 'already_outcome_unknown', 'already_released', 'already_reserved', 'chain_invalid', 'clearance_missing', 'cost_over_call_cap', 'docket_unavailable', 'internal_error', 'ledger_unavailable', 'malformed_request', 'method_refused', 'needs_approval', 'no_binding', 'out_of_scope', 'policy_denied', 'release_refused', 'reservation_refused', 'suspended', 'unbounded_scope', 'unknown_cost', 'unknown_tool'] ? toJson({\"jsonrpc\": \"2.0\", \"id\": rid, \"result\": {\"resultType\": \"complete\", \"content\": [{\"type\": \"text\", \"text\": m.result.content[0].text}], \"isError\": true}}) : toJson({\"jsonrpc\": \"2.0\", \"id\": rid, \"error\": {\"code\": has(m.id) && m.id == rid ? (has(m.error) && has(m.error.code) && m.error.code in [-32001, -32022, -32600, -32601, -32602, -32603] ? m.error.code : -32603) : -32603, \"message\": \"error text withheld\"}}))[0] : [string(response.body).split(\"\\n\\n\").filter(e, e.startsWith(\"event: message\\ndata: \") && [json(e.substring(21))].exists(m, has(m.id) && m.id == rid))].map(own, size(own) == 1 && [json(own[0].substring(21))].exists(m, has(m.result)) ? own[0] + \"\\n\\n\" : \"event: message\\ndata: \" + toJson({\"jsonrpc\": \"2.0\", \"id\": rid, \"error\": {\"code\": size(own) == 1 ? [json(own[0].substring(21))].map(m, has(m.error) && has(m.error.code) && m.error.code in [-32001, -32022, -32600, -32601, -32602, -32603] ? m.error.code : -32603)[0] : -32603, \"message\": \"error text withheld\"}}) + \"\\n\\n\")[0])[0] : int(\"upstream status not 200\")"
+        }
+      },
       "mcpGuardrails": {
         "processors": [
           {
