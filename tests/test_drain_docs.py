@@ -62,7 +62,8 @@ def test_the_upgrade_guide_derives_the_drain_from_the_release_constants():
 
 def drain_blocks():
     text = (ROOT / "docs/UPGRADE.md").read_text()
-    section = text[text.index("### Suspend and drain") :]
+    start = text.index("### Suspend and drain")
+    section = text[start : text.index("\n## ", start)]
     return re.findall(r"```\n(.*?)```", section, re.DOTALL)
 
 

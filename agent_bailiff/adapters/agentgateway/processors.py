@@ -50,7 +50,7 @@ class CallDecider(Protocol):
 
 
 class CredentialReleaser(Protocol):
-    def release(self, clearance_token: object, request: object, now: int) -> ReleaseResult: ...
+    def release(self, clearance_token: object, request: object, service: str, now: int) -> ReleaseResult: ...
 
 
 class CallResultChecker(Protocol):
@@ -138,7 +138,7 @@ class CustodianProcessor:
         except ValueError:
             logger.error("custodian processor refused a call whose header arguments the route did not check")
             return refuse("internal_error")
-        result = self._custodian.release(clearance, request, self._clock())
+        result = self._custodian.release(clearance, request, route.service, self._clock())
         if not isinstance(result, Released):
             logger.warning("custodian processor refused a release: %s", result.reason)
             return refuse(RELEASE_REFUSED)

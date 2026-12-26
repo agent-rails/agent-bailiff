@@ -90,10 +90,11 @@ python -m agent_bailiff.adapters.agentgateway check-config \
   --custodian-socket /run/bailiff/custodian/custodian.sock \
   --redactor-socket /run/bailiff/custodian/redactor.sock \
   --stack-host upstream.internal \
-  --upstream-host mcp.example.com
+  --upstream notes=mcp.example.com:443 \
+  --upstream build=upstream.internal:8443
 ```
 
-It refuses any config the processors cannot enforce, such as `failOpen`, a missing decide header allowlist, a custodian header filter, stateful mode, the wrong processor order, a missing redactor, missing or unbounded upstream timeouts or a TCP processor target. Name each upstream host a private CA serves with `--stack-host`, so an `https` target to it must set `backendTLS.root`; pass `--no-stack-hosts` instead when there is none. With neither, check-config refuses to run. Name every other host a gateway-bound service targets with `--upstream-host`; a target to a host neither flag names is refused.
+It refuses any config the processors cannot enforce, such as `failOpen`, a missing decide header allowlist, a custodian header filter, stateful mode, the wrong processor order, a missing redactor, missing or unbounded upstream timeouts or a TCP processor target. Name each upstream host a private CA serves with `--stack-host`, so an `https` target to it must set `backendTLS.root`; pass `--no-stack-hosts` instead when there is none. With neither, check-config refuses to run. Bind each gateway-bound service to the one host and port its credential may go to with `--upstream SERVICE=HOST:PORT`; a service with no entry, or whose target reaches another host or port, is refused. At run time the custodian also refuses a release whose binding `target` is not the service the gateway routed the call to.
 
 Each component has its own commands, run as that component's uid:
 

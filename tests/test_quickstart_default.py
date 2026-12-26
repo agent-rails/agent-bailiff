@@ -112,7 +112,7 @@ def test_a_route_header_the_upstream_does_not_annotate_fails_the_check_and_leave
 
 
 def test_an_upstream_whose_profile_is_not_running_fails_the_check_at_its_deadline():
-    check, gateway, log = failed_up({"UPSTREAM": "github"})
+    check, gateway, log = failed_up({"UPSTREAM": "github", "BAILIFF_UPSTREAM_ORIGIN": "github-mcp-tls:8443"})
     assert (check["Status"], check["ExitCode"]) == ("exited", 1)
     assert gateway["Status"] == "created"
     assert log == [

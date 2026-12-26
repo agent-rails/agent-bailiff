@@ -61,8 +61,8 @@ class FakeCustodian:
         self.result = result or Released("X-Api-Key", "secret-value", op_id="op", entry_id="entry")
         self.calls = []
 
-    def release(self, clearance_token, request, now):
-        self.calls.append((clearance_token, request, now))
+    def release(self, clearance_token, request, service, now):
+        self.calls.append((clearance_token, request, service, now))
         return self.result
 
 
@@ -184,8 +184,8 @@ def test_custodian_release_sets_the_credential_header_and_strips_chain_headers()
     assert [(item.key, item.value) for item in result.header_mutation.set] == [("X-Api-Key", b"secret-value")]
     assert sorted(result.header_mutation.remove) == sorted([*AGENT_HEADERS, "x-other-key"])
     assert not result.HasField("metadata")
-    [(token, request, now)] = custodian.calls
-    assert (token, request, now) == ("clearance.token", read_call(message(), ROUTES), NOW)
+    [(token, request, service, now)] = custodian.calls
+    assert (token, request, service, now) == ("clearance.token", read_call(message(), ROUTES), "deploy", NOW)
 
 
 AGENT_EXTRA_HEADERS = (
@@ -252,16 +252,21 @@ def test_custodian_refuses_an_unreadable_call_without_releasing():
     assert custodian.calls == []
 
 
-GATEWAY_ROUTES = ToolRoutes([ToolRoute("deploy", "deploy_service", "deploy.service", "env/staging/api")])
+GATEWAY_ROUTES = ToolRoutes(
+    [
+        ToolRoute("deploy", "deploy_service", "deploy.service", "env/staging/api"),
+        ToolRoute("other.example", "deploy_web", "deploy.service", "env/staging/web"),
+    ]
+)
 
 
-def gateway_call(request: OperationRequest, *, metadata=None):
+def gateway_call(request: OperationRequest, *, metadata=None, service="deploy", name="deploy_service"):
     headers = {
         "x-bailiff-task-root": request.task_root,
         "x-bailiff-leaf-proof": request.leaf_proof,
         "x-bailiff-nonce": request.nonce,
     }
-    call = message(params={"name": "deploy_service", "arguments": request.args}, headers=headers)
+    call = message(params={"name": name, "arguments": request.args}, headers=headers, services=(service,))
     if metadata is not None:
         call.metadata_context.CopyFrom(metadata)
     return call
@@ -289,6 +294,25 @@ def test_a_decide_clearance_releases_the_credential_once_through_both_processors
     assert len(decide_allow) == len(release) == 1
     assert release[0].parent_entry == decide_allow[0].entry_id
     assert (release[0].trace_id, release[0].op_id) == (decide_allow[0].trace_id, decide_allow[0].op_id)
+
+
+def test_a_credential_bound_to_one_service_is_not_released_on_a_call_routed_to_another(
+    make_decider, make_custodian, workdir
+):
+    request = make_request(trace_id="", resource="env/staging/web")
+    decide = DecideProcessor(make_decider(), GATEWAY_ROUTES, clock=lambda: NOW)
+    custodian = CustodianProcessor(
+        make_custodian(), GATEWAY_ROUTES, frozenset({"Authorization"}), clock=lambda: NOW + 1
+    )
+    decided = decide.check_request(gateway_call(request, service="other.example", name="deploy_web"))
+    assert result_kind(decided) == "pass", decided
+    refused = custodian.check_request(
+        gateway_call(request, metadata=decided.metadata, service="other.example", name="deploy_web")
+    )
+    assert (result_kind(refused), refused.error.reason) == ("error", "release_refused")
+    assert not refused.HasField("header_mutation")
+    [refusal] = custodian_entries(workdir)
+    assert (refusal.decision, refusal.reason) == ("refuse", "binding_mismatch")
 
 
 def test_a_clearance_for_other_arguments_is_refused_by_the_custodian(make_decider, make_custodian):
@@ -561,7 +585,7 @@ class ActiveContext:
 def admission_after_release(make_custodian, issue, monkeypatch):
     request, token = issue()
     custodian = make_custodian()
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     scans = []
     scan_response = custodian.scan_response
 

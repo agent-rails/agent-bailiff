@@ -129,11 +129,11 @@ As the operator, from `examples/quickstart`:
 
 ```console
 $ mkdir -p -m 0755 "$HOME/bailiff/tasks"
-$ printf 'UPSTREAM=notes\nBAILIFF_UPSTREAMS=%s\nBAILIFF_UPSTREAM_HOST=notes.example.com\nBAILIFF_TASK_DIR=%s\n' "$HOME/bailiff/upstreams" "$HOME/bailiff/tasks" > .env
+$ printf 'UPSTREAM=notes\nBAILIFF_UPSTREAMS=%s\nBAILIFF_UPSTREAM_ORIGIN=notes.example.com:443\nBAILIFF_TASK_DIR=%s\n' "$HOME/bailiff/upstreams" "$HOME/bailiff/tasks" > .env
 $ docker compose up --build --detach --wait
 ```
 
-Compose reads `.env` from this directory for every later command. Without these variables it falls back to the bundled stub upstream and `./tasks` without an error, so keep the file. `BAILIFF_UPSTREAM_HOST` is the host in the upstream config's `url`: `gateway-check` refuses a gateway config that targets any other host outside the stack, so change it whenever you change the `url`.
+Compose reads `.env` from this directory for every later command. Without these variables it falls back to the bundled stub upstream and `./tasks` without an error, so keep the file. `BAILIFF_UPSTREAM_ORIGIN` is the host and port in the upstream config's `url`, 443 when the `url` gives none: `gateway-check` binds the `notes` service to that one origin and refuses a gateway config that targets any other, so change it whenever you change the `url`. `gateway-init` refuses a value that does not match the config. When the config's `service` differs from `UPSTREAM`, also set `BAILIFF_UPSTREAM_SERVICE` to it.
 
 The gateway listens on `127.0.0.1:18090` (`GATEWAY_PORT`) over TLS, with a certificate from a CA the stack makes on its first `up` (see the quickstart's [Certificates](../examples/quickstart/README.md#certificates)). Any local user can connect to that port, but a call goes through only with a valid task and the agent's key.
 

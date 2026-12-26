@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 import test_agentgateway_e2e
 import test_custodian
+from agentgateway_expectations import expectations_for
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_agentgateway_config import gateway_config
 from test_agentgateway_e2e import TRACE, Agent, Gateway, free_ports, refused
@@ -18,7 +19,7 @@ from test_custodian import docket_entries
 from test_decide import CUSTODIAN_ID, DECIDE_KEY, NOW, TENANT, make_request, make_root
 from test_effector import EFFECTOR_TOKEN, FakeTransport, RecordingDocket, Suspended, Verified
 
-from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
+from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_config
 from agent_bailiff.adapters.agentgateway.processors import CustodianProcessor, DecideProcessor, RedactorProcessor
 from agent_bailiff.adapters.agentgateway.server import ProcessorServer, request_handlers, response_server
 from agent_bailiff.client.client import Result, _Exchange, classify, effector_error_action
@@ -179,13 +180,13 @@ def build_stack(binary, workdir, private, make_decider, make_custodian, upstream
         "statsAddr": f"127.0.0.1:{stats}",
         "readinessAddr": f"127.0.0.1:{readiness}",
     }
-    expected = GatewayExpectations(
+    expected = expectations_for(
+        upstream_url,
         sockets["decide"],
         sockets["custodian"],
         sockets["redactor"],
         ROUTES.services,
         frozenset(),
-        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     assert validate_gateway_config(config, expected) == ()
     return servers, Gateway(binary, config, workdir)

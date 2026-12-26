@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from agentgateway_expectations import upstream_origin
 from test_issue_certs import certs_module
 from test_quickstart_rule import rule_module
 from test_quickstart_stack import b
@@ -356,23 +357,53 @@ def test_the_gateway_check_requires_a_backend_root_for_every_upstream_in_the_sta
     assert flag_values(config["services"]["gateway-check"]["command"], "--stack-host") == b.UPSTREAM_HOSTS
 
 
-def gateway_check_upstream_hosts(environment):
+UPSTREAM_ENTRY_VARIABLES = ("UPSTREAM", "BAILIFF_UPSTREAM_SERVICE", "BAILIFF_UPSTREAM_ORIGIN")
+
+
+def rendered_upstream_entries(**variables):
+    environment = {key: value for key, value in os.environ.items() if key not in UPSTREAM_ENTRY_VARIABLES}
     result = subprocess.run(
         ["docker", "compose", "--file", str(COMPOSE_FILE), "--profile", "*", "config", "--format", "json"],
         capture_output=True,
         text=True,
         timeout=60,
         check=True,
-        env=environment,
+        env={**environment, **variables},
     )
-    return flag_values(json.loads(result.stdout)["services"]["gateway-check"]["command"], "--upstream-host")
+    services = json.loads(result.stdout)["services"]
+    command = services["gateway-check"]["command"]
+    assert command.count("--upstream") == 1
+    return command[command.index("--upstream") + 1], services["gateway-init"]["environment"]["BAILIFF_UPSTREAM_ENTRY"]
 
 
-def test_the_gateway_check_approves_the_stub_upstream_unless_the_operator_names_another_host():
-    environment = {key: value for key, value in os.environ.items() if key != "BAILIFF_UPSTREAM_HOST"}
-    assert gateway_check_upstream_hosts(environment) == {"stub-upstream"}
-    named = {**environment, "BAILIFF_UPSTREAM_HOST": "notes.example.com"}
-    assert gateway_check_upstream_hosts(named) == {"notes.example.com"}
+@pytest.mark.parametrize(
+    ("variables", "entry"),
+    [
+        ({}, "stub=stub-upstream:8443"),
+        ({"UPSTREAM": "gitea", "BAILIFF_UPSTREAM_ORIGIN": "gitea-mcp-tls:8443"}, "gitea=gitea-mcp-tls:8443"),
+        (
+            {"UPSTREAM": "x", "BAILIFF_UPSTREAM_SERVICE": "docs", "BAILIFF_UPSTREAM_ORIGIN": "notes.example.com:443"},
+            "docs=notes.example.com:443",
+        ),
+    ],
+)
+def test_the_gateway_check_and_gateway_init_see_the_same_upstream_entry(variables, entry):
+    assert rendered_upstream_entries(**variables) == (entry, entry)
+
+
+@pytest.mark.parametrize("name", ["gitea.json", "github.json", "stub.json"])
+def test_each_bundled_upstream_names_the_origin_its_profile_documents(name):
+    upstream = b.load_upstream(b.QUICKSTART_UPSTREAMS / name)
+    service = name.removesuffix(".json")
+    assert upstream.service == service
+    assert (
+        str(upstream_origin(upstream.url))
+        == {
+            "stub": "stub-upstream:8443",
+            "gitea": "gitea-mcp-tls:8443",
+            "github": "github-mcp-tls:8443",
+        }[service]
+    )
 
 
 def test_every_tls_upstream_the_install_ca_signs_is_a_stack_host():

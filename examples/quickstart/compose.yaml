@@ -1,5 +1,7 @@
 name: bailiff-quickstart
 
+x-upstream-entry: &upstream-entry ${BAILIFF_UPSTREAM_SERVICE:-${UPSTREAM:-stub}}=${BAILIFF_UPSTREAM_ORIGIN:-stub-upstream:8443}
+
 x-bailiff: &bailiff
   image: localhost/agent-bailiff-quickstart:dev
   pull_policy: never
@@ -340,6 +342,9 @@ services:
     <<: [*bailiff, *once, *offline]
     user: "10003:10003"
     command: ["/app/quickstart/bootstrap.py", "gateway"]
+    environment:
+      BAILIFF_UPSTREAM: /etc/bailiff/upstreams/${UPSTREAM:-stub}.json
+      BAILIFF_UPSTREAM_ENTRY: *upstream-entry
     volumes:
       - *upstreams
       - gateway-config:/var/lib/bailiff/gateway
@@ -541,8 +546,8 @@ services:
       - gitea-mcp-tls
       - --stack-host
       - github-mcp-tls
-      - --upstream-host
-      - ${BAILIFF_UPSTREAM_HOST:-stub-upstream}
+      - --upstream
+      - *upstream-entry
     volumes:
       - custodian-data:/var/lib/bailiff/custodian:ro
       - gateway-config:/var/lib/bailiff/gateway:ro
