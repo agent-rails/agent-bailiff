@@ -1,6 +1,6 @@
 [image."ghcr.io/agentgateway/agentgateway"]
 issuer = "https://token.actions.githubusercontent.com"
-identity = "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/{tag}"
+identity = "https://github.com/agentgateway/agentgateway/.github/workflows/release-renamed.yml@refs/tags/{tag}"
 
 [image."ghcr.io/github/github-mcp-server"]
 issuer = "https://token.actions.githubusercontent.com"
