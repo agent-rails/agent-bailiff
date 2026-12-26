@@ -24,7 +24,7 @@ from agent_warrant.identity import encode_public_key
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
-from agent_bailiff.client import BailiffClient, Holder, Outcome, PreparedCall, Refused, Result
+from agent_bailiff.client import BailiffClient, Holder, Outcome, OutcomeUnknown, PreparedCall, Refused, Result
 from agent_bailiff.routes import ToolRoutes
 
 STATE = Path("/var/lib/bailiff")
@@ -75,6 +75,8 @@ def describe(outcome: Outcome) -> str:
         return "error result" if outcome.is_error else "result"
     if isinstance(outcome, Refused):
         return f"refused: {outcome.reason}"
+    if isinstance(outcome, OutcomeUnknown):
+        return f"OutcomeUnknown: {outcome.detail}"
     return type(outcome).__name__
 
 
