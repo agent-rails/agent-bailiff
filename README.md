@@ -79,6 +79,14 @@ Built on [agent-warrant](https://github.com/agent-rails/agent-warrant) (task roo
 
 Install from PyPI with `uv tool install agent-bailiff==0.1.0`. To put an agent host in front of one MCP server, follow [docs/ADOPT.md](docs/ADOPT.md); to work on agent-bailiff itself, install from source (see Development).
 
+Releases after 0.1.0 carry SLSA build provenance for each wheel and sdist, signed by `release.yml` at the release tag. To check a file you downloaded from PyPI, replace `X.Y.Z` with its version and `SHA` with the full commit SHA the release tag points to (`git rev-parse vX.Y.Z^{commit}` in a clone), then run:
+
+```sh
+gh attestation verify agent_bailiff-X.Y.Z-py3-none-any.whl --repo agent-rails/agent-bailiff \
+  --signer-workflow agent-rails/agent-bailiff/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z --source-digest SHA --deny-self-hosted-runners
+```
+
 Check a gateway config before starting agentgateway. Run it as the custodian's user, because it reads the credential binding table:
 
 ```sh
@@ -124,7 +132,7 @@ Each component has its own commands, run as that component's uid:
 
 ```sh
 python3.13 -m venv .venv
-.venv/bin/python -m pip install --require-hashes -r requirements-ci.txt
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
 .venv/bin/ruff check && .venv/bin/ruff format --check && .venv/bin/mypy && .venv/bin/pytest -q
 ```

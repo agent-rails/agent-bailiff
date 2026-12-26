@@ -1062,6 +1062,53 @@ def test_a_workflow_download_that_cannot_be_paired_is_an_error(text, error):
     assert any(found.startswith(error) for found in errors), errors
 
 
+LOCAL_MANIFEST = """jobs:
+  build:
+    outputs:
+      sha256sums: ${{ steps.hash.outputs.sha256sums }}
+    steps:
+      - id: hash
+        run: |
+            echo "sha256sums<<SHA256SUMS"
+            sha256sum -- *
+  verify:
+    steps:
+      - env:
+          SHA256SUMS: ${{ needs.build.outputs.sha256sums }}
+        run: |
+          printf '%s\\n' \"$SHA256SUMS\" | sha256sum --check --strict
+"""
+
+
+def test_a_workflow_that_hashes_and_checks_its_own_build_pins_no_download():
+    assert verify_provenance.workflow_downloads("w.yml", LOCAL_MANIFEST) == (set(), [])
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("sha256sum -- *", "sha256sum -- dist/*"),
+        ("sha256sum -- *", "sha256sum -- * > sums"),
+        ("sha256sum --check --strict", "sha256sum --check"),
+        ("sha256sum --check --strict", "sha256sum --check --strict sums"),
+        ("printf '%s\\n' \"$SHA256SUMS\" | ", "cat sums | "),
+        ("            sha256sum -- *\n", "            sha256sum -- *\n            shasum -a 256 x\n"),
+    ],
+    ids=["other-files", "redirected", "not-strict", "sums-file", "other-source", "extra-tool-line"],
+)
+def test_a_checksum_line_outside_the_local_manifest_forms_is_an_error(old, new):
+    text = LOCAL_MANIFEST.replace(old, new, 1)
+    assert text != LOCAL_MANIFEST
+    _, errors = verify_provenance.workflow_downloads("w.yml", text)
+    assert errors == ["w.yml: has sha256sum or shasum but no _VERSION and _SHA256 pair"]
+
+
+def test_a_literal_digest_beside_the_local_manifest_forms_is_an_unpaired_value():
+    text = LOCAL_MANIFEST.replace("${{ needs.build.outputs.sha256sums }}", f"{ARBITRARY}  x.whl")
+    _, errors = verify_provenance.workflow_downloads("w.yml", text)
+    assert f"w.yml: {ARBITRARY} is not a paired _SHA256 value" in errors
+
+
 @pytest.mark.parametrize(
     ("text", "error"),
     [

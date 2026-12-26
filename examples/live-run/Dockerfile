@@ -29,7 +29,7 @@ RUN useradd --no-create-home --shell /usr/sbin/nologin bailiff
 
 WORKDIR /app
 COPY requirements-ci.txt /tmp/requirements-ci.txt
-RUN python -m pip install --no-cache-dir --require-hashes -r /tmp/requirements-ci.txt
+RUN python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requirements-ci.txt
 COPY pyproject.toml README.md LICENSE /app/
 COPY agent_bailiff /app/agent_bailiff
 RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation . \
