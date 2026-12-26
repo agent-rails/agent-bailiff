@@ -2128,16 +2128,43 @@ def test_each_target_receives_only_its_own_credential(stack, monkeypatch):
     assert upstream_requests(stack)["deploy"] == []
 
 
-@TWO_TARGETS
+COPY_BOUND_EVERYWHERE = {
+    "routes": TWO_TARGET_ROUTES,
+    "credentials": [("copy-api", "copy", COPY_SECRET)],
+    "decider": {
+        "bindings": (
+            *(binding for binding in DECIDE_BINDINGS if binding.tool != "deploy.service"),
+            TargetBinding(TENANT, "deploy.service", "env/staging/*", "copy-api", "copy", CUSTODIAN_ID),
+        )
+    },
+    "custodian": {
+        "bindings": (
+            *(binding for binding in CUSTODIAN_BINDINGS if binding.tool != "deploy.service"),
+            CredentialBinding(TENANT, "deploy.service", "env/staging/*", "copy-api", "copy", "Authorization", False),
+        )
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("stack_options", "routed", "resource", "bound"),
+    [
+        ({"routes": TWO_TARGET_ROUTES}, "copy", "env/staging/web", "deploy"),
+        (COPY_BOUND_EVERYWHERE, "deploy", "env/staging/api", "copy"),
+    ],
+    ids=["deploy-bound-on-copy", "copy-bound-on-deploy"],
+)
 def test_a_credential_bound_to_one_target_is_refused_on_another_and_reaches_no_upstream(
-    stack, workdir, monkeypatch, caplog
+    stack, workdir, monkeypatch, caplog, routed, resource, bound
 ):
     seen = record_routed_services(monkeypatch)
-    request = make_request(resource="env/staging/web")
-    status, body = stack["agent"].call("copy_deploy_service", request.args, agent_headers(request))
+    request = make_request(resource=resource)
+    status, body = stack["agent"].call(f"{routed}_deploy_service", request.args, agent_headers(request))
     assert refused(body, "release_refused"), body
-    assert seen == [("decide", ["copy"], "deploy_service"), ("custodian", ["copy"], "deploy_service")]
-    assert "custodian refused a credential bound to target 'deploy' on a call routed to service 'copy'" in caplog.text
+    assert seen == [("decide", [routed], "deploy_service"), ("custodian", [routed], "deploy_service")]
+    assert f"custodian refused a credential bound to target '{bound}' on a call routed to service '{routed}'" in (
+        caplog.text
+    )
     assert upstream_requests(stack) == {"deploy": [], "copy": []}
     entries = docket_entries(workdir)
     assert [entry.decision for entry in entries if entry.hop == "decide"] == ["allow"]
