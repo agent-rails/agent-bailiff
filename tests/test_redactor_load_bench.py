@@ -556,7 +556,7 @@ def test_a_load_driver_that_dies_before_replying_fails_the_run():
 def test_redactor_load(make_custodian, issue, workdir, private, workers):
     custodian = make_custodian(inflight_max=4096, inflight_per_tenant=4096)
     request, token = issue()
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     held = custodian._inflight.take(token_hash(token))
     redactor = CountingRedactor(RedactorProcessor(custodian, clock=lambda: NOW + 2))
     socket_path = workdir / "s" / "redactor.sock"
@@ -618,7 +618,7 @@ def test_redactor_load(make_custodian, issue, workdir, private, workers):
 def test_a_noisy_tenant_beside_a_victim_over_grpc(make_custodian, issue, workdir, private, monkeypatch):
     custodian = make_custodian(inflight_max=INFLIGHT_LIMIT, inflight_per_tenant=INFLIGHT_LIMIT)
     request, token = issue()
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     held = custodian._inflight.take(token_hash(token))
     admissions = []
 
@@ -755,7 +755,7 @@ class Claimers:
 def test_release_latency_under_claim_contention(make_custodian, issue):
     custodian = make_custodian(rate_limit=RELEASES_PER_SETTING, inflight_max=4096, inflight_per_tenant=4096)
     request, token = issue()
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     held = custodian._inflight.take(token_hash(token))
     recorded = host()
     settings = []
@@ -767,7 +767,7 @@ def test_release_latency_under_claim_contention(make_custodian, issue):
             started = time.perf_counter()
             for request, token in issued:
                 began = time.perf_counter_ns()
-                released = custodian.release(token, request, NOW + 1)
+                released = custodian.release(token, request, "deploy", NOW + 1)
                 latencies.append((time.perf_counter_ns() - began) / 1e6)
                 assert isinstance(released, Released), released
                 assert custodian._inflight.take(token_hash(token)) is not None
@@ -976,7 +976,7 @@ def test_release_latency_under_an_unmatched_flood(make_custodian, issue, open_do
                 started = time.perf_counter()
                 for request, token in issued:
                     began = time.perf_counter_ns()
-                    released = custodian.release(token, request, NOW + 1)
+                    released = custodian.release(token, request, "deploy", NOW + 1)
                     latencies.append((time.perf_counter_ns() - began) / 1e6)
                     assert isinstance(released, Released), released
                     assert custodian._inflight.take(token_hash(token)) is not None

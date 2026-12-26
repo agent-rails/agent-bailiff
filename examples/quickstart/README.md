@@ -38,6 +38,8 @@ Run every command from this directory.
 
 `UPSTREAM` chooses the upstream. It names a config in `upstreams/`, or in the directory `BAILIFF_UPSTREAMS` names (see [`upstreams/schema.md`](upstreams/schema.md)).
 
+`gateway-check` binds the upstream's service to one origin with `--upstream SERVICE=HOST:PORT`, and the custodian's credential goes only there. `BAILIFF_UPSTREAM_SERVICE` (default: `UPSTREAM`, else `stub`) and `BAILIFF_UPSTREAM_ORIGIN` (default `stub-upstream:8443`) set it. Set `BAILIFF_UPSTREAM_ORIGIN` to the host and port in the config's `url` for every upstream but `stub`: `gitea-mcp-tls:8443` for `gitea`, `github-mcp-tls:8443` for `github`. `gateway-init` refuses a pair that does not match the config and names the values to set.
+
 Plain `docker compose up` runs `stub`: `stub-upstream`, an in-repo Streamable HTTP MCP server with in-memory notes, and no Gitea. The stub stack stores no credential, so every call fails until the operator stores one; the stub accepts any value:
 
 ```console
@@ -51,7 +53,7 @@ The `github` profile runs GitHub's MCP server for an agent on the host; see [Run
 The walkthrough below uses Gitea, which runs only under the `gitea` profile, so first:
 
 ```console
-$ export UPSTREAM=gitea COMPOSE_PROFILES=gitea
+$ export UPSTREAM=gitea BAILIFF_UPSTREAM_ORIGIN=gitea-mcp-tls:8443 COMPOSE_PROFILES=gitea
 ```
 
 ## What runs
@@ -288,7 +290,7 @@ The config is a JSON file of at most 16 KiB, a regular file owned by the user wh
 | `state_dir` | Absolute path of a directory owned by the user who runs the job and not group or other writable; holds `lock` and `last-success` |
 | `notify_command` | A command as a list of strings, run on failure with the message as one more argument; `[]` for none |
 
-Run it from the repository's virtual environment, with the stack up under `UPSTREAM=github COMPOSE_PROFILES=github`. `-I` keeps Python from importing modules from the script's directory, the working directory or `PYTHONPATH`:
+Run it from the repository's virtual environment, with the stack up under `UPSTREAM=github BAILIFF_UPSTREAM_ORIGIN=github-mcp-tls:8443 COMPOSE_PROFILES=github`. `-I` keeps Python from importing modules from the script's directory, the working directory or `PYTHONPATH`:
 
 ```console
 $ .venv/bin/python -I examples/quickstart/github_token.py --config /path/to/refresh.json
@@ -366,7 +368,7 @@ One run does this, in order:
 7. Runs `task-issuer` with that scope, budget, lifetime and key, and `BAILIFF_TASK_DIR` set to the agent's task directory. This overrides a `BAILIFF_TASK_DIR` in `.env` for the run.
 8. Reads `task.json` again, requires that it holds a task for the new key, and removes `next-subject`.
 
-Run it from the repository's virtual environment, with the stack up under `UPSTREAM=github COMPOSE_PROFILES=github`. It uses the `compose.yaml` beside it unless `--compose-file` names another:
+Run it from the repository's virtual environment, with the stack up under `UPSTREAM=github BAILIFF_UPSTREAM_ORIGIN=github-mcp-tls:8443 COMPOSE_PROFILES=github`. It uses the `compose.yaml` beside it unless `--compose-file` names another:
 
 ```console
 $ .venv/bin/python -I examples/quickstart/github_task.py --agent main --owner acme --repository widgets \
@@ -568,7 +570,7 @@ flowchart LR
 3. Start the stack:
 
    ```console
-   $ export UPSTREAM=github COMPOSE_PROFILES=github
+   $ export UPSTREAM=github BAILIFF_UPSTREAM_ORIGIN=github-mcp-tls:8443 COMPOSE_PROFILES=github
    $ docker compose up --build --detach --wait
    ```
 

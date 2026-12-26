@@ -91,13 +91,11 @@ CANARY_SECRET = b"Bearer canary-secret"
 COSTS = CostTable(1, {"deploy.service": 1, "deploy.canary": 1})
 DECIDE_BINDINGS = (
     *BINDINGS,
-    TargetBinding(TENANT, "deploy.canary", "env/staging/*", "canary-key", "deploy.example", CUSTODIAN_ID),
+    TargetBinding(TENANT, "deploy.canary", "env/staging/*", "canary-key", "deploy", CUSTODIAN_ID),
 )
 CUSTODIAN_BINDINGS = (
-    CredentialBinding(
-        TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", "Authorization", False
-    ),
-    CredentialBinding(TENANT, "deploy.canary", "env/staging/*", "canary-key", "deploy.example", "Authorization", True),
+    CredentialBinding(TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy", "Authorization", False),
+    CredentialBinding(TENANT, "deploy.canary", "env/staging/*", "canary-key", "deploy", "Authorization", True),
 )
 RATE_LIMIT = 3
 
@@ -200,10 +198,10 @@ def state(private):
     directory = private("custodian")
     backend = LocalBackend.generate(directory / "kek")
     store = CredentialStore.create(directory / "credentials.db", backend)
-    store.put(TENANT, "deploy-api", "deploy.example", DEPLOY_SECRET)
+    store.put(TENANT, "deploy-api", "deploy", DEPLOY_SECRET)
     store.put(TENANT, "signer", "signer.example", SIGNER_SECRET)
-    store.put(TENANT, "signer", "deploy.example", SIGNER_SECRET)
-    store.put(TENANT, "canary-key", "deploy.example", CANARY_SECRET)
+    store.put(TENANT, "signer", "deploy", SIGNER_SECRET)
+    store.put(TENANT, "canary-key", "deploy", CANARY_SECRET)
     ClaimsStore.create(directory / "claims.db").close()
     store.close()
     return directory
@@ -369,7 +367,7 @@ def clearance_for(request, root, **overrides):
         "args_digest": args_digest(request.args),
         "cost": 1,
         "credential_id": "deploy-api",
-        "target": "deploy.example",
+        "target": "deploy",
         "trace_id": "trace-1",
         "entry_id": "entry-1",
     }
@@ -383,7 +381,7 @@ def sign_clearance(clearance, key=DECIDE_KEY):
 
 def test_valid_release_returns_the_secret_and_records_a_release_entry(make_custodian, issue, workdir):
     request, token = issue()
-    result = make_custodian().release(token, request, NOW + 1)
+    result = make_custodian().release(token, request, "deploy", NOW + 1)
     assert isinstance(result, Released)
     assert (result.header_name, result.header_value, result.tier) == (
         "Authorization",
@@ -403,7 +401,7 @@ def test_valid_release_returns_the_secret_and_records_a_release_entry(make_custo
 
 def test_a_release_without_an_accepted_exception_dockets_none(make_custodian, issue, workdir):
     request, token = issue()
-    assert isinstance(make_custodian().release(token, request, NOW + 1), Released)
+    assert isinstance(make_custodian().release(token, request, "deploy", NOW + 1), Released)
     [entry] = custodian_entries(workdir)
     assert entry.credential_exceptions == ()
     token = (workdir / "docket.log").read_text().splitlines()[-1]
@@ -412,12 +410,12 @@ def test_a_release_without_an_accepted_exception_dockets_none(make_custodian, is
 
 def test_a_release_dockets_the_accepted_unredactable_exception(make_custodian, issue, workdir, state):
     store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
-    store.put(TENANT, "deploy-api", "deploy.example", b"Bearer short-key", accept_unredactable=True)
+    store.put(TENANT, "deploy-api", "deploy", b"Bearer short-key", accept_unredactable=True)
     store.close()
     request, token = issue()
     custodian = make_custodian()
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
-    assert custodian.release(token, request, NOW + 2) == Refused("already_issued")
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
+    assert custodian.release(token, request, "deploy", NOW + 2) == Refused("already_issued")
     entries = custodian_entries(workdir)
     assert [(entry.decision, entry.credential_exceptions) for entry in entries] == [
         ("release", ("unredactable",)),
@@ -436,10 +434,10 @@ def test_a_release_dockets_the_accepted_broader_exception(
     make_custodian, issue, workdir, state, secret, options, exceptions
 ):
     store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
-    store.put(TENANT, "deploy-api", "deploy.example", secret, **options)
+    store.put(TENANT, "deploy-api", "deploy", secret, **options)
     store.close()
     request, token = issue()
-    assert isinstance(make_custodian().release(token, request, NOW + 1), Released)
+    assert isinstance(make_custodian().release(token, request, "deploy", NOW + 1), Released)
     [entry] = custodian_entries(workdir)
     assert entry.credential_exceptions == exceptions
     line = (workdir / "docket.log").read_text().splitlines()[-1]
@@ -448,7 +446,7 @@ def test_a_release_dockets_the_accepted_broader_exception(
 
 def test_a_broader_exception_alone_does_not_release_an_unredactable_credential(make_custodian, issue, state):
     custodian = make_custodian()
-    binding = (TENANT, "deploy-api", "deploy.example")
+    binding = (TENANT, "deploy-api", "deploy")
     context = credential_context(*binding, frozenset({"broader"}))
     dek = os.urandom(32)
     nonce = os.urandom(12)
@@ -462,7 +460,7 @@ def test_a_broader_exception_alone_does_not_release_an_unredactable_credential(m
     connection.commit()
     connection.close()
     request, token = issue()
-    assert custodian.release(token, request, NOW + 1) == Refused("credential_unredactable")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("credential_unredactable")
 
 
 @pytest.mark.parametrize("value", ["unredactable,unredactable", "unknown", ""])
@@ -473,26 +471,26 @@ def test_a_stored_exception_that_is_not_canonical_is_unavailable(make_custodian,
     connection.commit()
     connection.close()
     request, token = issue()
-    assert custodian.release(token, request, NOW + 1) == Refused("credential_unavailable")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("credential_unavailable")
 
 
 @pytest.mark.parametrize("token", [None, ""])
 def test_missing_clearance_is_refused(make_custodian, issue, token):
     request, _ = issue()
-    assert make_custodian().release(token, request, NOW + 1) == Refused("clearance_missing")
+    assert make_custodian().release(token, request, "deploy", NOW + 1) == Refused("clearance_missing")
 
 
 @pytest.mark.parametrize(("token", "request_value"), [(123, None), ("x.y", object()), ("a" * 70000, 5)])
 def test_garbage_input_is_refused_without_raising(make_custodian, issue, token, request_value):
     request, _ = issue()
-    result = make_custodian().release(token, request_value if request_value is not None else request, NOW + 1)
+    result = make_custodian().release(token, request_value if request_value is not None else request, "deploy", NOW + 1)
     assert isinstance(result, Refused)
     assert result.reason in {"clearance_invalid", "malformed_request"}
 
 
 def test_clearance_with_a_valid_token_but_garbage_request_is_refused(make_custodian, issue):
     _, token = issue()
-    assert make_custodian().release(token, object(), NOW + 1) == Refused("malformed_request")
+    assert make_custodian().release(token, object(), "deploy", NOW + 1) == Refused("malformed_request")
 
 
 def test_forged_clearance_is_refused(make_custodian, issue):
@@ -500,46 +498,46 @@ def test_forged_clearance_is_refused(make_custodian, issue):
     request, token = issue(root)
     clearance = decode_clearance(token, WRITERS["decide"], max_lifetime=MAX_PROOF_AGE)
     forged = sign_clearance(clearance, FORGER_KEY)
-    assert make_custodian().release(forged, request, NOW + 1) == Refused("clearance_invalid")
+    assert make_custodian().release(forged, request, "deploy", NOW + 1) == Refused("clearance_invalid")
 
 
 def test_tampered_clearance_is_refused(make_custodian, issue):
     request, token = issue()
     body, _, signature = token.partition(".")
     tampered = f"{body[:-2]}{'A' if body[-2] != 'A' else 'B'}{body[-1]}.{signature}"
-    assert make_custodian().release(tampered, request, NOW + 1) == Refused("clearance_invalid")
+    assert make_custodian().release(tampered, request, "deploy", NOW + 1) == Refused("clearance_invalid")
 
 
 def test_expired_clearance_is_refused(make_custodian, issue):
     request, token = issue()
-    assert make_custodian().release(token, request, NOW + MAX_PROOF_AGE) == Refused("clearance_expired")
+    assert make_custodian().release(token, request, "deploy", NOW + MAX_PROOF_AGE) == Refused("clearance_expired")
 
 
 def test_clearance_for_another_custodian_is_refused(make_custodian, issue):
     request, token = issue()
     custodian = make_custodian(custodian_id=SIGNER_CUSTODIAN_ID)
-    assert custodian.release(token, request, NOW + 1) == Refused("clearance_wrong_audience")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("clearance_wrong_audience")
 
 
 def test_clearance_from_another_decider_is_refused(make_custodian, issue):
     request, token = issue()
     custodian = make_custodian(decider_id="other-decide.example")
-    assert custodian.release(token, request, NOW + 1) == Refused("clearance_wrong_issuer")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("clearance_wrong_issuer")
 
 
 def test_clearance_naming_another_credential_of_the_tenant_is_refused(make_custodian, make_decider, state):
-    bindings = (TargetBinding(TENANT, "deploy.service", "env/staging/*", "signer", "deploy.example", CUSTODIAN_ID),)
+    bindings = (TargetBinding(TENANT, "deploy.service", "env/staging/*", "signer", "deploy", CUSTODIAN_ID),)
     request = make_request(make_root())
     decision = make_decider(bindings).check(request, NOW)
     assert decision.allowed
-    result = make_custodian().release(decision.clearance, request, NOW + 1)
+    result = make_custodian().release(decision.clearance, request, "deploy", NOW + 1)
     assert result == Refused("binding_mismatch")
 
 
 def test_mutated_args_do_not_match_the_clearance(make_custodian, issue, workdir):
     request, token = issue()
     mutated = replace(request, args={"service": "api", "replicas": 99})
-    assert make_custodian().release(token, mutated, NOW + 1) == Refused("clearance_mismatch")
+    assert make_custodian().release(token, mutated, "deploy", NOW + 1) == Refused("clearance_mismatch")
     assert custodian_entries(workdir) == []
 
 
@@ -547,7 +545,7 @@ def test_clearance_for_another_request_of_the_same_task_is_refused(make_custodia
     root = make_root()
     _, first_token = issue(root, nonce="n-1")
     second_request, _ = issue(root, nonce="n-2")
-    assert make_custodian().release(first_token, second_request, NOW + 1) == Refused("clearance_mismatch")
+    assert make_custodian().release(first_token, second_request, "deploy", NOW + 1) == Refused("clearance_mismatch")
 
 
 def test_request_outside_the_chain_scope_is_refused_and_recorded(make_custodian, workdir):
@@ -556,15 +554,15 @@ def test_request_outside_the_chain_scope_is_refused_and_recorded(make_custodian,
     )
     request = make_request(root)
     token = sign_clearance(clearance_for(request, root))
-    assert make_custodian().release(token, request, NOW + 1) == Refused("out_of_scope")
+    assert make_custodian().release(token, request, "deploy", NOW + 1) == Refused("out_of_scope")
     assert [(entry.decision, entry.reason) for entry in custodian_entries(workdir)] == [("refuse", "out_of_scope")]
 
 
 @pytest.mark.parametrize(
     "binding",
     [
-        CredentialBinding(TENANT, "deploy.service", "env/*", "deploy-api", "deploy.example", "Authorization", False),
-        EffectorBinding(TENANT, "deploy.service", "env/*", "deploy-api", "deploy.example", "c" * 43),
+        CredentialBinding(TENANT, "deploy.service", "env/*", "deploy-api", "deploy", "Authorization", False),
+        EffectorBinding(TENANT, "deploy.service", "env/*", "deploy-api", "deploy", "c" * 43),
     ],
 )
 def test_an_unbounded_leaf_grant_is_refused_and_recorded_even_with_a_clearance(make_custodian, workdir, binding):
@@ -576,7 +574,7 @@ def test_an_unbounded_leaf_grant_is_refused_and_recorded_even_with_a_clearance(m
     custodian = make_custodian(
         bindings=(binding,), release_signer=ReleaseSigner(CUSTODIAN_ID, Ed25519PrivateKey.generate(), "r-1")
     )
-    assert custodian.release(token, request, NOW + 1) == Refused("unbounded_scope")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("unbounded_scope")
     assert [(entry.decision, entry.reason) for entry in custodian_entries(workdir)] == [("refuse", "unbounded_scope")]
 
 
@@ -596,9 +594,9 @@ def test_an_unbounded_leaf_tool_grant_is_refused_and_recorded_even_with_a_cleara
     root = make_root(scope={"permissions": [{"tools": tools, "resources": ["env/staging/*"], "max_cost_per_call": 5}]})
     request = make_request(root, tool=tool)
     token = sign_clearance(clearance_for(request, root))
-    binding = CredentialBinding(TENANT, tool, "env/*", "deploy-api", "deploy.example", "Authorization", False)
+    binding = CredentialBinding(TENANT, tool, "env/*", "deploy-api", "deploy", "Authorization", False)
     custodian = make_custodian(bindings=(binding,))
-    assert custodian.release(token, request, NOW + 1) == Refused("unbounded_scope")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("unbounded_scope")
     assert [(entry.decision, entry.reason) for entry in custodian_entries(workdir)] == [("refuse", "unbounded_scope")]
 
 
@@ -627,16 +625,16 @@ def test_an_unbounded_root_tool_grant_above_an_exact_leaf_is_refused_and_recorde
             leaf_binding=leaf_binding,
         )
     )
-    binding = CredentialBinding(TENANT, tool, "env/*", "deploy-api", "deploy.example", "Authorization", False)
+    binding = CredentialBinding(TENANT, tool, "env/*", "deploy-api", "deploy", "Authorization", False)
     custodian = make_custodian(bindings=(binding,))
-    assert custodian.release(token, request, NOW + 1) == Refused("unbounded_scope")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("unbounded_scope")
     assert [(entry.decision, entry.reason) for entry in custodian_entries(workdir)] == [("refuse", "unbounded_scope")]
 
 
 def test_revoked_chain_is_refused(make_custodian, issue, writer, workdir):
     request, token = issue()
     writer.revoke_task(TENANT, "task-1", NOW)
-    assert make_custodian().release(token, request, NOW + 1) == Refused("chain_invalid")
+    assert make_custodian().release(token, request, "deploy", NOW + 1) == Refused("chain_invalid")
     assert [entry.reason for entry in custodian_entries(workdir)] == ["chain_refused"]
 
 
@@ -645,7 +643,7 @@ def test_a_chain_refused_after_a_verified_clearance_is_recorded_from_the_clearan
     request = make_request(root)
     clearance = clearance_for(request, root)
     token = sign_clearance(clearance)
-    assert make_custodian(scope_v1_cutoff=NOW).release(token, request, NOW + 1) == Refused("chain_invalid")
+    assert make_custodian(scope_v1_cutoff=NOW).release(token, request, "deploy", NOW + 1) == Refused("chain_invalid")
     [entry] = custodian_entries(workdir)
     assert (entry.decision, entry.reason, entry.op_id, entry.parent_entry) == (
         "refuse",
@@ -669,7 +667,9 @@ def test_a_v1_root_before_the_custodian_cutoff_passes_the_chain(make_custodian, 
     root = make_v1_root()
     request = make_request(root)
     token = sign_clearance(clearance_for(request, root))
-    assert make_custodian(scope_v1_cutoff=NOW + 1).release(token, request, NOW + 1) == Refused("reservation_missing")
+    assert make_custodian(scope_v1_cutoff=NOW + 1).release(token, request, "deploy", NOW + 1) == Refused(
+        "reservation_missing"
+    )
     assert [entry.reason for entry in custodian_entries(workdir)] == ["reservation_missing"]
 
 
@@ -679,7 +679,7 @@ def test_a_repeated_chain_refusal_is_recorded_once(make_custodian, workdir):
     token = sign_clearance(clearance_for(request, root))
     custodian = make_custodian(scope_v1_cutoff=NOW)
     for _ in range(3):
-        assert custodian.release(token, request, NOW + 1) == Refused("chain_invalid")
+        assert custodian.release(token, request, "deploy", NOW + 1) == Refused("chain_invalid")
     assert [entry.reason for entry in custodian_entries(workdir)] == ["chain_refused"]
 
 
@@ -692,7 +692,7 @@ def test_a_chain_refusal_acknowledged_but_not_saved_is_not_recorded_again(make_c
     os.chmod(state_dir, 0o770)
     try:
         for _ in range(3):
-            assert custodian.release(token, request, NOW + 1) == Refused("chain_invalid")
+            assert custodian.release(token, request, "deploy", NOW + 1) == Refused("chain_invalid")
     finally:
         os.chmod(state_dir, 0o700)
     assert [entry.reason for entry in custodian_entries(workdir)] == ["chain_refused"]
@@ -732,7 +732,7 @@ def test_a_chain_refusal_not_known_to_be_recorded_is_tried_again(
     inner = open_docket("custodian", "custodian-1", CUSTODIAN_KEY)
     custodian = make_custodian(scope_v1_cutoff=NOW, docket=FailOnceDocket(inner, error))
     for _ in range(3):
-        assert custodian.release(token, request, NOW + 1) == Refused("chain_invalid")
+        assert custodian.release(token, request, "deploy", NOW + 1) == Refused("chain_invalid")
     assert [entry.reason for entry in custodian_entries(workdir)] == ["chain_refused"]
     assert logged in caplog.text
 
@@ -754,7 +754,7 @@ def test_a_refusal_docket_warning_names_its_operation(make_custodian, open_docke
     inner = open_docket("custodian", "custodian-1", CUSTODIAN_KEY)
     custodian = make_custodian(scope_v1_cutoff=NOW, docket=FailOnceDocket(inner, error))
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
-        assert custodian.release(token, request, NOW + 1) == Refused("chain_invalid")
+        assert custodian.release(token, request, "deploy", NOW + 1) == Refused("chain_invalid")
     assert (
         f"docket entry for custodian refusal (tenant {clearance.tenant!r}, task {clearance.task!r}, "
         f"op {clearance.op_id!r}, reason chain_refused) {outcome}" in caplog.text
@@ -765,7 +765,9 @@ def test_a_chain_refused_under_a_forged_clearance_is_not_recorded(make_custodian
     root = make_v1_root()
     request = make_request(root)
     token = sign_clearance(clearance_for(request, root), key=FORGER_KEY)
-    assert make_custodian(scope_v1_cutoff=NOW).release(token, request, NOW + 1) == Refused("clearance_invalid")
+    assert make_custodian(scope_v1_cutoff=NOW).release(token, request, "deploy", NOW + 1) == Refused(
+        "clearance_invalid"
+    )
     assert custodian_entries(workdir) == []
 
 
@@ -773,7 +775,7 @@ def test_a_broken_chain_on_another_request_is_not_recorded_under_the_clearance(m
     root = make_v1_root()
     token = sign_clearance(clearance_for(make_request(root), root))
     other = make_request(root, tool="deploy.servicex")
-    assert make_custodian(scope_v1_cutoff=NOW).release(token, other, NOW + 1) == Refused("clearance_mismatch")
+    assert make_custodian(scope_v1_cutoff=NOW).release(token, other, "deploy", NOW + 1) == Refused("clearance_mismatch")
     assert custodian_entries(workdir) == []
 
 
@@ -781,7 +783,7 @@ def test_a_broken_chain_under_another_root_is_not_recorded_under_the_clearance(m
     root = make_v1_root()
     token = sign_clearance(clearance_for(make_request(root), root))
     other = make_request(make_v1_root(task_id="task-2"))
-    assert make_custodian(scope_v1_cutoff=NOW).release(token, other, NOW + 1) == Refused("clearance_mismatch")
+    assert make_custodian(scope_v1_cutoff=NOW).release(token, other, "deploy", NOW + 1) == Refused("clearance_mismatch")
     assert custodian_entries(workdir) == []
 
 
@@ -789,34 +791,34 @@ def test_clearance_without_a_reservation_is_refused(make_custodian):
     root = make_root()
     request = make_request(root)
     token = sign_clearance(clearance_for(request, root))
-    assert make_custodian().release(token, request, NOW + 1) == Refused("reservation_missing")
+    assert make_custodian().release(token, request, "deploy", NOW + 1) == Refused("reservation_missing")
 
 
 def test_reservation_that_is_no_longer_issued_is_refused(make_custodian, issue, writer):
     request, token = issue()
     clearance = decode_clearance(token, WRITERS["decide"], max_lifetime=MAX_PROOF_AGE)
     writer.mark_done(TENANT, "task-1", clearance.op_id, NOW)
-    assert make_custodian().release(token, request, NOW + 1) == Refused("reservation_not_issued")
+    assert make_custodian().release(token, request, "deploy", NOW + 1) == Refused("reservation_not_issued")
 
 
 def test_clearance_that_disagrees_with_the_reservation_is_refused(make_custodian, issue):
     request, token = issue()
     clearance = decode_clearance(token, WRITERS["decide"], max_lifetime=MAX_PROOF_AGE)
     resigned = sign_clearance(replace(clearance, cost=2))
-    assert make_custodian().release(resigned, request, NOW + 1) == Refused("reservation_mismatch")
+    assert make_custodian().release(resigned, request, "deploy", NOW + 1) == Refused("reservation_mismatch")
 
 
 def test_expired_reservation_is_refused(make_custodian, issue, reader):
     request, token = issue()
     custodian = make_custodian(ledger=ShiftedExpiryReader(reader, MAX_PROOF_AGE - 1))
-    assert custodian.release(token, request, NOW + 1) == Refused("reservation_expired")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("reservation_expired")
 
 
 def test_an_unreadable_reservation_is_refused_and_logs_the_ledger_error(make_custodian, issue, reader, caplog):
     request, token = issue()
     custodian = make_custodian(ledger=UnavailableReservationReader(reader))
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
-        assert custodian.release(token, request, NOW + 1) == Refused("ledger_unavailable")
+        assert custodian.release(token, request, "deploy", NOW + 1) == Refused("ledger_unavailable")
     clearance = decode_clearance(token, WRITERS["decide"], max_lifetime=MAX_PROOF_AGE)
     assert (
         f"reservation for op {clearance.op_id} could not be read: "
@@ -828,24 +830,24 @@ def test_a_ledger_error_is_logged_on_one_line(make_custodian, issue, reader, cap
     request, token = issue()
     custodian = make_custodian(ledger=UnavailableReservationReader(reader, "bad\nforged release line"))
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
-        assert custodian.release(token, request, NOW + 1) == Refused("ledger_unavailable")
+        assert custodian.release(token, request, "deploy", NOW + 1) == Refused("ledger_unavailable")
     assert "could not be read: 'bad\\nforged release line'" in caplog.text
     assert "\nforged" not in caplog.text
 
 
 def test_second_release_of_an_op_id_is_refused_also_after_a_restart(make_custodian, issue):
     request, token = issue()
-    assert isinstance(make_custodian().release(token, request, NOW + 1), Released)
+    assert isinstance(make_custodian().release(token, request, "deploy", NOW + 1), Released)
     custodian = make_custodian()
-    assert custodian.release(token, request, NOW + 2) == Refused("already_issued")
-    assert custodian.release(token, request, NOW + 3) == Refused("already_issued")
+    assert custodian.release(token, request, "deploy", NOW + 2) == Refused("already_issued")
+    assert custodian.release(token, request, "deploy", NOW + 3) == Refused("already_issued")
 
 
 def test_releases_per_task_are_rate_limited(make_custodian, issue):
     root = make_root()
     custodian = make_custodian()
     issued = [issue(root, nonce=f"n-{index}") for index in range(RATE_LIMIT + 1)]
-    results = [custodian.release(token, request, NOW + 1) for request, token in issued]
+    results = [custodian.release(token, request, "deploy", NOW + 1) for request, token in issued]
     assert all(isinstance(result, Released) for result in results[:RATE_LIMIT])
     assert results[RATE_LIMIT] == Refused("rate_limited")
 
@@ -855,7 +857,7 @@ def test_canary_release_records_a_deny_and_an_alert_and_later_calls_are_refused(
     canary_request, canary_token = issue(root, tool="deploy.canary")
     later_request, later_token = issue(root, nonce="n-2")
     custodian = make_custodian()
-    assert custodian.release(canary_token, canary_request, NOW + 1) == Refused("canary")
+    assert custodian.release(canary_token, canary_request, "deploy", NOW + 1) == Refused("canary")
     alert, refusal = custodian_entries(workdir)
     assert (refusal.decision, refusal.reason, refusal.op_id) == ("refuse", "canary", alert.op_id)
     assert (alert.decision, alert.reason, alert.performed, alert.credential_tier) == ("alert", "canary", False, None)
@@ -865,8 +867,8 @@ def test_canary_release_records_a_deny_and_an_alert_and_later_calls_are_refused(
         assert claims.is_denied(TENANT, "task-1")
     finally:
         claims.close()
-    assert custodian.release(later_token, later_request, NOW + 1) == Refused("task_denied")
-    assert make_custodian().release(later_token, later_request, NOW + 2) == Refused("task_denied")
+    assert custodian.release(later_token, later_request, "deploy", NOW + 1) == Refused("task_denied")
+    assert make_custodian().release(later_token, later_request, "deploy", NOW + 2) == Refused("task_denied")
     assert CANARY_SECRET not in (workdir / "docket.log").read_bytes()
 
 
@@ -876,21 +878,21 @@ def test_ciphertext_moved_onto_the_binding_does_not_decrypt(make_custodian, issu
     connection.execute(
         "UPDATE credentials SET (wrapped_dek, nonce, ciphertext) = "
         "(SELECT wrapped_dek, nonce, ciphertext FROM credentials WHERE credential_id = 'signer' "
-        "AND target = 'deploy.example') WHERE credential_id = 'deploy-api'"
+        "AND target = 'deploy') WHERE credential_id = 'deploy-api'"
     )
     connection.commit()
     connection.close()
-    assert make_custodian().release(token, request, NOW + 1) == Refused("credential_unavailable")
+    assert make_custodian().release(token, request, "deploy", NOW + 1) == Refused("credential_unavailable")
 
 
 def test_no_secret_without_a_docket_acknowledgement_and_the_claim_stays(make_custodian, issue, sink, workdir):
     request, token = issue()
     custodian = make_custodian()
     sink.stop()
-    assert custodian.release(token, request, NOW + 1) == Refused("docket_unavailable")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("docket_unavailable")
     restarted = RunningSink(DocketSink(workdir / "docket.log", workdir / "s" / "docket.sock", WRITERS, {UID}))
     try:
-        assert make_custodian().release(token, request, NOW + 2) == Refused("already_issued")
+        assert make_custodian().release(token, request, "deploy", NOW + 2) == Refused("already_issued")
     finally:
         restarted.stop()
 
@@ -908,14 +910,14 @@ def test_mismatched_docket_acknowledgement_returns_no_secret(make_custodian, iss
     request, token = issue()
     inner = open_docket("custodian", "custodian-1", CUSTODIAN_KEY)
     custodian = make_custodian(docket=AckDocket(inner, ack))
-    assert custodian.release(token, request, NOW + 1) == Refused("docket_unavailable")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("docket_unavailable")
 
 
 def test_refusal_reasons_carry_no_secret_or_path(make_custodian, issue, state):
     request, token = issue()
     custodian = make_custodian()
-    custodian.release(token, request, NOW + 1)
-    result = custodian.release(token, request, NOW + 2)
+    custodian.release(token, request, "deploy", NOW + 1)
+    result = custodian.release(token, request, "deploy", NOW + 2)
     assert isinstance(result, Refused)
     assert str(state) not in repr(result)
     assert "secret" not in repr(result)
@@ -923,7 +925,7 @@ def test_refusal_reasons_carry_no_secret_or_path(make_custodian, issue, state):
 
 def test_agent_key_holder_is_recorded(make_custodian, issue, workdir):
     request, token = issue()
-    make_custodian().release(token, request, NOW + 1)
+    make_custodian().release(token, request, "deploy", NOW + 1)
     [entry] = custodian_entries(workdir)
     assert entry.agent_key == encode_public_key(AGENT_KEY.public_key())
 
@@ -944,7 +946,7 @@ def claims_with_a_deny_landing_before_the_claim(path):
 def test_deny_committed_before_the_claim_stops_the_release(make_custodian, issue, state):
     request, token = issue()
     custodian = make_custodian(claims=claims_with_a_deny_landing_before_the_claim(state / "claims.db"))
-    assert custodian.release(token, request, NOW + 1) == Refused("task_denied")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("task_denied")
 
 
 def test_canary_deny_that_fails_to_persist_still_stops_later_releases(make_custodian, issue, state):
@@ -955,11 +957,11 @@ def test_canary_deny_that_fails_to_persist_still_stops_later_releases(make_custo
     connection.execute("CREATE TRIGGER fail_deny BEFORE INSERT ON denies BEGIN SELECT RAISE(ABORT, 'disk'); END")
     connection.commit()
     custodian = make_custodian()
-    assert custodian.release(canary_token, canary_request, NOW + 1) == Refused("canary")
+    assert custodian.release(canary_token, canary_request, "deploy", NOW + 1) == Refused("canary")
     connection.execute("DROP TRIGGER fail_deny")
     connection.commit()
     connection.close()
-    assert custodian.release(later_token, later_request, NOW + 2) == Refused("task_denied")
+    assert custodian.release(later_token, later_request, "deploy", NOW + 2) == Refused("task_denied")
 
 
 def test_canary_hit_by_a_rate_limited_task_still_denies_and_alerts(make_custodian, issue, workdir, state):
@@ -967,9 +969,9 @@ def test_canary_hit_by_a_rate_limited_task_still_denies_and_alerts(make_custodia
     custodian = make_custodian()
     for index in range(RATE_LIMIT):
         request, token = issue(root, nonce=f"n-{index}")
-        assert isinstance(custodian.release(token, request, NOW + 1), Released)
+        assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     canary_request, canary_token = issue(root, tool="deploy.canary")
-    assert custodian.release(canary_token, canary_request, NOW + 1) == Refused("canary")
+    assert custodian.release(canary_token, canary_request, "deploy", NOW + 1) == Refused("canary")
     assert [entry.reason for entry in custodian_entries(workdir) if entry.decision == "alert"] == ["canary"]
     claims = ClaimsStore.open(state / "claims.db")
     try:
@@ -985,13 +987,13 @@ def test_credential_failure_before_the_claim_leaves_the_op_id_releasable(make_cu
     connection.commit()
     connection.close()
     custodian = make_custodian()
-    assert custodian.release(token, request, NOW + 1) == Refused("credential_unavailable")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("credential_unavailable")
     store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
     try:
-        store.put(TENANT, "deploy-api", "deploy.example", DEPLOY_SECRET)
+        store.put(TENANT, "deploy-api", "deploy", DEPLOY_SECRET)
     finally:
         store.close()
-    result = custodian.release(token, request, NOW + 2)
+    result = custodian.release(token, request, "deploy", NOW + 2)
     assert isinstance(result, Released)
     assert result.header_value == DEPLOY_SECRET.decode()
 
@@ -1005,11 +1007,11 @@ def test_a_busy_store_is_refused_as_store_busy_and_leaves_the_op_id_releasable(
     holder = sqlite3.connect(state / "credentials.db", isolation_level=None)
     holder.execute("BEGIN EXCLUSIVE")
     try:
-        assert custodian.release(token, request, NOW + 1) == Refused("store_busy")
+        assert custodian.release(token, request, "deploy", NOW + 1) == Refused("store_busy")
     finally:
         holder.execute("ROLLBACK")
         holder.close()
-    result = custodian.release(token, request, NOW + 2)
+    result = custodian.release(token, request, "deploy", NOW + 2)
     assert isinstance(result, Released)
     assert result.header_value == DEPLOY_SECRET.decode()
     assert [(entry.decision, entry.reason) for entry in custodian_entries(workdir)] == [
@@ -1022,11 +1024,11 @@ def test_refused_attempts_do_not_spend_the_task_rate_budget(make_custodian, issu
     root = make_root()
     custodian = make_custodian()
     first_request, first_token = issue(root, nonce="n-0")
-    assert isinstance(custodian.release(first_token, first_request, NOW + 1), Released)
+    assert isinstance(custodian.release(first_token, first_request, "deploy", NOW + 1), Released)
     for _ in range(RATE_LIMIT):
-        assert custodian.release(first_token, first_request, NOW + 1) == Refused("already_issued")
+        assert custodian.release(first_token, first_request, "deploy", NOW + 1) == Refused("already_issued")
     issued = [issue(root, nonce=f"n-{index}") for index in range(1, RATE_LIMIT + 1)]
-    results = [custodian.release(token, request, NOW + 1) for request, token in issued]
+    results = [custodian.release(token, request, "deploy", NOW + 1) for request, token in issued]
     assert all(isinstance(result, Released) for result in results[: RATE_LIMIT - 1])
     assert results[RATE_LIMIT - 1] == Refused("rate_limited")
 
@@ -1034,8 +1036,8 @@ def test_refused_attempts_do_not_spend_the_task_rate_budget(make_custodian, issu
 def test_refusals_after_verification_are_recorded_in_the_docket(make_custodian, issue, workdir):
     request, token = issue()
     custodian = make_custodian()
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
-    assert custodian.release(token, request, NOW + 2) == Refused("already_issued")
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
+    assert custodian.release(token, request, "deploy", NOW + 2) == Refused("already_issued")
     release, refusal = custodian_entries(workdir)
     assert (refusal.decision, refusal.reason, refusal.performed, refusal.credential_tier) == (
         "refuse",
@@ -1048,11 +1050,31 @@ def test_refusals_after_verification_are_recorded_in_the_docket(make_custodian, 
     assert refusal.entry_id != release.entry_id
 
 
+def test_a_credential_is_not_released_on_a_call_routed_to_another_service(make_custodian, issue, workdir):
+    request, token = issue()
+    custodian = make_custodian()
+    assert custodian.release(token, request, "other.example", NOW + 1) == Refused("binding_mismatch")
+    assert [(entry.decision, entry.reason) for entry in custodian_entries(workdir)] == [("refuse", "binding_mismatch")]
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 2), Released)
+
+
+def test_a_service_refusal_logs_the_target_and_service_names_only(make_custodian, issue, caplog):
+    request, token = issue()
+    with caplog.at_level("WARNING", logger="agent_bailiff.custodian.custodian"):
+        make_custodian().release(token, request, "other.example", NOW + 1)
+    [message] = [record.getMessage() for record in caplog.records if "routed to service" in record.getMessage()]
+    assert message == (
+        "custodian refused a credential bound to target 'deploy' on a call routed to service 'other.example'"
+    )
+    assert DEPLOY_SECRET.decode() not in caplog.text
+    assert token not in caplog.text
+
+
 def test_binding_refusal_is_recorded_in_the_docket(make_custodian, make_decider, workdir):
-    bindings = (TargetBinding(TENANT, "deploy.service", "env/staging/*", "signer", "deploy.example", CUSTODIAN_ID),)
+    bindings = (TargetBinding(TENANT, "deploy.service", "env/staging/*", "signer", "deploy", CUSTODIAN_ID),)
     request = make_request(make_root())
     decision = make_decider(bindings).check(request, NOW)
-    assert make_custodian().release(decision.clearance, request, NOW + 1) == Refused("binding_mismatch")
+    assert make_custodian().release(decision.clearance, request, "deploy", NOW + 1) == Refused("binding_mismatch")
     assert [(entry.decision, entry.reason) for entry in custodian_entries(workdir)] == [("refuse", "binding_mismatch")]
 
 
@@ -1062,9 +1084,9 @@ def test_refusal_stands_when_its_docket_entry_fails_and_unverified_calls_are_not
     token = sign_clearance(clearance_for(request, root))
     docket = FailingDocket()
     custodian = make_custodian(docket=docket)
-    assert custodian.release(None, request, NOW + 1) == Refused("clearance_missing")
+    assert custodian.release(None, request, "deploy", NOW + 1) == Refused("clearance_missing")
     assert docket.entries == []
-    assert custodian.release(token, request, NOW + 1) == Refused("reservation_missing")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("reservation_missing")
     assert [(entry.decision, entry.reason) for entry in docket.entries] == [("refuse", "reservation_missing")]
 
 
@@ -1084,9 +1106,9 @@ def test_replayed_clearance_is_refused_without_decrypting(make_custodian, issue,
     decrypts = count_decrypts(monkeypatch)
     request, token = issue()
     custodian = make_custodian()
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
-    assert [custodian.release(token, request, NOW + 2) for _ in range(50)] == [Refused("already_issued")] * 50
-    assert make_custodian().release(token, request, NOW + 3) == Refused("already_issued")
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
+    assert [custodian.release(token, request, "deploy", NOW + 2) for _ in range(50)] == [Refused("already_issued")] * 50
+    assert make_custodian().release(token, request, "deploy", NOW + 3) == Refused("already_issued")
     assert len(decrypts) == 1
 
 
@@ -1098,7 +1120,7 @@ def test_clearance_for_a_denied_task_is_refused_without_decrypting(make_custodia
         claims.deny(TENANT, "task-1", NOW)
     finally:
         claims.close()
-    assert make_custodian().release(token, request, NOW + 1) == Refused("task_denied")
+    assert make_custodian().release(token, request, "deploy", NOW + 1) == Refused("task_denied")
     assert decrypts == []
 
 
@@ -1107,10 +1129,10 @@ def test_rate_limited_task_is_refused_without_decrypting(make_custodian, issue, 
     custodian = make_custodian()
     issued = [issue(root, nonce=f"n-{index}") for index in range(RATE_LIMIT + 1)]
     for request, token in issued[:RATE_LIMIT]:
-        assert isinstance(custodian.release(token, request, NOW + 1), Released)
+        assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
     decrypts = count_decrypts(monkeypatch)
     request, token = issued[RATE_LIMIT]
-    assert custodian.release(token, request, NOW + 1) == Refused("rate_limited")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("rate_limited")
     assert decrypts == []
 
 
@@ -1121,11 +1143,11 @@ def refusals(workdir):
 def test_replays_write_one_refuse_entry_per_op_id_until_a_restart(make_custodian, issue, workdir):
     request, token = issue()
     custodian = make_custodian()
-    release = custodian.release(token, request, NOW + 1)
+    release = custodian.release(token, request, "deploy", NOW + 1)
     for _ in range(50):
-        custodian.release(token, request, NOW + 2)
+        custodian.release(token, request, "deploy", NOW + 2)
     assert refusals(workdir) == [(release.op_id, "already_issued")]
-    make_custodian().release(token, request, NOW + 3)
+    make_custodian().release(token, request, "deploy", NOW + 3)
     assert refusals(workdir) == [(release.op_id, "already_issued")] * 2
 
 
@@ -1140,8 +1162,8 @@ def test_calls_for_a_denied_task_write_one_refuse_entry_per_op_id(make_custodian
         claims.close()
     custodian = make_custodian()
     for _ in range(5):
-        assert custodian.release(first_token, first_request, NOW + 1) == Refused("task_denied")
-        assert custodian.release(second_token, second_request, NOW + 1) == Refused("task_denied")
+        assert custodian.release(first_token, first_request, "deploy", NOW + 1) == Refused("task_denied")
+        assert custodian.release(second_token, second_request, "deploy", NOW + 1) == Refused("task_denied")
     first, second = (
         decode_clearance(token, WRITERS["decide"], max_lifetime=MAX_PROOF_AGE).op_id
         for token in (first_token, second_token)
@@ -1155,11 +1177,11 @@ def test_recorded_refusals_are_bounded_and_evict_the_oldest(make_custodian, issu
     custodian = make_custodian()
     first_request, first_token = issue(root, nonce="n-1")
     second_request, second_token = issue(root, nonce="n-2")
-    first = custodian.release(first_token, first_request, NOW + 1).op_id
-    second = custodian.release(second_token, second_request, NOW + 1).op_id
+    first = custodian.release(first_token, first_request, "deploy", NOW + 1).op_id
+    second = custodian.release(second_token, second_request, "deploy", NOW + 1).op_id
     for request, token in ((first_request, first_token),) * 2 + ((second_request, second_token),) * 2:
-        custodian.release(token, request, NOW + 2)
-    custodian.release(first_token, first_request, NOW + 2)
+        custodian.release(token, request, "deploy", NOW + 2)
+    custodian.release(first_token, first_request, "deploy", NOW + 2)
     assert refusals(workdir) == [(first, "already_issued"), (second, "already_issued"), (first, "already_issued")]
 
 
@@ -1167,29 +1189,31 @@ def test_lost_release_acknowledgement_leaves_only_the_release_entry(make_custodi
     request, token = issue()
     inner = open_docket("custodian", "custodian-1", CUSTODIAN_KEY)
     custodian = make_custodian(docket=AckDocket(inner, lambda record: None))
-    assert custodian.release(token, request, NOW + 1) == Refused("docket_unavailable")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("docket_unavailable")
     entries = [(entry.decision, entry.reason, entry.performed) for entry in custodian_entries(workdir)]
     assert entries == [("release", "ok", True)]
-    assert make_custodian().release(token, request, NOW + 2) == Refused("already_issued")
+    assert make_custodian().release(token, request, "deploy", NOW + 2) == Refused("already_issued")
 
 
 def test_a_suspended_custodian_refuses_without_spending_the_clearance(make_custodian, issue, workdir):
     request, token = issue()
-    assert make_custodian(suspension=Suspension(True)).release(token, request, NOW + 1) == Refused("suspended")
+    assert make_custodian(suspension=Suspension(True)).release(token, request, "deploy", NOW + 1) == Refused(
+        "suspended"
+    )
     assert [(entry.decision, entry.reason) for entry in custodian_entries(workdir)] == [("refuse", "suspended")]
-    assert isinstance(make_custodian().release(token, request, NOW + 2), Released)
+    assert isinstance(make_custodian().release(token, request, "deploy", NOW + 2), Released)
 
 
 def test_an_unreadable_suspension_state_refuses_the_release(make_custodian, issue, workdir):
     request, token = issue()
-    result = make_custodian(suspension=ExplodingSuspension()).release(token, request, NOW + 1)
+    result = make_custodian(suspension=ExplodingSuspension()).release(token, request, "deploy", NOW + 1)
     assert not result.ok
     assert [entry for entry in custodian_entries(workdir) if entry.decision == "release"] == []
 
 
 def test_the_release_entry_records_the_time_the_release_took_in_whole_milliseconds(make_custodian, issue, workdir):
     request, token = issue()
-    make_custodian(monotonic_ns=SteppingClock(6)).release(token, request, NOW + 1)
+    make_custodian(monotonic_ns=SteppingClock(6)).release(token, request, "deploy", NOW + 1)
     [entry] = custodian_entries(workdir)
     assert (entry.decision, entry.latency_ms) == ("release", 6)
 
@@ -1200,7 +1224,7 @@ def test_a_recorded_refusal_entry_records_the_time_the_refusal_took(make_custodi
     )
     request = make_request(root)
     token = sign_clearance(clearance_for(request, root))
-    make_custodian(monotonic_ns=SteppingClock(9)).release(token, request, NOW + 1)
+    make_custodian(monotonic_ns=SteppingClock(9)).release(token, request, "deploy", NOW + 1)
     [entry] = custodian_entries(workdir)
     assert (entry.decision, entry.reason, entry.latency_ms) == ("refuse", "out_of_scope", 9)
 
@@ -1211,14 +1235,14 @@ def test_a_clock_that_steps_back_still_records_the_refusal(make_custodian, workd
     )
     request = make_request(root)
     token = sign_clearance(clearance_for(request, root))
-    make_custodian(monotonic_ns=BackwardsClock()).release(token, request, NOW + 1)
+    make_custodian(monotonic_ns=BackwardsClock()).release(token, request, "deploy", NOW + 1)
     [entry] = custodian_entries(workdir)
     assert (entry.decision, entry.reason, entry.latency_ms) == ("refuse", "out_of_scope", 0)
 
 
 def test_the_default_clock_records_a_non_negative_integer_on_release(make_custodian, issue, workdir):
     request, token = issue()
-    make_custodian().release(token, request, NOW + 1)
+    make_custodian().release(token, request, "deploy", NOW + 1)
     [entry] = custodian_entries(workdir)
     assert isinstance(entry.latency_ms, int) and entry.latency_ms >= 0
 
@@ -1234,5 +1258,7 @@ def test_a_custodian_chain_refusal_logs_the_library_reason(make_custodian, caplo
     request = make_request(root)
     token = sign_clearance(clearance_for(request, root))
     with caplog.at_level(logging.WARNING, logger="agent_bailiff.custodian.custodian"):
-        assert make_custodian(scope_v1_cutoff=NOW).release(token, request, NOW + 1) == Refused("chain_invalid")
+        assert make_custodian(scope_v1_cutoff=NOW).release(token, request, "deploy", NOW + 1) == Refused(
+            "chain_invalid"
+        )
     assert "custodian refused the chain of a verified clearance: task root: scope_v1_expired" in caplog.text

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
+from agent_bailiff.adapters.agentgateway.upstreams import UpstreamOrigin
 from agent_bailiff.client.client import OutcomeUnknown, Refused
 
 LIVE_RUN = Path(__file__).resolve().parent.parent / "examples" / "live-run"
@@ -141,9 +142,17 @@ def test_the_gateway_document_passes_check_config_with_the_body_limit(tmp_path):
         redactor_socket=deployment.sockets["redactor"],
         services=frozenset({"ops"}),
         credential_headers=frozenset({run.CREDENTIAL_HEADER}),
-        upstream_hosts=frozenset({"127.0.0.1"}),
+        upstreams={"ops": UpstreamOrigin("127.0.0.1", 1)},
     )
     assert validate_gateway_config(document, expected) == ()
+
+
+def test_check_config_binds_ops_to_the_upstream_port(tmp_path):
+    deployment = run.Deployment(tmp_path, receipt_dir=tmp_path, archiver_uid=os.geteuid() + 1)
+    deployment.upstream_port, deployment.gateway_config = 4242, tmp_path / "gateway.json"
+    command = deployment.check_config_command()
+    assert command[command.index("--upstream") + 1] == "ops=127.0.0.1:4242"
+    assert "--upstream-host" not in command
 
 
 def test_the_archiver_uid_is_keyword_only(tmp_path):

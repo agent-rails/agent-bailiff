@@ -112,7 +112,7 @@ agentgateway calls the custodian's processor with the clearance. The custodian:
 - verifies the clearance signature and audience;
 - re-verifies the chain and leaf proof from the call itself, and checks the recomputed digests against the clearance;
 - checks that the ledger reservation for the op_id is issued and not revoked;
-- looks up the credential binding from its own table;
+- looks up the credential binding from its own table, and refuses `binding_mismatch` unless its target is the service the gateway routed the call to;
 - applies canary checks, decrypts the credential, and checks suspension;
 - claims the op_id once under a per-task rate limit;
 - writes a signed docket entry and waits for the acknowledgement;
@@ -225,7 +225,8 @@ check-config refuses a gateway config with any of:
 - missing or unbounded upstream timeouts;
 - a non-Unix processor target;
 - a gateway-bound upstream over `http` to a host other than `127.0.0.1` or `[::1]`;
-- a gateway-bound upstream on a host no `--upstream-host` or `--stack-host` names;
+- a gateway-bound service whose target host and port differ from its `--upstream SERVICE=HOST:PORT` entry, or that has none;
+- two `--upstream` entries on one listener, counting loopback names, loopback addresses and unspecified addresses as one per port;
 - a `backendTLS` with any key but `root`;
 - a `gateways` entry other than one `default` TLS listener, or `mcp.port` beside it.
 
