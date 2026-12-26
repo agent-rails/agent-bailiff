@@ -279,7 +279,7 @@ class Deployment:
                 "tool": "deploy.service",
                 "resource": "env/staging/*",
                 "credential_id": "deploy-api",
-                "target": "deploy.example",
+                "target": "ops",
                 "custodian": CUSTODIAN,
             }
         ]
@@ -298,7 +298,7 @@ class Deployment:
                         "tool": "deploy.service",
                         "resource": "env/staging/*",
                         "credential_id": "deploy-api",
-                        "target": "deploy.example",
+                        "target": "ops",
                         "header_name": CREDENTIAL_HEADER,
                         "canary": False,
                     }
@@ -307,21 +307,22 @@ class Deployment:
         )
         cli(
             "custodian", "put-credential", "--config", self.config("custodian"), "--tenant", TENANT,
-            "--credential-id", "deploy-api", "--target", "deploy.example", stdin=self.secret + "\n",
+            "--credential-id", "deploy-api", "--target", "ops", stdin=self.secret + "\n",
         )  # fmt: skip
         self.upstream_port = free_port()
         self.gateway_port = free_port()
         self.gateway_config = write_owned(self.root / "gateway.json", self.gateway_document())
-        subprocess.run(
-            [
-                str(PYTHON), "-m", "agent_bailiff.adapters.agentgateway", "check-config",
-                "--gateway-config", str(self.gateway_config), "--routes", str(self.root / "custodian" / "routes.json"),
-                "--bindings", str(self.root / "custodian" / "bindings.json"),
-                "--decide-socket", str(self.sockets["decide"]), "--custodian-socket", str(self.sockets["custodian"]),
-                "--redactor-socket", str(self.sockets["redactor"]), "--no-stack-hosts", "--upstream-host", "127.0.0.1",
-            ],
-            check=True,
-        )  # fmt: skip
+        subprocess.run(self.check_config_command(), check=True)
+
+    def check_config_command(self) -> list[str]:
+        return [
+            str(PYTHON), "-m", "agent_bailiff.adapters.agentgateway", "check-config",
+            "--gateway-config", str(self.gateway_config), "--routes", str(self.root / "custodian" / "routes.json"),
+            "--bindings", str(self.root / "custodian" / "bindings.json"),
+            "--decide-socket", str(self.sockets["decide"]), "--custodian-socket", str(self.sockets["custodian"]),
+            "--redactor-socket", str(self.sockets["redactor"]), "--no-stack-hosts",
+            "--upstream", f"ops=127.0.0.1:{self.upstream_port}",
+        ]  # fmt: skip
 
     def gateway_document(self) -> dict[str, Any]:
         return {

@@ -348,6 +348,11 @@ def test_an_endpoint_that_is_not_a_generated_webhook_pod_is_reported(mutate):
         lambda spec: spec["template"]["spec"]["volumes"].append({"name": "x", "emptyDir": {}}),
         lambda spec: spec["template"]["spec"].update(runtimeClassName="attacker"),
         lambda spec: spec["template"]["spec"]["containers"][0]["ports"][0].update(hostPort=9443),
+        lambda spec: spec["template"]["metadata"]["annotations"].update({"bailiff.dev/pins-digest": "0" * 64}),
+        lambda spec: spec["template"]["metadata"]["annotations"].pop("bailiff.dev/pins-digest"),
+        lambda spec: spec["template"]["metadata"]["annotations"].update({"bailiff.dev/catalog-digest": "stale"}),
+        lambda spec: spec["template"]["metadata"]["annotations"].pop("bailiff.dev/catalog-digest"),
+        lambda spec: spec["template"]["metadata"].pop("annotations"),
     ],
 )
 def test_a_deployment_that_differs_from_the_generated_one_is_drift(mutate):
@@ -355,6 +360,21 @@ def test_a_deployment_that_differs_from_the_generated_one_is_drift(mutate):
         mutate(_live(api, "/deployments/" + NAME)["spec"])
 
     assert any(problem.startswith("drift: Deployment ") for problem in audit_problems(change))
+
+
+def test_pins_that_differ_from_the_generated_config_map_are_drift():
+    def change(api):
+        _live(api, "/configmaps/" + NAME + "-pins")["data"]["webhook.json"] = json.dumps({"skew_seconds": 2})
+
+    assert any(problem.startswith("drift: ConfigMap ") for problem in audit_problems(change))
+
+
+def test_a_manual_rollout_restart_of_the_webhook_is_not_drift():
+    def restart(api):
+        annotations = _live(api, "/deployments/" + NAME)["spec"]["template"]["metadata"]["annotations"]
+        annotations["kubectl.kubernetes.io/restartedAt"] = "2026-12-16T10:00:00Z"
+
+    assert audit_problems(restart) == []
 
 
 def test_image_pull_secrets_from_the_service_account_are_accepted():

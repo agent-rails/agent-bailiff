@@ -416,7 +416,7 @@ def test_tools_list_publishes_strict_schemas(token_file):
         ),
         (
             "restart_deployment",
-            {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+            {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
         ),
     ],
 )

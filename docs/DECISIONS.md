@@ -46,6 +46,8 @@ Contents:
 | D30 | [Speak only MCP 2026-07-28 at the gateway](#d30-speak-only-mcp-2026-07-28-at-the-gateway) |
 | D31 | [Refuse releases of a credential an upstream reflected](#d31-refuse-releases-of-a-credential-an-upstream-reflected) |
 | D32 | [Per-tenant response admission and in-flight byte share](#d32-per-tenant-response-admission-and-in-flight-byte-share) |
+| D33 | [Refuse a repeat restart in the release webhook](#d33-refuse-a-repeat-restart-in-the-release-webhook) |
+| D34 | [Bind each gateway-bound service to one upstream origin](#d34-bind-each-gateway-bound-service-to-one-upstream-origin) |
 
 ## Credits
 
@@ -421,7 +423,7 @@ The `purls` in a `.trivyignore.yaml` entry do not narrow it for a finding withou
 
 ### Why
 
-The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. On 2026-12-09 the tag still resolves to that digest, which ships glibc `2.41-12+deb13u5`. On 2026-12-17 it still does, and ships `login.defs` and `passwd` `1:4.17.4-2`. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
+The newest `python:3.13.18-slim` digest still ships `1.5.7+dfsg-1`, and its OpenSSL links libzstd. As of 2026-12-06 the tag's newest digest (`168d3a5d`, Docker Hub `last_updated` 2026-11-28) also ships OpenSSL `3.5.9-1~deb13u1`. On 2026-12-09 the tag still resolves to that digest, which ships glibc `2.41-12+deb13u5`. On 2026-12-17 it still does, and ships `login.defs` and `passwd` `1:4.17.4-2`. On 2026-12-23 the tag moved to `8ecf205d`, which ships every floor version on amd64 and arm64 (checked with `dpkg-query` on 2026-12-26); retiring the floors is a separate change. The Debian official images were updated 8 to 26 days apart from May to November 2026 (commits touching `library/debian` in docker-library/official-images), so waiting would block every merge behind the required image scan for up to weeks. A floor accepts later Debian fixes and later bases, which an exact pin refuses, and still fails loudly if the image would carry the affected version.
 
 It covers only Debian's libzstd: the live-run image's `claude` and `agentgateway` binaries carry their own zstd, which this does not change.
 
@@ -923,6 +925,82 @@ Weighted fair queuing or deficit round robin in front of admission (a queue hold
 ### Revisit when
 
 The victim loses calls in the stall arms with places and least-held slots in place (weighted queuing); victim calls are abandoned at the gateway's 10 s timeout while they wait for a slot, which 2 x `response_workers` identities that each send one stalling call already cause (a deadline-aware wait or a shorter scan deadline, #359; a per-tenant cap on scan slots would not help); a victim call waits well past 1 s for a slot while no tenant stalls (shorten `AGED_WAIT_SECONDS` or lengthen `GRANT_MEMORY_SECONDS`); a crashing tenant harms the victim (a restart charge); gRPC's limit loses victim calls before the handler (raise it, within the custodian's `pids_limit` and memory limit).
+
+## D33. Refuse a repeat restart in the release webhook
+
+Decided 2026-12-16 (#292).
+
+### Context
+
+A restart that returns `effector_outcome_unknown` may have landed. The agent mints a fresh nonce for each call, so a retry is a new operation with a new op-id and a new release, and before this decision the webhook admitted it and the Deployment rolled a second time. Restart is the only catalog write that is not convergent: scale sets an absolute replica count, so repeating it changes nothing, but each restart that lands writes a new `restartedAt` and starts a new rollout. Two tasks of one tenant restarting one Deployment are the same repeat without any retry. Exactly-once stays a non-goal (D8).
+
+### Decision
+
+The release webhook refuses a Bailiff restart when the stored Deployment's pod template (`oldObject`) has a `kubectl.kubernetes.io/restartedAt`, from any writer, less than `restart_min_interval_seconds` (W) before the new release's `iat`. W is a required pins key, an integer from 12 (release lifetime 10 s plus 2 s skew) to 86400. Validating admission runs inside the API server's update against the stored object and runs again on a conflict, so the check and the write are atomic: of four concurrent restarts with distinct releases exactly one landed in each of 20 rounds on OrbStack v1.36.5. The state is the Deployment itself; nothing new is stored, and an effector or webhook restart loses nothing.
+
+The restart change check runs first, so a change that is not a pure restart keeps `object_change_mismatch`. The same release applied again (stored op-id and `restartedAt` equal to this release's) is admitted. A stored op-id that matches this release's with any other `restartedAt`, or none, is `restart_annotation_invalid`: the stored object claims this operation, so admitting it would let a replay of the release roll the Deployment again after another writer changed the annotation. The match is not proof that this release landed. A second release for the same op-id, which Bailiff issues only if the state that claims each op-id once was lost or restored from an older backup, is refused the same way even after W; the recovery is a new operation, whose new op-id is checked against W as usual. A `restartedAt` that is not strict RFC 3339 or is more than 12 s after `iat` is `restart_annotation_invalid`, routed to security; one within W is `restart_too_recent`, with its own event and "no incident" action, routed to the operations log. The agent still gets `effector_kubernetes_403` with action `stop`. Restart's MCP `idempotentHint` is now false.
+
+### Why
+
+Only the API server sees, at commit time, whether the first restart landed, and the webhook already runs inside that update for every Bailiff write. The rule needs no store and covers retries, concurrent tasks and a stolen effector token with live releases alike.
+
+The agent cannot confirm a landing from the 403. An expired release, RBAC drift, a human restart and an unreadable annotation all give the same 403, so docs and proxy guidance say a refused repeat "may mean" the first restart landed, never that it did.
+
+### Not goals
+
+- Proving that a restart landed or finished. W bounds the retries of one release, not rollout completion: a restart after W is admitted while the previous rollout still runs. Set W above the target's normal rollout time.
+- Resolving the first operation's `outcome_unknown` in the ledger. The refusal is evidence, but decide has no trusted path to learn it.
+- Limiting scale, or how often a tenant restarts in general (rate limits cover that).
+- Holding the interval against other Deployment writers. It is stored in the Deployment's own `restartedAt`, so a principal with Deployment patch rights can backdate or remove it and the next Bailiff restart is admitted. That principal can already restart the Deployment directly; the interval bounds the agent, not other writers.
+
+### Rejected
+
+- An in-memory map in the effector of the last restart per Deployment: emptied by an effector restart, when a retry is most likely; cannot tell whether the first write landed, so it also refuses a retry of a write that never did; one effector instance only.
+- Effector reconcile: GET the Deployment, compare `restartedAt`, then patch with a `resourceVersion` precondition. One more request and a get grant per restart, a race closed only by the precondition, and a second copy of the rule beside the webhook.
+- Decide refusing an equivalent clearance: decide learns `outcome_unknown` only at clearance expiry and cannot see the target.
+- An idempotency key on the nonce (draft-ietf-httpapi-idempotency-key-header): it relies on the client reusing the key, and a retrying model mints a new one.
+- A CEL ValidatingAdmissionPolicy with the same rule: it can read `oldObject` and was used as a stand-in probe, but it would be a second verifier and a second event stream beside the webhook that already verifies the release and emits the denial events.
+- A distinct status message read by the effector as `effector_restart_too_recent`: the transports discard non-2xx bodies, so it needs a new parse path on an API-server body.
+- `spec.progressDeadlineSeconds` as W: a failure-detection deadline that workload owners set freely, not a repeat window.
+
+### Revisit when
+
+Agents or operators are measurably confused by the generic 403 after `outcome_unknown`; then add the distinct reason above.
+
+## D34. Bind each gateway-bound service to one upstream origin
+
+### Decision
+
+Decided 2026-12-25 under owner delegation (#331).
+
+check-config takes `--upstream SERVICE=HOST:PORT`, repeatable, in place of the pre-release `--upstream-host HOST`. Every gateway-bound service needs exactly one entry, and its target passes only when its canonical host and the port agentgateway dials equal the entry. PORT is always written. Two entries may not share a listener (`localhost`, `localhost.localdomain`, `localhost4`, `localhost4.localdomain4`, `localhost6`, `localhost6.localdomain6`, `ip6-localhost`, `ip6-loopback`, names under `.localhost`, loopback addresses and the unspecified addresses `0.0.0.0` and `::` count as one per port), an entry may not be on a catalog target's listener, an IPv4-mapped IPv6 address is refused, and an entry for an unknown or catalog service is refused. `--stack-host` keeps only its private-CA meaning.
+
+The custodian releases a credential binding only on a call the gateway routed to the binding's `target` service (`binding_mismatch` otherwise). The custodian processor passes the routed service, `service_names[0]` of the call, which the gateway sets from its routing; the agent picks a service only by calling a tool the gateway routes there and cannot set it apart from that routing. An effector binding is exempt: its target is a cluster label, and its release is a token signed over the catalog digest and credential id that only the effector holding the key redeems, so no secret leaves the custodian.
+
+In the quickstart, `gateway-check` and `gateway-init` read one compose value built from `BAILIFF_UPSTREAM_SERVICE` and `BAILIFF_UPSTREAM_ORIGIN`, and `gateway-init` refuses one that does not match the upstream config. That check is usability: the operator sets both.
+
+### Why
+
+The unit a bearer credential is meant for is an origin, and the grant is per credential, so a fleet-wide host list let service A's target name service B's host, or another port on a named host, and the custodian released A's credential there. check-config is the only place the service-to-destination map is checked: the custodian never sees the destination URL. A per-service map in check-config's arguments keeps the existing trust split (whoever sets the arguments chooses destinations; the config writer cannot).
+
+The map alone did not tie a credential to a service. A binding resolves by tenant, tool and resource, so with one tool routed on two services and a binding `repo/*` covering both, a call routed to the second service released the first service's credential to the second upstream (reproduced on 089c232 before the change). A static check of tool-to-service sets could not close it; comparing the binding's target with the routed service at release does, in O(1) per call, and holds when the gateway config is reloaded.
+
+The port rule mirrors agentgateway v1.8.1 as measured on 2026-12-25: a URL dials its port, else 443 for `https` and 80 for `http`; a bare host dials 80 and a bare `host:port` that port; a split target without a path is refused by the gateway. A default port in the flag was dropped, since loopback `http` on 80 and `https` on 443 would both pass a bare host.
+
+### Not goals
+
+- The scheme and path. An origin that routes by path can hand the header on, and an `http` and an `https` target to one loopback host and port pass the same entry; cleartext is already limited to loopback.
+- Name resolution: a name that resolves elsewhere, or two DNS names for one server, is not caught. Only the loopback names listed above are folded; other hosts-file aliases are not. The fold is a deliberate restriction: separate sockets such as `127.0.0.1:8080` and `[::1]:8080` are refused as one listener.
+- A config edited or reloaded after the check ([#360](https://github.com/agent-rails/agent-bailiff/issues/360)). The release-time service check still holds then; the origin check does not.
+- A file form of the map. One flag per service suffices for the deployments in this repo.
+
+### Rejected
+
+Keeping `--upstream-host` beside `--upstream` (two ways to approve, and the old one reopens the gap); the map in the binding table or routes file (moves the choice to the custodian data writer and couples its schema to the gateway's shape); deriving the quickstart entry from the upstream config inside check-config (the config writer would choose the destination); a static tool-to-service check (does not close the wildcard case above); binding the path (the same server receives the header either way); an escape hatch for two services on one origin (none needed yet; would be per-path binding).
+
+### Revisit when
+
+A deployment needs two services on one origin (bind path); a deployment has enough services that one flag each is unwieldy (an owned file read by check-config); the gateway reloads config without check-config (#360).
 
 ## Deferred
 

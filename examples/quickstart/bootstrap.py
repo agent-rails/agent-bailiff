@@ -35,6 +35,7 @@ from agent_warrant.task_root import issue_task_root
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding
 
+from agent_bailiff.adapters.agentgateway.upstreams import UpstreamOrigin, parse_upstream_flag
 from agent_bailiff.adapters.gitea.token_check import DEFAULT_MAX_REPOS, DEFAULT_TIMEOUT_SECONDS, parse_required
 from agent_bailiff.cli import CREDENTIAL_CHECK_GRACE_SECONDS
 from agent_bailiff.custodian.backend import BackendError, LocalBackend
@@ -123,6 +124,7 @@ NAMES = {
 WRITERS = ("decide", "custodian", "control", "rule")
 QUICKSTART_UPSTREAMS = Path(__file__).resolve().parent / "upstreams"
 UPSTREAM_FILE = Path(os.environ.get("BAILIFF_UPSTREAM", QUICKSTART_UPSTREAMS / "stub.json"))
+UPSTREAM_ENTRY = os.environ.get("BAILIFF_UPSTREAM_ENTRY")
 GATEWAY_TEMPLATE = Path(__file__).resolve().parent / "gateway.json"
 GATEWAY_CONFIG = STATE / "gateway" / "gateway.json"
 GATEWAY_CA = STATE / "gateway" / "ca.pem"
@@ -362,6 +364,8 @@ def load_upstream(path: Path) -> Upstream:
     problem = service_problem(text["service"])
     if problem:
         raise BootstrapError(f"{path}: {problem}")
+    if text["target"] != text["service"]:
+        raise BootstrapError(f"{path}: target must equal service; the custodian releases only on calls to that service")
     check_upstream_url(path, text["url"])
     check_install_ca(path, text["url"], text.get("ca_file"))
     if not HEADER_NAME.fullmatch(text["credential_header"]):
@@ -486,9 +490,11 @@ def read_bounded(path: Path, limit: int) -> bytes:
 def check_upstream_url(path: Path, url: str, field: str = "url") -> None:
     try:
         parts = urlsplit(url)
-        _ = parts.port
+        port = parts.port
     except ValueError as error:
         raise BootstrapError(f"{path}: {field} {error}") from None
+    if port == 0:
+        raise BootstrapError(f"{path}: {field} port must be from 1 to 65535")
     if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
         raise BootstrapError(f"{path}: {field} must carry no credentials, query or fragment")
     check_upstream_host(path, (parts.hostname or "").rstrip("."), field)
@@ -688,8 +694,29 @@ def gateway_document(upstream: Upstream) -> dict[str, Any]:
     return document
 
 
+def check_upstream_entry(upstream: Upstream) -> None:
+    if UPSTREAM_ENTRY is None:
+        raise BootstrapError("BAILIFF_UPSTREAM_ENTRY must name the gateway-check --upstream entry")
+    try:
+        service, origin = parse_upstream_flag(UPSTREAM_ENTRY)
+    except ValueError as error:
+        raise BootstrapError(f"BAILIFF_UPSTREAM_ENTRY: {error}") from None
+    parts = urlsplit(upstream.url)
+    try:
+        expected = UpstreamOrigin(parts.hostname or "", 443 if parts.port is None else parts.port)
+    except ValueError as error:
+        raise BootstrapError(f"{UPSTREAM_FILE}: url {error}") from None
+    if (service, origin) == (upstream.service, expected):
+        return
+    raise BootstrapError(
+        f"gateway-check --upstream is {service}={origin}, but {UPSTREAM_FILE} routes service {upstream.service} "
+        f"to {expected}; set BAILIFF_UPSTREAM_SERVICE={upstream.service} and BAILIFF_UPSTREAM_ORIGIN={expected} in .env"
+    )
+
+
 def init_gateway() -> str:
     upstream = load_upstream(UPSTREAM_FILE)
+    check_upstream_entry(upstream)
     document = gateway_document(upstream)
     ca_pem = load_upstream_ca(upstream.ca_file) if upstream.ca_file is not None else None
     current_ca = read_bounded(GATEWAY_CA, MAX_CA_BYTES) if GATEWAY_CA.exists() else None

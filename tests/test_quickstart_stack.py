@@ -32,6 +32,7 @@ pytestmark = [
 
 PROFILES = ("gitea",)
 UPSTREAM_PROFILES = ("gitea", "github")
+UPSTREAM_ORIGINS = {"stub": "stub-upstream:8443", "gitea": "gitea-mcp-tls:8443", "github": "github-mcp-tls:8443"}
 
 _spec = importlib.util.spec_from_file_location("quickstart_bootstrap", QUICKSTART / "bootstrap.py")
 assert _spec is not None and _spec.loader is not None
@@ -403,13 +404,15 @@ class Stack:
         self.jaeger_port, gitea_mcp_port, self.gateway_port = free_ports(3)
         self.gateway_url = f"https://127.0.0.1:{self.gateway_port}/mcp"
         self.gateway_ca = None
+        upstream = next((profile for profile in self.profiles if profile in UPSTREAM_PROFILES), "stub")
         self.env = {
             **os.environ,
             "COMPOSE_PROJECT_NAME": project,
             "GITEA_MCP_PORT": str(gitea_mcp_port),
             "JAEGER_PORT": str(self.jaeger_port),
             "GATEWAY_PORT": str(self.gateway_port),
-            "UPSTREAM": next((profile for profile in self.profiles if profile in UPSTREAM_PROFILES), "stub"),
+            "UPSTREAM": upstream,
+            "BAILIFF_UPSTREAM_ORIGIN": UPSTREAM_ORIGINS[upstream],
             **(env or {}),
         }
         self.volumes = {

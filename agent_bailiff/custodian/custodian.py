@@ -250,10 +250,10 @@ class Custodian:
         self._burned: dict[str, _BurnedSecrets] = {}
         logger.info("custodian %s effective scope_v1_cutoff=%d", config.custodian_id, config.scope_v1_cutoff)
 
-    def release(self, clearance_token: object, request: object, now: int) -> ReleaseResult:
+    def release(self, clearance_token: object, request: object, service: str, now: int) -> ReleaseResult:
         started = self._monotonic_ns()
         try:
-            return self._release(clearance_token, request, now, started)
+            return self._release(clearance_token, request, service, now, started)
         except _Refusal as refusal:
             return Refused(refusal.reason)
         except Exception:
@@ -717,7 +717,7 @@ class Custodian:
         except Exception:
             logger.exception("credential echo alert entry for op %s was not acknowledged", release.entry.op_id)
 
-    def _release(self, clearance_token: object, request: object, now: int, started: int) -> Released:
+    def _release(self, clearance_token: object, request: object, service: str, now: int, started: int) -> Released:
         if isinstance(now, bool) or not isinstance(now, int) or now < 0:
             raise ValueError("now must be a non-negative integer")
         try:
@@ -731,7 +731,7 @@ class Custodian:
             raise
         entry = self._entry(verified, now)
         try:
-            return self._release_verified(verified, entry, now, started)
+            return self._release_verified(verified, service, entry, now, started)
         except _UnacknowledgedRelease:
             raise
         except _Refusal as refusal:
@@ -742,10 +742,10 @@ class Custodian:
             self._record_refusal(verified.clearance, entry, "internal_error", started)
             raise _Refusal("internal_error") from None
 
-    def _release_verified(self, verified: _Verified, entry: Entry, now: int, started: int) -> Released:
+    def _release_verified(self, verified: _Verified, service: str, entry: Entry, now: int, started: int) -> Released:
         clearance = verified.clearance
         _check_scope(verified)
-        binding = self._binding(verified)
+        binding = self._binding(verified, service)
         self._check_reservation(verified, now)
         if isinstance(binding, EffectorBinding):
             return self._release_to_effector(verified, binding, entry, now, started)
@@ -859,12 +859,19 @@ class Custodian:
         self._inflight.commit(reservation, release_entry.entry_id, entry, None)
         return Released(RELEASE_HEADER, token, EFFECTOR_TIER, clearance.op_id, release_entry.entry_id)
 
-    def _binding(self, verified: _Verified) -> Binding:
+    def _binding(self, verified: _Verified, service: str) -> Binding:
         clearance = verified.clearance
         binding = self._bindings.resolve(clearance.tenant, clearance.tool, clearance.resource)
         if binding is None:
             raise _Refusal("no_binding")
         if (binding.credential_id, binding.target) != (clearance.credential_id, clearance.target):
+            raise _Refusal("binding_mismatch")
+        if isinstance(binding, CredentialBinding) and binding.target != service:
+            logger.warning(
+                "custodian refused a credential bound to target %r on a call routed to service %r",
+                binding.target,
+                service[:64],
+            )
             raise _Refusal("binding_mismatch")
         return binding
 

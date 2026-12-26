@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
 import urllib.parse
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from agent_bailiff.adapters.agentgateway.processors import CLEARANCE_KEY
+from agent_bailiff.adapters.agentgateway.upstreams import NOT_A_HOST, UpstreamOrigin, canonical_host
 from agent_bailiff.chain_headers import CALL_HEADERS, REQUIRED_HEADERS, TRACEPARENT_HEADER
 from agent_bailiff.client.client import REFUSAL_REASONS
 from agent_bailiff.client.contract import PROTOCOL_HEADER, PROTOCOL_VERSION
@@ -58,10 +59,8 @@ PROTOCOL_POLICY_KEY = ("$.mcp.policies", "authorization")
 CLEARANCE_EXPRESSION = f"mcpGuardrails.{CLEARANCE_KEY}"
 ACCESS_LOG_REMOVED_FIELDS = frozenset({"mcp.error.message"})
 SESSION_LOG_FIELD = "agentgateway.session"
-HOST_LABEL = re.compile(r"(?!-)[a-z0-9_-]{1,63}(?<!-)")
-NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
-MAX_HOST_NAME = 253
-APPROVED_HOST_FLAGS = {"stack_hosts": "--stack-host", "upstream_hosts": "--upstream-host"}
+DEFAULT_PORTS = {"http": 80, "https": 443}
+LEADING_ZERO_PORT = re.compile(r":0[0-9]*$")
 MAX_LISTED_KEYS = 10
 MAX_SHOWN_CHARS = 128
 
@@ -92,7 +91,7 @@ class GatewayExpectations:
     credential_headers: frozenset[str]
     effector_services: frozenset[str] = frozenset()
     stack_hosts: frozenset[str] = frozenset()
-    upstream_hosts: frozenset[str] = frozenset()
+    upstreams: Mapping[str, UpstreamOrigin] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         sockets = (self.decide_socket, self.custodian_socket, self.redactor_socket)
@@ -105,8 +104,12 @@ class GatewayExpectations:
             raise ValueError("services must be a non-empty set of non-empty str")
         if not all(isinstance(item, str) and HEADER_NAME.fullmatch(item) for item in self.credential_headers):
             raise ValueError("credential_headers must be HTTP field names")
-        for field, flag in APPROVED_HOST_FLAGS.items():
-            object.__setattr__(self, field, frozenset(_approved_host(name, flag) for name in getattr(self, field)))
+        object.__setattr__(self, "stack_hosts", frozenset(_approved_host(name) for name in self.stack_hosts))
+        if not all(isinstance(name, str) and name for name in self.upstreams):
+            raise ValueError("upstreams must be keyed by non-empty service names")
+        if not all(isinstance(origin, UpstreamOrigin) for origin in self.upstreams.values()):
+            raise ValueError("upstreams must map each service to an UpstreamOrigin")
+        object.__setattr__(self, "upstreams", MappingProxyType(dict(self.upstreams)))
 
 
 def validate_gateway_config(document: object, expected: GatewayExpectations) -> tuple[str, ...]:
@@ -261,7 +264,6 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
     if not isinstance(targets, list):
         problems.append("mcp.targets must be a list")
         return
-    approved_hosts = expected.stack_hosts | expected.upstream_hosts
     seen: dict[str, Mapping[str, Any]] = {}
     for index, target in enumerate(targets):
         if not isinstance(target, dict) or not isinstance(target.get("name"), str):
@@ -284,6 +286,7 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
             f"mcp target {_shown(name)} is not a gateway-bound service; check-config validates the transport "
             "only of services the routes name, so this target's transport is not checked"
         )
+    catalog_listeners: dict[str, str] = {}
     for service in sorted(expected.services):
         target = seen.get(service)
         if target is None:
@@ -299,11 +302,14 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
         _only_keys(problems, f"mcp target {_shown(service)} mcp", target["mcp"], HTTP_TARGET_KEYS)
         try:
             url = _parse_target_host(target["mcp"])
+            origin = _target_origin(target["mcp"], url)
         except ValueError as exc:
             problems.append(f"mcp target {_shown(service)} is malformed: {exc}")
             continue
         host = url.hostname or ""
+        entry = expected.upstreams.get(service)
         if service in expected.effector_services:
+            catalog_listeners.setdefault(origin.listener, service)
             if url.scheme != "http" or host not in LOOPBACK_HOSTS:
                 problems.append(
                     f"catalog service {_shown(service)} must target the effector over http on {PLAIN_HTTP_HOSTS}; "
@@ -319,10 +325,45 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
                 f"gateway-bound service {_shown(service)} targets a host in the stack over https and must set "
                 "policies.backendTLS.root; with the system roots any public CA can vouch for that name"
             )
-        elif not _names_host(host, approved_hosts):
+        elif entry is None:
             problems.append(
-                f"gateway-bound service {_shown(service)} targets {_shown(host)}, which no --upstream-host or "
-                "--stack-host names; the custodian would release the service's credential to that host"
+                f"gateway-bound service {_shown(service)} has no --upstream entry; name the one origin "
+                "the custodian may release the service's credential to"
+            )
+        elif origin != entry:
+            problems.append(
+                f"gateway-bound service {_shown(service)} targets {_shown(str(origin))}, but its --upstream entry "
+                f"is {_shown(str(entry))}; the custodian would release the service's credential to that origin"
+            )
+    _check_upstream_entries(problems, expected, catalog_listeners)
+
+
+def _check_upstream_entries(
+    problems: list[str], expected: GatewayExpectations, catalog_listeners: Mapping[str, str]
+) -> None:
+    services_by_listener: dict[str, list[str]] = {}
+    for service, origin in sorted(expected.upstreams.items()):
+        if service not in expected.services:
+            problems.append(f"--upstream names {_shown(service)}, which is not a gateway-bound service")
+            continue
+        if service in expected.effector_services:
+            problems.append(
+                f"--upstream names catalog service {_shown(service)}; a catalog service targets the effector "
+                "and takes no --upstream entry"
+            )
+            continue
+        services_by_listener.setdefault(origin.listener, []).append(service)
+        catalog = catalog_listeners.get(origin.listener)
+        if catalog is not None:
+            problems.append(
+                f"--upstream entry for {_shown(service)} is {_shown(str(origin))}, the listener of catalog service "
+                f"{_shown(catalog)}; the custodian would release the service's credential to the effector"
+            )
+    for listener, services in services_by_listener.items():
+        if len(services) > 1:
+            problems.append(
+                f"--upstream entries for {_listed(services)} share the listener {_shown(listener)}; "
+                "each gateway-bound service must have its own upstream origin"
             )
 
 
@@ -343,11 +384,29 @@ def _parse_target_host(target: Mapping[str, Any]) -> urllib.parse.SplitResult:
     has_scheme = "://" in host
     if has_scheme and ("port" in target or "path" in target):
         raise ValueError("a host with a scheme must not be split into port and path")
+    if not has_scheme and ("port" in target or "path" in target) and not ("port" in target and "path" in target):
+        raise ValueError("a host split into parts must give host, port and path")
     if "port" in target and not _is_valid_target_port(target["port"]):
         raise ValueError("port must be an integer from 1 to 65535")
     if "path" in target and not _is_valid_target_path(target["path"]):
         raise ValueError("path must start with a single / and hold only RFC 3986 path characters")
-    return parse_transport_url(host, bare_host=not has_scheme)
+    url = parse_transport_url(host, bare_host=not has_scheme)
+    if LEADING_ZERO_PORT.search(url.netloc):
+        raise ValueError("port must not have a leading zero")
+    if "port" in target and url.port is not None:
+        raise ValueError("a host with a port must not be split into port and path")
+    return url
+
+
+def _target_origin(target: Mapping[str, Any], url: urllib.parse.SplitResult) -> UpstreamOrigin:
+    host = canonical_host(url.hostname or "")
+    if host is None:
+        raise ValueError(
+            f"host {_shown(url.hostname)} {NOT_A_HOST}; a name ending in a number is read as an IPv4 address"
+        )
+    if "port" in target:
+        return UpstreamOrigin(host, target["port"])
+    return UpstreamOrigin(host, url.port or DEFAULT_PORTS[url.scheme])
 
 
 def _is_valid_target_port(port: object) -> bool:
@@ -359,40 +418,17 @@ def _is_valid_target_path(path: object) -> bool:
 
 
 def _names_host(host: str, names: frozenset[str]) -> bool:
-    canonical = _canonical_host(host)
+    canonical = canonical_host(host)
     return canonical is not None and canonical in names
 
 
-def _approved_host(name: object, flag: str) -> str:
-    host = _canonical_host(name) if isinstance(name, str) else None
+def _approved_host(name: object) -> str:
+    host = canonical_host(name) if isinstance(name, str) else None
     if host is None:
         raise ValueError(
-            f"{flag} {_shown(name)} must be an ASCII DNS host name or an IP address, without a scheme, port or path; "
-            "write an internationalized host in its IDNA form"
+            f"--stack-host {_shown(name)} {NOT_A_HOST}, "
+            "without a scheme, port or path; write an internationalized host in its IDNA form"
         )
-    return host
-
-
-def _canonical_host(text: str) -> str | None:
-    if not text.isascii():
-        return None
-    bracketed = text.startswith("[") and text.endswith("]")
-    host = text[1:-1] if bracketed else text.lower().removesuffix(".")
-    try:
-        address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
-    except ValueError:
-        address = None
-    if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
-        return None
-    if bracketed:
-        return str(address) if isinstance(address, ipaddress.IPv6Address) else None
-    if address is not None:
-        return str(address)
-    labels = host.split(".")
-    if len(host) > MAX_HOST_NAME or not all(HOST_LABEL.fullmatch(label) for label in labels):
-        return None
-    if NUMERIC_LABEL.fullmatch(labels[-1]):
-        return None
     return host
 
 

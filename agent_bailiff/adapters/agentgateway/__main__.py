@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
+from agent_bailiff.adapters.agentgateway.upstreams import parse_upstream_flags
 from agent_bailiff.custodian.bindings import BindingTable
 from agent_bailiff.custodian.files import OwnedFileError
 from agent_bailiff.routes import ToolRoutes
@@ -39,11 +40,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="no target host is served by a private CA; required when no --stack-host is given",
     )
     check.add_argument(
-        "--upstream-host",
+        "--upstream",
         action="append",
         default=[],
-        help="a host a gateway-bound service may target, besides each --stack-host; any other host is refused "
-        "(repeatable)",
+        metavar="SERVICE=HOST:PORT",
+        help="the one origin a gateway-bound service may target; every non-catalog service needs one (repeatable)",
     )
     args = parser.parse_args(argv)
     try:
@@ -58,7 +59,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             credential_headers=frozenset(binding.header_name for binding in bindings.credential_bindings),
             effector_services=routes.catalog_services,
             stack_hosts=frozenset(args.stack_host),
-            upstream_hosts=frozenset(args.upstream_host),
+            upstreams=parse_upstream_flags(args.upstream),
         )
     except (OSError, ValueError, OwnedFileError) as exc:
         print(f"check-config refused: {exc}", file=sys.stderr)

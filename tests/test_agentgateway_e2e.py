@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 import test_custodian
+from agentgateway_expectations import expectations_for
 from test_agentgateway_config import CUSTODIAN, DECIDE, REDACTOR, gateway_config
 from test_agentgateway_server import CHECK_RESPONSE, call
 from test_control import RESOLVER, TRUST_POLICY, MemoryDocket
@@ -31,7 +32,7 @@ from test_decide import make_request
 from test_quickstart_bootstrap import issue_certificate, pem, private_pem
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
-from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
+from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_config
 from agent_bailiff.adapters.agentgateway.processors import (
     CustodianProcessor,
     DecideProcessor,
@@ -419,13 +420,13 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
     }
     if "logging" in stack_options:
         config["config"]["logging"] = stack_options["logging"]
-    expected = GatewayExpectations(
+    expected = expectations_for(
+        upstream.url,
         sockets["decide"],
         sockets["custodian"],
         sockets["redactor"],
         ROUTES.services,
         frozenset({"Authorization"}),
-        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     context = serve_over_tls(config, workdir) if stack_options.get("tls") else None
     assert validate_gateway_config(config, expected) == ()
