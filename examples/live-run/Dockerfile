@@ -14,7 +14,7 @@ ADD --checksum=sha256:c80655859647440468679f93644503860ac232016ebda57364db57cfc2
     https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-arm64 \
     /tools/arm64/agentgateway-linux-arm64
 
-FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.13.18-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
 COPY deploy/debian/upgrade.sh deploy/debian/floors.txt /tmp/debian/
 RUN sh /tmp/debian/upgrade.sh /tmp/debian/floors.txt && rm -r /tmp/debian
