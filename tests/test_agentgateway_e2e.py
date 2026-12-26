@@ -1,5 +1,7 @@
 import base64
+import contextlib
 import copy
+import dataclasses
 import hashlib
 import http.client
 import json
@@ -21,14 +23,14 @@ from pathlib import Path
 
 import pytest
 import test_custodian
-from agentgateway_expectations import expectations_for
+from agentgateway_expectations import expectations_for, upstream_origin
 from test_agentgateway_config import CUSTODIAN, DECIDE, REDACTOR, gateway_config
 from test_agentgateway_server import CHECK_RESPONSE, call
 from test_control import RESOLVER, TRUST_POLICY, MemoryDocket
 from test_control_suspension import shared_suspension
-from test_custodian import CUSTODIAN_BINDINGS, DEPLOY_SECRET, NOW, docket_entries
+from test_custodian import CUSTODIAN_BINDINGS, CUSTODIAN_ID, DECIDE_BINDINGS, DEPLOY_SECRET, NOW, docket_entries
 from test_custodian_echo import Clock
-from test_decide import make_request
+from test_decide import TENANT, make_request
 from test_quickstart_bootstrap import issue_certificate, pem, private_pem
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
@@ -42,9 +44,11 @@ from agent_bailiff.adapters.agentgateway.processors import (
 from agent_bailiff.adapters.agentgateway.server import ProcessorServer, request_handlers, response_server
 from agent_bailiff.client.contract import PROTOCOL_VERSION, request_meta
 from agent_bailiff.control import Control, Suspension
+from agent_bailiff.custodian import CredentialBinding, CredentialStore, LocalBackend
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL, DEFAULT_RESPONSE_WORKERS
 from agent_bailiff.custodian.echo import MARKER, MAX_RESULT_BYTES
 from agent_bailiff.custodian.scan_workers import ScanWorkers
+from agent_bailiff.decide import TargetBinding
 from agent_bailiff.docket import decode_record
 from agent_bailiff.docket.sink import build_kid_index
 from agent_bailiff.effector.catalog import Argument
@@ -375,10 +379,27 @@ def stack_options():
 
 
 @pytest.fixture
-def stack(binary, workdir, private, make_decider, make_custodian, stack_options):
-    upstream = Upstream()
+def stack(binary, workdir, private, state, make_decider, make_custodian, stack_options):
+    with contextlib.ExitStack() as resources:
+        yield build_stack(resources, binary, workdir, private, state, make_decider, make_custodian, stack_options)
+
+
+def build_stack(resources, binary, workdir, private, state, make_decider, make_custodian, stack_options):
+    routes = stack_options.get("routes", ROUTES)
+    assert "deploy" in routes.services, "stack routes must include the deploy service"
+    upstreams = {}
+    for service in sorted(routes.services):
+        upstreams[service] = Upstream()
+        resources.callback(upstreams[service].stop)
+    upstream = upstreams["deploy"]
+    if "credentials" in stack_options:
+        store = CredentialStore.open(state / "credentials.db", LocalBackend.load(state / "kek"))
+        with contextlib.closing(store):
+            for credential_id, target, secret in stack_options["credentials"]:
+                store.put(TENANT, credential_id, target, secret)
     scan_workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS, start_deadline=UNHURRIED_START)
     scan_workers.start()
+    resources.callback(scan_workers.close)
     custodian = make_custodian(
         monotonic_ns=stack_options.get("monotonic_ns"),
         result_strings=scan_workers,
@@ -391,13 +412,15 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
     }
     servers = {
         "decide": ProcessorServer(
-            request_handlers(DecideProcessor(make_decider(), ROUTES, clock=lambda: NOW)),
+            request_handlers(
+                DecideProcessor(make_decider(**stack_options.get("decider", {})), routes, clock=lambda: NOW)
+            ),
             sockets["decide"],
             private("decide-grpc"),
             gateway_uid=os.geteuid(),
         ),
         "custodian": ProcessorServer(
-            request_handlers(CustodianProcessor(custodian, ROUTES, CREDENTIAL_HEADERS, clock=lambda: NOW + 1)),
+            request_handlers(CustodianProcessor(custodian, routes, CREDENTIAL_HEADERS, clock=lambda: NOW + 1)),
             sockets["custodian"],
             private("custodian-grpc"),
             gateway_uid=os.geteuid(),
@@ -411,9 +434,13 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
     }
     for server in servers.values():
         server.start()
+        resources.callback(server.close)
     config = gateway_config(
         sockets["decide"], sockets["custodian"], upstream.url, sorted(CREDENTIAL_HEADERS), sockets["redactor"]
     )
+    for service, other in upstreams.items():
+        if service != "deploy":
+            config["mcp"]["targets"].append({"name": service, "mcp": {"host": other.url}})
     if "timeout" in stack_options:
         config["mcp"]["policies"]["timeout"] = stack_options["timeout"]
     admin, stats, readiness, config["mcp"]["port"] = free_ports(4)
@@ -429,8 +456,11 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
         sockets["decide"],
         sockets["custodian"],
         sockets["redactor"],
-        ROUTES.services,
+        routes.services,
         frozenset({"Authorization"}),
+    )
+    expected = dataclasses.replace(
+        expected, upstreams={service: upstream_origin(other.url) for service, other in upstreams.items()}
     )
     context = serve_over_tls(config, workdir) if stack_options.get("tls") else None
     assert validate_gateway_config(config, expected) == ()
@@ -439,22 +469,17 @@ def stack(binary, workdir, private, make_decider, make_custodian, stack_options)
     if stack_options.get("unfiltered"):
         del config["mcp"]["policies"]["transformations"]
     gateway = Gateway(binary, config, workdir)
-    try:
-        yield {
-            "agent": Agent(gateway.port, context),
-            "upstream": upstream,
-            "custodian": custodian,
-            "servers": servers,
-            "gateway": gateway,
-            "config": config,
-            "expected": expected,
-        }
-    finally:
-        gateway.stop()
-        for server in servers.values():
-            server.close()
-        scan_workers.close()
-        upstream.stop()
+    resources.callback(gateway.stop)
+    return {
+        "agent": Agent(gateway.port, context),
+        "upstream": upstream,
+        "upstreams": upstreams,
+        "custodian": custodian,
+        "servers": servers,
+        "gateway": gateway,
+        "config": config,
+        "expected": expected,
+    }
 
 
 def refused(body, reason):
@@ -2005,3 +2030,176 @@ def test_agent_input_does_not_supply_a_clearance_decide_did_not_set(stack, monke
 def test_free_ports_are_distinct_within_one_call():
     ports = free_ports(64)
     assert len(set(ports)) == len(ports)
+
+
+TWO_TARGET_ROUTES = ToolRoutes(
+    [
+        ToolRoute("deploy", "deploy_service", "deploy.service", "env/staging/api"),
+        ToolRoute("copy", "deploy_service", "deploy.service", "env/staging/web"),
+    ]
+)
+TWO_TARGETS = pytest.mark.parametrize("stack_options", [{"routes": TWO_TARGET_ROUTES}], ids=["two-targets"])
+COPY_SECRET = b"Bearer copy-target-secret"
+PER_TARGET_CREDENTIALS = pytest.mark.parametrize(
+    "stack_options",
+    [
+        {
+            "routes": TWO_TARGET_ROUTES,
+            "credentials": [("copy-api", "copy", COPY_SECRET)],
+            "decider": {
+                "bindings": (
+                    *(binding for binding in DECIDE_BINDINGS if binding.tool != "deploy.service"),
+                    TargetBinding(TENANT, "deploy.service", "env/staging/api", "deploy-api", "deploy", CUSTODIAN_ID),
+                    TargetBinding(TENANT, "deploy.service", "env/staging/web", "copy-api", "copy", CUSTODIAN_ID),
+                )
+            },
+            "custodian": {
+                "bindings": (
+                    *(binding for binding in CUSTODIAN_BINDINGS if binding.tool != "deploy.service"),
+                    CredentialBinding(
+                        TENANT, "deploy.service", "env/staging/api", "deploy-api", "deploy", "Authorization", False
+                    ),
+                    CredentialBinding(
+                        TENANT, "deploy.service", "env/staging/web", "copy-api", "copy", "Authorization", False
+                    ),
+                )
+            },
+        }
+    ],
+    ids=["per-target-credentials"],
+)
+
+
+def record_routed_services(monkeypatch):
+    seen = []
+    for hop, processor in (("decide", DecideProcessor), ("custodian", CustodianProcessor)):
+
+        def recording(instance, message, check_request=processor.check_request, hop=hop):
+            seen.append((hop, list(message.service_names), json.loads(message.mcp_request)["name"]))
+            return check_request(instance, message)
+
+        monkeypatch.setattr(processor, "check_request", recording)
+    claim_response = RedactorProcessor.claim_response
+
+    def recording_claim(instance, message):
+        seen.append(("redactor", list(message.service_names), None))
+        return claim_response(instance, message)
+
+    monkeypatch.setattr(RedactorProcessor, "claim_response", recording_claim)
+    return seen
+
+
+def upstream_calls(stack):
+    return {service: upstream.calls() for service, upstream in stack["upstreams"].items()}
+
+
+def upstream_requests(stack):
+    return {service: list(upstream.requests) for service, upstream in stack["upstreams"].items()}
+
+
+@TWO_TARGETS
+def test_a_multiplexed_call_names_only_its_routed_target_to_every_processor(stack, monkeypatch):
+    seen = record_routed_services(monkeypatch)
+    request = make_request()
+    status, body = stack["agent"].call("deploy_deploy_service", request.args, agent_headers(request))
+    assert status == 200 and body["result"] == agent_result("deployed"), body
+    assert seen == [
+        ("decide", ["deploy"], "deploy_service"),
+        ("custodian", ["deploy"], "deploy_service"),
+        ("redactor", ["deploy"], None),
+    ]
+    calls = upstream_calls(stack)
+    assert [headers["authorization"] for headers in calls["deploy"]] == [DEPLOY_SECRET.decode()]
+    assert upstream_requests(stack)["copy"] == []
+
+
+@PER_TARGET_CREDENTIALS
+def test_each_target_receives_only_its_own_credential(stack, monkeypatch):
+    seen = record_routed_services(monkeypatch)
+    request = make_request(resource="env/staging/web")
+    status, body = stack["agent"].call("copy_deploy_service", request.args, agent_headers(request))
+    assert status == 200 and body["result"] == agent_result("deployed"), body
+    assert seen == [
+        ("decide", ["copy"], "deploy_service"),
+        ("custodian", ["copy"], "deploy_service"),
+        ("redactor", ["copy"], None),
+    ]
+    assert [headers["authorization"] for headers in upstream_calls(stack)["copy"]] == [COPY_SECRET.decode()]
+    assert upstream_requests(stack)["deploy"] == []
+
+
+COPY_BOUND_EVERYWHERE = {
+    "routes": TWO_TARGET_ROUTES,
+    "credentials": [("copy-api", "copy", COPY_SECRET)],
+    "decider": {
+        "bindings": (
+            *(binding for binding in DECIDE_BINDINGS if binding.tool != "deploy.service"),
+            TargetBinding(TENANT, "deploy.service", "env/staging/*", "copy-api", "copy", CUSTODIAN_ID),
+        )
+    },
+    "custodian": {
+        "bindings": (
+            *(binding for binding in CUSTODIAN_BINDINGS if binding.tool != "deploy.service"),
+            CredentialBinding(TENANT, "deploy.service", "env/staging/*", "copy-api", "copy", "Authorization", False),
+        )
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("stack_options", "routed", "resource", "bound"),
+    [
+        ({"routes": TWO_TARGET_ROUTES}, "copy", "env/staging/web", "deploy"),
+        (COPY_BOUND_EVERYWHERE, "deploy", "env/staging/api", "copy"),
+    ],
+    ids=["deploy-bound-on-copy", "copy-bound-on-deploy"],
+)
+def test_a_credential_bound_to_one_target_is_refused_on_another_and_reaches_no_upstream(
+    stack, workdir, monkeypatch, caplog, routed, resource, bound
+):
+    seen = record_routed_services(monkeypatch)
+    request = make_request(resource=resource)
+    status, body = stack["agent"].call(f"{routed}_deploy_service", request.args, agent_headers(request))
+    assert refused(body, "release_refused"), body
+    assert seen == [("decide", [routed], "deploy_service"), ("custodian", [routed], "deploy_service")]
+    assert f"custodian refused a credential bound to target '{bound}' on a call routed to service '{routed}'" in (
+        caplog.text
+    )
+    assert upstream_requests(stack) == {"deploy": [], "copy": []}
+    entries = docket_entries(workdir)
+    assert [entry.decision for entry in entries if entry.hop == "decide"] == ["allow"]
+    assert [(entry.decision, entry.reason) for entry in entries if entry.hop == "custodian"] == [
+        ("refuse", "binding_mismatch")
+    ]
+
+
+MISROUTED_NAMES = {
+    "unprefixed": ("deploy_service", "unknown_tool", [("decide", ["deploy"], "service")]),
+    "copy_inside_deploy": (
+        "deploy_copy_deploy_service",
+        "unknown_tool",
+        [("decide", ["deploy"], "copy_deploy_service")],
+    ),
+    "deploy_inside_copy": (
+        "copy_deploy_deploy_service",
+        "unknown_tool",
+        [("decide", ["copy"], "deploy_deploy_service")],
+    ),
+    "plus_delimiter": ("deploy+deploy_service", None, []),
+}
+
+
+@TWO_TARGETS
+@pytest.mark.parametrize("case", sorted(MISROUTED_NAMES))
+def test_a_tool_name_without_one_target_prefix_is_refused_before_any_upstream(stack, workdir, monkeypatch, case):
+    name, reason, expected_seen = MISROUTED_NAMES[case]
+    seen = record_routed_services(monkeypatch)
+    request = make_request()
+    status, body = stack["agent"].call(name, request.args, agent_headers(request))
+    if reason is None:
+        assert (status, body) == FILTER_FAILED, body
+    else:
+        assert refused(body, reason), body
+    assert seen == expected_seen
+    assert upstream_requests(stack) == {"deploy": [], "copy": []}
+    assert [entry for entry in docket_entries(workdir) if entry.decision in ("allow", "release")] == []
