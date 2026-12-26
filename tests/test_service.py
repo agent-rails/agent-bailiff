@@ -57,7 +57,7 @@ UID = os.geteuid()
 GID = os.getegid()
 ROOT = Path(__file__).resolve().parent.parent
 SECRET = b"Bearer deploy-secret"
-BOUND_KEY = (TENANT, "deploy-api", "deploy.example")
+BOUND_KEY = (TENANT, "deploy-api", "deploy")
 TRIPPED_AT = 1_700_000_000
 TRIPPED_AT_UTC = "2023-11-14T22:13:20Z"
 CHECK_REQUEST = "/agentgateway.dev.ext_mcp.ExtMcp/CheckRequest"
@@ -127,7 +127,7 @@ class Deployment:
                         "tool": "deploy.service",
                         "resource": "env/staging/*",
                         "credential_id": "deploy-api",
-                        "target": "deploy.example",
+                        "target": "deploy",
                         "header_name": "Authorization",
                         "canary": False,
                     }
@@ -178,7 +178,7 @@ class Deployment:
                     "tool": "deploy.service",
                     "resource": "env/staging/*",
                     "credential_id": "deploy-api",
-                    "target": "deploy.example",
+                    "target": "deploy",
                     "custodian": "custodian.example",
                 }
             ],
@@ -600,7 +600,7 @@ class Stack:
         sys.stdin = stdin
         try:
             arguments = ["custodian", "put-credential", "--config", str(self.deployment.paths["custodian"])]
-            arguments += ["--tenant", TENANT, "--credential-id", "deploy-api", "--target", "deploy.example"]
+            arguments += ["--tenant", TENANT, "--credential-id", "deploy-api", "--target", "deploy"]
             assert cli.main(arguments) == 0
         finally:
             sys.stdin = original
@@ -1056,7 +1056,7 @@ def test_check_credentials_reports_a_credential_over_a_shrunk_byte_share(deploym
         {
             "credential_id": "deploy-api",
             "problem": "secret exceeds per-tenant in-flight share (8192 bytes)",
-            "target": "deploy.example",
+            "target": "deploy",
             "tenant": TENANT,
         }
     ]
@@ -1070,7 +1070,7 @@ def store_bound(deployment, secret, **options):
     directory = deployment.custodian
     store = CredentialStore.create(directory / "credentials.db", LocalBackend.generate(directory / "kek"))
     try:
-        store.put(TENANT, "deploy-api", "deploy.example", secret, **options)
+        store.put(TENANT, "deploy-api", "deploy", secret, **options)
     finally:
         store.close()
     ClaimsStore.create(directory / "claims.db").close()
@@ -1084,7 +1084,7 @@ def open_bound_store(deployment):
 def store_again(deployment, secret):
     store = open_bound_store(deployment)
     try:
-        store.put(TENANT, "deploy-api", "deploy.example", secret)
+        store.put(TENANT, "deploy-api", "deploy", secret)
     finally:
         store.close()
 
@@ -1130,7 +1130,7 @@ def test_check_credentials_lists_a_credential_release_would_refuse(deployment, c
         {
             "credential_id": "deploy-api",
             "problem": "credential does not decrypt under its binding",
-            "target": "deploy.example",
+            "target": "deploy",
             "tenant": TENANT,
         }
     ]
@@ -1147,7 +1147,7 @@ def test_check_credentials_lists_a_binding_with_no_stored_credential(deployment,
     assert json.loads(captured.out) == {
         "credential_id": "deploy-api",
         "problem": "no credential is stored for this binding",
-        "target": "deploy.example",
+        "target": "deploy",
         "tenant": TENANT,
     }
     assert "1 would be refused at release (0 echo-tripped, 0 echo-retired); 0 stored" in captured.err
@@ -1189,7 +1189,7 @@ def test_check_credentials_lists_a_live_echo_trip(deployment, capsys):
             "credential_id": "deploy-api",
             "problem": f"echo breaker tripped at {TRIPPED_AT_UTC} (entry alert-1); rotate at the provider, then store "
             "the new secret",
-            "target": "deploy.example",
+            "target": "deploy",
             "tenant": TENANT,
         }
     ]
@@ -1209,7 +1209,7 @@ def test_check_credentials_lists_a_tripped_credential_over_a_shrunk_byte_share_o
             "problem": "secret exceeds per-tenant in-flight share (8192 bytes); "
             f"echo breaker tripped at {TRIPPED_AT_UTC} (entry alert-1); rotate at the provider, then store "
             "the new secret",
-            "target": "deploy.example",
+            "target": "deploy",
             "tenant": TENANT,
         }
     ]
@@ -1251,7 +1251,7 @@ def test_put_credential_refuses_a_secret_whose_echo_breaker_tripped(deployment, 
     captured = capsys.readouterr()
     assert captured.out == ""
     assert (
-        "put-credential refused: the secret matches credential 'deploy-api' for target 'deploy.example' whose echo "
+        "put-credential refused: the secret matches credential 'deploy-api' for target 'deploy' whose echo "
         "breaker tripped; rotate it at the provider and store the new secret"
     ) in captured.err
     assert SECRET.decode() not in captured.err
@@ -1308,7 +1308,7 @@ def test_check_credentials_lists_a_stored_secret_an_echoed_secret_record_retires
             "credential_id": "deploy-api",
             "problem": "secret was echoed by an upstream (entry alert-1) and is retired; rotate at the provider, then "
             "store a new secret",
-            "target": "deploy.example",
+            "target": "deploy",
             "tenant": TENANT,
         }
     ]
@@ -1338,7 +1338,7 @@ def test_check_credentials_lists_every_credential_of_a_tenant_whose_echoed_secre
 def store_again_as(deployment, credential_id, secret):
     store = open_bound_store(deployment)
     try:
-        store.put(TENANT, credential_id, "deploy.example", secret)
+        store.put(TENANT, credential_id, "deploy", secret)
     finally:
         store.close()
 
@@ -1376,10 +1376,7 @@ def test_put_credential_refuses_when_a_trip_seal_cannot_be_verified(deployment, 
         store.close()
     trip_bound(deployment, seal=replace(seal, wrapped_key=bytes(len(seal.wrapped_key))))
     assert put_bound_credential(deployment, b"Bearer a-different-secret", "deploy-copy") == cli.EXIT_REFUSED
-    assert (
-        "the echo trip of credential 'deploy-api' for target 'deploy.example' cannot be verified"
-        in capsys.readouterr().err
-    )
+    assert "the echo trip of credential 'deploy-api' for target 'deploy' cannot be verified" in capsys.readouterr().err
     assert stored_ids(deployment) == ["deploy-api"]
 
 

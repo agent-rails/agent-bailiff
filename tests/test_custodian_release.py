@@ -53,7 +53,7 @@ RELEASE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(9, 41)))
 RELEASE_KID = "custodian-release-1"
 PINNED = {RELEASE_KID: RELEASE_KEY.public_key()}
 EFFECTOR_BINDINGS = (
-    EffectorBinding(TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy.example", CATALOG),
+    EffectorBinding(TENANT, "deploy.service", "env/staging/*", "deploy-api", "deploy", CATALOG),
     *CUSTODIAN_BINDINGS[1:],
 )
 
@@ -69,7 +69,7 @@ def verified(token, now=NOW + 1, aud="deploy-api"):
 def test_an_effector_binding_releases_a_signed_release_instead_of_a_credential(make_custodian, issue, workdir):
     request, token = issue()
     custodian = make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer())
-    result = custodian.release(token, request, NOW + 1)
+    result = custodian.release(token, request, "deploy", NOW + 1)
     assert isinstance(result, Released)
     assert (result.header_name, result.tier) == (RELEASE_HEADER, "effector")
     release = verified(result.header_value)
@@ -87,6 +87,14 @@ def test_an_effector_binding_releases_a_signed_release_instead_of_a_credential(m
     assert (entry.credential_tier, entry.entry_id) == ("effector", release.entry_id)
 
 
+def test_an_effector_release_does_not_compare_its_cluster_target_with_the_service(make_custodian, issue):
+    request, token = issue()
+    custodian = make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer())
+    result = custodian.release(token, request, "effector", NOW + 1)
+    assert isinstance(result, Released)
+    assert result.tier == "effector"
+
+
 def test_an_effector_release_never_reads_the_credential_store(make_custodian, issue, monkeypatch):
     request, token = issue()
     custodian = make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer())
@@ -95,31 +103,35 @@ def test_an_effector_release_never_reads_the_credential_store(make_custodian, is
         raise AssertionError("the credential store must not be read")
 
     monkeypatch.setattr(custodian, "_decrypt", no_decrypt)
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
 
 
 def test_without_a_signer_the_release_is_refused_and_the_operation_is_not_spent(make_custodian, issue):
     request, token = issue()
-    assert make_custodian(bindings=EFFECTOR_BINDINGS).release(token, request, NOW + 1) == Refused("release_unavailable")
+    assert make_custodian(bindings=EFFECTOR_BINDINGS).release(token, request, "deploy", NOW + 1) == Refused(
+        "release_unavailable"
+    )
     assert isinstance(
-        make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer()).release(token, request, NOW + 2), Released
+        make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer()).release(token, request, "deploy", NOW + 2),
+        Released,
     )
 
 
 def test_a_suspended_custodian_refuses_an_effector_release_without_spending_it(make_custodian, issue):
     request, token = issue()
     suspended = make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer(), suspension=Suspension(True))
-    assert suspended.release(token, request, NOW + 1) == Refused("suspended")
+    assert suspended.release(token, request, "deploy", NOW + 1) == Refused("suspended")
     assert isinstance(
-        make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer()).release(token, request, NOW + 2), Released
+        make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer()).release(token, request, "deploy", NOW + 2),
+        Released,
     )
 
 
 def test_an_effector_release_is_claimed_once(make_custodian, issue):
     request, token = issue()
     custodian = make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer())
-    assert isinstance(custodian.release(token, request, NOW + 1), Released)
-    assert custodian.release(token, request, NOW + 2) == Refused("already_issued")
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 1), Released)
+    assert custodian.release(token, request, "deploy", NOW + 2) == Refused("already_issued")
 
 
 def release_body(**overrides):
@@ -221,12 +233,12 @@ def test_an_oversized_release_is_refused_before_the_operation_is_claimed(make_cu
     request, token = issue()
     monkeypatch.setattr(release_module, "MAX_RELEASE_BYTES", 10)
     custodian = make_custodian(bindings=EFFECTOR_BINDINGS, release_signer=signer())
-    assert custodian.release(token, request, NOW + 1) == Refused("release_too_large")
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused("release_too_large")
     monkeypatch.undo()
-    assert isinstance(custodian.release(token, request, NOW + 2), Released)
+    assert isinstance(custodian.release(token, request, "deploy", NOW + 2), Released)
 
 
-DEPLOY_KEY = (TENANT, "deploy-api", "deploy.example")
+DEPLOY_KEY = (TENANT, "deploy-api", "deploy")
 ROTATED_SECRET = b"Bearer rotated-secret-value"
 RESTORED = "re-stored the echoed secret"
 
@@ -239,7 +251,7 @@ def tripped_custodian(make_custodian, issue, **options):
 
 def release_next(custodian, issue, nonce, now=NOW + 3, task_id="task-1"):
     request, token = issue(make_root(task_id=task_id), nonce=nonce)
-    return custodian.release(token, request, now)
+    return custodian.release(token, request, "deploy", now)
 
 
 def custodian_reasons(workdir):
@@ -293,12 +305,12 @@ class FailingTripWrites:
 def test_a_tripped_credential_is_refused_before_it_is_claimed_and_recorded_once(make_custodian, issue, state, workdir):
     custodian = tripped_custodian(make_custodian, issue)
     request, token = issue(nonce="n-2")
-    assert custodian.release(token, request, NOW + 3) == Refused("echo_breaker_open")
-    assert custodian.release(token, request, NOW + 4) == Refused("echo_breaker_open")
+    assert custodian.release(token, request, "deploy", NOW + 3) == Refused("echo_breaker_open")
+    assert custodian.release(token, request, "deploy", NOW + 4) == Refused("echo_breaker_open")
     assert custodian_reasons(workdir) == ["ok", "credential_echo", "echo_breaker_tripped", "echo_breaker_open"]
     assert custodian_entries(workdir)[-1].decision == "refuse"
     test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
-    result = custodian.release(token, request, NOW + 5)
+    result = custodian.release(token, request, "deploy", NOW + 5)
     assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
 
 
@@ -306,15 +318,15 @@ def test_a_tripped_credential_is_refused_before_it_is_claimed_and_recorded_once(
     ("key", "expected"),
     [
         (DEPLOY_KEY, Refused("echo_breaker_open")),
-        (("tenant-b", "deploy-api", "deploy.example"), None),
-        ((TENANT, "signer", "deploy.example"), None),
+        (("tenant-b", "deploy-api", "deploy"), None),
+        ((TENANT, "signer", "deploy"), None),
         ((TENANT, "deploy-api", "other.example"), None),
     ],
 )
 def test_only_the_tripped_store_key_is_refused(make_custodian, issue, state, key, expected):
     trip_row(state, key)
     request, token = issue()
-    result = make_custodian().release(token, request, NOW + 1)
+    result = make_custodian().release(token, request, "deploy", NOW + 1)
     if expected is None:
         assert isinstance(result, Released)
     else:
@@ -337,7 +349,7 @@ def test_storing_the_same_secret_again_keeps_the_trip_and_logs_once(
     trip = test_custodian_echo.tripped(state)[DEPLOY_KEY]
     assert trip.generation == test_custodian_echo.stored_generation(state, DEPLOY_KEY)
     assert [message for message in test_custodian_echo.custodian_messages(caplog) if RESTORED in message] == [
-        f"tenant {TENANT!r} credential 'deploy-api' target 'deploy.example' {RESTORED}; its releases stay refused"
+        f"tenant {TENANT!r} credential 'deploy-api' target 'deploy' {RESTORED}; its releases stay refused"
     ]
     assert custodian_reasons(workdir).count("echo_breaker_open") == 2
 
@@ -362,7 +374,7 @@ def test_storing_a_different_secret_clears_the_trip_and_records_the_reset(
     reset = entries[3]
     assert (reset.decision, reset.op_id, reset.tenant) == ("reset", result.op_id, TENANT)
     assert (
-        f"echo breaker reset for tenant {TENANT!r} credential 'deploy-api' target 'deploy.example': a different "
+        f"echo breaker reset for tenant {TENANT!r} credential 'deploy-api' target 'deploy': a different "
         "secret is stored"
     ) in test_custodian_echo.custodian_messages(caplog)
     assert isinstance(release_next(custodian, issue, "n-3"), Released)
@@ -380,7 +392,7 @@ def test_concurrent_clears_write_one_reset(make_custodian, issue, state, workdir
     def release(index):
         request, token = issued[index]
         start.wait(5)
-        results[index] = custodian.release(token, request, NOW + 3)
+        results[index] = custodian.release(token, request, "deploy", NOW + 3)
 
     workers = [threading.Thread(target=release, args=(index,)) for index in range(threads)]
     for worker in workers:
@@ -409,7 +421,7 @@ def test_a_trip_that_cannot_be_verified_keeps_refusing_after_a_new_secret(
     with caplog.at_level(logging.ERROR, logger=custodian_module.__name__):
         assert release_next(custodian, issue, "n-2") == Refused("echo_breaker_open")
     assert (
-        f"echo trip for tenant {TENANT!r} credential 'deploy-api' target 'deploy.example' cannot be verified"
+        f"echo trip for tenant {TENANT!r} credential 'deploy-api' target 'deploy' cannot be verified"
     ) in test_custodian_echo.custodian_messages(caplog)
     assert DEPLOY_KEY in test_custodian_echo.tripped(state)
     assert "echo_breaker_reset" not in custodian_reasons(workdir)
@@ -448,7 +460,7 @@ def test_a_restart_keeps_a_written_trip(make_custodian, issue):
 
 def echo_rotated(custodian, issue, nonce):
     request, token = issue(nonce=nonce)
-    result = custodian.release(token, request, NOW + 3)
+    result = custodian.release(token, request, "deploy", NOW + 3)
     assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
     checked = test_custodian_echo.check_response(
         custodian, token, test_custodian_echo.call_result(f"got {ROTATED_SECRET.decode()}"), NOW + 4
@@ -500,7 +512,7 @@ def test_an_echo_after_a_rotation_waits_for_an_older_echo_and_both_trips_are_kep
     assert entered.wait(10)
     test_custodian_echo.put(state, DEPLOY_KEY, ROTATED_SECRET)
     request, rotated_token = issue(nonce="n-2")
-    result = custodian.release(rotated_token, request, NOW + 3)
+    result = custodian.release(rotated_token, request, "deploy", NOW + 3)
     assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
     rotated_echo = test_custodian_echo.call_result(f"got {ROTATED_SECRET.decode()}")
     newer = threading.Thread(
@@ -635,10 +647,10 @@ def test_a_sibling_whose_trip_was_not_sealed_is_refused_while_its_secret_is_held
     test_custodian_echo.echo(custodian, token)
     assert test_custodian_echo.tripped(state) == {}
     request, sibling = issue(tool="deploy.scale", nonce="n-2")
-    assert custodian.release(sibling, request, NOW + 3) == Refused("echo_breaker_open")
+    assert custodian.release(sibling, request, "copy.example", NOW + 3) == Refused("echo_breaker_open")
     wraps.failing = False
     request, sibling = issue(tool="deploy.scale", nonce="n-3")
-    assert custodian.release(sibling, request, NOW + 4) == Refused("echoed_secret_retired")
+    assert custodian.release(sibling, request, "copy.example", NOW + 4) == Refused("echoed_secret_retired")
     assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
 
 
@@ -654,7 +666,7 @@ def test_a_secret_echoed_before_a_reset_stays_refused_when_it_is_stored_again(
         assert release_next(custodian, issue, "n-3", now=NOW + 5) == Refused("echoed_secret_retired")
         assert release_next(custodian, issue, "n-4", now=NOW + 6) == Refused("echoed_secret_retired")
     assert (
-        f"tenant {TENANT!r} credential 'deploy-api' target 'deploy.example' holds a secret an upstream echoed; "
+        f"tenant {TENANT!r} credential 'deploy-api' target 'deploy' holds a secret an upstream echoed; "
         "rotate it at the provider and store a new secret"
     ) in test_custodian_echo.custodian_messages(caplog)
     assert custodian_reasons(workdir).count("echoed_secret_retired") == 2
@@ -691,7 +703,7 @@ def rotated_releases(custodian, issue, count):
     tokens = []
     for index in range(2, 2 + count):
         request, token = issue(make_root(task_id=f"task-{index}"), nonce=f"n-{index}")
-        result = custodian.release(token, request, NOW + 3)
+        result = custodian.release(token, request, "deploy", NOW + 3)
         assert isinstance(result, Released) and result.header_value == ROTATED_SECRET.decode()
         tokens.append(token)
     return tokens
@@ -772,14 +784,14 @@ def test_the_first_checks_of_many_credentials_unwrap_each_echoed_secret_record_o
     burn(custodian, "Bearer other-tenant-secret", tenant="tenant-b")
     unwraps = counting_secret_unwraps(monkeypatch, custodian)
     for index in range(credentials):
-        key = (TENANT, f"credential-{index}", "deploy.example")
+        key = (TENANT, f"credential-{index}", "deploy")
         assert check_secret(custodian, key, f"Bearer fresh-secret-{index:04d}") is None
     assert unwraps.calls == records
-    assert check_secret(custodian, (TENANT, "late", "deploy.example"), "Bearer other-tenant-secret") is None
-    retired = check_secret(custodian, (TENANT, "burned", "deploy.example"), "Bearer burned-secret-0007")
+    assert check_secret(custodian, (TENANT, "late", "deploy"), "Bearer other-tenant-secret") is None
+    retired = check_secret(custodian, (TENANT, "burned", "deploy"), "Bearer burned-secret-0007")
     assert retired == "echoed_secret_retired"
     burn(custodian, "Bearer burned-after-the-index")
-    later = check_secret(custodian, (TENANT, "credential-0", "deploy.example"), "Bearer burned-after-the-index")
+    later = check_secret(custodian, (TENANT, "credential-0", "deploy"), "Bearer burned-after-the-index")
     assert later == "echoed_secret_retired"
     assert unwraps.calls == records + 1
 
@@ -791,7 +803,7 @@ def test_an_echoed_secret_record_moved_to_another_tenant_cannot_be_verified(make
     connection.execute("UPDATE echoed_secrets SET tenant = 'tenant-b'")
     connection.commit()
     connection.close()
-    key = ("tenant-b", "deploy-api", "deploy.example")
+    key = ("tenant-b", "deploy-api", "deploy")
     assert check_secret(custodian, key, "Bearer burned-secret-value") == "echo_breaker_open"
     assert check_secret(custodian, key, "Bearer fresh-secret-value") == "echo_breaker_open"
     assert check_secret(custodian, DEPLOY_KEY, "Bearer burned-secret-value") is None
@@ -846,10 +858,10 @@ def test_siblings_are_not_tripped_before_the_echoed_secret_is_written_and_the_re
     assert DEPLOY_KEY in {key for key, _ in claims._pending}
     assert test_custodian_echo.SIBLING_KEY not in {key for key, _ in claims._pending}
     request, sibling = issue(tool="deploy.scale", nonce="n-2")
-    assert custodian.release(sibling, request, NOW + 3) == Refused("claims_unavailable")
+    assert custodian.release(sibling, request, "copy.example", NOW + 3) == Refused("claims_unavailable")
     claims._connection = real
     request, sibling = issue(tool="deploy.scale", nonce="n-3")
-    assert custodian.release(sibling, request, NOW + 4) == Refused("echoed_secret_retired")
+    assert custodian.release(sibling, request, "copy.example", NOW + 4) == Refused("echoed_secret_retired")
     assert set(test_custodian_echo.tripped(state)) == {DEPLOY_KEY}
 
 
@@ -898,12 +910,14 @@ def test_a_reset_held_on_the_docket_does_not_hold_another_credential_reset(
 
     monkeypatch.setattr(custodian._docket, "append", append)
     deploy_request, deploy_token = issue(nonce="n-2", task_id="task-2")
-    held = threading.Thread(target=custodian.release, args=(deploy_token, deploy_request, NOW + 3))
+    held = threading.Thread(target=custodian.release, args=(deploy_token, deploy_request, "deploy", NOW + 3))
     held.start()
     assert entered.wait(10)
     request, sibling = issue(tool="deploy.scale", nonce="n-3", task_id="task-3")
     results = []
-    other = threading.Thread(target=lambda: results.append(custodian.release(sibling, request, NOW + 3)))
+    other = threading.Thread(
+        target=lambda: results.append(custodian.release(sibling, request, "copy.example", NOW + 3))
+    )
     other.start()
     other.join(5)
     done = not other.is_alive()
@@ -950,7 +964,7 @@ def test_a_breaker_refusal_takes_no_tenant_byte_share_and_leaves_no_result_to_ad
         burn(custodian, DEPLOY_SECRET.decode())
     for index in (1, 2):
         request, token = issue(nonce=f"n-{index}")
-        assert custodian.release(token, request, NOW + index) == Refused(reason)
+        assert custodian.release(token, request, "deploy", NOW + index) == Refused(reason)
         assert custodian.claim_response(token, 10, NOW + index) == ResponseRefused("response_unmatched")
     test_custodian_echo.put(state, DEPLOY_KEY, SHARE_SIZED_SECRET)
     result = release_next(custodian, issue, "n-3", task_id="task-3")
@@ -976,7 +990,7 @@ def test_the_echo_breaker_runs_its_trip_work_before_the_release_holds_any_in_fli
 
     monkeypatch.setattr(custodian, "_check_echo_breaker", observed)
     request, token = issue(nonce="n-1")
-    assert custodian.release(token, request, NOW + 1) == Refused(reason)
+    assert custodian.release(token, request, "deploy", NOW + 1) == Refused(reason)
     assert held == [(0, 0, {})]
     assert (len(inflight._slots), inflight._bytes, inflight._tenants) == (0, 0, {})
     assert custodian.claim_response(token, 10, NOW + 1) == ResponseRefused("response_unmatched")

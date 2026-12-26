@@ -483,6 +483,7 @@ jobs:
       - run: docker compose --profile gitea --profile spike up --detach --wait
         env:
           UPSTREAM: gitea
+          BAILIFF_UPSTREAM_ORIGIN: gitea-mcp-tls:8443
       - run: |
           docker compose --profile gitea exec -T gitea gitea admin user create --username agentops \
             --password "$(openssl rand -hex 16)" --email agentops@example.invalid"""

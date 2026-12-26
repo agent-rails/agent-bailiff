@@ -13,7 +13,7 @@
 - [Scan worker protocol](#scan-worker-protocol)
 - [MCP 2026-07-28](#mcp-2026-07-28)
 - [Echo breaker](#echo-breaker)
-- [Upstream hosts](#upstream-hosts)
+- [Upstream origins](#upstream-origins)
 - [In-flight byte share](#in-flight-byte-share)
 - [Per-tenant response admission](#per-tenant-response-admission)
 
@@ -327,19 +327,34 @@ The custodian now refuses releases of a credential after one of its results echo
 
 The earlier release ignores the `echo_trips` and `echoed_secrets` tables, so installing it turns enforcement off: a tripped credential is released again and its upstream can reflect it again. Stop the bindings `check-credentials` lists before downgrading, or accept that gap. No data migration is needed. After upgrading again, a trip whose stored secret changed meanwhile clears at the next release; a trip of the same secret stays, and every echoed-secret record still refuses its secret.
 
-## Upstream hosts
+## Upstream origins
 
-check-config now refuses a gateway-bound target whose host no `--upstream-host HOST` or `--stack-host` names, with `gateway-bound service '<name>' targets '<host>', which no --upstream-host or --stack-host names`. Before, a target to any `https` host passed, and the custodian would release the service's credential to it. A catalog service needs neither flag.
+check-config now binds each gateway-bound service to one origin. Pass `--upstream SERVICE=HOST:PORT` once for every gateway-bound service; check-config exits 1 when a service has no entry or its target's host and port differ from it:
 
-- Add `--upstream-host HOST` to every check-config call, once for each host a gateway-bound service targets that `--stack-host` does not name. Use `127.0.0.1` or `::1` for a loopback upstream. With no `--upstream-host` and no `--stack-host`, every gateway-bound target is refused.
-- Each named host must be an ASCII DNS host name or an IP address, such as `mcp.example.com`, `10.0.0.5`, `::1` or `[::1]`, without a scheme, port or path; write an internationalized name in its `xn--` form. check-config exits 1 with `--upstream-host '<name>' must be an ASCII DNS host name or an IP address` for any other value, such as `https://mcp.example.com`, `mcp.example.com:443`, `*` or `127.1`. A label may hold letters, digits, hyphens and underscores, so a Docker service name such as `mcp_server` passes. A name whose last label is all digits or `0x` with hex digits, such as `0x7f000001` or `a.0x1f`, is refused, as is a target to such a host, because a URL parser reads it as an IPv4 address or refuses it; name the address itself, such as `127.0.0.1`.
-- In the quickstart, `gateway-check` passes `--upstream-host ${BAILIFF_UPSTREAM_HOST:-stub-upstream}`. With the bundled stub nothing changes. For any other upstream, set `BAILIFF_UPSTREAM_HOST` in `.env` to the host in the upstream config's `url` before upgrading, such as `BAILIFF_UPSTREAM_HOST=notes.example.com`; otherwise `gateway-check` fails and the gateway does not start. `examples/live-run` passes `--upstream-host 127.0.0.1`.
+```text
+gateway-bound service 'notes' has no --upstream entry; name the one origin the custodian may release the service's credential to
+gateway-bound service 'notes' targets 'notes.example.com:443', but its --upstream entry is 'notes.example.com:8443'; the custodian would release the service's credential to that origin
+```
 
-check-config compares the host only. It does not check the port or the path, and it does not bind a service to its own host: a service may target any host a flag names.
+Before, any `https` host passed, and the custodian would release the service's credential there.
+
+- Write PORT always, such as `notes=notes.example.com:443`; it is the port the gateway dials, 443 for an `https` URL without one. Bracket an IPv6 address: `ops=[::1]:8080`. A URL or a path is refused.
+- check-config also refuses a service named twice, an entry for a service no target names or for a catalog service, two entries on one listener (`localhost`, `localhost.localdomain`, `localhost4`, `localhost4.localdomain4`, `localhost6`, `localhost6.localdomain6`, `ip6-localhost`, `ip6-loopback`, names under `.localhost`, loopback addresses and the unspecified addresses `0.0.0.0` and `::` count as one listener per port), and an entry on a catalog target's listener. A catalog service takes no entry. The fold is a deliberate restriction: separate sockets such as `127.0.0.1:8080` and `[::1]:8080` are refused as one listener.
+- `--stack-host` and target hosts refuse an IPv4-mapped IPv6 address such as `::ffff:10.0.0.5`; write the IPv4 address instead.
+- `--stack-host` keeps its meaning, a host a private CA serves, but no longer approves a destination: a stack upstream needs an `--upstream` entry too.
+- A split target (`host`, `port`, `path`) must give all three, and its host must not carry a port. A target port with a leading zero, or a host that a URL parser reads as an integer IPv4 address such as `0x7f000001`, is refused.
+- A pre-release build had `--upstream-host HOST`; it is removed, and passing it exits 2. Replace each one with an `--upstream` entry per service.
+
+The custodian now releases a credential only on a call the gateway routed to the binding's `target`, and refuses any other with `binding_mismatch`. Set each credential binding's `target` to its gateway service name before upgrading; a binding whose target is any other label is refused on every call. Effector bindings are exempt. Quickstart bootstrap refuses an upstream config whose `target` differs from its `service`, and `examples/live-run` now binds target `ops`.
+
+In the quickstart, `gateway-check` passes `--upstream ${BAILIFF_UPSTREAM_SERVICE:-${UPSTREAM:-stub}}=${BAILIFF_UPSTREAM_ORIGIN:-stub-upstream:8443}`. With the bundled stub nothing changes. For any other upstream, set `BAILIFF_UPSTREAM_ORIGIN` in `.env` to the host and port in the upstream config's `url`, such as `BAILIFF_UPSTREAM_ORIGIN=notes.example.com:443`, and `BAILIFF_UPSTREAM_SERVICE` when the config's `service` differs from `UPSTREAM`. The bundled profiles need `BAILIFF_UPSTREAM_ORIGIN=gitea-mcp-tls:8443` or `github-mcp-tls:8443`. `gateway-init` refuses a pair that does not match the upstream config, naming the values to set. `BAILIFF_UPSTREAM_HOST` is no longer read.
 
 ### Rollback
 
-An earlier release refuses `--upstream-host` as an unrecognized argument and exits 2. Drop every `--upstream-host` from check-config calls before rolling back. In the quickstart, the earlier `compose.yaml` does not pass it, and `BAILIFF_UPSTREAM_HOST` in `.env` is then unused.
+Roll back the binary and the check-config arguments together.
+
+- To v0.1.0: it refuses `--upstream` as an unrecognized argument and exits 2. Drop every `--upstream` entry. The earlier quickstart `compose.yaml` does not pass it, and `BAILIFF_UPSTREAM_SERVICE` and `BAILIFF_UPSTREAM_ORIGIN` in `.env` are then unused. Binding targets that equal the service name work there unchanged.
+- To a pre-release build with `--upstream-host`: argparse reads `--upstream` as an abbreviation of `--upstream-host`, so check-config exits 1 with a misleading host error instead of 2. Replace each entry with `--upstream-host HOST`.
 
 ## In-flight byte share
 

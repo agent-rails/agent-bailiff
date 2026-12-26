@@ -5,12 +5,13 @@ from pathlib import Path
 import pytest
 import test_agentgateway_e2e
 import test_custodian
+from agentgateway_expectations import expectations_for
 from test_agentgateway_config import gateway_config
 from test_agentgateway_e2e import AGENT_TOKEN, BINARY, Agent, Gateway, agent_headers, free_ports, refused
 from test_custodian import NOW, docket_entries
 from test_decide import CUSTODIAN_ID, TENANT, make_request, make_root
 
-from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
+from agent_bailiff.adapters.agentgateway.config_check import validate_gateway_config
 from agent_bailiff.adapters.agentgateway.processors import CustodianProcessor, DecideProcessor, RedactorProcessor
 from agent_bailiff.adapters.agentgateway.server import ProcessorServer, request_handlers, response_server
 from agent_bailiff.custodian import CredentialBinding, CredentialStore, LocalBackend
@@ -103,13 +104,13 @@ def stack(binary, workdir, private, state, token, make_decider, make_custodian):
         "statsAddr": f"127.0.0.1:{stats}",
         "readinessAddr": f"127.0.0.1:{readiness}",
     }
-    expected = GatewayExpectations(
+    expected = expectations_for(
+        GITEA_MCP_URL,
         sockets["decide"],
         sockets["custodian"],
         sockets["redactor"],
         ROUTES.services,
         frozenset({"Authorization"}),
-        upstream_hosts=frozenset({"127.0.0.1"}),
     )
     assert validate_gateway_config(config, expected) == ()
     gateway = Gateway(binary, config, workdir)
