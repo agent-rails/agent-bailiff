@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -722,10 +723,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pins-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  COSIGN_VERSION: 3.1.6
+  COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+
 jobs:
   upstream-tags:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -735,6 +744,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+      - name: Install cosign
+        run: |
+          mkdir -p "$RUNNER_TEMP/cosign"
+          cosign="$RUNNER_TEMP/cosign/cosign"
+          curl -fsSL -o "$cosign" "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  $cosign" | sha256sum -c -
+          chmod 0755 "$cosign"
       - run: |
           if [ "$EVENT" = pull_request ]; then
             set -- $(git -C pr rev-list --parents -n 1 HEAD)
@@ -749,15 +765,24 @@ jobs:
               exit 1
             fi
             set -- --base "$trusted"
+            mode=pr
           else
             trusted=$(git -C pr rev-parse --verify HEAD)
+            mode=all
+            if [ "$EVENT" = schedule ]; then
+              mode=weekly
+            fi
           fi
           git -C pr worktree add --detach ../trusted "$trusted"
-          python trusted/scripts/verify_pins.py --root pr "$@"
+          failed=0
+          python trusted/scripts/verify_pins.py --root pr "$@" || failed=1
+          echo "${COSIGN_SHA256}  $RUNNER_TEMP/cosign/cosign" | sha256sum -c -
+          export PATH="$RUNNER_TEMP/cosign:$PATH"
+          env -u GH_TOKEN python trusted/scripts/verify_provenance.py --root pr --mode "$mode" "$@" || failed=1
+          exit "$failed"
         env:
           EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
-        shell: bash
 """
 
 
@@ -1185,9 +1210,15 @@ def pin_check_git(repo, *args):
     ).stdout.strip()
 
 
-def commit_verifier(repo, name):
+def commit_verifier(repo, name, pins_exit=0, provenance_exit=0):
     (repo / "scripts").mkdir(exist_ok=True)
-    (repo / "scripts" / "verify_pins.py").write_text(f"import sys\nprint({name!r}, *sys.argv[1:])\n")
+    for script, code, token in (("verify_pins", pins_exit, True), ("verify_provenance", provenance_exit, False)):
+        (repo / "scripts" / f"{script}.py").write_text(
+            "import os, sys\n"
+            f"assert ('GH_TOKEN' in os.environ) is {token}\n"
+            f"print({name!r}, {script!r}, *sys.argv[1:])\n"
+            f"sys.exit({code})\n"
+        )
     pin_check_git(repo, "add", "--all")
     pin_check_git(repo, "commit", "--quiet", "--no-gpg-sign", "--message", name)
     return pin_check_git(repo, "rev-parse", "HEAD")
@@ -1243,18 +1274,22 @@ else:
 """
 
 
-def run_pin_check(tmp_path, event, main_repo, base_sha=""):
+def run_pin_check(tmp_path, event, main_repo, base_sha="", cosign=b"cosign"):
     text = PIN_CHECK.read_text()
     assert text.count("actions/checkout@") == 1
-    assert text.endswith("          GH_TOKEN: ${{ github.token }}\n        shell: bash\n")
+    assert text.endswith("          GH_TOKEN: ${{ github.token }}\n")
+    assert "shell:" not in text
     script = textwrap.dedent(text.split("      - run: |\n", 1)[1].split("        env:\n", 1)[0])
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir(exist_ok=True)
     gh = fake_bin / "gh"
     gh.write_text(f"#!{sys.executable}\nLOG = {str(tmp_path / 'gh.log')!r}\n{FAKE_GH}")
     gh.chmod(0o755)
+    installed = tmp_path / "runner" / "cosign" / "cosign"
+    installed.parent.mkdir(parents=True, exist_ok=True)
+    installed.write_bytes(cosign)
     return subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        ["bash", "--noprofile", "--norc", "-e", "-c", script],
         cwd=tmp_path,
         env={
             "PATH": os.pathsep.join((str(fake_bin), str(Path(sys.executable).parent), os.environ["PATH"])),
@@ -1264,6 +1299,9 @@ def run_pin_check(tmp_path, event, main_repo, base_sha=""):
             "BASE_SHA": base_sha,
             "GITHUB_REPOSITORY": "agent-rails/agent-bailiff",
             "GH_FAKE_REPO": str(main_repo),
+            "RUNNER_TEMP": str(tmp_path / "runner"),
+            "COSIGN_SHA256": hashlib.sha256(b"cosign").hexdigest(),
+            "GH_TOKEN": "token",
         },
         capture_output=True,
         text=True,
@@ -1277,19 +1315,52 @@ def gh_calls(tmp_path):
     return log.read_text().splitlines() if log.exists() else []
 
 
-@pytest.mark.parametrize("event", ["pull_request", "schedule"])
-def test_the_pin_check_runs_the_verifier_of_the_merge_commits_first_parent_against_that_parent(event, tmp_path):
+@pytest.mark.parametrize(
+    ("event", "mode"), [("pull_request", "pr"), ("schedule", "weekly"), ("workflow_dispatch", "all")]
+)
+def test_the_pin_check_runs_the_verifiers_of_the_merge_commits_first_parent_against_that_parent(event, mode, tmp_path):
     tip, merge = pin_check_repository(tmp_path, "main", "feature")
     result = run_pin_check(tmp_path, event, tmp_path / "pr", tip)
     assert result.returncode == 0, result.stderr
-    trusted, expected = (
-        (tip, f"base-tip --root pr --base {tip}") if event == "pull_request" else (merge, "pull-request --root pr")
-    )
-    checked_out, ran = result.stdout.splitlines()
+    pull_request = event == "pull_request"
+    trusted, name, base = (tip, "base-tip", f" --base {tip}") if pull_request else (merge, "pull-request", "")
+    checked_out, *ran = result.stdout.splitlines()
     assert checked_out.startswith(f"HEAD is now at {trusted[:7]}")
-    assert ran == expected
+    assert ran == [
+        f"{name} verify_pins --root pr{base}",
+        f"{tmp_path}/runner/cosign/cosign: OK",
+        f"{name} verify_provenance --root pr --mode {mode}{base}",
+    ]
     calls = [f"api repos/agent-rails/agent-bailiff/compare/{tip}...refs/heads/main --jq .status"]
     assert gh_calls(tmp_path) == (calls if event == "pull_request" else [])
+
+
+@pytest.mark.parametrize(("pins_exit", "provenance_exit"), [(1, 0), (2, 0), (0, 1), (1, 1)])
+def test_either_failing_verifier_fails_the_step_after_both_run(pins_exit, provenance_exit, tmp_path):
+    tip, _ = pin_check_repository(tmp_path, "main", "feature")
+    repo = tmp_path / "pr"
+    pin_check_git(repo, "checkout", "--quiet", "main")
+    tip = commit_verifier(repo, "failing-tip", pins_exit, provenance_exit)
+    tree = pin_check_git(repo, "rev-parse", "feature^{tree}")
+    merge = pin_check_git(repo, "commit-tree", tree, "-p", tip, "-p", "feature", "-m", "merge")
+    pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
+    result = run_pin_check(tmp_path, "pull_request", repo, tip)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout.splitlines()[1:] == [
+        f"failing-tip verify_pins --root pr --base {tip}",
+        f"{tmp_path}/runner/cosign/cosign: OK",
+        f"failing-tip verify_provenance --root pr --mode pr --base {tip}",
+    ]
+
+
+def test_a_cosign_binary_changed_after_its_install_step_stops_the_check_before_the_provenance_verifier(tmp_path):
+    tip, _ = pin_check_repository(tmp_path, "main", "feature")
+    result = run_pin_check(tmp_path, "pull_request", tmp_path / "pr", tip, cosign=b"swapped")
+    assert result.returncode == 1
+    assert result.stdout.splitlines()[1:] == [
+        f"base-tip verify_pins --root pr --base {tip}",
+        f"{tmp_path}/runner/cosign/cosign: FAILED",
+    ]
 
 
 @pytest.mark.parametrize("parents", [("main",), ("main", "feature", "other")], ids=["one_parent", "three_parents"])
@@ -1349,7 +1420,7 @@ def test_a_pull_request_whose_head_lacks_mains_tip_runs_the_verifier_of_the_firs
         pin_check_git(repo, "checkout", "--quiet", "--detach", merge)
     result = run_pin_check(tmp_path, "pull_request", repo, merge_base)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
+    assert result.stdout.splitlines()[-1] == f"base-tip verify_provenance --root pr --mode pr --base {tip}"
 
 
 def test_a_depth_2_checkout_asks_github_whether_the_first_parent_is_on_main(tmp_path):
@@ -1368,7 +1439,7 @@ def test_a_depth_2_checkout_asks_github_whether_the_first_parent_is_on_main(tmp_
         pin_check_git(shallow, "cat-file", "-e", f"{merge_base}^{{commit}}")
     result = run_pin_check(tmp_path, "pull_request", source / "pr", merge_base)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1] == f"base-tip --root pr --base {tip}"
+    assert result.stdout.splitlines()[-1] == f"base-tip verify_provenance --root pr --mode pr --base {tip}"
     assert gh_calls(tmp_path) == [f"api repos/agent-rails/agent-bailiff/compare/{tip}...refs/heads/main --jq .status"]
 
 

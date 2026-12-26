@@ -5,6 +5,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -388,6 +389,7 @@ GATEWAY_V181 = GATEWAY_IDENTITY.replace("{tag}", "v1.8.1")
 FAKE_COSIGN = """#!{python}
 import json
 import os
+import re
 import sys
 import time
 
@@ -1951,6 +1953,7 @@ def test_every_download_pinned_in_the_repository_is_found_with_a_policy_entry():
         "examples/live-run/Dockerfile": 4,
         FETCH_GATEWAY: 3,
         ".github/workflows/image-scan.yml": 1,
+        ".github/workflows/pins.yml": 1,
         LOCK: 9,
     }
     assert verify_provenance.coverage_errors(found, verify_provenance.base_policy()) == []
@@ -2552,3 +2555,11 @@ def test_main_runs_weekly_with_the_utc_epoch_week(monkeypatch):
     monkeypatch.setattr(verify_provenance, "verify", lambda *args: seen.append(args) or [])
     assert verify_provenance.main(["--mode", "weekly"]) == 0
     assert seen == [(verify_provenance.ROOT, "weekly", None, (datetime.now(UTC).date() - date(1970, 1, 1)).days // 7)]
+
+
+def test_every_upstream_in_the_signer_policy_has_one_row_in_the_d12_table():
+    decisions = (ROOT / "docs" / "DECISIONS.md").read_text()
+    section = decisions.split("\n## D12. ", 1)[1].split("\n## ", 1)[0]
+    rows = [line.split(" | ") for line in section.splitlines() if line.startswith("| `")]
+    listed = Counter((kind, name) for names, kind, *_ in rows for name in re.findall(r"`([^`]+)`", names))
+    assert listed == Counter(verify_provenance.base_policy().keys())
