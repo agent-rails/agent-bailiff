@@ -235,7 +235,23 @@ def test_closing_spawned_workers_logs_their_stats(stubbed, caplog):
     workers = stubbed()
     with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
         workers.close()
-    assert 'scan worker stats: {"on_demand_starts": 0, "overloaded_scans": 0}' in caplog.messages
+    assert (
+        'scan worker stats: {"idle_wait_p99_ms": 0.0, "idle_wait_samples": 0, "on_demand_starts": 0, '
+        '"overloaded_scans": 0, "retire_p99_ms": 0.0}'
+    ) in caplog.messages
+
+
+def test_closing_workers_logs_how_long_scans_waited_for_an_idle_worker_and_retired_it(stubbed, caplog):
+    workers = stubbed()
+    for _ in range(3):
+        assert workers.strings(SMALL, TENANT) == b"a\0b"
+    with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
+        workers.close()
+    (line,) = [message for message in caplog.messages if message.startswith("scan worker stats: ")]
+    stats = json.loads(line.removeprefix("scan worker stats: "))
+    assert stats["idle_wait_samples"] == 3
+    assert stats["idle_wait_p99_ms"] >= 0.0
+    assert stats["retire_p99_ms"] > 0.0
 
 
 def failed_at(failures, clock, tenant, second):

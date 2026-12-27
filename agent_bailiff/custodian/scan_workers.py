@@ -43,6 +43,7 @@ REPLACE_BACKOFF = 0.125
 MAX_REPLACE_DOUBLINGS = 4
 TENANT_FAILURE_LIMIT = 3
 TENANT_FAILURE_WINDOW = 60.0
+WAIT_SAMPLES = 8192
 START_PROBE = b'{"probe": ["start"]}'
 START_PROBE_STRINGS = b"probe\0start"
 FRAME_NAMES = {READY: "ready", TEXT: "text", LOCATED: "located"}
@@ -389,6 +390,8 @@ class ScanWorkers:
         self._failures = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
         self._on_demand = 0
         self._overloaded = 0
+        self._idle_waits: deque[float] = deque(maxlen=WAIT_SAMPLES)
+        self._retires: deque[float] = deque(maxlen=WAIT_SAMPLES)
         self._rotated = 0
         self._tenant_failures = TenantFailures()
 
@@ -438,8 +441,11 @@ class ScanWorkers:
         finally:
             with self._lock:
                 stats: dict[str, int | float] = {
+                    "idle_wait_p99_ms": p99_ms(self._idle_waits),
+                    "idle_wait_samples": len(self._idle_waits),
                     "on_demand_starts": self._on_demand,
                     "overloaded_scans": self._overloaded,
+                    "retire_p99_ms": p99_ms(self._retires),
                 }
                 stats |= self._launcher.stats()
             logger.info("scan worker stats: %s", json.dumps(stats, sort_keys=True))
@@ -457,7 +463,10 @@ class ScanWorkers:
             self._tenant_failures.settle(tenant, failed)
 
     def _admitted(self, result: bytes, wanted: Callable[[bytes], bool], deadline: float) -> tuple[bytes, bytes | None]:
+        waited = time.monotonic()
         slot = self._borrowed(deadline)
+        with self._lock:
+            self._idle_waits.append(time.monotonic() - waited)
         used = False
         try:
             with self._lock:
@@ -490,9 +499,12 @@ class ScanWorkers:
                 self._launcher.failed(worker.generation)
                 raise PayloadFailed(str(error)) from error
             finally:
+                retiring = time.monotonic()
                 try:
                     self._retire(worker)
                 finally:
+                    with self._lock:
+                        self._retires.append(time.monotonic() - retiring)
                     self._replace()
         finally:
             if not used:
@@ -664,3 +676,10 @@ def _worker_filters() -> int:
 
 def _replace_backoff(failures: int) -> float:
     return REPLACE_BACKOFF * 2.0 ** min(failures - 1, MAX_REPLACE_DOUBLINGS)
+
+
+def p99_ms(samples: deque[float]) -> float:
+    if not samples:
+        return 0.0
+    ranked = sorted(samples)
+    return round(ranked[math.ceil(len(ranked) * 0.99) - 1] * 1000, 3)

@@ -25,8 +25,10 @@ from agent_bailiff.custodian.scan_workers import (
     MAX_REPLACE_DOUBLINGS,
     REPLACE_BACKOFF,
     START_DEADLINE,
+    WAIT_SAMPLES,
     ScanOverloaded,
     ScanWorkerFailed,
+    p99_ms,
 )
 from agent_bailiff.reported_count import ReportedCount
 from agent_bailiff.scan_worker import HEAD_BYTES, LENGTH, READY
@@ -37,7 +39,6 @@ if sys.platform != "linux":
     raise ImportError("the scan zygote runs only on Linux")
 
 PR_SET_CHILD_SUBREAPER = 36
-WAIT_SAMPLES = 8192
 ROTATE_FORKS = 128
 ROTATE_AGE = 60.0
 FORK_LIMIT = 256
@@ -322,7 +323,7 @@ class ZygoteLauncher:
                 "failure_rotations": self._failure_rotations,
                 "forks": self._forks,
                 "forks_refused_past_limit": self._refused_past_limit,
-                "fork_lock_wait_p99_ms": _p99_ms(self._waits),
+                "fork_lock_wait_p99_ms": p99_ms(self._waits),
                 "fork_lock_wait_samples": len(self._waits),
                 "sweeps": self._sweeps,
                 "strays_reaped": self._strays,
@@ -590,13 +591,6 @@ def _worker_pipes() -> tuple[tuple[int, int], tuple[IO[bytes], IO[bytes]]]:
         os.fdopen(request_write, "wb", buffering=0),
         os.fdopen(reply_read, "rb", buffering=0),
     )
-
-
-def _p99_ms(waits: deque[float]) -> float:
-    if not waits:
-        return 0.0
-    ranked = sorted(waits)
-    return round(ranked[math.ceil(len(ranked) * 0.99) - 1] * 1000, 3)
 
 
 def _unrotated(generation: int) -> None:
