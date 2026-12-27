@@ -478,19 +478,42 @@ def test_a_deadline_that_is_not_a_finite_positive_number_is_refused(argument, se
 def test_a_readable_result_retires_its_worker_and_a_replacement_refills_the_slot(stubbed, runs):
     workers = stubbed()
     assert workers.strings(SMALL, TENANT) == b"a\0b"
-    assert gone(runs, 0)
     assert kinds(settled(workers)) == [ScanWorker]
+    assert gone(runs, 0)
     assert started(runs) == 2
     assert workers.strings(SMALL, TENANT) == b"a\0b"
+    settled(workers)
     assert gone(runs, 1)
+
+
+def test_a_used_worker_is_killed_before_its_result_returns_and_reaped_off_the_scan_path(stubbed, monkeypatch):
+    workers = stubbed()
+    events = []
+    terminate = ScanWorker.terminate
+    discard = ScanWorker.discard
+    monkeypatch.setattr(ScanWorker, "terminate", lambda self: (events.append("killed"), terminate(self))[1])
+    monkeypatch.setattr(
+        ScanWorker,
+        "discard",
+        lambda self: (events.append(("reaped", threading.current_thread() is threading.main_thread())), discard(self))[
+            1
+        ],
+    )
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    events.append("returned")
+    settled(workers)
+    assert events[0] == "killed"
+    assert "returned" in events
+    assert ("reaped", False) in events
+    assert ("reaped", True) not in events
 
 
 def test_an_unreadable_result_retires_its_worker_and_a_replacement_refills_the_slot(stubbed, runs):
     workers = stubbed()
     with pytest.raises(ResultUnreadable):
         workers.strings(b"[1]", TENANT)
-    assert gone(runs, 0)
     assert kinds(settled(workers)) == [ScanWorker]
+    assert gone(runs, 0)
     assert started(runs) == 2
 
 
@@ -620,6 +643,7 @@ def test_a_worker_that_breaks_the_exchange_fails_the_scan_and_the_next_result_re
     with pytest.raises(ScanWorkerFailed, match=f"^scan worker {problem}$"):
         workers.strings(SMALL, TENANT)
     assert time.monotonic() - began < STUCK_DEADLINE + SLACK
+    settled(workers)
     assert gone(runs, 0)
     assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert workers.strings(SMALL, TENANT) == b"a\0b"
@@ -931,6 +955,7 @@ def test_an_unexpected_error_in_a_scan_does_not_leak_the_worker(stubbed, runs, m
         patched.setattr(ScanWorker, "strings", lambda self, result, deadline: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             workers.strings(SMALL, TENANT)
+    settled(workers)
     assert gone(runs, 0)
     assert workers.strings(SMALL, TENANT) == b"a\0b"
     settled(workers)
@@ -1076,6 +1101,7 @@ def test_a_worker_that_fails_the_locate_fails_the_scan_and_the_next_result_repla
     with pytest.raises(ScanWorkerFailed, match=f"^scan worker {problem}$"):
         workers.scan(ECHO, wanted, TENANT)
     assert time.monotonic() - began < STUCK_DEADLINE + SLACK
+    settled(workers)
     assert gone(runs, 0)
     assert workers.scan(ECHO, wanted, TENANT) == (b"a\0b\0twelve chars\0x\0say twelve chars", ECHO_LOCATED)
     settled(workers)
@@ -1090,6 +1116,7 @@ def test_a_wanted_check_that_raises_retires_the_worker(stubbed, runs):
 
     with pytest.raises(RuntimeError):
         workers.scan(ECHO, explode, TENANT)
+    settled(workers)
     assert gone(runs, 0)
     assert workers.scan(SMALL, wanted, TENANT) == (b"a\0b", None)
 

@@ -508,6 +508,7 @@ Each scan worker now serves one result and is then killed, and on Linux it insta
 - A worker start now comes with every result. A custodian that ran close to its CPU limit with reused workers may shed results at the 16 admission slots; see the start cost in D36.
 - Run the shipped images, or compile the installed package to bytecode at build time, as they do. Without that a start took 88 to 132 ms of CPU on the CI runners.
 - On Linux with the filter on, workers are forked from one zygote instead of started (D36, amendment: zygote). A tenant whose results failed 3 scans in the last 60 s has its results refused as `response_internal_error` until the oldest failure is 60 s old, and one tenant runs at most 3 scans at once, so a deployment with one tenant uses 3 of the 4 workers.
+- The custodian keeps two scan workers per response worker, 8 at the default 4 (D36, amendment: spare workers). Starting them takes up to `2 x response_workers` x 2 s, 16 s at the default; raise a startup probe or restart timeout to match. Allow about 4 more processes and 44 MiB more memory for the custodian at the default.
 
 ### Rollback
 

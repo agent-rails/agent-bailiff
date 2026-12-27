@@ -69,6 +69,7 @@ logger = logging.getLogger(__name__)
 sink_euid = os.geteuid
 TRIP_UNVERIFIABLE = "echo trip cannot be verified; delete the row by hand after rotating"
 RETIRED_UNVERIFIABLE = "an echoed-secret record of the tenant cannot be verified; delete the row by hand after rotating"
+IDLE_SCAN_WORKERS_PER_RESPONSE_WORKER = 2
 
 
 class EchoedSecret(ValueError):
@@ -204,7 +205,10 @@ def start_custodian(settings: CustodianSettings, stop: threading.Event) -> Runni
                 "scan_workers_unconfined is set: scan workers run without the scan filter; a parser escape in a "
                 "worker can open files, connect and signal other processes; unset it on Linux 5.9 or later"
             )
-        scan_workers = ScanWorkers(settings.response_workers, confined=not settings.scan_workers_unconfined)
+        scan_workers = ScanWorkers(
+            settings.response_workers * IDLE_SCAN_WORKERS_PER_RESPONSE_WORKER,
+            confined=not settings.scan_workers_unconfined,
+        )
         scan_workers.start()
         opened.append(scan_workers)
         custodian = Custodian(

@@ -51,6 +51,7 @@ Contents:
 | D35 | [Withhold upstream error text and side messages at the gateway](#d35-withhold-upstream-error-text-and-side-messages-at-the-gateway) |
 | D36 | [One result per scan worker, under a seccomp allowlist](#d36-one-result-per-scan-worker-under-a-seccomp-allowlist) |
 | D36, amendment: zygote | [Scan workers forked from a zygote](#d36-amendment-zygote) |
+| D36, amendment: spare workers | [Two scan workers per response worker](#d36-amendment-spare-workers) |
 
 ## Credits
 
@@ -1075,7 +1076,7 @@ agentgateway ships response processing for errors and side messages, so the reda
 
 ### Decision
 
-Each scan worker (D29) serves one result and is then killed, whether the result was readable or not. The custodian starts its replacement on a background thread under the 2 s start deadline; after consecutive failed replacement starts it waits 0.125 s, doubling to at most 2 s, before the next. A replacement that fails leaves its slot empty, and the next result to take that slot starts a worker within its own deadline, as before.
+Each scan worker (D29) serves one result and is then killed, whether the result was readable or not. It is killed (SIGKILL) before its result returns; its replacement thread reaps it and closes its pipes, then starts the replacement under the 2 s start deadline; after consecutive failed replacement starts it waits 0.125 s, doubling to at most 2 s, before the next. A replacement that fails leaves its slot empty, and the next result to take that slot starts a worker within its own deadline, as before.
 
 On Linux each worker installs a seccomp filter (`agent_bailiff/scan_filter.py`) after its resource limits and before its ready frame, so before it reads any result. The filter allows 16 system calls, `read`, `write`, `close`, `mmap`, `munmap`, `brk`, `mremap`, `madvise`, `exit`, `exit_group`, `rt_sigreturn`, `rt_sigprocmask`, `rt_sigaction`, `futex`, `setitimer` and `clock_gettime`, with a table for aarch64 and one for x86_64. Any other call, a call through another architecture's ABI, and an x32 call on x86_64 kill the process (`SECCOMP_RET_KILL_PROCESS`). The worker sets `PR_SET_NO_NEW_PRIVS` and installs the filter with `prctl`, which needs no capability, so it installs under the quickstart's `cap_drop: ALL` and `no-new-privileges`.
 
@@ -1205,7 +1206,7 @@ At 10 times 37.3 calls a second (D36), 373 results a second, forked workers need
 
 ### Not goals
 
-- A measured pids budget. Estimated from reviewed figures, not under load: 19 idle threads, up to 32 gRPC threads, one replacement thread per worker and the builder, 56 at 4 workers; processes: the workers, the zygote, a starting and a closing zygote, one intermediate and one unregistered worker, 9; about 65 of the quickstart's 128. Each stray goes at the next sweep.
+- A measured pids budget. Estimated from reviewed figures, not under load: 19 idle threads, up to 32 gRPC threads, one replacement thread per worker and the builder, 60 at 8 workers; processes: the workers, the zygote, a starting and a closing zygote, one intermediate and one unregistered worker, 13; about 73 of the quickstart's 128. Each stray goes at the next sweep.
 - The sweep's cost on a host or the live-run. `/proc` lists every pid the custodian can see, so outside a container the sweep reads every host process under the fork lock, at each rotation. The stats line records the longest sweep.
 - amd64 emulation. pidfd calls were reported to fail with `ENOSYS` there; it runs unconfined (D36), so it uses started workers.
 - Native amd64 outside CI, GKE Container-Optimized OS and containerd's default seccomp profile. Not tested.
@@ -1214,6 +1215,24 @@ At 10 times 37.3 calls a second (D36), 373 results a second, forked workers need
 ### Rejected
 
 A pool of started workers kept ahead or more replacement threads (same CPU per result, and started workers already held 3.9 of 4 cores); trimming imports or `-S` (5.4 to 7.9 ms floor); `multiprocessing` forkserver (pickling across the boundary, a `__main__` preload, a filesystem listener socket and a resource tracker, and the forkserver reaps, so the custodian loses the exit status); a `clone` with `CLONE_PARENT` through ctypes (skips CPython's at-fork hooks); one fork, with the zygote reaping and reporting the status (another protocol, and orphans still reach the custodian at rotation); a filtered zygote (see Why); forking the custodian (D29); one worker reused per tenant (keeps the channel between one tenant's results, D36); a `waitid(P_ALL, WNOWAIT)` peek to find strays (see Why); fewer clients or a higher shed limit in the load run.
+
+## D36, amendment: spare workers
+
+### Decision
+
+The custodian keeps two scan workers per response worker (`IDLE_SCAN_WORKERS_PER_RESPONSE_WORKER`, `agent_bailiff/service/run.py`); at most `response_workers` scans still run at once. A used worker is killed before its result returns, and reaped on its replacement's thread.
+
+### Why
+
+With one worker per scan slot, a scan waited for a used worker to be reaped and its replacement forked. In the quickstart load run (32 clients, 4 vCPU shared by the stack) the branch went red 4 of 10 runs and main 0 of 10; every red run was a tenant's check shed past its 8 places after the upstream acted (`OutcomeUnknown`). The stats line showed `idle_wait_p99_ms` 10.7 to 29.9 and `retire_p99_ms` 7.0 to 14.8, both on the scan path, where D29's reused workers had neither.
+
+### Cost
+
+Four more idle processes at the default, about 11 MiB RSS each (arm64 container, RSS not PSS), and the start bound doubles to `2 x response_workers` x 2 s.
+
+### Rejected
+
+Spares inside `ScanWorkers`: its tests and its every-worker-busy deadline treat pool size as scan concurrency; the caller sizes the pool instead. A larger tenant share (D32): hides the wait instead of removing it.
 
 ## Deferred
 

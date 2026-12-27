@@ -735,7 +735,7 @@ def scan_worker_pids():
 def test_the_custodian_runs_response_workers_scan_workers_and_closing_ends_them(stack, deployment):
     before = len(scan_worker_children())
     stack.custodian.close()
-    assert before - len(scan_worker_children()) == 2 + ZYGOTE_PROCESSES
+    assert before - len(scan_worker_children()) == 2 * run.IDLE_SCAN_WORKERS_PER_RESPONSE_WORKER + ZYGOTE_PROCESSES
     stack.custodian = run.start_custodian(load_custodian(deployment.paths["custodian"]), threading.Event())
 
 

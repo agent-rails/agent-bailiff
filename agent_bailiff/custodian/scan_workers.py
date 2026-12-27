@@ -499,13 +499,10 @@ class ScanWorkers:
                 self._launcher.failed(worker.generation)
                 raise PayloadFailed(str(error)) from error
             finally:
-                retiring = time.monotonic()
                 try:
-                    self._retire(worker)
+                    worker.terminate()
                 finally:
-                    with self._lock:
-                        self._retires.append(time.monotonic() - retiring)
-                    self._replace()
+                    self._replace(worker)
         finally:
             if not used:
                 self._give_back(slot)
@@ -529,33 +526,52 @@ class ScanWorkers:
             finally:
                 self._replace()
 
-    def _replace(self) -> None:
+    def _replace(self, used: ScanWorker | None = None) -> None:
         with self._lock:
-            if self._closed:
-                return
-            self._replacing += 1
+            closed = self._closed
+            if not closed:
+                self._replacing += 1
+        if closed:
+            if used is not None:
+                self._retire(used)
+            return
         claim = threading.Lock()
         try:
-            threading.Thread(target=self._replacement, args=(claim,), daemon=True).start()
+            threading.Thread(target=self._replacement, args=(claim, used), daemon=True).start()
         except RuntimeError as error:
-            self._abandon(claim)
+            self._abandon(claim, used)
             self._report(f"scan worker replacement not started: {error}")
         except BaseException:
-            self._abandon(claim)
+            self._abandon(claim, used)
             raise
 
-    def _abandon(self, claim: threading.Lock) -> None:
-        if claim.acquire(blocking=False):
+    def _abandon(self, claim: threading.Lock, used: ScanWorker | None) -> None:
+        if not claim.acquire(blocking=False):
+            return
+        try:
+            if used is not None:
+                self._retire_used(used)
+        finally:
             self._replacement_ended(None)
 
-    def _replacement(self, claim: threading.Lock) -> None:
+    def _replacement(self, claim: threading.Lock, used: ScanWorker | None) -> None:
         if not claim.acquire(blocking=False):
             return
         worker = None
         try:
+            if used is not None:
+                self._retire_used(used)
             worker = self._replacement_started()
         finally:
             self._replacement_ended(worker)
+
+    def _retire_used(self, worker: ScanWorker) -> None:
+        began = time.monotonic()
+        try:
+            self._retire(worker)
+        finally:
+            with self._lock:
+                self._retires.append(time.monotonic() - began)
 
     def _replacement_started(self) -> ScanWorker | None:
         with self._lock:
