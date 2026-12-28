@@ -1410,3 +1410,31 @@ def test_a_bound_worker_killed_while_idle_is_caught_before_the_next_result_is_wr
     assert started(runs) == 2
     assert workers._on_demand == 0
     assert "idle scan worker was replaced before use; the child was killed by signal 9" in caplog.text
+
+
+def test_spares_running_low_retire_the_least_recently_used_bound_worker_of_another_tenant(stubbed):
+    workers = stubbed(count=4)
+    for tenant in ("tenant-a", "tenant-b", "tenant-c"):
+        assert workers.strings(SMALL, tenant) == b"a\0b"
+    assert sorted(bound(workers), key=repr) == sorted(
+        [(None, 0), (None, 0), ("tenant-b", 1), ("tenant-c", 1)], key=repr
+    )
+    assert workers._retired_for_spares == 1
+    assert workers._evicted == 0
+
+
+def test_a_result_waits_for_a_pending_replacement_before_evicting_a_bound_worker(stubbed):
+    workers = stubbed("serve", "serve", "late_ready", count=2)
+    assert workers.strings(SMALL, "tenant-a") == b"a\0b"
+    assert workers.strings(SMALL, "tenant-b") == b"a\0b"
+    assert workers.strings(SMALL, "tenant-c") == b"a\0b"
+    assert workers._evicted == 0
+    assert ("tenant-c", 1) in bound(workers)
+
+
+def test_a_result_with_no_spare_and_no_pending_replacement_evicts_the_least_recently_used_bound_worker(stubbed, runs):
+    workers = stubbed()
+    assert workers.strings(SMALL, "tenant-a") == b"a\0b"
+    assert workers.strings(SMALL, "tenant-b") == b"a\0b"
+    assert workers._evicted == 1
+    assert gone(runs, 0)

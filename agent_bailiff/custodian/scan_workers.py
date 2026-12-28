@@ -398,13 +398,18 @@ class IdleWorkers:
                 return worker
         return None
 
-    def take_least_recent(self) -> ScanWorker | None:
-        if not self._bound:
-            return None
-        return self._bound.popitem(last=False)[0]
+    def take_least_recent(self, sparing: str | None = None) -> ScanWorker | None:
+        for worker in self._bound:
+            if worker.tenant != sparing:
+                del self._bound[worker]
+                return worker
+        return None
 
     def has_fresh(self) -> bool:
         return bool(self._fresh)
+
+    def ready(self) -> int:
+        return sum(slot is not None for slot in self._fresh)
 
     def take_fresh(self) -> ScanWorker | None:
         for index, slot in enumerate(self._fresh):
@@ -463,6 +468,8 @@ class ScanWorkers:
         self._idle = IdleWorkers()
         self._failures = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
         self._on_demand = 0
+        self._evicted = 0
+        self._retired_for_spares = 0
         self._overloaded = 0
         self._idle_waits: deque[float] = deque(maxlen=WAIT_SAMPLES)
         self._retires: deque[float] = deque(maxlen=WAIT_SAMPLES)
@@ -589,7 +596,14 @@ class ScanWorkers:
                 return False
             self._idle.put_bound(worker)
             self._changed.notify_all()
-            return True
+            spare = None
+            if self._idle.ready() + self._replacing < self._count // 2:
+                spare = self._idle.take_least_recent(sparing=worker.tenant)
+            if spare is not None:
+                self._retired_for_spares += 1
+        if spare is not None:
+            self._dismiss(spare)
+        return True
 
     def _dismiss(self, worker: ScanWorker) -> None:
         try:
@@ -697,6 +711,7 @@ class ScanWorkers:
             with self._lock:
                 self._replacing -= 1
                 self._replaced.notify_all()
+                self._changed.notify_all()
 
     def _give_back(self, slot: ScanWorker | None) -> None:
         with self._lock:
@@ -727,9 +742,11 @@ class ScanWorkers:
                     return own
                 if self._idle.has_fresh():
                     return self._idle.take_fresh()
-                least_recent = self._idle.take_least_recent()
-                if least_recent is not None:
-                    return Evicted(least_recent)
+                if self._replacing == 0:
+                    least_recent = self._idle.take_least_recent()
+                    if least_recent is not None:
+                        self._evicted += 1
+                        return Evicted(least_recent)
                 self._changed.wait(left)
 
     def _started(self, deadline: float) -> ScanWorker:
