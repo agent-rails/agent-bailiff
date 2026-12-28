@@ -828,7 +828,7 @@ def test_a_confined_custodian_starts_filtered_scan_workers_without_a_warning(sta
     assert "scan_workers_unconfined" not in caplog.text
     own = status_count("self", "Seccomp_filters")
     filters = sorted(status_count(str(pid), "Seccomp_filters") for pid in scan_worker_pids())
-    assert filters == [own, own + 1, own + 1]
+    assert filters == [own] + [own + 1] * (2 * run.IDLE_SCAN_WORKERS_PER_RESPONSE_WORKER)
 
 
 @pytest.mark.skipif(sys.platform == "linux", reason="the scan filter installs on Linux")
