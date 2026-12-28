@@ -474,6 +474,7 @@ class ScanWorkers:
         self._scans = 0
         self._reused = 0
         self._retired_at_cap = 0
+        self._retired_on_echo_or_unreadable = 0
         self._fork_failures = 0
         self._stats_due = time.monotonic() + STATS_LOG_INTERVAL
         self._overloaded = 0
@@ -549,6 +550,7 @@ class ScanWorkers:
             "retire_p99_ms": p99_ms(self._retires),
             "retired_at_cap": self._retired_at_cap,
             "retired_for_spares": self._retired_for_spares,
+            "retired_on_echo_or_unreadable": self._retired_on_echo_or_unreadable,
             "reuse_hit_rate": round(self._reused / self._scans, 3) if self._scans else 0.0,
             "reused_scans": self._reused,
             "scans": self._scans,
@@ -605,7 +607,12 @@ class ScanWorkers:
                 strings = worker.strings(result, deadline)
                 located = worker.locate(result, deadline) if wanted(strings) else None
                 clean = located is None
+                if not clean:
+                    self._count_retired_on_content()
                 return strings, located
+            except ResultUnreadable:
+                self._count_retired_on_content()
+                raise
             except ScanOverloaded:
                 raise
             except ScanWorkerFailed as error:
@@ -617,6 +624,10 @@ class ScanWorkers:
         finally:
             if not used:
                 self._give_back(slot)
+
+    def _count_retired_on_content(self) -> None:
+        with self._lock:
+            self._retired_on_echo_or_unreadable += 1
 
     def _kept(self, worker: ScanWorker) -> bool:
         if not worker.reusable():

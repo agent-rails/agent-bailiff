@@ -241,7 +241,8 @@ def test_closing_spawned_workers_logs_their_stats(stubbed, caplog):
     assert (
         'scan worker stats: {"evicted_bound": 0, "fork_failures": 0, "idle_wait_p99_ms": 0.0, '
         '"idle_wait_samples": 0, "on_demand_starts": 0, "overloaded_scans": 0, "retire_p99_ms": 0.0, '
-        '"retired_at_cap": 0, "retired_for_spares": 0, "reuse_hit_rate": 0.0, "reused_scans": 0, "scans": 0}'
+        '"retired_at_cap": 0, "retired_for_spares": 0, "retired_on_echo_or_unreadable": 0, '
+        '"reuse_hit_rate": 0.0, "reused_scans": 0, "scans": 0}'
     ) in caplog.messages
 
 
@@ -1497,3 +1498,15 @@ def test_scan_worker_stats_count_workers_that_failed_to_start(single_use, stubbe
         workers.close()
     (line,) = stats_lines(caplog)
     assert line["fork_failures"] == 1
+
+
+def test_scan_worker_stats_count_workers_retired_on_an_echo_or_an_unreadable_result(stubbed, caplog):
+    workers = stubbed()
+    workers.scan(SMALL, lambda found: True, TENANT)
+    with pytest.raises(ResultUnreadable):
+        workers.strings(b"[1]", TENANT)
+    workers.strings(SMALL, TENANT)
+    with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
+        workers.close()
+    (line,) = stats_lines(caplog)
+    assert line["retired_on_echo_or_unreadable"] == 2
