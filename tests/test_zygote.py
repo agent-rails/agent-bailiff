@@ -45,7 +45,9 @@ LATE_REPLY = (
     "scan zygote sent no fork reply before the caller deadline; the worker will be retired when the reply comes"
 )
 STATS = {
+    "evicted_bound",
     "failure_rotations",
+    "fork_failures",
     "forks",
     "forks_refused_past_limit",
     "fork_lock_wait_p99_ms",
@@ -55,6 +57,11 @@ STATS = {
     "on_demand_starts",
     "overloaded_scans",
     "retire_p99_ms",
+    "retired_at_cap",
+    "retired_for_spares",
+    "reuse_hit_rate",
+    "reused_scans",
+    "scans",
     "strays_reaped",
     "sweep_max_ms",
     "sweeps",

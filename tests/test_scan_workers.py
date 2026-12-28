@@ -239,8 +239,9 @@ def test_closing_spawned_workers_logs_their_stats(stubbed, caplog):
     with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
         workers.close()
     assert (
-        'scan worker stats: {"idle_wait_p99_ms": 0.0, "idle_wait_samples": 0, "on_demand_starts": 0, '
-        '"overloaded_scans": 0, "retire_p99_ms": 0.0}'
+        'scan worker stats: {"evicted_bound": 0, "fork_failures": 0, "idle_wait_p99_ms": 0.0, '
+        '"idle_wait_samples": 0, "on_demand_starts": 0, "overloaded_scans": 0, "retire_p99_ms": 0.0, '
+        '"retired_at_cap": 0, "retired_for_spares": 0, "reuse_hit_rate": 0.0, "reused_scans": 0, "scans": 0}'
     ) in caplog.messages
 
 
@@ -1438,3 +1439,61 @@ def test_a_result_with_no_spare_and_no_pending_replacement_evicts_the_least_rece
     assert workers.strings(SMALL, "tenant-b") == b"a\0b"
     assert workers._evicted == 1
     assert gone(runs, 0)
+
+
+def stats_lines(caplog):
+    return [
+        json.loads(message.removeprefix("scan worker stats: "))
+        for message in caplog.messages
+        if message.startswith("scan worker stats: ")
+    ]
+
+
+def test_scan_worker_stats_are_logged_while_running_with_the_reuse_hit_rate(monkeypatch, stubbed, caplog):
+    monkeypatch.setattr(scan_workers, "STATS_LOG_INTERVAL", 0.0)
+    workers = stubbed()
+    with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
+        for _ in range(3):
+            assert workers.strings(SMALL, TENANT) == b"a\0b"
+        running = stats_lines(caplog)
+        workers.close()
+    assert [line["scans"] for line in running] == [1, 2, 3]
+    assert [line["reused_scans"] for line in running] == [0, 1, 2]
+    assert running[-1]["reuse_hit_rate"] == 0.667
+    assert stats_lines(caplog)[-1]["scans"] == 3
+
+
+def test_scan_worker_stats_are_not_logged_before_the_interval_passes(monkeypatch, stubbed, caplog):
+    monkeypatch.setattr(scan_workers, "STATS_LOG_INTERVAL", 3600.0)
+    workers = stubbed()
+    with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
+        for _ in range(3):
+            workers.strings(SMALL, TENANT)
+        assert stats_lines(caplog) == []
+        workers.close()
+    assert len(stats_lines(caplog)) == 1
+
+
+def test_scan_worker_stats_count_workers_retired_at_their_result_cap(monkeypatch, stubbed, caplog):
+    monkeypatch.setattr(scan_workers, "REUSE_RESULTS", 2)
+    workers = stubbed()
+    for _ in range(4):
+        workers.strings(SMALL, TENANT)
+    with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
+        workers.close()
+    (line,) = stats_lines(caplog)
+    assert line["retired_at_cap"] == 2
+    assert line["reused_scans"] == 2
+
+
+def test_scan_worker_stats_count_workers_that_failed_to_start(single_use, stubbed, caplog):
+    workers = stubbed("serve", "exits_before_ready", "serve", "serve")
+    for _ in range(3):
+        try:
+            workers.strings(SMALL, TENANT)
+        except ScanWorkerFailed:
+            pass
+    with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
+        workers.close()
+    (line,) = stats_lines(caplog)
+    assert line["fork_failures"] == 1

@@ -41,6 +41,7 @@ ADDRESS_SPACE_BYTES = 256 * 1024 * 1024
 MAX_READY_BYTES = 4096
 EXIT_WAIT = 0.2
 FAILURE_LOG_INTERVAL = 10.0
+STATS_LOG_INTERVAL = 60.0
 REPLACE_BACKOFF = 0.125
 MAX_REPLACE_DOUBLINGS = 4
 TENANT_FAILURE_LIMIT = 3
@@ -470,6 +471,11 @@ class ScanWorkers:
         self._on_demand = 0
         self._evicted = 0
         self._retired_for_spares = 0
+        self._scans = 0
+        self._reused = 0
+        self._retired_at_cap = 0
+        self._fork_failures = 0
+        self._stats_due = time.monotonic() + STATS_LOG_INTERVAL
         self._overloaded = 0
         self._idle_waits: deque[float] = deque(maxlen=WAIT_SAMPLES)
         self._retires: deque[float] = deque(maxlen=WAIT_SAMPLES)
@@ -497,6 +503,8 @@ class ScanWorkers:
                     self._overloaded += 1
             self._report(str(error))
             raise
+        finally:
+            self._log_stats_if_due()
 
     def close(self) -> None:
         with self._lock:
@@ -518,15 +526,34 @@ class ScanWorkers:
             self._launcher.close()
         finally:
             with self._lock:
-                stats: dict[str, int | float] = {
-                    "idle_wait_p99_ms": p99_ms(self._idle_waits),
-                    "idle_wait_samples": len(self._idle_waits),
-                    "on_demand_starts": self._on_demand,
-                    "overloaded_scans": self._overloaded,
-                    "retire_p99_ms": p99_ms(self._retires),
-                }
-                stats |= self._launcher.stats()
+                stats = self._stats()
             logger.info("scan worker stats: %s", json.dumps(stats, sort_keys=True))
+
+    def _log_stats_if_due(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            if now < self._stats_due:
+                return
+            self._stats_due = now + STATS_LOG_INTERVAL
+            stats = self._stats()
+        logger.info("scan worker stats: %s", json.dumps(stats, sort_keys=True))
+
+    def _stats(self) -> dict[str, int | float]:
+        stats: dict[str, int | float] = {
+            "evicted_bound": self._evicted,
+            "fork_failures": self._fork_failures,
+            "idle_wait_p99_ms": p99_ms(self._idle_waits),
+            "idle_wait_samples": len(self._idle_waits),
+            "on_demand_starts": self._on_demand,
+            "overloaded_scans": self._overloaded,
+            "retire_p99_ms": p99_ms(self._retires),
+            "retired_at_cap": self._retired_at_cap,
+            "retired_for_spares": self._retired_for_spares,
+            "reuse_hit_rate": round(self._reused / self._scans, 3) if self._scans else 0.0,
+            "reused_scans": self._reused,
+            "scans": self._scans,
+        }
+        return stats | self._launcher.stats()
 
     def _scanned(self, result: bytes, wanted: Callable[[bytes], bool], tenant: str) -> tuple[bytes, bytes | None]:
         deadline = time.monotonic() + self._deadline
@@ -572,6 +599,9 @@ class ScanWorkers:
             clean = False
             try:
                 worker.bind(tenant, time.monotonic())
+                with self._lock:
+                    self._scans += 1
+                    self._reused += worker.uses > 1
                 strings = worker.strings(result, deadline)
                 located = worker.locate(result, deadline) if wanted(strings) else None
                 clean = located is None
@@ -592,7 +622,10 @@ class ScanWorkers:
         if not worker.reusable():
             return False
         with self._lock:
-            if self._closed or worker.generation < self._rotated or worker.expired(time.monotonic()):
+            if self._closed or worker.generation < self._rotated:
+                return False
+            if worker.expired(time.monotonic()):
+                self._retired_at_cap += 1
                 return False
             self._idle.put_bound(worker)
             self._changed.notify_all()
@@ -750,6 +783,14 @@ class ScanWorkers:
                 self._changed.wait(left)
 
     def _started(self, deadline: float) -> ScanWorker:
+        try:
+            return self._launched(deadline)
+        except ScanWorkerFailed:
+            with self._lock:
+                self._fork_failures += not self._closed
+            raise
+
+    def _launched(self, deadline: float) -> ScanWorker:
         with self._lock:
             if self._closed:
                 raise ScanWorkerFailed("scan workers are closed")
