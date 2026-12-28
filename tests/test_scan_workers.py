@@ -1345,6 +1345,41 @@ def test_a_bound_worker_past_its_age_is_retired_and_replaced_off_the_scan_path(s
     assert workers._retired_at_cap == 1
 
 
+def test_a_bound_worker_that_ages_while_it_is_taken_serves_no_result(stubbed, runs, monkeypatch):
+    monkeypatch.setattr(scan_workers, "REUSE_AGE", 0.3)
+    workers = stubbed()
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    time.sleep(0.1)
+    reusable = ScanWorker.reusable
+    delayed = []
+
+    def slow_once(self):
+        if not delayed:
+            delayed.append(self)
+            time.sleep(0.3)
+        return reusable(self)
+
+    monkeypatch.setattr(ScanWorker, "reusable", slow_once)
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    monkeypatch.undo()
+    assert gone(runs, 0)
+    assert workers._retired_at_cap == 1
+    assert workers._on_demand == 1
+    assert [uses for _, uses in bound(workers) if uses] == [1]
+
+
+def test_an_on_demand_start_turns_the_spares_rule_back_on(stubbed, runs):
+    workers = stubbed("serve", "exits_before_ready", count=1)
+    assert workers.strings(SMALL, "tenant-a") == b"a\0b"
+    settled(workers)
+    assert workers.strings(SMALL, "tenant-b") == b"a\0b"
+    settled(workers)
+    assert workers._replace_failures == 1
+    assert not workers._starts_failing
+    assert workers._on_demand == 1
+    assert bound(workers) == [("tenant-b", 1)]
+
+
 def test_an_error_before_a_bound_worker_is_used_retires_it_instead_of_returning_it_as_fresh(stubbed, runs, monkeypatch):
     workers = stubbed()
     assert workers.strings(SMALL, TENANT) == b"a\0b"
@@ -1460,7 +1495,7 @@ def test_spares_running_low_retire_no_bound_worker_while_replacements_fail(stubb
     for tenant in ("tenant-a", "tenant-b", "tenant-c"):
         assert workers.strings(SMALL, tenant) == b"a\0b"
     settled(workers)
-    assert workers._replace_failures == 1
+    assert workers._starts_failing
     assert workers.strings(SMALL, "tenant-c") == b"a\0b"
     assert sorted(bound(workers), key=repr) == sorted([(None, 0), ("tenant-b", 1), ("tenant-c", 2)], key=repr)
     assert workers._retired_for_spares == 1

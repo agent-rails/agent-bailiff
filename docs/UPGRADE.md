@@ -501,7 +501,7 @@ Remove `transformations` from `mcp.policies`, then install the earlier release. 
 
 ## Scan filter
 
-Each scan worker now serves up to 32 results of one tenant, none 30 s or more after its first, and is then killed, sooner on a failure, an unreadable result or a detected echo, and on Linux it installs a seccomp allowlist before it reads a result (D36). The custodian config needs a new key, `scan_workers_unconfined`. A config without it fails at start with `missing scan_workers_unconfined`.
+Each scan worker now serves up to 32 results of one tenant, and is handed none 30 s or more after its first, and is then killed, sooner on a failure, an unreadable result or a detected echo, and on Linux it installs a seccomp allowlist before it reads a result (D36). The custodian config needs a new key, `scan_workers_unconfined`. A config without it fails at start with `missing scan_workers_unconfined`.
 
 - On Linux 5.9 or later, add `"scan_workers_unconfined": false`. `agent-bailiff init` writes `false`.
 - Off Linux, on Linux before 5.9 and under amd64 emulation the filter cannot be installed or checked, and the custodian does not start unless the key is `true`. Workers then run without the filter, with the custodian's file access, and the custodian logs a warning at every start.

@@ -464,6 +464,7 @@ class ScanWorkers:
         self._replaced = threading.Condition(self._lock)
         self._replacing = 0
         self._replace_failures = 0
+        self._starts_failing = False
         self._closing = threading.Event()
         self._closed = False
         self._tracked: set[ScanWorker] = set()
@@ -580,7 +581,9 @@ class ScanWorkers:
             with self._lock:
                 self._idle_waits.append(time.monotonic() - waited)
                 rotated = self._rotated
-            if slot is not None and slot.generation < rotated:
+                aged = slot is not None and slot.tenant is not None and slot.expired(time.monotonic())
+                self._retired_at_cap += aged and slot is not None and slot.generation >= rotated
+            if slot is not None and (slot.generation < rotated or aged):
                 older, slot = slot, None
                 self._retire(older)
             elif slot is not None and not slot.reusable():
@@ -597,6 +600,8 @@ class ScanWorkers:
                 with self._lock:
                     self._on_demand += 1
                 slot = self._started(deadline)
+                with self._lock:
+                    self._starts_failing = False
             worker = slot
             used = True
             clean = False
@@ -644,7 +649,7 @@ class ScanWorkers:
             self._idle.put_bound(worker)
             self._changed.notify_all()
             spare = None
-            if not self._replace_failures and self._idle.ready() + self._replacing < self._count // 2:
+            if not self._starts_failing and self._idle.ready() + self._replacing < self._count // 2:
                 spare = self._idle.take_least_recent(sparing=worker.tenant)
             if spare is not None:
                 self._retired_for_spares += 1
@@ -746,12 +751,14 @@ class ScanWorkers:
         except ScanWorkerFailed as error:
             with self._lock:
                 self._replace_failures += 1
+                self._starts_failing = True
                 closed = self._closed
             if not closed:
                 self._report(str(error))
             return None
         with self._lock:
             self._replace_failures = 0
+            self._starts_failing = False
         return worker
 
     def _replacement_ended(self, worker: ScanWorker | None) -> None:
