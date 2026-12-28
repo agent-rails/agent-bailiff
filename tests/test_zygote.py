@@ -334,7 +334,7 @@ def test_zygote_killed_mid_pool(pools):
     assert workers.strings(SMALL, TENANT) == b"a\0b"
     slots = settled(workers)
     assert len(slots) == 4
-    assert all(isinstance(slot, ScanWorker) for slot in slots)
+    assert all(slot.reusable() for slot in slots if slot is not None)
     workers.close()
     assert zombies() == []
 
@@ -343,8 +343,8 @@ def test_slots_equal_count_after_zygote_death(pools):
     workers = pools(2)
     old = zygote_pid(workers._launcher)
     os.kill(old, signal.SIGKILL)
-    for _ in range(4):
-        assert workers.strings(SMALL, TENANT) == b"a\0b"
+    for index in range(4):
+        assert workers.strings(SMALL, f"tenant-{index}") == b"a\0b"
     eventually(lambda: workers._launcher.stats()["zygote_starts"] == 2)
     slots = settled(workers)
     assert len(slots) == 2
@@ -695,7 +695,7 @@ def test_stats_line_at_close(pools, caplog):
     stats = json.loads(line.removeprefix("scan worker stats: "))
     assert set(stats) == STATS
     assert stats["zygote_starts"] == 1
-    assert stats["forks"] == 2
+    assert stats["forks"] == 1
     assert stats["on_demand_starts"] == 0
     assert stats["sweeps"] == 1
     assert stats["sweep_max_ms"] > 0

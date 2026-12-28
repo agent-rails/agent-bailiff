@@ -10,8 +10,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import IO, Protocol
 
 from agent_bailiff import scan_worker
@@ -33,6 +34,8 @@ from agent_bailiff.strict_json import parse_strict_json
 
 SCAN_DEADLINE = 5.0
 START_DEADLINE = 2.0
+REUSE_RESULTS = 32
+REUSE_AGE = 30.0
 MIN_START_BUDGET = 0.3
 ADDRESS_SPACE_BYTES = 256 * 1024 * 1024
 MAX_READY_BYTES = 4096
@@ -201,6 +204,9 @@ class ScanWorker:
     def __init__(self, process: WorkerProcess, generation: int) -> None:
         self._process = process
         self.generation = generation
+        self.tenant: str | None = None
+        self.uses = 0
+        self.bound_at: float | None = None
         try:
             assert self._process.stdin is not None and self._process.stdout is not None
             self._requests = self._process.stdin
@@ -252,6 +258,19 @@ class ScanWorker:
             ) from error
         if found != filters:
             raise self._failure(f"is not filtered: {found} seccomp filters, not {filters}")
+
+    def bind(self, tenant: str, now: float) -> None:
+        if self.tenant is None:
+            self.tenant = tenant
+            self.bound_at = now
+        elif self.tenant != tenant:
+            raise RuntimeError("scan worker is bound to another tenant")
+        self.uses += 1
+
+    def expired(self, now: float) -> bool:
+        if self.bound_at is None:
+            return False
+        return self.uses >= REUSE_RESULTS or now - self.bound_at >= REUSE_AGE
 
     def reusable(self) -> bool:
         return self._process.poll() is None and not self._readable.poll(0)
@@ -356,12 +375,33 @@ class ScanWorker:
         return ScanWorkerFailed(f"scan worker {problem}; the child {self.exit()}")
 
 
+@dataclass(frozen=True)
+class Evicted:
+    worker: ScanWorker
+
+
 class IdleWorkers:
     def __init__(self) -> None:
         self._fresh: deque[ScanWorker | None] = deque()
+        self._bound: OrderedDict[ScanWorker, None] = OrderedDict()
 
     def put_fresh(self, slot: ScanWorker | None) -> None:
         self._fresh.append(slot)
+
+    def put_bound(self, worker: ScanWorker) -> None:
+        self._bound[worker] = None
+
+    def take_bound(self, tenant: str) -> ScanWorker | None:
+        for worker in reversed(self._bound):
+            if worker.tenant == tenant:
+                del self._bound[worker]
+                return worker
+        return None
+
+    def take_least_recent(self) -> ScanWorker | None:
+        if not self._bound:
+            return None
+        return self._bound.popitem(last=False)[0]
 
     def has_fresh(self) -> bool:
         return bool(self._fresh)
@@ -374,17 +414,20 @@ class IdleWorkers:
         return self._fresh.popleft()
 
     def take_older(self, generation: int) -> list[ScanWorker]:
-        older = [slot for slot in self._fresh if slot is not None and slot.generation < generation]
+        older = [slot for slot in self.slots() if slot is not None and slot.generation < generation]
         self._fresh = deque(slot for slot in self._fresh if slot not in older)
+        for worker in older:
+            self._bound.pop(worker, None)
         return older
 
     def drain(self) -> list[ScanWorker]:
-        workers = [slot for slot in self._fresh if slot is not None]
+        workers = [slot for slot in self.slots() if slot is not None]
         self._fresh.clear()
+        self._bound.clear()
         return workers
 
     def slots(self) -> list[ScanWorker | None]:
-        return list(self._fresh)
+        return [*self._fresh, *self._bound]
 
 
 class ScanWorkers:
@@ -483,16 +526,18 @@ class ScanWorkers:
         self._tenant_failures.admit(tenant, deadline)
         failed = False
         try:
-            return self._admitted(result, wanted, deadline)
+            return self._admitted(result, wanted, deadline, tenant)
         except ScanWorkerFailed as error:
             failed = isinstance(error, PayloadFailed)
             raise
         finally:
             self._tenant_failures.settle(tenant, failed)
 
-    def _admitted(self, result: bytes, wanted: Callable[[bytes], bool], deadline: float) -> tuple[bytes, bytes | None]:
+    def _admitted(
+        self, result: bytes, wanted: Callable[[bytes], bool], deadline: float, tenant: str
+    ) -> tuple[bytes, bytes | None]:
         waited = time.monotonic()
-        slot = self._borrowed(deadline)
+        slot = self._usable(deadline, tenant)
         used = False
         try:
             with self._lock:
@@ -517,22 +562,58 @@ class ScanWorkers:
                 slot = self._started(deadline)
             worker = slot
             used = True
+            clean = False
             try:
+                worker.bind(tenant, time.monotonic())
                 strings = worker.strings(result, deadline)
-                return strings, worker.locate(result, deadline) if wanted(strings) else None
+                located = worker.locate(result, deadline) if wanted(strings) else None
+                clean = located is None
+                return strings, located
             except ScanOverloaded:
                 raise
             except ScanWorkerFailed as error:
                 self._launcher.failed(worker.generation)
                 raise PayloadFailed(str(error)) from error
             finally:
-                try:
-                    worker.terminate()
-                finally:
-                    self._replace(worker)
+                if not (clean and self._kept(worker)):
+                    self._dismiss(worker)
         finally:
             if not used:
                 self._give_back(slot)
+
+    def _kept(self, worker: ScanWorker) -> bool:
+        if not worker.reusable():
+            return False
+        with self._lock:
+            if self._closed or worker.generation < self._rotated or worker.expired(time.monotonic()):
+                return False
+            self._idle.put_bound(worker)
+            self._changed.notify_all()
+            return True
+
+    def _dismiss(self, worker: ScanWorker) -> None:
+        try:
+            worker.terminate()
+        finally:
+            self._replace(worker)
+
+    def _usable(self, deadline: float, tenant: str) -> ScanWorker | None:
+        while True:
+            slot = self._borrowed(deadline, tenant)
+            if slot is None or slot.tenant is None:
+                return slot
+            try:
+                with self._lock:
+                    current = slot.generation >= self._rotated and not slot.expired(time.monotonic())
+                if current and slot.reusable():
+                    return slot
+                ended = None if not current else slot.exit()
+            except BaseException:
+                self._dismiss(slot)
+                raise
+            self._dismiss(slot)
+            if ended is not None:
+                self._report(f"idle scan worker was replaced before use; the child {ended}")
 
     def _discard_older(self, generation: int) -> None:
         with self._lock:
@@ -626,7 +707,14 @@ class ScanWorkers:
         if slot is not None:
             self._retire(slot)
 
-    def _borrowed(self, deadline: float) -> ScanWorker | None:
+    def _borrowed(self, deadline: float, tenant: str) -> ScanWorker | None:
+        while True:
+            evicted = self._taken_or_evicted(deadline, tenant)
+            if not isinstance(evicted, Evicted):
+                return evicted
+            self._dismiss(evicted.worker)
+
+    def _taken_or_evicted(self, deadline: float, tenant: str) -> ScanWorker | None | Evicted:
         with self._lock:
             while True:
                 if self._closed:
@@ -634,8 +722,14 @@ class ScanWorkers:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise ScanOverloaded("no scan worker became idle before the deadline")
+                own = self._idle.take_bound(tenant)
+                if own is not None:
+                    return own
                 if self._idle.has_fresh():
                     return self._idle.take_fresh()
+                least_recent = self._idle.take_least_recent()
+                if least_recent is not None:
+                    return Evicted(least_recent)
                 self._changed.wait(left)
 
     def _started(self, deadline: float) -> ScanWorker:
