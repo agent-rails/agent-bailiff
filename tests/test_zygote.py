@@ -219,12 +219,7 @@ def report_of(process):
 def settled(workers):
     with workers._lock:
         assert workers._replaced.wait_for(lambda: workers._replacing == 0, timeout=WAIT)
-    slots = []
-    while not workers._idle.empty():
-        slots.append(workers._idle.get_nowait())
-    for slot in slots:
-        workers._idle.put(slot)
-    return slots
+        return workers._idle.slots()
 
 
 def test_confined_linux_pools_fork_from_the_zygote():

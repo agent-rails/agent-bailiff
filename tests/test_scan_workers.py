@@ -3,6 +3,7 @@ import inspect
 import json
 import logging
 import os
+import random
 import re
 import signal
 import subprocess
@@ -18,6 +19,7 @@ from agent_bailiff.custodian import scan_workers
 from agent_bailiff.custodian.scan_workers import (
     ADDRESS_SPACE_BYTES,
     START_DEADLINE,
+    IdleWorkers,
     ResultUnreadable,
     ScanWorker,
     ScanWorkerFailed,
@@ -182,12 +184,7 @@ def eventually(condition):
 def settled(workers):
     with workers._lock:
         assert workers._replaced.wait_for(lambda: workers._replacing == 0, timeout=10)
-    slots = []
-    while not workers._idle.empty():
-        slots.append(workers._idle.get_nowait())
-    for slot in slots:
-        workers._idle.put(slot)
-    return slots
+        return workers._idle.slots()
 
 
 def kinds(slots):
@@ -437,9 +434,11 @@ def test_rotation_discards_older_idle_at_swap(rotating, runs):
 
 def test_borrow_discards_late_older_generation(rotating, runs):
     workers, launcher = rotating()
-    late = workers._idle.get_nowait()
+    with workers._lock:
+        late = workers._idle.take_fresh()
     launcher.rotate()
-    workers._idle.put(late)
+    with workers._lock:
+        workers._idle.put_fresh(late)
     assert workers.strings(SMALL, TENANT) == b"a\0b"
     assert gone(runs, 0)
     assert workers._on_demand == 1
@@ -700,20 +699,19 @@ def test_an_interrupt_right_after_a_worker_is_borrowed_gives_its_slot_back(stubb
 
 def test_an_interrupt_right_after_a_worker_is_taken_from_the_queue_gives_its_slot_back(stubbed, runs, monkeypatch):
     workers = stubbed(deadline=STUCK_DEADLINE)
-    idle = workers._idle
     clock = time.monotonic
+    take = IdleWorkers.take_fresh
 
     def interrupt():
         raise KeyboardInterrupt
 
-    class Interrupting:
-        def get(self, timeout):
-            workers._idle = idle
-            slot = idle.get(timeout=timeout)
-            monkeypatch.setattr(time, "monotonic", interrupt)
-            return slot
+    def interrupting(self):
+        monkeypatch.setattr(IdleWorkers, "take_fresh", take)
+        slot = take(self)
+        monkeypatch.setattr(time, "monotonic", interrupt)
+        return slot
 
-    workers._idle = Interrupting()
+    monkeypatch.setattr(IdleWorkers, "take_fresh", interrupting)
     with pytest.raises(KeyboardInterrupt):
         workers.strings(SMALL, TENANT)
     monkeypatch.setattr(time, "monotonic", clock)
@@ -782,39 +780,37 @@ def test_a_worker_started_for_a_result_that_waited_starts_within_the_rest_of_its
     assert started(runs) == 3
 
 
-def test_a_worker_borrowed_after_the_deadline_is_given_back_unused(stubbed, runs):
+def test_a_result_that_finds_no_idle_worker_before_the_deadline_takes_none(stubbed, runs, monkeypatch):
     workers = stubbed(deadline=STUCK_DEADLINE)
-    idle = workers._idle
-
-    class Late:
-        def get(self, timeout):
-            time.sleep(STUCK_DEADLINE + 0.1)
-            workers._idle = idle
-            return idle.get(timeout=timeout)
-
-    workers._idle = Late()
+    available = IdleWorkers.has_fresh
+    monkeypatch.setattr(IdleWorkers, "has_fresh", lambda self: False)
+    began = time.monotonic()
     with pytest.raises(ScanWorkerFailed, match="^no scan worker became idle before the deadline$"):
         workers.strings(SMALL, TENANT)
+    assert STUCK_DEADLINE <= time.monotonic() - began < STUCK_DEADLINE + SLACK
+    monkeypatch.setattr(IdleWorkers, "has_fresh", available)
     assert kinds(settled(workers)) == [ScanWorker]
     assert started(runs) == 1
     assert workers.strings(SMALL, TENANT) == b"a\0b"
 
 
-def test_a_result_with_too_little_of_its_deadline_left_starts_no_worker_and_gives_the_slot_back(stubbed, runs):
+def test_a_result_with_too_little_of_its_deadline_left_starts_no_worker_and_gives_the_slot_back(
+    stubbed, runs, monkeypatch
+):
     left = 0.2
     workers = stubbed("exits_mid_reply", "exits_before_ready", deadline=1.0)
     with pytest.raises(ScanWorkerFailed, match="closed its output"):
         workers.strings(SMALL, TENANT)
     assert settled(workers) == [None]
-    idle = workers._idle
+    take = IdleWorkers.take_fresh
 
-    class Late:
-        def get(self, timeout):
-            time.sleep(timeout - left)
-            workers._idle = idle
-            return idle.get(timeout=timeout)
+    def late(self):
+        monkeypatch.setattr(IdleWorkers, "take_fresh", take)
+        slot = take(self)
+        time.sleep(1.0 - left)
+        return slot
 
-    workers._idle = Late()
+    monkeypatch.setattr(IdleWorkers, "take_fresh", late)
     refusal = r"^scan worker not started: \d+ ms of the deadline left, under the 300 ms a start needs$"
     with pytest.raises(ScanWorkerFailed, match=refusal):
         workers.strings(SMALL, TENANT)
@@ -1226,3 +1222,53 @@ def test_a_confined_worker_that_makes_an_unlisted_syscall_is_reported_as_hitting
     finally:
         workers.close()
     assert_no_child_is_left()
+
+
+def test_closing_wakes_every_result_waiting_for_an_idle_worker(stubbed, monkeypatch):
+    workers = stubbed(deadline=UNHURRIED_START)
+    monkeypatch.setattr(IdleWorkers, "has_fresh", lambda self: False)
+    failures = []
+
+    def scan(tenant):
+        try:
+            workers.strings(SMALL, tenant)
+        except ScanWorkerFailed as error:
+            failures.append(str(error))
+
+    waiting = [threading.Thread(target=scan, args=(f"tenant-{index}",)) for index in range(16)]
+    for thread in waiting:
+        thread.start()
+    eventually(lambda: len(workers._changed._waiters) == 16)
+    began = time.monotonic()
+    workers.close()
+    for thread in waiting:
+        thread.join(timeout=10)
+    assert time.monotonic() - began < 0.5
+    assert failures == ["scan workers are closed"] * 16
+
+
+def test_every_slot_returns_to_the_pool_after_seeded_churn_with_failed_starts(stubbed, runs, monkeypatch):
+    monkeypatch.setattr(scan_workers, "REPLACE_BACKOFF", 0.001)
+    seeded = random.Random(260)
+    behaviours = [seeded.choice(["serve", "serve", "exits_before_ready", "exits_mid_reply"]) for _ in range(200)]
+    workers = stubbed(*behaviours, count=4)
+    outcomes = []
+
+    def churn(index):
+        results = random.Random(index)
+        for scan in range(12):
+            try:
+                workers.strings(results.choice([SMALL, b"[1]"]), f"tenant-{index}-{scan}")
+                outcomes.append("read")
+            except (ScanWorkerFailed, ResultUnreadable) as error:
+                outcomes.append(type(error).__name__)
+
+    threads = [threading.Thread(target=churn, args=(index,)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert len(outcomes) == 96
+    assert {"read", "ResultUnreadable", "PayloadFailed"} <= set(outcomes)
+    assert len(settled(workers)) == 4
+    assert workers._replacing == 0

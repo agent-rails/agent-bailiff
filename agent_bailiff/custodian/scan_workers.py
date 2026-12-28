@@ -4,7 +4,6 @@ import json
 import logging
 import math
 import os
-import queue
 import select
 import signal
 import subprocess
@@ -357,6 +356,37 @@ class ScanWorker:
         return ScanWorkerFailed(f"scan worker {problem}; the child {self.exit()}")
 
 
+class IdleWorkers:
+    def __init__(self) -> None:
+        self._fresh: deque[ScanWorker | None] = deque()
+
+    def put_fresh(self, slot: ScanWorker | None) -> None:
+        self._fresh.append(slot)
+
+    def has_fresh(self) -> bool:
+        return bool(self._fresh)
+
+    def take_fresh(self) -> ScanWorker | None:
+        for index, slot in enumerate(self._fresh):
+            if slot is not None:
+                del self._fresh[index]
+                return slot
+        return self._fresh.popleft()
+
+    def take_older(self, generation: int) -> list[ScanWorker]:
+        older = [slot for slot in self._fresh if slot is not None and slot.generation < generation]
+        self._fresh = deque(slot for slot in self._fresh if slot not in older)
+        return older
+
+    def drain(self) -> list[ScanWorker]:
+        workers = [slot for slot in self._fresh if slot is not None]
+        self._fresh.clear()
+        return workers
+
+    def slots(self) -> list[ScanWorker | None]:
+        return list(self._fresh)
+
+
 class ScanWorkers:
     def __init__(
         self,
@@ -386,7 +416,8 @@ class ScanWorkers:
         self._closing = threading.Event()
         self._closed = False
         self._tracked: set[ScanWorker] = set()
-        self._idle: queue.SimpleQueue[ScanWorker | None] = queue.SimpleQueue()
+        self._changed = threading.Condition(self._lock)
+        self._idle = IdleWorkers()
         self._failures = ReportedCount(time.monotonic, FAILURE_LOG_INTERVAL)
         self._on_demand = 0
         self._overloaded = 0
@@ -421,19 +452,16 @@ class ScanWorkers:
         with self._lock:
             self._closed = True
             self._closing.set()
+            self._changed.notify_all()
             self._started_all.wait_for(lambda: self._starting == 0)
             tracked = list(self._tracked)
         for worker in tracked:
             worker.terminate()
         with self._lock:
             self._replaced.wait_for(lambda: self._replacing == 0)
-        while True:
-            try:
-                slot = self._idle.get_nowait()
-            except queue.Empty:
-                break
-            if slot is not None:
-                self._retire(slot)
+            idle = self._idle.drain()
+        for worker in idle:
+            self._retire(worker)
         for worker in tracked:
             worker.reap()
         try:
@@ -465,11 +493,10 @@ class ScanWorkers:
     def _admitted(self, result: bytes, wanted: Callable[[bytes], bool], deadline: float) -> tuple[bytes, bytes | None]:
         waited = time.monotonic()
         slot = self._borrowed(deadline)
-        with self._lock:
-            self._idle_waits.append(time.monotonic() - waited)
         used = False
         try:
             with self._lock:
+                self._idle_waits.append(time.monotonic() - waited)
                 rotated = self._rotated
             if slot is not None and slot.generation < rotated:
                 older, slot = slot, None
@@ -510,16 +537,7 @@ class ScanWorkers:
     def _discard_older(self, generation: int) -> None:
         with self._lock:
             self._rotated = max(self._rotated, generation)
-        slots = []
-        while True:
-            try:
-                slots.append(self._idle.get_nowait())
-            except queue.Empty:
-                break
-        older = [slot for slot in slots if slot is not None and slot.generation < generation]
-        for slot in slots:
-            if slot not in older:
-                self._give_back(slot)
+            older = self._idle.take_older(generation)
         for worker in older:
             try:
                 self._retire(worker)
@@ -602,26 +620,23 @@ class ScanWorkers:
     def _give_back(self, slot: ScanWorker | None) -> None:
         with self._lock:
             if not self._closed:
-                self._idle.put(slot)
+                self._idle.put_fresh(slot)
+                self._changed.notify_all()
                 return
         if slot is not None:
             self._retire(slot)
 
     def _borrowed(self, deadline: float) -> ScanWorker | None:
-        if self._closed:
-            raise ScanWorkerFailed("scan workers are closed")
-        try:
-            slot = self._idle.get(timeout=max(0.0, deadline - time.monotonic()))
-        except queue.Empty:
-            raise ScanOverloaded("no scan worker became idle before the deadline") from None
-        try:
-            if time.monotonic() < deadline:
-                return slot
-        except BaseException:
-            self._give_back(slot)
-            raise
-        self._give_back(slot)
-        raise ScanOverloaded("no scan worker became idle before the deadline")
+        with self._lock:
+            while True:
+                if self._closed:
+                    raise ScanWorkerFailed("scan workers are closed")
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ScanOverloaded("no scan worker became idle before the deadline")
+                if self._idle.has_fresh():
+                    return self._idle.take_fresh()
+                self._changed.wait(left)
 
     def _started(self, deadline: float) -> ScanWorker:
         with self._lock:
