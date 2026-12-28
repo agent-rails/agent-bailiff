@@ -501,11 +501,11 @@ Remove `transformations` from `mcp.policies`, then install the earlier release. 
 
 ## Scan filter
 
-Each scan worker now serves one result and is then killed, and on Linux it installs a seccomp allowlist before it reads a result (D36). The custodian config needs a new key, `scan_workers_unconfined`. A config without it fails at start with `missing scan_workers_unconfined`.
+Each scan worker now serves up to 32 results of one tenant, within 30 s of its first, and is then killed, sooner on a failure, an unreadable result or a detected echo, and on Linux it installs a seccomp allowlist before it reads a result (D36). The custodian config needs a new key, `scan_workers_unconfined`. A config without it fails at start with `missing scan_workers_unconfined`.
 
 - On Linux 5.9 or later, add `"scan_workers_unconfined": false`. `agent-bailiff init` writes `false`.
 - Off Linux, on Linux before 5.9 and under amd64 emulation the filter cannot be installed or checked, and the custodian does not start unless the key is `true`. Workers then run without the filter, with the custodian's file access, and the custodian logs a warning at every start.
-- A worker start now comes with every result. A custodian that ran close to its CPU limit with reused workers may shed results at the 16 admission slots; see the start cost in D36.
+- A worker start now comes with each tenant's first result, every 32 results of a tenant and every killed worker (D36, amendment: tenant reuse). With many tenants at low rates most results take a fresh worker, and a custodian that ran close to its CPU limit may shed results at the 16 admission slots; watch `reuse_hit_rate` and `evicted_bound` in the `scan worker stats` line, now logged every 60 s while scans run as well as at close.
 - Run the shipped images, or compile the installed package to bytecode at build time, as they do. Without that a start took 88 to 132 ms of CPU on the CI runners.
 - On Linux with the filter on, workers are forked from one zygote instead of started (D36, amendment: zygote). A tenant whose results failed 3 scans in the last 60 s has its results refused as `response_internal_error` until the oldest failure is 60 s old, and one tenant runs at most 3 scans at once, so a deployment with one tenant uses 3 of the 4 workers.
 - The custodian keeps two scan workers per response worker, 8 at the default 4 (D36, amendment: spare workers). Starting them takes up to `2 x response_workers` x 2 s, 16 s at the default; raise a startup probe or restart timeout to match. Allow about 4 more processes and 44 MiB more memory for the custodian at the default.
