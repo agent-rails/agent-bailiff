@@ -26,6 +26,7 @@ from agent_bailiff.custodian.scan_workers import (
     worker_command,
 )
 from agent_bailiff.custodian.zygote import Zygote, ZygoteDied, ZygoteLauncher
+from agent_bailiff.scan_filter import status_count
 
 PACKAGE_ROOT = worker_command(5.0, confine=True)[4]
 HOOKS = str(Path(__file__).with_name("scan_zygote_hooks.py"))
@@ -933,3 +934,45 @@ def test_hostile_mix_load(pools):
     assert all(isinstance(slot, ScanWorker) for slot in slots)
     workers.close()
     assert zombies() == []
+
+
+def pid_of(slot):
+    return slot._process.pid
+
+
+def test_a_zygote_worker_serves_one_tenant_up_to_its_result_cap_from_one_filtered_process(pools):
+    workers = pools(1)
+    (worker,) = settled(workers)
+    own = status_count("self", "Seccomp_filters")
+    for _ in range(scan_workers.REUSE_RESULTS - 1):
+        assert workers.strings(SMALL, TENANT) == b"a\0b"
+        assert settled(workers) == [worker]
+        assert status_count(str(pid_of(worker)), "Seccomp_filters") == own + 1
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    (fresh,) = settled(workers)
+    assert fresh is not worker
+    assert fresh.tenant is None
+    assert pid_of(fresh) != pid_of(worker)
+
+
+def test_zygote_rotation_retires_workers_bound_to_a_tenant(pools):
+    workers = pools(2)
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    assert sorted(slot.tenant or "" for slot in settled(workers)) == ["", TENANT]
+    workers._launcher.failed(0)
+    rotated_to(workers._launcher, 1)
+    eventually(lambda: [(slot.generation, slot.tenant) for slot in settled(workers)] == [(1, None), (1, None)])
+
+
+def test_a_bound_worker_past_its_age_after_a_quiet_period_is_replaced_without_refusing_the_next_result(
+    pools, monkeypatch
+):
+    monkeypatch.setattr(scan_workers, "REUSE_AGE", 0.3)
+    workers = pools(1)
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    (bound,) = settled(workers)
+    time.sleep(0.4)
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    (current,) = settled(workers)
+    assert pid_of(current) != pid_of(bound)
+    assert current.uses == 1

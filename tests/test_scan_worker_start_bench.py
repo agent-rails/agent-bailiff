@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_bailiff.custodian import scan_workers
 from agent_bailiff.custodian.config import DEFAULT_RESPONSE_WORKERS
 from agent_bailiff.custodian.scan_workers import (
     ADDRESS_SPACE_BYTES,
@@ -32,6 +33,16 @@ MAX_RESULTS = 100_000
 MAX_ROUNDS = 20
 ARMS = ("spawned", "zygote")
 MAX_ZYGOTE_CPU_RATIO = 0.3
+REUSE_ARMS = {
+    "single_use_one_tenant": (1, 1),
+    "one_tenant": (scan_workers.REUSE_RESULTS, 1),
+    "single_use_sixteen_tenants": (1, 16),
+    "sixteen_tenants": (scan_workers.REUSE_RESULTS, 16),
+}
+REUSE_CLIENTS = 16
+MAX_ONE_TENANT_CPU_RATIO = 0.3
+MAX_SIXTEEN_TENANT_CPU_RATIO = 1.0
+MAX_SIXTEEN_TENANT_P99_RATIO = 2.0
 TENANT = "tenant-a"
 RESULT = b'{"content": [{"type": "text", "text": "deployed say twelve chars to staging"}]}'
 RESULT_STRINGS = b"content\0type\0text\0text\0deployed say twelve chars to staging"
@@ -191,7 +202,8 @@ def arm_summary(rounds):
 
 @bench
 @pytest.mark.skipif(sys.platform != "linux", reason="seccomp filters install only on Linux")
-def test_time_filtered_single_use_results():
+def test_time_filtered_single_use_results(monkeypatch):
+    monkeypatch.setattr(scan_workers, "REUSE_RESULTS", 1)
     clients = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_CLIENTS", DEFAULT_RESPONSE_WORKERS, 1, MAX_CLIENTS)
     per_client = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_RESULTS", 100, 1, MAX_RESULTS // MAX_CLIENTS)
     rounds = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_ROUNDS", 3, 1, MAX_ROUNDS)
@@ -226,3 +238,106 @@ def test_time_filtered_single_use_results():
     print(json.dumps(report))
     assert [arms[arm]["failures"] for arm in ARMS] == [0, 0]
     assert ratio <= MAX_ZYGOTE_CPU_RATIO
+
+
+def timed_scans(workers, tenant, count, failures, latencies):
+    try:
+        for _ in range(count):
+            began = time.monotonic()
+            if workers.strings(RESULT, tenant) != RESULT_STRINGS:
+                failures.append("wrong strings")
+            latencies.append((time.monotonic() - began) * 1000)
+    except Exception as error:
+        failures.append(repr(error))
+
+
+def reuse_round(tenants, per_client):
+    from agent_bailiff.custodian.zygote import ZygoteLauncher, zygote_command
+
+    workers = ScanWorkers(
+        DEFAULT_RESPONSE_WORKERS, confined=True, launcher=ZygoteLauncher(zygote_command(SCAN_DEADLINE))
+    )
+    workers.start()
+    failures = []
+    latencies = []
+    try:
+        cpu_before = cpu_seconds()
+        began = time.monotonic()
+        threads = [
+            threading.Thread(
+                target=timed_scans, args=(workers, f"tenant-{index % tenants}", per_client, failures, latencies)
+            )
+            for index in range(REUSE_CLIENTS)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        elapsed = time.monotonic() - began
+    finally:
+        workers.close()
+    cpu = cpu_seconds() - cpu_before
+    results = REUSE_CLIENTS * per_client
+    return {
+        "failures": failures,
+        "seconds": round(elapsed, 2),
+        "results_per_second": round(results / elapsed, 1),
+        "cpu_ms_per_result": round(cpu * 1000 / results, 2),
+        "cores_busy": round(cpu / elapsed, 2),
+        "p99_ms": percentile(latencies, 99),
+    }
+
+
+@bench
+@pytest.mark.skipif(sys.platform != "linux", reason="seccomp filters install only on Linux")
+def test_time_filtered_tenant_reuse(monkeypatch):
+    per_client = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_RESULTS", 100, 1, MAX_RESULTS // MAX_CLIENTS)
+    rounds = bounded_setting("AGENT_BAILIFF_SCAN_START_BENCH_ROUNDS", 3, 1, MAX_ROUNDS)
+    label = label_setting()
+    recorded_host = host()
+    measured = {arm: [] for arm in REUSE_ARMS}
+    for _ in range(rounds):
+        for arm, (cap, tenants) in REUSE_ARMS.items():
+            monkeypatch.setattr(scan_workers, "REUSE_RESULTS", cap)
+            measured[arm].append(reuse_round(tenants, per_client))
+    recorded_host["load_average_at_end"] = [round(value, 2) for value in os.getloadavg()]
+    arms = {
+        arm: arm_summary(rounds_measured)
+        | {"median_p99_ms": round(statistics.median(m["p99_ms"] for m in rounds_measured), 1)}
+        for arm, rounds_measured in measured.items()
+    }
+    one, sixteen = arms["single_use_one_tenant"], arms["single_use_sixteen_tenants"]
+    one_tenant_cpu = round(arms["one_tenant"]["median_cpu_ms_per_result"] / one["median_cpu_ms_per_result"], 3)
+    sixteen_cpu = round(arms["sixteen_tenants"]["median_cpu_ms_per_result"] / sixteen["median_cpu_ms_per_result"], 3)
+    sixteen_p99 = round(arms["sixteen_tenants"]["median_p99_ms"] / sixteen["median_p99_ms"], 3)
+    report = {
+        "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "label": label,
+        "host": recorded_host,
+        "measured": "a confined ScanWorkers pool of response_workers workers forked from the zygote per arm, rounds "
+        "interleaved: single use (result cap 1) and reuse, each with every client on one tenant and with the clients "
+        "spread over sixteen tenants; each reuse arm is compared with the single-use arm of the same tenant count, "
+        "since one tenant has at most as many scans in flight as its failure budget; each client thread scans one "
+        "small result after another; cpu is this process plus every reaped worker, intermediate and zygote, from "
+        "the first result to after close; p99 is the 99th percentile of per-result latency in a round",
+        "response_workers": DEFAULT_RESPONSE_WORKERS,
+        "clients": REUSE_CLIENTS,
+        "reuse_results": scan_workers.REUSE_RESULTS,
+        "reuse_age_seconds": scan_workers.REUSE_AGE,
+        "results_per_round": REUSE_CLIENTS * per_client,
+        "arms": arms,
+        "one_tenant_to_single_use_cpu_ratio": one_tenant_cpu,
+        "sixteen_tenants_to_single_use_cpu_ratio": sixteen_cpu,
+        "sixteen_tenants_to_single_use_p99_ratio": sixteen_p99,
+        "max_one_tenant_cpu_ratio": MAX_ONE_TENANT_CPU_RATIO,
+        "max_sixteen_tenants_cpu_ratio": MAX_SIXTEEN_TENANT_CPU_RATIO,
+        "max_sixteen_tenants_p99_ratio": MAX_SIXTEEN_TENANT_P99_RATIO,
+    }
+    BENCHMARKS.mkdir(exist_ok=True)
+    path = BENCHMARKS / f"scan-worker-tenant-reuse-{label}-{datetime.now(UTC):%Y-%m-%d}.local.json"
+    path.write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report))
+    assert [arms[arm]["failures"] for arm in REUSE_ARMS] == [0, 0, 0, 0]
+    assert one_tenant_cpu <= MAX_ONE_TENANT_CPU_RATIO
+    assert sixteen_cpu <= MAX_SIXTEEN_TENANT_CPU_RATIO
+    assert sixteen_p99 <= MAX_SIXTEEN_TENANT_P99_RATIO
