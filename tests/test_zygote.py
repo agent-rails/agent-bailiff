@@ -48,7 +48,6 @@ LATE_REPLY = (
 STATS = {
     "evicted_bound",
     "failure_rotations",
-    "fork_failures",
     "forks",
     "forks_refused_past_limit",
     "fork_lock_wait_p99_ms",
@@ -60,6 +59,7 @@ STATS = {
     "retire_p99_ms",
     "retired_at_cap",
     "retired_for_spares",
+    "start_failures",
     "retired_on_echo_or_unreadable",
     "reuse_hit_rate",
     "reused_scans",

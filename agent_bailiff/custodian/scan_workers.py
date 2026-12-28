@@ -387,6 +387,8 @@ class IdleWorkers:
         self._bound: OrderedDict[ScanWorker, None] = OrderedDict()
 
     def put_fresh(self, slot: ScanWorker | None) -> None:
+        if slot is not None and slot.tenant is not None:
+            raise RuntimeError("a scan worker bound to a tenant cannot go back as fresh")
         self._fresh.append(slot)
 
     def put_bound(self, worker: ScanWorker) -> None:
@@ -475,7 +477,7 @@ class ScanWorkers:
         self._reused = 0
         self._retired_at_cap = 0
         self._retired_on_echo_or_unreadable = 0
-        self._fork_failures = 0
+        self._start_failures = 0
         self._stats_due = time.monotonic() + STATS_LOG_INTERVAL
         self._overloaded = 0
         self._idle_waits: deque[float] = deque(maxlen=WAIT_SAMPLES)
@@ -528,7 +530,7 @@ class ScanWorkers:
         finally:
             with self._lock:
                 stats = self._stats()
-            logger.info("scan worker stats: %s", json.dumps(stats, sort_keys=True))
+            logger.info("scan worker stats: %s", json.dumps(stats | self._launcher.stats(), sort_keys=True))
 
     def _log_stats_if_due(self) -> None:
         with self._lock:
@@ -537,12 +539,12 @@ class ScanWorkers:
                 return
             self._stats_due = now + STATS_LOG_INTERVAL
             stats = self._stats()
-        logger.info("scan worker stats: %s", json.dumps(stats, sort_keys=True))
+        logger.info("scan worker stats: %s", json.dumps(stats | self._launcher.stats(), sort_keys=True))
 
     def _stats(self) -> dict[str, int | float]:
-        stats: dict[str, int | float] = {
+        return {
             "evicted_bound": self._evicted,
-            "fork_failures": self._fork_failures,
+            "start_failures": self._start_failures,
             "idle_wait_p99_ms": p99_ms(self._idle_waits),
             "idle_wait_samples": len(self._idle_waits),
             "on_demand_starts": self._on_demand,
@@ -555,7 +557,6 @@ class ScanWorkers:
             "reused_scans": self._reused,
             "scans": self._scans,
         }
-        return stats | self._launcher.stats()
 
     def _scanned(self, result: bytes, wanted: Callable[[bytes], bool], tenant: str) -> tuple[bytes, bytes | None]:
         deadline = time.monotonic() + self._deadline
@@ -622,7 +623,9 @@ class ScanWorkers:
                 if not (clean and self._kept(worker)):
                     self._dismiss(worker)
         finally:
-            if not used:
+            if not used and slot is not None and slot.tenant is not None:
+                self._dismiss(slot)
+            elif not used:
                 self._give_back(slot)
 
     def _count_retired_on_content(self) -> None:
@@ -641,7 +644,7 @@ class ScanWorkers:
             self._idle.put_bound(worker)
             self._changed.notify_all()
             spare = None
-            if self._idle.ready() + self._replacing < self._count // 2:
+            if not self._replace_failures and self._idle.ready() + self._replacing < self._count // 2:
                 spare = self._idle.take_least_recent(sparing=worker.tenant)
             if spare is not None:
                 self._retired_for_spares += 1
@@ -662,7 +665,10 @@ class ScanWorkers:
                 return slot
             try:
                 with self._lock:
-                    current = slot.generation >= self._rotated and not slot.expired(time.monotonic())
+                    stale = slot.generation < self._rotated
+                    aged = not stale and slot.expired(time.monotonic())
+                    self._retired_at_cap += aged
+                current = not (stale or aged)
                 if current and slot.reusable():
                     return slot
                 ended = None if not current else slot.exit()
@@ -798,7 +804,7 @@ class ScanWorkers:
             return self._launched(deadline)
         except ScanWorkerFailed:
             with self._lock:
-                self._fork_failures += not self._closed
+                self._start_failures += not self._closed
             raise
 
     def _launched(self, deadline: float) -> ScanWorker:

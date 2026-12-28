@@ -239,10 +239,10 @@ def test_closing_spawned_workers_logs_their_stats(stubbed, caplog):
     with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
         workers.close()
     assert (
-        'scan worker stats: {"evicted_bound": 0, "fork_failures": 0, "idle_wait_p99_ms": 0.0, '
+        'scan worker stats: {"evicted_bound": 0, "idle_wait_p99_ms": 0.0, '
         '"idle_wait_samples": 0, "on_demand_starts": 0, "overloaded_scans": 0, "retire_p99_ms": 0.0, '
         '"retired_at_cap": 0, "retired_for_spares": 0, "retired_on_echo_or_unreadable": 0, '
-        '"reuse_hit_rate": 0.0, "reused_scans": 0, "scans": 0}'
+        '"reuse_hit_rate": 0.0, "reused_scans": 0, "scans": 0, "start_failures": 0}'
     ) in caplog.messages
 
 
@@ -1342,6 +1342,36 @@ def test_a_bound_worker_past_its_age_is_retired_and_replaced_off_the_scan_path(s
     assert bound(workers) == [(TENANT, 1)]
     assert started(runs) == 2
     assert workers._on_demand == 0
+    assert workers._retired_at_cap == 1
+
+
+def test_an_error_before_a_bound_worker_is_used_retires_it_instead_of_returning_it_as_fresh(stubbed, runs, monkeypatch):
+    workers = stubbed()
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    calls = []
+    reusable = ScanWorker.reusable
+
+    def refuse_second(self):
+        calls.append(self)
+        if len(calls) == 2:
+            raise OSError("refused")
+        return reusable(self)
+
+    monkeypatch.setattr(ScanWorker, "reusable", refuse_second)
+    with pytest.raises(OSError, match="^refused$"):
+        workers.strings(SMALL, TENANT)
+    monkeypatch.undo()
+    assert bound(workers) == [(None, 0)]
+    assert gone(runs, 0)
+    assert workers.strings(SMALL, "tenant-b") == b"a\0b"
+
+
+def test_a_bound_worker_cannot_go_back_as_fresh(stubbed):
+    workers = stubbed()
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    (worker,) = settled(workers)
+    with pytest.raises(RuntimeError, match="^a scan worker bound to a tenant cannot go back as fresh$"):
+        IdleWorkers().put_fresh(worker)
 
 
 def test_an_unreadable_result_retires_a_worker_that_could_still_be_reused(stubbed, runs):
@@ -1425,6 +1455,18 @@ def test_spares_running_low_retire_the_least_recently_used_bound_worker_of_anoth
     assert workers._evicted == 0
 
 
+def test_spares_running_low_retire_no_bound_worker_while_replacements_fail(stubbed, runs):
+    workers = stubbed("serve", "serve", "serve", "serve", "exits_before_ready", count=4)
+    for tenant in ("tenant-a", "tenant-b", "tenant-c"):
+        assert workers.strings(SMALL, tenant) == b"a\0b"
+    settled(workers)
+    assert workers._replace_failures == 1
+    assert workers.strings(SMALL, "tenant-c") == b"a\0b"
+    assert sorted(bound(workers), key=repr) == sorted([(None, 0), ("tenant-b", 1), ("tenant-c", 2)], key=repr)
+    assert workers._retired_for_spares == 1
+    assert not gone(runs, 1)
+
+
 def test_a_result_waits_for_a_pending_replacement_before_evicting_a_bound_worker(stubbed):
     workers = stubbed("serve", "serve", "late_ready", count=2)
     assert workers.strings(SMALL, "tenant-a") == b"a\0b"
@@ -1464,6 +1506,22 @@ def test_scan_worker_stats_are_logged_while_running_with_the_reuse_hit_rate(monk
     assert stats_lines(caplog)[-1]["scans"] == 3
 
 
+def test_launcher_stats_are_read_without_holding_the_pool_lock(monkeypatch, stubbed):
+    monkeypatch.setattr(scan_workers, "STATS_LOG_INTERVAL", 0.0)
+    workers = stubbed()
+    held = []
+    stats = SpawnLauncher.stats
+
+    def recorded(self):
+        held.append(workers._lock.locked())
+        return stats(self)
+
+    monkeypatch.setattr(SpawnLauncher, "stats", recorded)
+    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    workers.close()
+    assert held == [False, False]
+
+
 def test_scan_worker_stats_are_not_logged_before_the_interval_passes(monkeypatch, stubbed, caplog):
     monkeypatch.setattr(scan_workers, "STATS_LOG_INTERVAL", 3600.0)
     workers = stubbed()
@@ -1497,7 +1555,7 @@ def test_scan_worker_stats_count_workers_that_failed_to_start(single_use, stubbe
     with caplog.at_level(logging.INFO, logger="agent_bailiff.custodian.scan_workers"):
         workers.close()
     (line,) = stats_lines(caplog)
-    assert line["fork_failures"] == 1
+    assert line["start_failures"] == 1
 
 
 def test_scan_worker_stats_count_workers_retired_on_an_echo_or_an_unreadable_result(stubbed, caplog):
