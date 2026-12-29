@@ -428,10 +428,12 @@ class ZygoteLauncher:
             self._current = None
         zygote.kill()
         self._zygote_pids.discard(zygote.process.pid)
-        self._sweep()
-        self._troubles += 1
-        self._stable_forks = 0
-        self._request_build(after_death=True)
+        try:
+            self._sweep()
+        finally:
+            self._troubles += 1
+            self._stable_forks = 0
+            self._request_build(after_death=True)
 
     def _request_build(self, after_death: bool = False) -> bool:
         if self._closed:

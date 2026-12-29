@@ -441,6 +441,29 @@ def test_swap_sweep_emfile_still_notifies_rotates_and_closes_the_old_zygote(laun
     assert ended(launched(launcher)) == 0
 
 
+def test_bury_sweep_emfile_still_counts_the_death_and_requests_a_build(launchers, no_child_left, monkeypatch):
+    launcher = launchers()
+    os.kill(zygote_pid(launcher), signal.SIGKILL)
+    listed = zygote.custodian_children
+    refusals = []
+
+    def children():
+        if not refusals:
+            refusals.append(None)
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return listed()
+
+    monkeypatch.setattr(zygote, "custodian_children", children)
+    with pytest.raises(ScanWorkerFailed, match="^scan sweep could not list the custodian's children"):
+        launched(launcher)
+    monkeypatch.undo()
+    assert launcher._troubles == 1
+    assert launcher._stable_forks == 0
+    eventually(lambda: current(launcher) is not None)
+    assert current(launcher).generation == 1
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+
+
 def test_a_waiter_on_the_swap_returns_the_zygote_set_without_a_notify(launchers, monkeypatch):
     launcher = launchers()
     kept = current(launcher)
