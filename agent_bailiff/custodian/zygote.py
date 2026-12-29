@@ -255,6 +255,7 @@ class ZygoteLauncher:
         self._forks = 0
         self._refused_past_limit = 0
         self._sweeps = 0
+        self._sweeps_failed = 0
         self._strays = 0
         self._sweep_max = 0.0
         self._zygote_starts = 0
@@ -326,6 +327,7 @@ class ZygoteLauncher:
                 "fork_lock_wait_p99_ms": p99_ms(self._waits),
                 "fork_lock_wait_samples": len(self._waits),
                 "sweeps": self._sweeps,
+                "sweeps_failed": self._sweeps_failed,
                 "strays_reaped": self._strays,
                 "sweep_max_ms": round(self._sweep_max * 1000, 3),
             }
@@ -557,6 +559,7 @@ class ZygoteLauncher:
             try:
                 children = custodian_children()
             except OSError as error:
+                self._sweeps_failed += 1
                 raise ScanWorkerFailed(
                     f"scan sweep could not list the custodian's children: {error.strerror}"
                 ) from error
@@ -575,6 +578,7 @@ class ZygoteLauncher:
             logger.warning("stray child %d of the custodian vanished before it could be reaped", pid)
             return
         except OSError as error:
+            self._sweeps_failed += 1
             raise ScanWorkerFailed(f"scan sweep could not open stray child {pid}: {error.strerror}") from error
         try:
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)

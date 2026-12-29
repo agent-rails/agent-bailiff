@@ -67,6 +67,7 @@ STATS = {
     "strays_reaped",
     "sweep_max_ms",
     "sweeps",
+    "sweeps_failed",
     "zygote_starts",
 }
 
@@ -400,6 +401,7 @@ def test_sweep_emfile_raises_scan_worker_failed_and_the_next_sweep_reaps(
             with pytest.raises(ScanWorkerFailed, match=message):
                 launcher._sweep()
     assert launcher.stats()["strays_reaped"] == 0
+    assert launcher.stats()["sweeps_failed"] == 1
     assert parent_and_state(stray)[0] == os.getpid()
     with launcher._fork_lock:
         launcher._sweep()
