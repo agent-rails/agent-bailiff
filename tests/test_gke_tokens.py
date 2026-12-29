@@ -14,6 +14,7 @@ import fetch_tokens  # noqa: E402
 import mint_tokens as minter  # noqa: E402
 
 SECRET = "projects/demo/secrets/bailiff-tokens"
+NOW = 1_700_000_000
 ENVIRON = {
     "BAILIFF_CLUSTER_HOST": "gke-abc-123.europe-west1.gke.goog",
     "BAILIFF_NAMESPACE": "bailiff-system",
@@ -224,20 +225,21 @@ def test_the_fetcher_leaves_unchanged_tokens_alone(token_dir):
     assert os.stat(token_dir["effector"]).st_ino == inode
 
 
-def test_the_fetcher_replaces_a_token_with_a_new_file(token_dir):
-    audit = account_token("effector-audit")
-    fetch(token_dir, secret(audit=audit))
-    newer = account_token("effector", issued=int(time.time()) + 1)
+def test_the_fetcher_replaces_a_token_with_a_new_file(token_dir, monkeypatch):
+    monkeypatch.setattr(fetch_tokens.time, "time", lambda: NOW)
+    audit = account_token("effector-audit", issued=NOW)
+    fetch(token_dir, secret(effector=account_token("effector", issued=NOW), audit=audit))
+    newer = account_token("effector", issued=NOW + 1)
     assert fetch(token_dir, secret(effector=newer, audit=audit)) == ["effector"]
     assert token_dir["effector"].read_text() == newer
 
 
-def test_the_fetcher_never_replaces_a_token_with_an_older_one(token_dir):
-    now = int(time.time())
-    newer = account_token("effector", issued=now)
-    audit = account_token("effector-audit", issued=now)
+def test_the_fetcher_never_replaces_a_token_with_an_older_one(token_dir, monkeypatch):
+    monkeypatch.setattr(fetch_tokens.time, "time", lambda: NOW)
+    newer = account_token("effector", issued=NOW)
+    audit = account_token("effector-audit", issued=NOW)
     fetch(token_dir, secret(effector=newer, audit=audit))
-    older = account_token("effector", issued=now - 30)
+    older = account_token("effector", issued=NOW - 30)
     assert fetch(token_dir, secret(effector=older, audit=audit)) == []
     assert token_dir["effector"].read_text() == newer
 
