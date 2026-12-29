@@ -1001,6 +1001,27 @@ def test_a_grpc_stop_that_raises_is_attached_to_the_start_error(monkeypatch):
     assert any("stop failed" in note for note in caught.value.__notes__)
 
 
+def test_an_interrupted_accept_join_keeps_the_lock_and_a_second_close_finishes(workdir, private_dir, monkeypatch):
+    server = new_server(workdir, private_dir)
+    server.start()
+    original = threading.Thread.join
+    interrupted = []
+
+    def join(self, timeout=None):
+        if self.name == "ext-mcp-accept" and not interrupted:
+            interrupted.append(self)
+            raise KeyboardInterrupt("interrupted join")
+        original(self, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", join)
+    with pytest.raises(KeyboardInterrupt):
+        server.close()
+    assert server._accepting is not None and server._lock_fd is not None
+    server.close()
+    assert accept_threads() == []
+    assert server._accepting is None and server._lock_fd is None
+
+
 @pytest.mark.parametrize("refused", [0, 1], ids=["first_pump", "second_pump"])
 def test_relay_thread_start_failure_closes_connection(running, workdir, monkeypatch, caplog, refused):
     caplog.set_level(logging.WARNING)

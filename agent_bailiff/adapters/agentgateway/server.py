@@ -213,7 +213,8 @@ class ProcessorServer:
                 step()
             except BaseException as exc:
                 errors.append(exc)
-        for step in (self._stop_grpc, self._close_lock):
+        final_steps = (self._stop_grpc, self._close_lock) if self._accepting is None else (self._stop_grpc,)
+        for step in final_steps:
             try:
                 step()
             except BaseException as exc:
@@ -224,9 +225,9 @@ class ProcessorServer:
             raise errors[0]
 
     def _join_accepting(self) -> None:
-        accepting, self._accepting = self._accepting, None
-        if accepting is not None and accepting.ident is not None:
-            accepting.join()
+        if self._accepting is not None and self._accepting.ident is not None:
+            self._accepting.join()
+        self._accepting = None
 
     def _close_listener(self) -> None:
         listener, self._listener = self._listener, None
