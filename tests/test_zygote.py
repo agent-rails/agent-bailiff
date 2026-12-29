@@ -633,6 +633,27 @@ def test_pipe_oserror_raises_scan_worker_failed(launchers, monkeypatch, failing)
     assert launcher.stats()["forks"] == 0
 
 
+@pytest.mark.parametrize("failing", [0, 1], ids=["first-stream", "second-stream"])
+def test_fdopen_oserror_closes_every_pipe_end(launchers, monkeypatch, failing):
+    launcher = launchers()
+    descriptors = set(os.listdir("/proc/self/fd"))
+    opened = os.fdopen
+    calls = []
+
+    def fdopen(*args, **kwargs):
+        calls.append(None)
+        if len(calls) - 1 == failing:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        return opened(*args, **kwargs)
+
+    monkeypatch.setattr(zygote.os, "fdopen", fdopen)
+    with pytest.raises(ScanWorkerFailed, match="^scan worker pipes could not be made: Bad file descriptor$"):
+        launched(launcher)
+    monkeypatch.undo()
+    assert set(os.listdir("/proc/self/fd")) == descriptors
+    assert launcher.stats()["forks"] == 0
+
+
 def test_slow_zygote_short_caller_deadline_keeps_zygote(launchers):
     launcher = launchers("slow_reply")
     kept = current(launcher)

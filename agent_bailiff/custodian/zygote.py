@@ -605,10 +605,19 @@ def _worker_pipes() -> tuple[tuple[int, int], tuple[IO[bytes], IO[bytes]]]:
         os.close(request_read)
         os.close(request_write)
         raise ScanWorkerFailed(f"scan worker pipes could not be made: {error.strerror}") from error
-    return (request_read, reply_write), (
-        os.fdopen(request_write, "wb", buffering=0),
-        os.fdopen(reply_read, "rb", buffering=0),
-    )
+    request_stream: IO[bytes] | None = None
+    try:
+        request_stream = os.fdopen(request_write, "wb", buffering=0)
+        reply_stream = os.fdopen(reply_read, "rb", buffering=0)
+    except OSError as error:
+        if request_stream is None:
+            os.close(request_write)
+        else:
+            request_stream.close()
+        for descriptor in (request_read, reply_read, reply_write):
+            os.close(descriptor)
+        raise ScanWorkerFailed(f"scan worker pipes could not be made: {error.strerror}") from error
+    return (request_read, reply_write), (request_stream, reply_stream)
 
 
 def _unrotated(generation: int) -> None:
