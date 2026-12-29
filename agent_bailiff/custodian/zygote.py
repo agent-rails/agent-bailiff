@@ -385,7 +385,7 @@ class ZygoteLauncher:
             if self._closed:
                 raise ScanWorkerFailed("scan workers are closed")
             self._request_build(after_death=True)
-            if not self._swapped.wait(max(0.0, deadline - time.monotonic())):
+            if not self._swapped.wait(max(0.0, deadline - time.monotonic())) and self._current is None:
                 raise ScanOverloaded("no scan zygote was running before the deadline")
         return self._current
 
@@ -469,8 +469,11 @@ class ZygoteLauncher:
                     if not closed:
                         self._generation = generation
                         old, self._current = self._current, zygote
-                        self._sweep()
                         self._swapped.notify_all()
+                        try:
+                            self._sweep()
+                        except ScanWorkerFailed as error:
+                            logger.warning("%s", error)
                 if closed:
                     zygote.close()
                     self._forget(zygote.process.pid)

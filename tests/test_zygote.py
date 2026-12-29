@@ -409,6 +409,57 @@ def test_sweep_emfile_raises_scan_worker_failed_and_the_next_sweep_reaps(
     assert child_pids() - no_child_left == {zygote_pid(launcher)}
 
 
+def emfile_in_builder(launcher, monkeypatch):
+    listed = zygote.custodian_children
+
+    def children():
+        if threading.current_thread() is launcher._building:
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return listed()
+
+    monkeypatch.setattr(zygote, "custodian_children", children)
+
+
+def test_swap_sweep_emfile_still_notifies_rotates_and_closes_the_old_zygote(launchers, no_child_left, monkeypatch):
+    launcher = launchers()
+    rotations = []
+    launcher._on_rotated = rotations.append
+    old = current(launcher)
+    descriptors = len(os.listdir("/proc/self/fd"))
+    emfile_in_builder(launcher, monkeypatch)
+    launcher.failed(0)
+    eventually(lambda: building(launcher) is None)
+    monkeypatch.undo()
+    assert rotations == [1]
+    assert current(launcher) is not old
+    assert current(launcher).generation == 1
+    assert old.process.returncode is not None
+    assert old.pidfd == -1
+    assert old.process.pid not in launcher._zygote_pids
+    assert len(os.listdir("/proc/self/fd")) == descriptors
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+    assert ended(launched(launcher)) == 0
+
+
+def test_a_waiter_on_the_swap_returns_the_zygote_set_without_a_notify(launchers, monkeypatch):
+    launcher = launchers()
+    kept = current(launcher)
+    monkeypatch.setattr(launcher, "_request_build", lambda after_death=False: True)
+
+    def swap_without_notify():
+        time.sleep(0.1)
+        with launcher._fork_lock:
+            launcher._current = kept
+
+    with launcher._fork_lock:
+        launcher._current = None
+    swapper = threading.Thread(target=swap_without_notify)
+    swapper.start()
+    with launcher._fork_lock:
+        assert launcher._current_zygote(time.monotonic() + 0.3) is kept
+    swapper.join()
+
+
 def test_sweep_zero_zombies_after_intermediate_sigkill(launchers, no_child_left):
     launcher = launchers("kill_intermediate=1")
     kept = zygote_pid(launcher)
