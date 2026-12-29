@@ -39,6 +39,7 @@ DEFAULT_MAX_CONCURRENT_RPCS = 256
 RESPONSE_MAX_CONCURRENT_RPCS = 16
 RESPONSE_GRPC_THREADS = 2 * RESPONSE_MAX_CONCURRENT_RPCS
 ACCEPT_POLL_SECONDS = 0.2
+GRPC_ABORT_STOP_SECONDS = 2.0
 SCAN_WAIT_POLL_SECONDS = 0.1
 SHED_LOG_INTERVAL_SECONDS = 10.0
 SHED_LOG_TENANTS = 5
@@ -469,8 +470,11 @@ def _grpc_server(
     server.add_insecure_port(f"unix:{path}")
     try:
         server.start()
-    except BaseException:
-        server.stop(None).wait()
+    except BaseException as exc:
+        try:
+            server.stop(0).wait(GRPC_ABORT_STOP_SECONDS)
+        except BaseException as stop_error:
+            exc.add_note(f"stopping the gRPC server after the failed start also failed: {stop_error!r}")
         raise
     return server
 

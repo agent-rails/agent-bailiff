@@ -6,6 +6,8 @@ import random
 import shutil
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -933,8 +935,70 @@ def test_a_grpc_server_that_fails_to_start_is_stopped(workdir, private_dir, monk
     server = new_server(workdir, private_dir)
     with pytest.raises(RuntimeError, match="grpc start failed"):
         server.start()
-    assert made == [[None]]
+    assert made == [[0]]
     assert server._lock_fd is None
+
+
+SERVE_THREAD_REFUSED = """
+import pathlib, sys, tempfile, threading
+import grpc._server as grpc_server
+from agent_bailiff.adapters.agentgateway import server as processor_server
+
+original = threading.Thread.start
+
+
+def start(self):
+    if getattr(self, "_target", None) is grpc_server._serve:
+        raise RuntimeError("serve thread refused")
+    original(self)
+
+
+threading.Thread.start = start
+path = pathlib.Path(tempfile.mkdtemp(prefix="bg-", dir="/tmp")) / "grpc.sock"
+try:
+    processor_server._grpc_server({}, path, 2, 2)
+except RuntimeError as exc:
+    print(exc)
+    sys.exit(0)
+sys.exit(3)
+"""
+
+
+def test_a_grpc_server_whose_serve_thread_cannot_start_fails_start_without_hanging():
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", SERVE_THREAD_REFUSED],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("starting a gRPC server whose serve thread cannot start hung")
+    assert (result.returncode, result.stdout.strip()) == (0, "serve thread refused"), result.stderr
+
+
+def test_a_grpc_stop_that_raises_is_attached_to_the_start_error(monkeypatch):
+    real = grpc.server
+
+    def fake(*args, **kwargs):
+        server = real(*args, **kwargs)
+
+        def refuse_start():
+            raise RuntimeError("grpc start failed")
+
+        def refuse_stop(grace):
+            raise ValueError("stop failed")
+
+        server.start = refuse_start
+        server.stop = refuse_stop
+        return server
+
+    monkeypatch.setattr(grpc, "server", fake)
+    with pytest.raises(RuntimeError, match="grpc start failed") as caught:
+        server_module._grpc_server({}, Path(tempfile.mkdtemp(prefix="bg-", dir="/tmp")) / "g.sock", 2, 2)
+    assert any("stop failed" in note for note in caught.value.__notes__)
 
 
 @pytest.mark.parametrize("refused", [0, 1], ids=["first_pump", "second_pump"])
