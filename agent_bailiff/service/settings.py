@@ -40,7 +40,7 @@ CUSTODIAN_KEYS = frozenset(
     {"name", "key", "decider", "decide_keys", "max_proof_age", "max_clearance_lifetime", "skew_seconds"}
     | {"rate_limit", "rate_window", "issuers", "bindings", "kek", "credentials", "claims", "ledger", "routes"}
     | {"docket", "gateway", "inflight_ttl", "inflight_max", "inflight_max_bytes", "inflight_per_tenant"}
-    | {"response_socket", "response_workers", "scope_v1_cutoff"}
+    | {"response_socket", "response_workers", "scan_workers_unconfined", "scope_v1_cutoff"}
 )
 DOCKET_KEYS = frozenset(
     {
@@ -114,6 +114,12 @@ class Section:
         value = self._document[name]
         if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
             raise ConfigError(f"{self._label}.{name} must be an integer between {minimum} and {maximum}")
+        return value
+
+    def boolean(self, name: str) -> bool:
+        value = self._document[name]
+        if not isinstance(value, bool):
+            raise ConfigError(f"{self._label}.{name} must be true or false")
         return value
 
     def os_id(self, name: str) -> int:
@@ -194,6 +200,7 @@ class CustodianSettings:
     inflight_per_tenant: int
     response_socket: Path
     response_workers: int
+    scan_workers_unconfined: bool
     issuers: Issuers
     bindings: Path
     kek: Path
@@ -409,6 +416,7 @@ def parse_custodian(document: object) -> CustodianSettings:
         inflight_per_tenant=config.integer("inflight_per_tenant", 1),
         response_socket=response_socket,
         response_workers=config.integer("response_workers", 1, MAX_RESPONSE_WORKERS),
+        scan_workers_unconfined=config.boolean("scan_workers_unconfined"),
         issuers=_issuers(config),
         bindings=config.path("bindings"),
         kek=config.path("kek"),

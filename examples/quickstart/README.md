@@ -413,7 +413,7 @@ Every service has a memory and process limit (`mem_limit`, `pids_limit`), with s
 | custodian | 768 MiB | 128 |
 | every other service | 256 MiB | 128 |
 
-The custodian's limit is set by its scan workers, not by the load run: it runs four by default, each capped at 256 MiB of address space, and the worst 2 MiB result measured peaked at 111 MiB in one worker, so four such results at once need about 444 MiB beside the custodian itself. Raising `response_workers` needs a matching raise here.
+The custodian's limit is set by its scan workers, not by the load run: it scans at most four results at once by default, each worker capped at 256 MiB of address space, and the worst 2 MiB result measured peaked at 111 MiB in one worker, so four such results at once need about 444 MiB beside the custodian itself. Four more idle spare workers add about 11 MiB RSS each (forked from the zygote on an arm64 container, RSS not PSS, not measured under load). Raising `response_workers` needs a matching raise here.
 
 A runaway or forking process stops at its own container's limit instead of starving the host. There are no CPU limits, so one busy service can still slow the others.
 

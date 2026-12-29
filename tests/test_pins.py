@@ -527,9 +527,14 @@ def test_every_ci_job_installs_from_the_hash_lock_and_the_smoke_job_only_adds_uv
         "install-smoke",
         "release-build",
         "quickstart-integration",
+        "scan-filter",
         "live-run-image",
     }
     assert jobs.pop("lock-exports") == [f"- uses: {SETUP_UV} # v10.4.2"]
+    assert jobs.pop("scan-filter") == [
+        '"python -m pip install --require-hashes --only-binary=:all: --target \\"$RUNNER_TEMP/pytest\\"'
+        ' -r requirements-ci.txt"'
+    ]
     assert jobs.pop("install-smoke") == [
         f"- uses: {SETUP_UV} # v10.4.2",
         '"python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt"',
@@ -961,12 +966,58 @@ jobs:
         env:
           AGENT_BAILIFF_TEST_QUICKSTART: "1"
           AGENT_BAILIFF_TEST_QUICKSTART_LOAD: "1"
-      - run: cat benchmarks/quickstart-*.json
+      - if: always()
+        run: cat benchmarks/quickstart-*.json
       - run: "! grep -q skipped \"$RUNNER_TEMP/pytest.out\""
       - if: always()
         run: docker compose --profile "*" down --volumes --remove-orphans
         env:
           UPSTREAM: gitea
+
+  scan-filter:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: "python -m pip install --require-hashes --only-binary=:all: --target \"$RUNNER_TEMP/pytest\""""
+    r""" -r requirements-ci.txt"
+      - run: docker build --target quickstart --file examples/quickstart/Dockerfile --tag bailiff-quickstart .
+      - run: >-
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp
+          --volume "$PWD/tests:/app/tests:ro" --volume "$RUNNER_TEMP/pytest:/opt/pytest:ro" bailiff-quickstart
+          -c "import platform, sys; print(platform.machine()); sys.path.append('/opt/pytest'); import pytest;
+          sys.exit(pytest.main(sys.argv[1:]))"
+          -q -rs -p no:cacheprovider tests/test_scan_filter.py tests/test_scan_worker.py tests/test_scan_workers.py
+          tests/test_scan_zygote.py tests/test_zygote.py tests/test_single_reaper.py
+          | tee "$RUNNER_TEMP/pytest.out"
+      - run: >-
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp
+          --pids-limit 24 --env AGENT_BAILIFF_TEST_PIDS_LIMIT=24
+          --volume "$PWD/tests:/app/tests:ro" --volume "$RUNNER_TEMP/pytest:/opt/pytest:ro" bailiff-quickstart
+          -c "import sys; sys.path.append('/opt/pytest'); import pytest; sys.exit(pytest.main(sys.argv[1:]))"
+          -q -rs -p no:cacheprovider tests/test_zygote.py -k pids_limit_24
+          | tee --append "$RUNNER_TEMP/pytest.out"
+      - run: >-
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp
+          --tmpfs /app/benchmarks --env AGENT_BAILIFF_TEST_SCAN_START_BENCH=1
+          --env AGENT_BAILIFF_SCAN_START_BENCH_LABEL=quickstart
+          --volume "$PWD/tests:/app/tests:ro" --volume "$RUNNER_TEMP/pytest:/opt/pytest:ro" bailiff-quickstart
+          -c "import sys; sys.path.append('/opt/pytest'); import pytest; sys.exit(pytest.main(sys.argv[1:]))"
+          -q -s -rs -p no:cacheprovider tests/test_scan_worker_start_bench.py
+          | tee --append "$RUNNER_TEMP/pytest.out"
+      - run: "! grep -q skipped \"$RUNNER_TEMP/pytest.out\""
 
   live-run-image:
     runs-on: ubuntu-latest

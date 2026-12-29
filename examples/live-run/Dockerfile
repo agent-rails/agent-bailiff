@@ -1,4 +1,4 @@
-FROM node:26.15.0-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS claude
+FROM node:26.15.1-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS claude
 
 WORKDIR /opt/claude
 COPY examples/live-run/package.json examples/live-run/package-lock.json ./
@@ -38,6 +38,7 @@ RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation . \
     && rm -rf /app/agent_bailiff /app/agent_bailiff.egg-info /app/build /usr/local/lib/python3.13/ensurepip
 COPY examples/live-run/run.py examples/live-run/kubernetes.py examples/live-run/kubectl_guard.py \
     examples/live-run/shim.py examples/live-run/upstream.py examples/live-run/entrypoint.sh /app/examples/live-run/
+RUN python -m compileall -q -j0 --invalidation-mode unchecked-hash /usr/local/lib/python3.13 /app
 RUN claude --version && kubectl version --client && setpriv --version \
     && "/opt/agent-bailiff/agentgateway/v1.8.1/agentgateway-linux-${TARGETARCH}" --version
 ENTRYPOINT ["/app/examples/live-run/entrypoint.sh"]

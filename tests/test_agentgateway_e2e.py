@@ -401,7 +401,7 @@ def build_stack(resources, binary, workdir, private, state, make_decider, make_c
         with contextlib.closing(store):
             for credential_id, target, secret in stack_options["credentials"]:
                 store.put(TENANT, credential_id, target, secret)
-    scan_workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS, start_deadline=UNHURRIED_START)
+    scan_workers = ScanWorkers(DEFAULT_RESPONSE_WORKERS, start_deadline=UNHURRIED_START, confined=False)
     scan_workers.start()
     resources.callback(scan_workers.close)
     custodian = make_custodian(
