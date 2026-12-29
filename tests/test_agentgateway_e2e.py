@@ -541,9 +541,11 @@ def test_an_echoed_credential_is_redacted_before_the_agent_sees_it(stack, workdi
     assert base64.b64encode(DEPLOY_SECRET).decode() not in json.dumps(body)
     entries = docket_entries(workdir)
     [release] = [entry for entry in entries if entry.hop == "custodian" and entry.decision == "release"]
-    alert, trip_alert = [entry for entry in entries if entry.decision == "alert"]
-    assert (alert.reason, alert.parent_entry, alert.op_id) == ("credential_echo", release.entry_id, release.op_id)
-    assert (trip_alert.reason, trip_alert.parent_entry) == ("echo_breaker_tripped", alert.entry_id)
+    alerts = [entry for entry in entries if entry.decision == "alert"]
+    [alert] = [entry for entry in alerts if entry.reason == "credential_echo"]
+    [trip_alert] = [entry for entry in alerts if entry.reason == "echo_breaker_tripped"]
+    assert (alert.parent_entry, alert.op_id) == (release.entry_id, release.op_id)
+    assert trip_alert.parent_entry == alert.entry_id
 
 
 def test_a_call_after_an_echo_is_refused_before_the_upstream(stack, workdir):
@@ -2175,9 +2177,11 @@ def test_a_credential_echoed_by_the_copy_target_is_redacted_before_the_agent_see
     assert base64.b64encode(COPY_SECRET).decode() not in json.dumps(body)
     entries = docket_entries(workdir)
     [release] = [entry for entry in entries if entry.hop == "custodian" and entry.decision == "release"]
-    alert, trip_alert = [entry for entry in entries if entry.decision == "alert"]
-    assert (alert.reason, alert.parent_entry, alert.op_id) == ("credential_echo", release.entry_id, release.op_id)
-    assert (trip_alert.reason, trip_alert.parent_entry) == ("echo_breaker_tripped", alert.entry_id)
+    alerts = [entry for entry in entries if entry.decision == "alert"]
+    [alert] = [entry for entry in alerts if entry.reason == "credential_echo"]
+    [trip_alert] = [entry for entry in alerts if entry.reason == "echo_breaker_tripped"]
+    assert (alert.parent_entry, alert.op_id) == (release.entry_id, release.op_id)
+    assert trip_alert.parent_entry == alert.entry_id
     assert upstream_requests(stack)["deploy"] == []
 
 
