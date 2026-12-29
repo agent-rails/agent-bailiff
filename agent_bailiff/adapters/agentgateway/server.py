@@ -467,7 +467,11 @@ def _grpc_server(
     )
     server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(SERVICE, dict(handlers)),))
     server.add_insecure_port(f"unix:{path}")
-    server.start()
+    try:
+        server.start()
+    except BaseException:
+        server.stop(None).wait()
+        raise
     return server
 
 

@@ -916,6 +916,27 @@ def test_a_failing_close_step_does_not_skip_the_others_and_keeps_the_start_error
     assert server._grpc is None and server._lock_fd is None
 
 
+def test_a_grpc_server_that_fails_to_start_is_stopped(workdir, private_dir, monkeypatch):
+    made = []
+    real = grpc.server
+
+    def fake(*args, **kwargs):
+        server = real(*args, **kwargs)
+        stops = []
+        server.start = lambda: (_ for _ in ()).throw(RuntimeError("grpc start failed"))
+        original_stop = server.stop
+        server.stop = lambda grace: (stops.append(grace), original_stop(grace))[1]
+        made.append(stops)
+        return server
+
+    monkeypatch.setattr(grpc, "server", fake)
+    server = new_server(workdir, private_dir)
+    with pytest.raises(RuntimeError, match="grpc start failed"):
+        server.start()
+    assert made == [[None]]
+    assert server._lock_fd is None
+
+
 @pytest.mark.parametrize("refused", [0, 1], ids=["first_pump", "second_pump"])
 def test_relay_thread_start_failure_closes_connection(running, workdir, monkeypatch, caplog, refused):
     caplog.set_level(logging.WARNING)
