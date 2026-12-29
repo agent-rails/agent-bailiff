@@ -885,6 +885,37 @@ def test_an_exception_after_the_accept_thread_launched_joins_it_before_releasing
     assert server._listener is None and server._lock_fd is None
 
 
+def test_a_failing_close_step_does_not_skip_the_others_and_keeps_the_start_error(workdir, private_dir, monkeypatch):
+    def refuse_unlink(path, identity):
+        raise PermissionError("unlink denied")
+
+    monkeypatch.setattr(server_module, "unlink_if_same", refuse_unlink)
+    stopped = []
+    original_grpc = server_module._grpc_server
+
+    def recording_grpc(*args):
+        server = original_grpc(*args)
+        original_stop = server.stop
+        server.stop = lambda grace: (stopped.append(grace), original_stop(grace))[1]
+        return server
+
+    monkeypatch.setattr(server_module, "_grpc_server", recording_grpc)
+    original_start = threading.Thread.start
+
+    def start(self):
+        if self.name == "ext-mcp-accept":
+            raise RuntimeError("cannot start accept thread")
+        original_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    server = new_server(workdir, private_dir)
+    with pytest.raises(RuntimeError, match="cannot start accept thread") as caught:
+        server.start()
+    assert any("unlink denied" in note for note in caught.value.__notes__)
+    assert stopped == [None]
+    assert server._grpc is None and server._lock_fd is None
+
+
 @pytest.mark.parametrize("refused", [0, 1], ids=["first_pump", "second_pump"])
 def test_relay_thread_start_failure_closes_connection(running, workdir, monkeypatch, caplog, refused):
     caplog.set_level(logging.WARNING)
