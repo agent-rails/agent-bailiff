@@ -2055,7 +2055,10 @@ def test_upstream_closes_its_socket_when_the_thread_cannot_start(monkeypatch, fa
     monkeypatch.setattr(Upstream, "server_close", record_close)
     monkeypatch.setattr(threading.Thread, "start", refuse_upstream_thread)
     unrelated = threading.Thread(target=lambda: None)
-    unrelated.start()
+    try:
+        unrelated.start()
+    except failure:
+        pytest.fail("refused a thread that is not the upstream's")
     unrelated.join()
     with pytest.raises(failure, match="cannot start new thread"):
         Upstream()
