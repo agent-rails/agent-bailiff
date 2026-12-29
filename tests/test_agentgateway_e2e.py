@@ -2038,17 +2038,23 @@ def test_free_ports_are_distinct_within_one_call():
 
 def test_upstream_closes_its_socket_when_the_thread_cannot_start(monkeypatch):
     closed = []
-    original = Upstream.server_close
+    original_close = Upstream.server_close
+    original_start = threading.Thread.start
 
     def record_close(self):
         closed.append(self)
-        original(self)
+        original_close(self)
 
-    def refuse_start(self):
-        raise RuntimeError("cannot start new thread")
+    def refuse_upstream_thread(self):
+        if isinstance(getattr(self._target, "__self__", None), Upstream):
+            raise RuntimeError("cannot start new thread")
+        original_start(self)
 
     monkeypatch.setattr(Upstream, "server_close", record_close)
-    monkeypatch.setattr(threading.Thread, "start", refuse_start)
+    monkeypatch.setattr(threading.Thread, "start", refuse_upstream_thread)
+    unrelated = threading.Thread(target=lambda: None)
+    unrelated.start()
+    unrelated.join()
     with pytest.raises(RuntimeError, match="cannot start new thread"):
         Upstream()
     assert len(closed) == 1
