@@ -229,8 +229,10 @@ def test_the_fetcher_replaces_a_token_with_a_new_file(token_dir, monkeypatch):
     monkeypatch.setattr(fetch_tokens.time, "time", lambda: NOW)
     audit = account_token("effector-audit", issued=NOW)
     fetch(token_dir, secret(effector=account_token("effector", issued=NOW), audit=audit))
+    inode = os.stat(token_dir["effector"]).st_ino
     newer = account_token("effector", issued=NOW + 1)
     assert fetch(token_dir, secret(effector=newer, audit=audit)) == ["effector"]
+    assert os.stat(token_dir["effector"]).st_ino != inode
     assert token_dir["effector"].read_text() == newer
 
 
