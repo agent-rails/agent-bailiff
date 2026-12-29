@@ -6,6 +6,8 @@ import random
 import shutil
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -824,6 +826,208 @@ def test_accept_survives_emfile(running, workdir, monkeypatch, caplog):
         "could not take 1 processor connections since the last report (1 since start):"
         " [Errno 24] Too many open files; retrying"
     ]
+
+
+def test_an_accept_thread_that_cannot_start_releases_everything_the_start_took(
+    running, workdir, private_dir, monkeypatch
+):
+    original = threading.Thread.start
+
+    def start(self):
+        if self.name == "ext-mcp-accept":
+            raise RuntimeError("cannot start accept thread")
+        original(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    server = ProcessorServer(
+        request_handlers(RecordingProcessor()),
+        workdir / "s" / "decide.sock",
+        private_dir,
+        gateway_uid=UID,
+        socket_gid=GID,
+    )
+    with pytest.raises(RuntimeError, match="cannot start accept thread"):
+        server.start()
+    assert server._listener is None
+    assert server._grpc is None
+    assert server._lock_fd is None
+    assert not (workdir / "s" / "decide.sock").exists()
+    monkeypatch.setattr(threading.Thread, "start", original)
+    running(RecordingProcessor())
+    assert call(workdir / "s" / "decide.sock").error.reason == "out_of_scope"
+
+
+def new_server(workdir, private_dir):
+    return ProcessorServer(
+        request_handlers(RecordingProcessor()),
+        workdir / "s" / "decide.sock",
+        private_dir,
+        gateway_uid=UID,
+        socket_gid=GID,
+    )
+
+
+def accept_threads():
+    return [thread for thread in threading.enumerate() if thread.name == "ext-mcp-accept" and thread.is_alive()]
+
+
+def test_an_exception_after_the_accept_thread_launched_joins_it_before_releasing(workdir, private_dir, monkeypatch):
+    original = threading.Thread.start
+
+    def start(self):
+        original(self)
+        if self.name == "ext-mcp-accept":
+            raise KeyboardInterrupt("interrupted after launch")
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    server = new_server(workdir, private_dir)
+    with pytest.raises(KeyboardInterrupt):
+        server.start()
+    assert accept_threads() == []
+    assert server._listener is None and server._lock_fd is None
+
+
+def test_a_failing_close_step_does_not_skip_the_others_and_keeps_the_start_error(workdir, private_dir, monkeypatch):
+    def refuse_unlink(path, identity):
+        raise PermissionError("unlink denied")
+
+    monkeypatch.setattr(server_module, "unlink_if_same", refuse_unlink)
+    stopped = []
+    original_grpc = server_module._grpc_server
+
+    def recording_grpc(*args):
+        server = original_grpc(*args)
+        original_stop = server.stop
+        server.stop = lambda grace: (stopped.append(grace), original_stop(grace))[1]
+        return server
+
+    monkeypatch.setattr(server_module, "_grpc_server", recording_grpc)
+    original_start = threading.Thread.start
+
+    def start(self):
+        if self.name == "ext-mcp-accept":
+            raise RuntimeError("cannot start accept thread")
+        original_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    server = new_server(workdir, private_dir)
+    with pytest.raises(RuntimeError, match="cannot start accept thread") as caught:
+        server.start()
+    assert any("unlink denied" in note for note in caught.value.__notes__)
+    assert stopped == [None]
+    assert server._grpc is None and server._lock_fd is None
+
+
+def test_a_grpc_server_that_fails_to_start_is_stopped(workdir, private_dir, monkeypatch):
+    made = []
+    real = grpc.server
+
+    def fake(*args, **kwargs):
+        server = real(*args, **kwargs)
+        stops = []
+        server.start = lambda: (_ for _ in ()).throw(RuntimeError("grpc start failed"))
+        original_stop = server.stop
+        server.stop = lambda grace: (stops.append(grace), original_stop(grace))[1]
+        made.append(stops)
+        return server
+
+    monkeypatch.setattr(grpc, "server", fake)
+    server = new_server(workdir, private_dir)
+    with pytest.raises(RuntimeError, match="grpc start failed"):
+        server.start()
+    assert made == [[0]]
+    assert server._lock_fd is None
+
+
+SERVE_THREAD_REFUSED = """
+import pathlib, sys, tempfile, threading
+import grpc._server as grpc_server
+from agent_bailiff.adapters.agentgateway import server as processor_server
+
+original = threading.Thread.start
+
+
+def start(self):
+    if getattr(self, "_target", None) is grpc_server._serve:
+        raise RuntimeError("serve thread refused")
+    original(self)
+
+
+threading.Thread.start = start
+path = pathlib.Path(tempfile.mkdtemp(prefix="bg-", dir="/tmp")) / "grpc.sock"
+try:
+    processor_server._grpc_server({}, path, 2, 2)
+except RuntimeError as exc:
+    print(exc)
+    for note in getattr(exc, "__notes__", []):
+        print(note)
+    sys.exit(0)
+sys.exit(3)
+"""
+
+
+def test_a_grpc_server_whose_serve_thread_cannot_start_fails_start_without_hanging():
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", SERVE_THREAD_REFUSED],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("starting a gRPC server whose serve thread cannot start hung")
+    assert result.returncode == 0, result.stderr
+    first, *notes = result.stdout.splitlines()
+    assert first == "serve thread refused"
+    assert notes == [
+        f"the gRPC server did not stop within {server_module.GRPC_ABORT_STOP_SECONDS} s;"
+        " its socket stays bound until the process exits"
+    ]
+
+
+def test_a_grpc_stop_that_raises_is_attached_to_the_start_error(monkeypatch):
+    real = grpc.server
+
+    def fake(*args, **kwargs):
+        server = real(*args, **kwargs)
+
+        def refuse_start():
+            raise RuntimeError("grpc start failed")
+
+        def refuse_stop(grace):
+            raise ValueError("stop failed")
+
+        server.start = refuse_start
+        server.stop = refuse_stop
+        return server
+
+    monkeypatch.setattr(grpc, "server", fake)
+    with pytest.raises(RuntimeError, match="grpc start failed") as caught:
+        server_module._grpc_server({}, Path(tempfile.mkdtemp(prefix="bg-", dir="/tmp")) / "g.sock", 2, 2)
+    assert any("stop failed" in note for note in caught.value.__notes__)
+
+
+def test_an_interrupted_accept_join_keeps_the_lock_and_a_second_close_finishes(workdir, private_dir, monkeypatch):
+    server = new_server(workdir, private_dir)
+    server.start()
+    original = threading.Thread.join
+    interrupted = []
+
+    def join(self, timeout=None):
+        if self.name == "ext-mcp-accept" and not interrupted:
+            interrupted.append(self)
+            raise KeyboardInterrupt("interrupted join")
+        original(self, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", join)
+    with pytest.raises(KeyboardInterrupt):
+        server.close()
+    assert server._accepting is not None and server._lock_fd is not None
+    server.close()
+    assert accept_threads() == []
+    assert server._accepting is None and server._lock_fd is None
 
 
 @pytest.mark.parametrize("refused", [0, 1], ids=["first_pump", "second_pump"])

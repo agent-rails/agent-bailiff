@@ -39,6 +39,7 @@ DEFAULT_MAX_CONCURRENT_RPCS = 256
 RESPONSE_MAX_CONCURRENT_RPCS = 16
 RESPONSE_GRPC_THREADS = 2 * RESPONSE_MAX_CONCURRENT_RPCS
 ACCEPT_POLL_SECONDS = 0.2
+GRPC_ABORT_STOP_SECONDS = 2.0
 SCAN_WAIT_POLL_SECONDS = 0.1
 SHED_LOG_INTERVAL_SECONDS = 10.0
 SHED_LOG_TENANTS = 5
@@ -197,32 +198,63 @@ class ProcessorServer:
     def start(self) -> None:
         try:
             self._start()
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            try:
+                self.close()
+            except BaseException as cleanup:
+                exc.add_note(f"closing the processor after the failed start also failed: {cleanup!r}")
             raise
 
     def close(self) -> None:
         self._stopping.set()
-        if self._accepting is not None:
+        errors: list[BaseException] = []
+        for step in (self._join_accepting, self._close_listener, self._unlink_socket, self._shutdown_relays):
+            try:
+                step()
+            except BaseException as exc:
+                errors.append(exc)
+        final_steps = (self._stop_grpc, self._close_lock) if self._accepting is None else (self._stop_grpc,)
+        for step in final_steps:
+            try:
+                step()
+            except BaseException as exc:
+                errors.append(exc)
+        if errors:
+            for later in errors[1:]:
+                errors[0].add_note(f"another close step also failed: {later!r}")
+            raise errors[0]
+
+    def _join_accepting(self) -> None:
+        if self._accepting is not None and self._accepting.ident is not None:
             self._accepting.join()
-            self._accepting = None
-        if self._listener is not None:
-            self._listener.close()
-            self._listener = None
-        if self._identity is not None:
-            unlink_if_same(self._socket_path, self._identity)
-            self._identity = None
+        self._accepting = None
+
+    def _close_listener(self) -> None:
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            listener.close()
+
+    def _unlink_socket(self) -> None:
+        identity, self._identity = self._identity, None
+        if identity is not None:
+            unlink_if_same(self._socket_path, identity)
+
+    def _shutdown_relays(self) -> None:
         with self._relays_lock:
             relays = list(self._relays)
         for pair in relays:
             for connection in pair:
                 _shutdown(connection)
-        if self._grpc is not None:
-            self._grpc.stop(None).wait()
-            self._grpc = None
-        if self._lock_fd is not None:
-            os.close(self._lock_fd)
-            self._lock_fd = None
+
+    def _stop_grpc(self) -> None:
+        server, self._grpc = self._grpc, None
+        if server is not None:
+            server.stop(None).wait()
+
+    def _close_lock(self) -> None:
+        fd, self._lock_fd = self._lock_fd, None
+        if fd is not None:
+            os.close(fd)
 
     def _start(self) -> None:
         _check_private_dir(self._private_dir)
@@ -437,7 +469,18 @@ def _grpc_server(
     )
     server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(SERVICE, dict(handlers)),))
     server.add_insecure_port(f"unix:{path}")
-    server.start()
+    try:
+        server.start()
+    except BaseException as exc:
+        try:
+            if not server.stop(0).wait(GRPC_ABORT_STOP_SECONDS):
+                exc.add_note(
+                    f"the gRPC server did not stop within {GRPC_ABORT_STOP_SECONDS} s;"
+                    " its socket stays bound until the process exits"
+                )
+        except BaseException as stop_error:
+            exc.add_note(f"stopping the gRPC server after the failed start also failed: {stop_error!r}")
+        raise
     return server
 
 
