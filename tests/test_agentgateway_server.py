@@ -959,6 +959,8 @@ try:
     processor_server._grpc_server({}, path, 2, 2)
 except RuntimeError as exc:
     print(exc)
+    for note in getattr(exc, "__notes__", []):
+        print(note)
     sys.exit(0)
 sys.exit(3)
 """
@@ -976,7 +978,13 @@ def test_a_grpc_server_whose_serve_thread_cannot_start_fails_start_without_hangi
         )
     except subprocess.TimeoutExpired:
         pytest.fail("starting a gRPC server whose serve thread cannot start hung")
-    assert (result.returncode, result.stdout.strip()) == (0, "serve thread refused"), result.stderr
+    assert result.returncode == 0, result.stderr
+    first, *notes = result.stdout.splitlines()
+    assert first == "serve thread refused"
+    assert notes == [
+        f"the gRPC server did not stop within {server_module.GRPC_ABORT_STOP_SECONDS} s;"
+        " its socket stays bound until the process exits"
+    ]
 
 
 def test_a_grpc_stop_that_raises_is_attached_to_the_start_error(monkeypatch):

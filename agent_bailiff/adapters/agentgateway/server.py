@@ -473,7 +473,11 @@ def _grpc_server(
         server.start()
     except BaseException as exc:
         try:
-            server.stop(0).wait(GRPC_ABORT_STOP_SECONDS)
+            if not server.stop(0).wait(GRPC_ABORT_STOP_SECONDS):
+                exc.add_note(
+                    f"the gRPC server did not stop within {GRPC_ABORT_STOP_SECONDS} s;"
+                    " its socket stays bound until the process exits"
+                )
         except BaseException as stop_error:
             exc.add_note(f"stopping the gRPC server after the failed start also failed: {stop_error!r}")
         raise
