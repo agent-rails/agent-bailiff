@@ -204,7 +204,8 @@ class ProcessorServer:
     def close(self) -> None:
         self._stopping.set()
         if self._accepting is not None:
-            self._accepting.join()
+            if self._accepting.ident is not None:
+                self._accepting.join()
             self._accepting = None
         if self._listener is not None:
             self._listener.close()
@@ -243,9 +244,8 @@ class ProcessorServer:
         os.chmod(self._socket_path, SOCKET_MODE)
         listener.listen(self._max_connections)
         listener.settimeout(ACCEPT_POLL_SECONDS)
-        accepting = threading.Thread(target=self._accept_loop, name="ext-mcp-accept", daemon=True)
-        accepting.start()
-        self._accepting = accepting
+        self._accepting = threading.Thread(target=self._accept_loop, name="ext-mcp-accept", daemon=True)
+        self._accepting.start()
 
     def _accept_loop(self) -> None:
         listener = self._listener

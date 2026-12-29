@@ -855,6 +855,36 @@ def test_an_accept_thread_that_cannot_start_releases_everything_the_start_took(
     assert call(workdir / "s" / "decide.sock").error.reason == "out_of_scope"
 
 
+def new_server(workdir, private_dir):
+    return ProcessorServer(
+        request_handlers(RecordingProcessor()),
+        workdir / "s" / "decide.sock",
+        private_dir,
+        gateway_uid=UID,
+        socket_gid=GID,
+    )
+
+
+def accept_threads():
+    return [thread for thread in threading.enumerate() if thread.name == "ext-mcp-accept" and thread.is_alive()]
+
+
+def test_an_exception_after_the_accept_thread_launched_joins_it_before_releasing(workdir, private_dir, monkeypatch):
+    original = threading.Thread.start
+
+    def start(self):
+        original(self)
+        if self.name == "ext-mcp-accept":
+            raise KeyboardInterrupt("interrupted after launch")
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    server = new_server(workdir, private_dir)
+    with pytest.raises(KeyboardInterrupt):
+        server.start()
+    assert accept_threads() == []
+    assert server._listener is None and server._lock_fd is None
+
+
 @pytest.mark.parametrize("refused", [0, 1], ids=["first_pump", "second_pump"])
 def test_relay_thread_start_failure_closes_connection(running, workdir, monkeypatch, caplog, refused):
     caplog.set_level(logging.WARNING)
