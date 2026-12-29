@@ -2151,6 +2151,25 @@ def test_each_target_receives_only_its_own_credential(stack, monkeypatch):
     assert upstream_requests(stack)["deploy"] == []
 
 
+@PER_TARGET_CREDENTIALS
+def test_a_credential_echoed_by_the_copy_target_is_redacted_before_the_agent_sees_it(stack, workdir):
+    echo = f"token {COPY_SECRET.decode()} and {base64.b64encode(COPY_SECRET).decode()}"
+    stack["upstreams"]["copy"].call_result = {"content": [{"type": "text", "text": echo}]}
+    request = make_request(resource="env/staging/web")
+    status, body = stack["agent"].call("copy_deploy_service", request.args, agent_headers(request))
+    assert status == 200, body
+    [content] = body["result"]["content"]
+    assert content["text"].startswith(f"token {MARKER} and {MARKER}"), body
+    assert COPY_SECRET.decode() not in json.dumps(body)
+    assert base64.b64encode(COPY_SECRET).decode() not in json.dumps(body)
+    entries = docket_entries(workdir)
+    [release] = [entry for entry in entries if entry.hop == "custodian" and entry.decision == "release"]
+    alert, trip_alert = [entry for entry in entries if entry.decision == "alert"]
+    assert (alert.reason, alert.parent_entry, alert.op_id) == ("credential_echo", release.entry_id, release.op_id)
+    assert (trip_alert.reason, trip_alert.parent_entry) == ("echo_breaker_tripped", alert.entry_id)
+    assert upstream_requests(stack)["deploy"] == []
+
+
 COPY_BOUND_EVERYWHERE = {
     "routes": TWO_TARGET_ROUTES,
     "credentials": [("copy-api", "copy", COPY_SECRET)],
