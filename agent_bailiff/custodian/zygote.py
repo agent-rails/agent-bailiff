@@ -552,24 +552,28 @@ class ZygoteLauncher:
 
     def _sweep(self) -> None:
         began = time.monotonic()
-        for _ in range(SWEEP_PASSES):
-            reaped = self._strays
-            with self._children.lock:
-                known = self._children.pids | self._zygote_pids
-            try:
-                children = custodian_children()
-            except OSError as error:
-                self._sweeps_failed += 1
-                raise ScanWorkerFailed(
-                    f"scan sweep could not list the custodian's children: {error.strerror}"
-                ) from error
-            for pid in children:
-                if pid not in known:
-                    self._kill_stray(pid)
-            if self._strays == reaped:
-                break
+        try:
+            for _ in range(SWEEP_PASSES):
+                reaped = self._strays
+                with self._children.lock:
+                    known = self._children.pids | self._zygote_pids
+                try:
+                    children = custodian_children()
+                except OSError as error:
+                    raise ScanWorkerFailed(
+                        f"scan sweep could not list the custodian's children: {error.strerror}"
+                    ) from error
+                for pid in children:
+                    if pid not in known:
+                        self._kill_stray(pid)
+                if self._strays == reaped:
+                    break
+        except BaseException:
+            self._sweeps_failed += 1
+            raise
+        finally:
+            self._sweep_max = max(self._sweep_max, time.monotonic() - began)
         self._sweeps += 1
-        self._sweep_max = max(self._sweep_max, time.monotonic() - began)
 
     def _kill_stray(self, pid: int) -> None:
         try:
@@ -578,7 +582,6 @@ class ZygoteLauncher:
             logger.warning("stray child %d of the custodian vanished before it could be reaped", pid)
             return
         except OSError as error:
-            self._sweeps_failed += 1
             raise ScanWorkerFailed(f"scan sweep could not open stray child {pid}: {error.strerror}") from error
         try:
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
@@ -591,6 +594,8 @@ class ZygoteLauncher:
                 return
             os.waitid(os.P_PIDFD, pidfd, os.WEXITED)
             self._strays += 1
+        except OSError as error:
+            raise ScanWorkerFailed(f"scan sweep could not reap stray child {pid}: {error.strerror}") from error
         finally:
             os.close(pidfd)
 

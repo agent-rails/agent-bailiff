@@ -402,6 +402,7 @@ def test_sweep_emfile_raises_scan_worker_failed_and_the_next_sweep_reaps(
                 launcher._sweep()
     assert launcher.stats()["strays_reaped"] == 0
     assert launcher.stats()["sweeps_failed"] == 1
+    assert launcher.stats()["sweep_max_ms"] > 0
     assert parent_and_state(stray)[0] == os.getpid()
     with launcher._fork_lock:
         launcher._sweep()
@@ -428,10 +429,14 @@ def test_swap_sweep_emfile_still_notifies_rotates_and_closes_the_old_zygote(laun
     launcher._on_rotated = rotations.append
     old = current(launcher)
     descriptors = len(os.listdir("/proc/self/fd"))
+    notified = []
+    notify_all = launcher._swapped.notify_all
+    monkeypatch.setattr(launcher._swapped, "notify_all", lambda: (notified.append(None), notify_all())[1])
     emfile_in_builder(launcher, monkeypatch)
     launcher.failed(0)
     eventually(lambda: building(launcher) is None)
     monkeypatch.undo()
+    assert notified
     assert rotations == [1]
     assert current(launcher) is not old
     assert current(launcher).generation == 1
@@ -441,6 +446,35 @@ def test_swap_sweep_emfile_still_notifies_rotates_and_closes_the_old_zygote(laun
     assert len(os.listdir("/proc/self/fd")) == descriptors
     assert child_pids() - no_child_left == {zygote_pid(launcher)}
     assert ended(launched(launcher)) == 0
+
+
+def test_swap_sweep_kill_failure_still_rotates_and_closes_the_old_zygote(launchers, no_child_left, monkeypatch):
+    launcher = launchers()
+    rotations = []
+    launcher._on_rotated = rotations.append
+    old = current(launcher)
+    stray = os.posix_spawn("/bin/sleep", ["sleep", "60"], {})
+    signalled = zygote.signal.pidfd_send_signal
+
+    def refuse(pidfd, number):
+        if threading.current_thread() is launcher._building:
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        return signalled(pidfd, number)
+
+    monkeypatch.setattr(zygote.signal, "pidfd_send_signal", refuse)
+    try:
+        launcher.failed(0)
+        eventually(lambda: building(launcher) is None)
+    finally:
+        monkeypatch.undo()
+        os.kill(stray, signal.SIGKILL)
+        os.waitpid(stray, 0)
+    assert rotations == [1]
+    assert current(launcher) is not old
+    assert old.process.returncode is not None
+    assert old.pidfd == -1
+    assert old.process.pid not in launcher._zygote_pids
+    assert launcher.stats()["sweeps_failed"] == 1
 
 
 def test_bury_sweep_emfile_still_counts_the_death_and_requests_a_build(launchers, no_child_left, monkeypatch):
