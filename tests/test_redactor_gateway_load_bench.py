@@ -59,7 +59,13 @@ from agent_bailiff.custodian import CredentialBinding, CredentialStore, LocalBac
 from agent_bailiff.custodian import scan_workers as scan_workers_module
 from agent_bailiff.custodian.config import DEFAULT_INFLIGHT_TTL
 from agent_bailiff.custodian.echo import MARKER, needles, redact
-from agent_bailiff.custodian.scan_workers import ADDRESS_SPACE_BYTES, SCAN_DEADLINE, ScanWorker, ScanWorkers
+from agent_bailiff.custodian.scan_workers import (
+    ADDRESS_SPACE_BYTES,
+    SCAN_DEADLINE,
+    ScanWorker,
+    ScanWorkers,
+    SpawnLauncher,
+)
 from agent_bailiff.decide import TargetBinding
 from agent_bailiff.routes import ToolRoute, ToolRoutes
 from agent_bailiff.signing import token_hash
@@ -455,7 +461,15 @@ def tenant_document(group):
 
 def failing_worker_command():
     package_root = os.path.dirname(os.path.dirname(os.path.dirname(scan_workers_module.__file__)))
-    return (sys.executable, "-I", FAILING_WORKER, package_root, str(ADDRESS_SPACE_BYTES), str(SCAN_DEADLINE))
+    return (
+        sys.executable,
+        "-I",
+        FAILING_WORKER,
+        package_root,
+        str(ADDRESS_SPACE_BYTES),
+        str(SCAN_DEADLINE),
+        "unconfined",
+    )
 
 
 class WorkerStarts:
@@ -469,10 +483,10 @@ class WorkerStarts:
         starts = self
 
         class CountedWorker(ScanWorker):
-            def __init__(self, command):
+            def __init__(self, process, generation):
                 with starts.lock:
                     starts.count += 1
-                super().__init__(command)
+                super().__init__(process, generation)
 
         return CountedWorker
 
@@ -852,7 +866,7 @@ class IdleStrings:
     def __init__(self, solo):
         self.solo = solo
 
-    def scan(self, result, wanted):
+    def scan(self, result, wanted, tenant):
         time.sleep(self.solo[min(self.solo, key=lambda size: abs(size - len(result)))])
         return b"", None
 
@@ -862,7 +876,7 @@ def started_scan_workers():
     started = []
 
     def start(count, command=None):
-        workers = ScanWorkers(count, command=command)
+        workers = ScanWorkers(count, confined=False, launcher=None if command is None else SpawnLauncher(command))
         started.append(workers)
         workers.start()
         return workers
