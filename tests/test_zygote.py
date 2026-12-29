@@ -315,7 +315,8 @@ def test_forked_worker_sigsys_reported(pools):
         workers.scan(ECHO, wanted, TENANT)
 
 
-def test_zygote_killed_mid_pool(pools):
+def test_zygote_killed_mid_pool(pools, monkeypatch):
+    monkeypatch.setattr(scan_workers, "REUSE_RESULTS", 1)
     workers = pools(4)
     first = zygote_pid(workers._launcher)
     outcomes = []
