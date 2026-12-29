@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import resource
 import signal
 import struct
 import sys
 from collections.abc import Iterable, Sequence
-from typing import Any, BinaryIO
+from types import TracebackType
+from typing import Any, BinaryIO, NoReturn
 
 from agent_bailiff.core_dumps import turn_off_dumping
+from agent_bailiff.scan_filter import FilterUnavailable, install_filter
 from agent_bailiff.strict_json import parse_strict_json
 
 MAX_RESULT_BYTES = 2 * 1024 * 1024
@@ -29,6 +32,9 @@ DECODER = json.JSONDecoder()
 JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
 OOM_SCORE_ADJ = "/proc/self/oom_score_adj"
 OOM_SCORE_FIRST_TO_DIE = "1000"
+UNCAUGHT_EXIT = 70
+CONFINEMENT = {"confined": True, "unconfined": False}
+JSON_ENCODINGS = ("utf-8", "utf-8-sig", "utf-16", "utf-16-be", "utf-16-le", "utf-32", "utf-32-be", "utf-32-le")
 
 
 class Unreadable(Exception):
@@ -115,8 +121,8 @@ def parse_limits() -> dict[str, Any]:
     }
 
 
-def serve(requests: BinaryIO, replies: BinaryIO, deadline: float) -> int:
-    write_frame(replies, READY, json.dumps(parse_limits()).encode("utf-8"))
+def serve(requests: BinaryIO, replies: BinaryIO, deadline: float, pid: int) -> int:
+    write_frame(replies, READY, json.dumps(parse_limits() | {"pid": pid}).encode("utf-8"))
     while True:
         try:
             request = read_frame(requests, MAX_RESULT_BYTES)
@@ -134,12 +140,29 @@ def serve(requests: BinaryIO, replies: BinaryIO, deadline: float) -> int:
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def main(argv: Sequence[str]) -> int:
-    address_space_bytes, deadline = int(argv[0]), float(argv[1])
+def limit_process(address_space_bytes: int) -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if sys.platform == "linux":
         resource.setrlimit(resource.RLIMIT_AS, (address_space_bytes, address_space_bytes))
         with open(OOM_SCORE_ADJ, "w", encoding="ascii") as score:
             score.write(OOM_SCORE_FIRST_TO_DIE)
     turn_off_dumping()
-    return serve(sys.stdin.buffer, sys.stdout.buffer, deadline)
+    for encoding in JSON_ENCODINGS:
+        "{}".encode(encoding).decode(encoding)
+
+
+def main(argv: Sequence[str]) -> int:
+    sys.excepthook = exit_uncaught
+    address_space_bytes, deadline, confine = int(argv[0]), float(argv[1]), CONFINEMENT[argv[2]]
+    limit_process(address_space_bytes)
+    pid = os.getpid()
+    if confine:
+        try:
+            install_filter()
+        except FilterUnavailable:
+            return 1
+    return serve(sys.stdin.buffer, sys.stdout.buffer, deadline, pid)
+
+
+def exit_uncaught(kind: type[BaseException], error: BaseException, traceback: TracebackType | None) -> NoReturn:
+    os._exit(UNCAUGHT_EXIT)
