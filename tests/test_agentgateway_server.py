@@ -826,6 +826,35 @@ def test_accept_survives_emfile(running, workdir, monkeypatch, caplog):
     ]
 
 
+def test_an_accept_thread_that_cannot_start_releases_everything_the_start_took(
+    running, workdir, private_dir, monkeypatch
+):
+    original = threading.Thread.start
+
+    def start(self):
+        if self.name == "ext-mcp-accept":
+            raise RuntimeError("cannot start accept thread")
+        original(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    server = ProcessorServer(
+        request_handlers(RecordingProcessor()),
+        workdir / "s" / "decide.sock",
+        private_dir,
+        gateway_uid=UID,
+        socket_gid=GID,
+    )
+    with pytest.raises(RuntimeError, match="cannot start accept thread"):
+        server.start()
+    assert server._listener is None
+    assert server._grpc is None
+    assert server._lock_fd is None
+    assert not (workdir / "s" / "decide.sock").exists()
+    monkeypatch.setattr(threading.Thread, "start", original)
+    running(RecordingProcessor())
+    assert call(workdir / "s" / "decide.sock").error.reason == "out_of_scope"
+
+
 @pytest.mark.parametrize("refused", [0, 1], ids=["first_pump", "second_pump"])
 def test_relay_thread_start_failure_closes_connection(running, workdir, monkeypatch, caplog, refused):
     caplog.set_level(logging.WARNING)

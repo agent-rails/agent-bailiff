@@ -243,8 +243,9 @@ class ProcessorServer:
         os.chmod(self._socket_path, SOCKET_MODE)
         listener.listen(self._max_connections)
         listener.settimeout(ACCEPT_POLL_SECONDS)
-        self._accepting = threading.Thread(target=self._accept_loop, name="ext-mcp-accept", daemon=True)
-        self._accepting.start()
+        accepting = threading.Thread(target=self._accept_loop, name="ext-mcp-accept", daemon=True)
+        accepting.start()
+        self._accepting = accepting
 
     def _accept_loop(self) -> None:
         listener = self._listener
