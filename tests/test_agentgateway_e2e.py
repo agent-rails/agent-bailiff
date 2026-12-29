@@ -139,14 +139,18 @@ def binary():
 class Upstream(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), UpstreamHandler)
-        self.requests = []
-        self.call_result = {"content": [{"type": "text", "text": "deployed"}]}
-        self.call_reply = None
-        self.call_stream = None
-        self.call_status = (200, None, ())
-        self.lock = threading.Lock()
-        self.thread = threading.Thread(target=self.serve_forever, daemon=True)
-        self.thread.start()
+        try:
+            self.requests = []
+            self.call_result = {"content": [{"type": "text", "text": "deployed"}]}
+            self.call_reply = None
+            self.call_stream = None
+            self.call_status = (200, None, ())
+            self.lock = threading.Lock()
+            self.thread = threading.Thread(target=self.serve_forever, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.server_close()
+            raise
 
     @property
     def url(self):
@@ -2032,6 +2036,25 @@ def test_free_ports_are_distinct_within_one_call():
     assert len(set(ports)) == len(ports)
 
 
+def test_upstream_closes_its_socket_when_the_thread_cannot_start(monkeypatch):
+    closed = []
+    original = Upstream.server_close
+
+    def record_close(self):
+        closed.append(self)
+        original(self)
+
+    def refuse_start(self):
+        raise RuntimeError("cannot start new thread")
+
+    monkeypatch.setattr(Upstream, "server_close", record_close)
+    monkeypatch.setattr(threading.Thread, "start", refuse_start)
+    with pytest.raises(RuntimeError, match="cannot start new thread"):
+        Upstream()
+    assert len(closed) == 1
+    assert closed[0].socket.fileno() == -1
+
+
 TWO_TARGET_ROUTES = ToolRoutes(
     [
         ToolRoute("deploy", "deploy_service", "deploy.service", "env/staging/api"),
@@ -2174,7 +2197,7 @@ def test_a_credential_bound_to_one_target_is_refused_on_another_and_reaches_no_u
 
 
 MISROUTED_NAMES = {
-    "unprefixed": ("deploy_service", "unknown_tool", [("decide", ["deploy"], "service")]),
+    "split_at_first_underscore": ("deploy_service", "unknown_tool", [("decide", ["deploy"], "service")]),
     "copy_inside_deploy": (
         "deploy_copy_deploy_service",
         "unknown_tool",
