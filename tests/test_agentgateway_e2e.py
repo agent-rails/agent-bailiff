@@ -2047,7 +2047,8 @@ def test_upstream_closes_its_socket_when_the_thread_cannot_start(monkeypatch, fa
         original_close(self)
 
     def refuse_upstream_thread(self):
-        if isinstance(getattr(self._target, "__self__", None), Upstream):
+        target = self._target
+        if getattr(target, "__func__", None) is Upstream.serve_forever and isinstance(target.__self__, Upstream):
             raise failure("cannot start new thread")
         original_start(self)
 
