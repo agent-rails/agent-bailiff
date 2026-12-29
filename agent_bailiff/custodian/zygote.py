@@ -468,26 +468,32 @@ class ZygoteLauncher:
                     logger.warning("%s", error)
                     troubles += 1
                     continue
-                with self._fork_lock:
-                    closed = self._closed
-                    if not closed:
-                        self._generation = generation
-                        old, self._current = self._current, zygote
-                        self._swapped.notify_all()
-                        try:
-                            self._sweep()
-                        except ScanWorkerFailed as error:
-                            logger.warning("%s", error)
-                if closed:
-                    zygote.close()
-                    self._forget(zygote.process.pid)
-                    return
+                closed = False
+                old = None
                 try:
-                    self._on_rotated(generation)
+                    with self._fork_lock:
+                        closed = self._closed
+                        if not closed:
+                            self._generation = generation
+                            old, self._current = self._current, zygote
+                            self._swapped.notify_all()
+                            try:
+                                self._sweep()
+                            except ScanWorkerFailed as error:
+                                logger.warning("%s", error)
                 finally:
-                    if old is not None:
-                        old.close()
-                        self._forget(old.process.pid)
+                    if closed:
+                        zygote.close()
+                        self._forget(zygote.process.pid)
+                    else:
+                        try:
+                            self._on_rotated(generation)
+                        finally:
+                            if old is not None:
+                                try:
+                                    old.close()
+                                finally:
+                                    self._forget(old.process.pid)
                 return
         finally:
             with self._fork_lock:

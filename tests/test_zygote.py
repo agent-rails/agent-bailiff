@@ -477,6 +477,32 @@ def test_swap_sweep_kill_failure_still_rotates_and_closes_the_old_zygote(launche
     assert launcher.stats()["sweeps_failed"] == 1
 
 
+def test_swap_sweep_unexpected_error_still_rotates_and_closes_the_old_zygote(launchers, no_child_left, monkeypatch):
+    launcher = launchers()
+    rotations = []
+    launcher._on_rotated = rotations.append
+    old = current(launcher)
+    raised = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: raised.append(args.exc_value))
+    listed = zygote.custodian_children
+
+    def children():
+        if threading.current_thread() is launcher._building:
+            raise ValueError("unexpected")
+        return listed()
+
+    monkeypatch.setattr(zygote, "custodian_children", children)
+    launcher.failed(0)
+    eventually(lambda: building(launcher) is None)
+    monkeypatch.undo()
+    assert [str(error) for error in raised] == ["unexpected"]
+    assert rotations == [1]
+    assert current(launcher) is not old
+    assert old.process.returncode is not None
+    assert old.pidfd == -1
+    assert old.process.pid not in launcher._zygote_pids
+
+
 def test_bury_sweep_emfile_still_counts_the_death_and_requests_a_build(launchers, no_child_left, monkeypatch):
     launcher = launchers()
     os.kill(zygote_pid(launcher), signal.SIGKILL)
