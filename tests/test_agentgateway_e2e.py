@@ -139,14 +139,18 @@ def binary():
 class Upstream(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), UpstreamHandler)
-        self.requests = []
-        self.call_result = {"content": [{"type": "text", "text": "deployed"}]}
-        self.call_reply = None
-        self.call_stream = None
-        self.call_status = (200, None, ())
-        self.lock = threading.Lock()
-        self.thread = threading.Thread(target=self.serve_forever, daemon=True)
-        self.thread.start()
+        try:
+            self.requests = []
+            self.call_result = {"content": [{"type": "text", "text": "deployed"}]}
+            self.call_reply = None
+            self.call_stream = None
+            self.call_status = (200, None, ())
+            self.lock = threading.Lock()
+            self.thread = threading.Thread(target=self.serve_forever, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.server_close()
+            raise
 
     @property
     def url(self):
@@ -537,9 +541,11 @@ def test_an_echoed_credential_is_redacted_before_the_agent_sees_it(stack, workdi
     assert base64.b64encode(DEPLOY_SECRET).decode() not in json.dumps(body)
     entries = docket_entries(workdir)
     [release] = [entry for entry in entries if entry.hop == "custodian" and entry.decision == "release"]
-    alert, trip_alert = [entry for entry in entries if entry.decision == "alert"]
-    assert (alert.reason, alert.parent_entry, alert.op_id) == ("credential_echo", release.entry_id, release.op_id)
-    assert (trip_alert.reason, trip_alert.parent_entry) == ("echo_breaker_tripped", alert.entry_id)
+    alerts = [entry for entry in entries if entry.decision == "alert"]
+    [alert] = [entry for entry in alerts if entry.reason == "credential_echo"]
+    [trip_alert] = [entry for entry in alerts if entry.reason == "echo_breaker_tripped"]
+    assert (alert.parent_entry, alert.op_id) == (release.entry_id, release.op_id)
+    assert trip_alert.parent_entry == alert.entry_id
 
 
 def test_a_call_after_an_echo_is_refused_before_the_upstream(stack, workdir):
@@ -2032,6 +2038,36 @@ def test_free_ports_are_distinct_within_one_call():
     assert len(set(ports)) == len(ports)
 
 
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_upstream_closes_its_socket_when_the_thread_cannot_start(monkeypatch, failure):
+    closed = []
+    original_close = Upstream.server_close
+    original_start = threading.Thread.start
+
+    def record_close(self):
+        closed.append(self)
+        original_close(self)
+
+    def refuse_upstream_thread(self):
+        target = self._target
+        if getattr(target, "__func__", None) is Upstream.serve_forever and isinstance(target.__self__, Upstream):
+            raise failure("cannot start new thread")
+        original_start(self)
+
+    monkeypatch.setattr(Upstream, "server_close", record_close)
+    monkeypatch.setattr(threading.Thread, "start", refuse_upstream_thread)
+    unrelated = threading.Thread(target=lambda: None)
+    try:
+        unrelated.start()
+    except failure:
+        pytest.fail("refused a thread that is not the upstream's")
+    unrelated.join()
+    with pytest.raises(failure, match="cannot start new thread"):
+        Upstream()
+    assert len(closed) == 1
+    assert closed[0].socket.fileno() == -1
+
+
 TWO_TARGET_ROUTES = ToolRoutes(
     [
         ToolRoute("deploy", "deploy_service", "deploy.service", "env/staging/api"),
@@ -2128,6 +2164,27 @@ def test_each_target_receives_only_its_own_credential(stack, monkeypatch):
     assert upstream_requests(stack)["deploy"] == []
 
 
+@PER_TARGET_CREDENTIALS
+def test_a_credential_echoed_by_the_copy_target_is_redacted_before_the_agent_sees_it(stack, workdir):
+    echo = f"token {COPY_SECRET.decode()} and {base64.b64encode(COPY_SECRET).decode()}"
+    stack["upstreams"]["copy"].call_result = {"content": [{"type": "text", "text": echo}]}
+    request = make_request(resource="env/staging/web")
+    status, body = stack["agent"].call("copy_deploy_service", request.args, agent_headers(request))
+    assert status == 200, body
+    [content] = body["result"]["content"]
+    assert content["text"].startswith(f"token {MARKER} and {MARKER}"), body
+    assert COPY_SECRET.decode() not in json.dumps(body)
+    assert base64.b64encode(COPY_SECRET).decode() not in json.dumps(body)
+    entries = docket_entries(workdir)
+    [release] = [entry for entry in entries if entry.hop == "custodian" and entry.decision == "release"]
+    alerts = [entry for entry in entries if entry.decision == "alert"]
+    [alert] = [entry for entry in alerts if entry.reason == "credential_echo"]
+    [trip_alert] = [entry for entry in alerts if entry.reason == "echo_breaker_tripped"]
+    assert (alert.parent_entry, alert.op_id) == (release.entry_id, release.op_id)
+    assert trip_alert.parent_entry == alert.entry_id
+    assert upstream_requests(stack)["deploy"] == []
+
+
 COPY_BOUND_EVERYWHERE = {
     "routes": TWO_TARGET_ROUTES,
     "credentials": [("copy-api", "copy", COPY_SECRET)],
@@ -2174,7 +2231,7 @@ def test_a_credential_bound_to_one_target_is_refused_on_another_and_reaches_no_u
 
 
 MISROUTED_NAMES = {
-    "unprefixed": ("deploy_service", "unknown_tool", [("decide", ["deploy"], "service")]),
+    "split_at_first_underscore": ("deploy_service", "unknown_tool", [("decide", ["deploy"], "service")]),
     "copy_inside_deploy": (
         "deploy_copy_deploy_service",
         "unknown_tool",
