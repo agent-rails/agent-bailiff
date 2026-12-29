@@ -2036,7 +2036,8 @@ def test_free_ports_are_distinct_within_one_call():
     assert len(set(ports)) == len(ports)
 
 
-def test_upstream_closes_its_socket_when_the_thread_cannot_start(monkeypatch):
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_upstream_closes_its_socket_when_the_thread_cannot_start(monkeypatch, failure):
     closed = []
     original_close = Upstream.server_close
     original_start = threading.Thread.start
@@ -2047,7 +2048,7 @@ def test_upstream_closes_its_socket_when_the_thread_cannot_start(monkeypatch):
 
     def refuse_upstream_thread(self):
         if isinstance(getattr(self._target, "__self__", None), Upstream):
-            raise RuntimeError("cannot start new thread")
+            raise failure("cannot start new thread")
         original_start(self)
 
     monkeypatch.setattr(Upstream, "server_close", record_close)
@@ -2055,7 +2056,7 @@ def test_upstream_closes_its_socket_when_the_thread_cannot_start(monkeypatch):
     unrelated = threading.Thread(target=lambda: None)
     unrelated.start()
     unrelated.join()
-    with pytest.raises(RuntimeError, match="cannot start new thread"):
+    with pytest.raises(failure, match="cannot start new thread"):
         Upstream()
     assert len(closed) == 1
     assert closed[0].socket.fileno() == -1
