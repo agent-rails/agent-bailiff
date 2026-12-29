@@ -464,6 +464,52 @@ def test_bury_sweep_emfile_still_counts_the_death_and_requests_a_build(launchers
     assert child_pids() - no_child_left == {zygote_pid(launcher)}
 
 
+@pytest.mark.parametrize(
+    ("refused", "message"),
+    [
+        ("socketpair", "^scan zygote control socket could not be made: Too many open files$"),
+        ("pidfd_open", "^scan zygote could not be tracked: Too many open files$"),
+    ],
+)
+def test_zygote_start_emfile_raises_scan_worker_failed_and_leaks_nothing(
+    launchers, no_child_left, monkeypatch, refused, message
+):
+    launcher = launchers()
+    descriptors = set(os.listdir("/proc/self/fd"))
+    pids = set(launcher._zygote_pids)
+
+    def emfile(*args, **kwargs):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    target = zygote.socket if refused == "socketpair" else zygote.os
+    monkeypatch.setattr(target, refused, emfile)
+    with pytest.raises(ScanWorkerFailed, match=message):
+        launcher._started_zygote(time.monotonic() + WAIT, 1)
+    monkeypatch.undo()
+    assert set(os.listdir("/proc/self/fd")) == descriptors
+    assert launcher._zygote_pids == pids
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+
+
+def test_builder_survives_emfile_at_zygote_start_and_retries(launchers, monkeypatch):
+    launcher = launchers()
+    made = socket.socketpair
+    refusals = []
+
+    def socketpair(*args, **kwargs):
+        if not refusals:
+            refusals.append(None)
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return made(*args, **kwargs)
+
+    monkeypatch.setattr(zygote.socket, "socketpair", socketpair)
+    launcher.failed(0)
+    rotated_to(launcher, 1)
+    monkeypatch.undo()
+    assert refusals
+    assert launcher.stats()["zygote_starts"] == 2
+
+
 def test_a_waiter_on_the_swap_returns_the_zygote_set_without_a_notify(launchers, monkeypatch):
     launcher = launchers()
     kept = current(launcher)

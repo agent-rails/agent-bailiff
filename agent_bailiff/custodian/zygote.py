@@ -493,7 +493,10 @@ class ZygoteLauncher:
                 self._rotate_for_failure()
 
     def _started_zygote(self, deadline: float, generation: int) -> Zygote:
-        control, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            control, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        except OSError as error:
+            raise ScanWorkerFailed(f"scan zygote control socket could not be made: {error.strerror}") from error
         try:
             with self._fork_lock:
                 if self._closed:
@@ -520,11 +523,13 @@ class ZygoteLauncher:
             theirs.close()
         try:
             zygote = Zygote(process, control, generation)
-        except BaseException:
+        except BaseException as error:
             process.kill()
             process.wait()
             control.close()
             self._forget(process.pid)
+            if isinstance(error, OSError):
+                raise ScanWorkerFailed(f"scan zygote could not be tracked: {error.strerror}") from error
             raise
         try:
             zygote.await_ready(deadline)
