@@ -375,6 +375,40 @@ def test_sweep_skips_known_pids(launchers, no_child_left):
     assert ended(process) == 0
 
 
+@pytest.mark.parametrize(
+    ("refused", "message"),
+    [
+        ("open", r"^scan sweep could not list the custodian's children: Too many open files$"),
+        ("pidfd_open", r"^scan sweep could not open stray child \d+: Too many open files$"),
+    ],
+)
+def test_sweep_emfile_raises_scan_worker_failed_and_the_next_sweep_reaps(
+    launchers, no_child_left, monkeypatch, refused, message
+):
+    launcher = launchers()
+    stray = os.posix_spawn("/bin/sleep", ["sleep", "30"], {})
+
+    def emfile(*args, **kwargs):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    with monkeypatch.context() as patched:
+        if refused == "open":
+            patched.setattr(zygote, "open", emfile, raising=False)
+        else:
+            patched.setattr(zygote.os, "pidfd_open", emfile)
+        with launcher._fork_lock:
+            with pytest.raises(ScanWorkerFailed, match=message):
+                launcher._sweep()
+    assert launcher.stats()["strays_reaped"] == 0
+    assert parent_and_state(stray)[0] == os.getpid()
+    with launcher._fork_lock:
+        launcher._sweep()
+    with pytest.raises(ChildProcessError):
+        os.waitid(os.P_PID, stray, os.WEXITED | os.WNOHANG)
+    assert launcher.stats()["strays_reaped"] == 1
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+
+
 def test_sweep_zero_zombies_after_intermediate_sigkill(launchers, no_child_left):
     launcher = launchers("kill_intermediate=1")
     kept = zygote_pid(launcher)

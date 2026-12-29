@@ -544,7 +544,13 @@ class ZygoteLauncher:
             reaped = self._strays
             with self._children.lock:
                 known = self._children.pids | self._zygote_pids
-            for pid in custodian_children():
+            try:
+                children = custodian_children()
+            except OSError as error:
+                raise ScanWorkerFailed(
+                    f"scan sweep could not list the custodian's children: {error.strerror}"
+                ) from error
+            for pid in children:
                 if pid not in known:
                     self._kill_stray(pid)
             if self._strays == reaped:
@@ -558,6 +564,8 @@ class ZygoteLauncher:
         except ProcessLookupError:
             logger.warning("stray child %d of the custodian vanished before it could be reaped", pid)
             return
+        except OSError as error:
+            raise ScanWorkerFailed(f"scan sweep could not open stray child {pid}: {error.strerror}") from error
         try:
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
             exited = select.poll()
