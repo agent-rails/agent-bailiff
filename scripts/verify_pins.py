@@ -813,13 +813,14 @@ def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         ) as process:
             if process.stdin is None or process.stdout is None:
                 raise subprocess.SubprocessError("git cat-file --batch started without pipes")
 
             def expire() -> None:
                 expired.set()
-                process.kill()
+                kill_group(process)
 
             timer = threading.Timer(timeout, expire)
             timer.start()
@@ -829,10 +830,13 @@ def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[
                     process.stdin.flush()
                     yield sha, blob_head(process.stdout, sha)
                 process.stdin.close()
-                if process.wait() != 0:
-                    raise subprocess.SubprocessError(f"git cat-file --batch exited {process.returncode}")
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
             finally:
                 timer.cancel()
+                timer.join()
+                kill_group(process)
+            if process.wait() != 0:
+                raise subprocess.SubprocessError(f"git cat-file --batch exited {process.returncode}")
     except (BrokenPipeError, subprocess.SubprocessError) as error:
         if expired.is_set():
             raise subprocess.TimeoutExpired(command, timeout) from error

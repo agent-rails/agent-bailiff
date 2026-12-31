@@ -2929,12 +2929,19 @@ def test_a_git_path_listing_that_hangs_is_killed_as_a_timeout(repository, tmp_pa
         verify_pins.tracked(repository, deadline=later())
 
 
-def test_a_child_that_holds_the_pipe_after_git_exits_is_killed_at_the_deadline(repository, tmp_path, monkeypatch):
+GIT_READERS = {
+    "ls-files": lambda repo: verify_pins.tracked(repo, deadline=later()),
+    "cat-file": lambda repo: list(verify_pins.blob_contents(repo, [blob_sha(repo, "Dockerfile")], later())),
+}
+
+
+@pytest.mark.parametrize(("command", "first"), [("ls-files", "printf 'a\\0'"), ("cat-file", "read sha")])
+def test_a_child_that_holds_the_pipe_after_git_exits_is_killed_at_the_deadline(
+    command, first, repository, tmp_path, monkeypatch
+):
     held = tmp_path / "held"
     finished = tmp_path / "finished"
-    fake_git(
-        tmp_path, monkeypatch, f"printf 'a\\0'; (sleep 60; touch '{finished}') & touch '{held}'; exit 0", "ls-files"
-    )
+    fake_git(tmp_path, monkeypatch, f"{first}; (sleep 60; touch '{finished}') & touch '{held}'; exit 0", command)
 
     class Timer(threading.Timer):
         def run(self):
@@ -2944,8 +2951,23 @@ def test_a_child_that_holds_the_pipe_after_git_exits_is_killed_at_the_deadline(r
 
     monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
     with pytest.raises(subprocess.TimeoutExpired):
-        verify_pins.tracked(repository, deadline=later())
+        GIT_READERS[command](repository)
     assert not finished.exists()
+
+
+@pytest.mark.parametrize("command", GIT_READERS)
+def test_a_git_that_closes_its_output_before_it_exits_is_not_killed(command, repository, tmp_path, monkeypatch):
+    waiting = tmp_path / "waiting"
+    answer = f'"{shutil.which("git")}" "$@"; exec >&-; while [ ! -e \'{waiting}\' ]; do sleep 0.05; done; exit 0'
+    fake_git(tmp_path, monkeypatch, answer, command)
+    real = os.waitid
+
+    def waitid(*arguments):
+        waiting.touch()
+        return real(*arguments)
+
+    monkeypatch.setattr(verify_pins.os, "waitid", waitid)
+    assert GIT_READERS[command](repository)
 
 
 def test_only_the_group_of_a_git_that_is_not_yet_reaped_is_killed(repository, monkeypatch):
@@ -3006,7 +3028,7 @@ def cat_file_processes(monkeypatch, wait):
             if list(args[:2]) == ["git", "cat-file"]:
                 started.append(self)
                 if wait:
-                    self.wait(timeout=30)
+                    os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
 
     monkeypatch.setattr(subprocess, "Popen", Recorded)
     return started
@@ -3040,7 +3062,7 @@ def test_a_timer_kill_while_a_request_is_written_is_a_timeout(repository, monkey
 
     def requested():
         yield sha
-        started[0].wait(timeout=30)
+        os.waitid(os.P_PID, started[0].pid, os.WEXITED | os.WNOWAIT)
         yield sha
 
     with pytest.raises(subprocess.TimeoutExpired):
