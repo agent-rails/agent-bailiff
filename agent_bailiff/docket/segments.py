@@ -94,10 +94,13 @@ def open_segment(docket_path: Path, segment: int) -> OpenedSegment | None:
 
 def _open_regular(path: Path) -> BinaryIO:
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SegmentMismatch(f"{path} is not a regular file")
+        os.set_blocking(fd, True)
+    except BaseException:
         os.close(fd)
-        raise SegmentMismatch(f"{path} is not a regular file")
-    os.set_blocking(fd, True)
+        raise
     return os.fdopen(fd, "rb")
 
 

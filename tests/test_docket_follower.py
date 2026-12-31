@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import threading
@@ -100,6 +101,22 @@ def test_open_segment_refuses_a_special_file_without_waiting_for_a_writer(docket
     make(path)
     raised = refused_without_blocking(path, lambda: open_segment(docket.path, segment), SegmentMismatch)
     assert [str(error) for error in raised] == [f"{path} is not a regular file"]
+
+
+def test_open_segment_closes_the_descriptor_when_a_check_fails(docket, monkeypatch):
+    fill(docket, 1, 3)
+    seen = []
+
+    def fail(fd, blocking):
+        seen.append(fd)
+        raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(os, "set_blocking", fail)
+    with pytest.raises(OSError, match="injected"):
+        open_segment(docket.path, 1)
+    with pytest.raises(OSError) as closed:
+        os.fstat(seen[0])
+    assert closed.value.errno == errno.EBADF
 
 
 def read_segment(docket, checkpoint):
