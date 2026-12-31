@@ -7,12 +7,15 @@ import threading
 import time
 import types
 import weakref
+from pathlib import Path
 
 import pytest
 from test_effector import AUDIT_TOKEN, CATALOG, NESTED_TOKEN, NOW, SlowApiServer, service_account_token
 
 from agent_bailiff.custodian.files import create_owned
+from agent_bailiff.effector.catalog import OperationCatalog
 from agent_bailiff.effector.kubernetes import DeadlinePassed, KubernetesUnavailable, Throttled, retry_after_seconds
+from agent_bailiff.effector.server import _tool
 from agent_bailiff.webhook import audit as audit_module
 from agent_bailiff.webhook import cli as webhook_cli
 from agent_bailiff.webhook.audit import (
@@ -1825,6 +1828,19 @@ class DeadlineRecordingApi(FakeApi):
     def request(self, method, path, headers, body, timeout=None, deadline=None):
         self.deadlines.append(deadline)
         return super().request(method, path, headers, body)
+
+
+def test_no_shipped_effector_tool_takes_an_audit_connection_argument():
+    catalogs = sorted((Path(audit_module.__file__).parent.parent / "effector" / "catalogs").glob("*.json"))
+    schemas = [_tool(item)["inputSchema"] for path in catalogs for item in OperationCatalog.load(path).operations]
+    assert all(schema["additionalProperties"] is False for schema in schemas)
+    assert set().union(*(schema["properties"] for schema in schemas)) == {
+        "limit",
+        "name",
+        "namespace",
+        "replicas",
+        "tailLines",
+    }
 
 
 def test_every_request_carries_the_audit_deadline_to_the_transport():
