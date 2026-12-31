@@ -261,7 +261,7 @@ These are known and accepted for the current release:
 - **Decide and custodian cutoffs are not checked against each other.** If the custodian's `scope_v1_cutoff` is earlier than decide's, decide allows and reserves a v1 call that the custodian then refuses; it records that as `chain_refused`. Both services log their effective cutoff at startup. Set them equal; see [UPGRADE.md](UPGRADE.md).
 - **A scope must fit a 4,096 B task file.** agent-warrant allows 16 permissions and 64 entries, but the task file holds at most 4,096 B. `task issue` refuses a larger scope before signing, so the limit shows at issue, not on a call. Two permissions over 20 repositories make a 1,670 B task file, and 16 single-pair permissions 2,738 B.
 - **A GitHub read route binds the owner, the repository and the method only.** `issue_read` and `pull_request_read` put `method` in the resource, so a task names the methods it allows; a scope that ends in `/*` allows all of them.
-  - With github-mcp-server v2.3.0, `issue_read` offers `get_sub_issues` and `get_parent`, which may return issues of another repository that the token can read; whether GitHub does so was not tested.
+  - With github-mcp-server v2.4.2, `issue_read` offers `get_sub_issues` and `get_parent`, which may return issues of another repository that the token can read; whether GitHub does so was not tested.
   - The issue or pull request number and every other argument reach github-mcp unchecked.
 
 ### Echo redaction and responses

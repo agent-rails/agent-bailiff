@@ -1,4 +1,5 @@
 import json
+import re
 import stat
 from pathlib import Path
 
@@ -9,6 +10,8 @@ from agent_bailiff.route_generation import DUPLICATE, DraftedHeaders, Rejected, 
 from agent_bailiff.routes import ToolRoutes
 
 FIXTURES = Path(__file__).parent / "fixtures"
+GITHUB_MCP_LISTING = FIXTURES / "github-mcp-v2.4.2-tools.json"
+QUICKSTART_COMPOSE = Path(__file__).parents[1] / "examples" / "quickstart" / "compose.yaml"
 
 
 def tools(*names):
@@ -210,8 +213,14 @@ def test_an_annotated_draft_does_not_load_until_its_resource_uses_the_placeholde
     assert route.param_header_values({"owner": "o", "repo": "r"}) == (("mcp-param-owner", "o"), ("mcp-param-repo", "r"))
 
 
+def test_the_github_mcp_listing_comes_from_the_pinned_server():
+    pinned = re.findall(r"ghcr\.io/github/github-mcp-server:(v[0-9.]+)@", QUICKSTART_COMPOSE.read_text())
+    listings = sorted(path.name for path in FIXTURES.glob("github-mcp-*-tools.json"))
+    assert [GITHUB_MCP_LISTING.name] == listings == [f"github-mcp-{tag}-tools.json" for tag in pinned]
+
+
 def test_the_github_mcp_listing_drafts_its_routed_tools_and_refuses_optional_repo():
-    listing = json.loads((FIXTURES / "github-mcp-v2.3.0-tools.json").read_text())
+    listing = json.loads(GITHUB_MCP_LISTING.read_text())
     document, rejected = generate_routes(listing, "github")
     assert {route["name"]: route["headers"] for route in document["routes"]} == {
         name: {"owner": "owner", "repo": "repo"}
