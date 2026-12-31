@@ -85,6 +85,8 @@ PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
 LITERAL_IMAGE_LINE = re.compile(rf" +image: (?P<quote>[\"']?)(?P<image>{NAME}:{TAG})(?P=quote)(?: +#.*)?")
 NOT_COMPOSE = (".trivyignore.yaml",)
 GITHUB_FILES = ".github/"
+ACTION_FILES = ("action.yml", "action.yaml")
+LOCAL_ACTION = "composite actions are not checked, so the repository must not hold an action file"
 SERVICES_KEY = re.compile(r"""\bservices["']?\s*:""")
 NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
 INTERPOLATED = "cannot check a build input that compose interpolates"
@@ -882,6 +884,9 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
             continue
         if name in OVERRIDE_NAMES:
             errors.append(f"{path}: {OVERRIDE}")
+            continue
+        if name in ACTION_FILES:
+            errors.append(f"{path}: {LOCAL_ACTION}")
             continue
         if name == ".env":
             errors.append(f"{path}: {DOTENV}")

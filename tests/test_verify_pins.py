@@ -2232,6 +2232,25 @@ def test_a_compose_file_under_github_is_refused(name, repository, monkeypatch):
     assert ".github/compose.yml" not in calls
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "action.yml",
+        "action.yaml",
+        ".github/actions/a/action.yml",
+        ".github/workflows/action.yaml",
+        "tests/a/Action.YML",
+        "a/b/ACTION.yaml",
+    ],
+)
+def test_an_action_file_is_refused_at_any_depth_and_in_any_letter_case(path, repository, monkeypatch):
+    steps = f"  steps:\n    - uses: actions/checkout@{CHECKOUT} # v7.0.1\n"
+    commit(repository, {path: f"runs:\n  using: composite\n{steps}"})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert f"{path}: composite actions are not checked, so the repository must not hold an action file" in errors
+
+
 def test_an_include_of_a_file_under_github_is_still_refused(repository, monkeypatch):
     commit(repository, {"compose.yaml": "include:\n  - .github/x.yml\n", ".github/x.yml": "version: 2\n"})
     recorded_resolutions(monkeypatch)
