@@ -691,7 +691,10 @@ def _check_header_modifier(problems: Problems, modifier: object, credential_head
     required = AGENT_CREDENTIAL_HEADERS | {name.lower() for name in credential_headers}
     missing = sorted(required - names)
     if missing:
-        problems.append(f"mcp.policies.requestHeaderModifier remove is missing {', '.join(missing)}")
+        problems.append(
+            f"mcp.policies.requestHeaderModifier remove is missing {len(missing)} of the required header "
+            f"names: {', '.join(missing)}"
+        )
     chain = [name for name in names if name.startswith(CHAIN_HEADER_PREFIX) or name == TRACEPARENT_HEADER]
     if chain:
         problems.append(f"mcp.policies.requestHeaderModifier must not remove chain headers: {_listed(chain)}")

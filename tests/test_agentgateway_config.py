@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import tracemalloc
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1773,6 +1774,14 @@ def test_validation_keeps_the_first_problems_and_counts_the_rest():
     assert len(problems) == 51
     assert problems[0].startswith("mcp target 't00000' is not a gateway-bound service")
     assert problems[-1] == "and 9950 more problems"
+
+
+def test_a_cut_line_of_missing_headers_still_states_how_many_are_missing():
+    headers = frozenset(f"X-Upstream-Credential-{index:03d}" for index in range(150))
+    problems = validate_gateway_config(gateway_config(), replace(EXPECTED, credential_headers=headers))
+    (line,) = [problem for problem in problems if "requestHeaderModifier remove is missing" in problem]
+    assert line.startswith("mcp.policies.requestHeaderModifier remove is missing 150 of the required header names: ")
+    assert line.endswith("...")
 
 
 def test_a_flood_of_unknown_keys_renders_only_the_listed_names(monkeypatch):
