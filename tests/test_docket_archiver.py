@@ -950,9 +950,15 @@ def test_refresh_reissues_the_receipt_once_the_archive_is_repaired(layout, caplo
 
 
 def test_the_archiver_writes_every_archive_file_with_the_reader_group(layout):
-    manifest = two_segments(layout[1])
+    root, docket = layout
+    group = GID if SECOND_GID is None else SECOND_GID
+    manifest = two_segments(docket)
+    for path in (manifest_path(docket.path), segment_path(docket.path, 1), segment_path(docket.path, 2), docket.path):
+        if path.exists():
+            os.chown(path, -1, group)
+    os.chown(root / "receipts", -1, group)
     assert run(layout) == 2
-    assert {path.stat().st_gid for path in copies(layout, manifest).iterdir()} == {GID}
+    assert {path.stat().st_gid for path in copies(layout, manifest).iterdir()} == {group}
 
 
 @pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"], ids=["copy", "sidecar"])
