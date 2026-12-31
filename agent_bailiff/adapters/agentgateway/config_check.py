@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import json
 import re
 import urllib.parse
@@ -65,6 +66,8 @@ DEFAULT_PORTS = {"http": 80, "https": 443}
 LEADING_ZERO_PORT = re.compile(r":0[0-9]*$")
 MAX_LISTED_KEYS = 10
 MAX_SHOWN_CHARS = 128
+MAX_REPORTED_PROBLEMS = 50
+MAX_PROBLEM_CHARS = 2048
 
 _REFUSAL_REASON_LIST = "[" + ", ".join(f"'{reason}'" for reason in sorted(REFUSAL_REASONS)) + "]"
 
@@ -163,10 +166,31 @@ class GatewayExpectations:
         object.__setattr__(self, "upstreams", MappingProxyType(dict(self.upstreams)))
 
 
+def cut_problem(text: str) -> str:
+    return text if len(text) <= MAX_PROBLEM_CHARS else f"{text[:MAX_PROBLEM_CHARS]}..."
+
+
+class Problems:
+    def __init__(self) -> None:
+        self._kept: list[str] = []
+        self._omitted = 0
+
+    def append(self, problem: str) -> None:
+        if len(self._kept) < MAX_REPORTED_PROBLEMS:
+            self._kept.append(cut_problem(problem))
+        else:
+            self._omitted += 1
+
+    def report(self) -> tuple[str, ...]:
+        if self._omitted:
+            return (*self._kept, f"and {self._omitted} more problems")
+        return tuple(self._kept)
+
+
 def validate_gateway_config(document: object, expected: GatewayExpectations) -> tuple[str, ...]:
     if not isinstance(document, dict):
         return ("the gateway config must be a JSON object",)
-    problems: list[str] = []
+    problems = Problems()
     _only_keys(problems, "the top level", document, TOP_LEVEL_KEYS)
     config = document.get("config", {})
     if isinstance(config, dict):
@@ -178,7 +202,7 @@ def validate_gateway_config(document: object, expected: GatewayExpectations) -> 
     mcp = document.get("mcp")
     if not isinstance(mcp, dict):
         problems.append("the gateway config must have an mcp object")
-        return tuple(problems)
+        return problems.report()
     _only_keys(problems, "mcp", mcp, MCP_KEYS)
     if "port" in mcp and not _is_valid_target_port(mcp["port"]):
         problems.append("mcp.port must be an integer from 1 to 65535")
@@ -193,10 +217,10 @@ def validate_gateway_config(document: object, expected: GatewayExpectations) -> 
     _check_access_log(problems, document.get("frontendPolicies"))
     _check_body_limit(problems, document.get("frontendPolicies"))
     _check_credential_headers(problems, document, expected.credential_headers)
-    return tuple(problems)
+    return problems.report()
 
 
-def _check_gateways(problems: list[str], gateways: object, mcp: Mapping[str, Any]) -> None:
+def _check_gateways(problems: Problems, gateways: object, mcp: Mapping[str, Any]) -> None:
     if not isinstance(gateways, dict) or set(gateways) != {"default"}:
         problems.append("gateways must be an object holding only default")
         return
@@ -217,7 +241,7 @@ def _check_gateways(problems: list[str], gateways: object, mcp: Mapping[str, Any
         problems.append("mcp.port must be absent when gateways is set; it would keep a plaintext listener")
 
 
-def _check_listener_addresses(problems: list[str], config: Mapping[str, Any], mcp_port: int | None) -> None:
+def _check_listener_addresses(problems: Problems, config: Mapping[str, Any], mcp_port: int | None) -> None:
     seen: dict[str, str] = {}
     for key in LISTENER_ADDRESS_KEYS:
         address = config.get(key)
@@ -251,7 +275,7 @@ def _mcp_listener_port(document: Mapping[str, Any]) -> int | None:
     return port if _is_valid_target_port(port) else None
 
 
-def _check_logging(problems: list[str], logging: object) -> None:
+def _check_logging(problems: Problems, logging: object) -> None:
     if not isinstance(logging, dict) or not set(logging) <= LOGGING_KEYS:
         problems.append(
             "config.logging may set only level and format; its other keys add, filter or ship access-log fields "
@@ -267,7 +291,7 @@ def _check_logging(problems: list[str], logging: object) -> None:
         problems.append("config.logging.format must be text or json")
 
 
-def _check_access_log(problems: list[str], frontend: object) -> None:
+def _check_access_log(problems: Problems, frontend: object) -> None:
     access_log = frontend.get("accessLog") if isinstance(frontend, dict) else None
     remove = access_log.get("remove") if isinstance(access_log, dict) else None
     if (
@@ -299,7 +323,7 @@ def _check_access_log(problems: list[str], frontend: object) -> None:
         )
 
 
-def _check_body_limit(problems: list[str], frontend: object) -> None:
+def _check_body_limit(problems: Problems, frontend: object) -> None:
     http = frontend.get("http") if isinstance(frontend, dict) else None
     size = http.get("maxBufferSize") if isinstance(http, dict) else None
     if not isinstance(http, dict) or set(http) != {"maxBufferSize"} or type(size) is not int or size != MAX_BUFFER_SIZE:
@@ -309,7 +333,7 @@ def _check_body_limit(problems: list[str], frontend: object) -> None:
         )
 
 
-def _check_targets(problems: list[str], targets: object, expected: GatewayExpectations) -> None:
+def _check_targets(problems: Problems, targets: object, expected: GatewayExpectations) -> None:
     if not isinstance(targets, list):
         problems.append("mcp.targets must be a list")
         return
@@ -388,7 +412,7 @@ def _check_targets(problems: list[str], targets: object, expected: GatewayExpect
 
 
 def _check_upstream_entries(
-    problems: list[str], expected: GatewayExpectations, catalog_listeners: Mapping[str, str]
+    problems: Problems, expected: GatewayExpectations, catalog_listeners: Mapping[str, str]
 ) -> None:
     services_by_listener: dict[str, list[str]] = {}
     for service, origin in sorted(expected.upstreams.items()):
@@ -416,7 +440,7 @@ def _check_upstream_entries(
             )
 
 
-def _check_backend_tls(problems: list[str], name: str, backend_tls: object) -> None:
+def _check_backend_tls(problems: Problems, name: str, backend_tls: object) -> None:
     if not isinstance(backend_tls, dict):
         problems.append(f"mcp target {_shown(name)} policies.backendTLS must be an object with a root")
         return
@@ -488,7 +512,7 @@ def _has_backend_root(target: Mapping[str, Any]) -> bool:
     return isinstance(root, str) and bool(root)
 
 
-def _check_policies(problems: list[str], policies: object, expected: GatewayExpectations) -> None:
+def _check_policies(problems: Problems, policies: object, expected: GatewayExpectations) -> None:
     if not isinstance(policies, dict):
         problems.append("mcp.policies must be an object")
         return
@@ -540,7 +564,7 @@ def _check_policies(problems: list[str], policies: object, expected: GatewayExpe
         )
 
 
-def _check_timeouts(problems: list[str], timeout: object) -> None:
+def _check_timeouts(problems: Problems, timeout: object) -> None:
     if not isinstance(timeout, dict):
         problems.append(
             "mcp.policies.timeout must set requestTimeout and backendRequestTimeout; "
@@ -572,7 +596,7 @@ def _in_phase(processor: object, phases: frozenset[str]) -> bool:
     )
 
 
-def _check_response_phase(problems: list[str], processors: list[Any], redactor_socket: Path) -> None:
+def _check_response_phase(problems: Problems, processors: list[Any], redactor_socket: Path) -> None:
     redactor = _bailiff_processors(processors, redactor_socket)
     if len(redactor) != 1:
         problems.append(f"exactly one remote redactor processor must target its unix socket; found {len(redactor)}")
@@ -606,7 +630,7 @@ def _bailiff_processors(processors: list[Any], socket_path: Path) -> list[int]:
 
 
 def _check_bailiff_processor(
-    problems: list[str],
+    problems: Problems,
     label: str,
     processor: Mapping[str, Any],
     methods: Mapping[str, str],
@@ -622,7 +646,7 @@ def _check_bailiff_processor(
         problems.append(f"the {label} processor must send {expected} (clearance channel)")
 
 
-def _check_header_filter(problems: list[str], label: str, header_filter: object) -> None:
+def _check_header_filter(problems: Problems, label: str, header_filter: object) -> None:
     allowed = header_filter.get("allowed") if isinstance(header_filter, dict) else None
     if (
         not isinstance(header_filter, dict)
@@ -648,7 +672,7 @@ def _check_header_filter(problems: list[str], label: str, header_filter: object)
         problems.append(f"the {label} processor disallowed list drops chain headers: {_listed(dropped)}")
 
 
-def _check_header_modifier(problems: list[str], modifier: object, credential_headers: frozenset[str]) -> None:
+def _check_header_modifier(problems: Problems, modifier: object, credential_headers: frozenset[str]) -> None:
     remove = modifier.get("remove") if isinstance(modifier, dict) else None
     if (
         not isinstance(modifier, dict)
@@ -673,7 +697,7 @@ def _check_header_modifier(problems: list[str], modifier: object, credential_hea
         problems.append(f"mcp.policies.requestHeaderModifier must not remove chain headers: {_listed(chain)}")
 
 
-def _check_credential_headers(problems: list[str], document: object, headers: frozenset[str]) -> None:
+def _check_credential_headers(problems: Problems, document: object, headers: frozenset[str]) -> None:
     patterns = {
         header: re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(header)}(?![A-Za-z0-9_-])", re.IGNORECASE)
         for header in sorted(headers)
@@ -693,22 +717,27 @@ def _strings(document: object, root: str) -> Iterator[tuple[str, str]]:
         if isinstance(value, str):
             yield path, value
         elif isinstance(value, dict):
-            children = [entry for key, inner in value.items() for entry in ((str(key), path), (inner, f"{path}.{key}"))]
+            children = [
+                entry for key, inner in value.items() for entry in ((str(key), path), (inner, _child(path, f".{key}")))
+            ]
             pending.extend(reversed(children))
         elif isinstance(value, list):
-            pending.extend(reversed([(inner, f"{path}[{index}]") for index, inner in enumerate(value)]))
+            pending.extend(reversed([(inner, _child(path, f"[{index}]")) for index, inner in enumerate(value)]))
 
 
-def _only_keys(problems: list[str], label: str, mapping: Mapping[str, Any], allowed: frozenset[str]) -> None:
+def _child(path: str, step: str) -> str:
+    return f"{path}{step}"[: MAX_SHOWN_CHARS + 1]
+
+
+def _only_keys(problems: Problems, label: str, mapping: Mapping[str, Any], allowed: frozenset[str]) -> None:
     unknown = [str(key) for key in mapping if key not in allowed]
     if unknown:
         problems.append(f"{label} has keys check-config does not validate: {_listed(unknown)}")
 
 
 def _listed(names: list[str]) -> str:
-    shown = sorted(_shown(name) for name in names)
-    more = f" and {len(shown) - MAX_LISTED_KEYS} more" if len(shown) > MAX_LISTED_KEYS else ""
-    return ", ".join(shown[:MAX_LISTED_KEYS]) + more
+    more = f" and {len(names) - MAX_LISTED_KEYS} more" if len(names) > MAX_LISTED_KEYS else ""
+    return ", ".join(_shown(name) for name in heapq.nsmallest(MAX_LISTED_KEYS, names)) + more
 
 
 def _shown(value: object) -> str:

@@ -6,10 +6,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 from pathlib import Path
 
 import pytest
 
+from agent_bailiff.adapters.agentgateway import config_check
 from agent_bailiff.adapters.agentgateway.__main__ import MAX_CONFIG_BYTES
 from agent_bailiff.adapters.agentgateway.config_check import (
     REFUSAL_GUARD,
@@ -1669,9 +1671,11 @@ def run_check(
     config_document,
     routes=(ROUTE,),
     arguments=("--no-stack-hosts", "--upstream", "deploy=127.0.0.1:8080"),
+    headers=("X-Api-Key",),
+    catalogs=(),
     prepare=None,
 ):
-    routes = owned_files("routes.json", {"routes": list(routes)})
+    routes = owned_files("routes.json", {"routes": list(routes), "catalogs": list(catalogs)})
     bindings = owned_files(
         "bindings.json",
         {
@@ -1682,9 +1686,10 @@ def run_check(
                     "resource": "env/*",
                     "credential_id": "deploy-api",
                     "target": "deploy.example",
-                    "header_name": "X-Api-Key",
+                    "header_name": header,
                     "canary": False,
                 }
+                for header in headers
             ]
         },
     )
@@ -1760,6 +1765,53 @@ def test_a_flood_of_unknown_keys_lists_only_the_first_few():
     problems = problems_after(lambda config: config["mcp"].update(keys))
     listed = ", ".join(repr(f"k{index:05d}") for index in range(10))
     assert problems == (f"mcp has keys check-config does not validate: {listed} and 49990 more",)
+
+
+def test_validation_keeps_the_first_problems_and_counts_the_rest():
+    names = [{"name": f"t{index:05d}"} for index in range(10_000)]
+    problems = problems_after(lambda config: config["mcp"]["targets"].extend(names))
+    assert len(problems) == 51
+    assert problems[0].startswith("mcp target 't00000' is not a gateway-bound service")
+    assert problems[-1] == "and 9950 more problems"
+
+
+def test_a_flood_of_unknown_keys_renders_only_the_listed_names(monkeypatch):
+    rendered = []
+    original = config_check._shown
+    monkeypatch.setattr(config_check, "_shown", lambda value: rendered.append(value) or original(value))
+    keys = {f"k{index:05d}": 0 for index in range(50_000)}
+    problems_after(lambda config: config["mcp"].update(keys))
+    assert len(rendered) < 20, len(rendered)
+
+
+def test_the_credential_header_scan_does_not_copy_a_long_key_for_every_value():
+    config = gateway_config()
+    config["mcp"]["k" * 100_000] = [""] * 2_000
+    tracemalloc.start()
+    try:
+        problems = validate_gateway_config(config, EXPECTED)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(problems) == 1
+    assert peak < 10 * 1024 * 1024, peak
+
+
+MAX_STDERR_CHARS = 51 * 2_100
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"headers": [f"X-{index:04d}-{'k' * 1_000}" for index in range(500)]},
+        {"catalogs": [{"service": "deploy", "name": "a" * 500_000}]},
+    ],
+    ids=["missing credential headers", "unknown catalog name"],
+)
+def test_check_config_keeps_stderr_within_a_total_budget(owned_files, case):
+    result = run_check(owned_files, gateway_config(), **case)
+    assert result.returncode == 1
+    assert len(result.stderr) < MAX_STDERR_CHARS, len(result.stderr)
 
 
 def fifo(path):
