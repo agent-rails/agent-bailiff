@@ -511,7 +511,7 @@ def _add_routes(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
         "--timeout",
         type=float,
         default=DEFAULT_PROBE_SECONDS,
-        help="seconds the whole probe may take with retries, except a host name lookup in progress",
+        help="seconds the whole probe may take with retries",
     )
     probe.set_defaults(handler=_routes_probe)
 

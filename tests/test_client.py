@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from test_custodian import NOW, docket_entries
 from test_decide import AGENT_KEY, CHILD_KEY, DECIDER_ID, make_root
 from test_quickstart_bootstrap import issue_certificate, pem, private_pem
 from test_upstream_probe import LINE_ENDINGS
+from test_upstream_probe import raw_server as _raw_server
 
 from agent_bailiff.adapters.agentgateway._proto import ext_mcp_pb2
 from agent_bailiff.adapters.agentgateway.calls import read_call
@@ -61,6 +63,7 @@ META = {
     "io.modelcontextprotocol/clientInfo": {"name": "agent-bailiff-client", "version": "1"},
 }
 
+raw_server = _raw_server
 binary = test_agentgateway_e2e.binary
 ledger_path = test_agentgateway_e2e.ledger_path
 make_custodian = test_agentgateway_e2e.make_custodian
@@ -1240,6 +1243,87 @@ def test_a_trickling_event_stream_stops_at_the_deadline(stub):
     instance.close()
     assert isinstance(outcome, OutcomeUnknown) and outcome.detail.startswith("transport:")
     assert elapsed < 1.0
+
+
+def call_within(url, timeout):
+    instance = BailiffClient(url, holder(), ROUTES, timeout=timeout, clock=lambda: NOW)
+    outcome = instance.call("deploy", "deploy_service", ARGS)
+    instance.close()
+    return outcome
+
+
+def deployed_response():
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": DEPLOYED}).encode()
+    head = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n" % len(body)
+    return head, body
+
+
+def test_a_trickling_json_body_stops_at_the_deadline(raw_server):
+    def serve(connection, stop):
+        connection.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n")
+        for _ in range(60):
+            if stop.wait(0.1):
+                return
+            connection.sendall(b" ")
+
+    assert call_within(raw_server(serve), 0.5) == OutcomeUnknown("transport: TimeoutError")
+
+
+def test_trickling_response_headers_stop_at_the_deadline(raw_server):
+    def serve(connection, stop):
+        connection.sendall(b"HTTP/1.1 200 OK\r\n")
+        for number in range(60):
+            if stop.wait(0.1):
+                return
+            connection.sendall(b"x-drip-%d: 1\r\n" % number)
+
+    assert call_within(raw_server(serve), 0.5) == OutcomeUnknown("transport: TimeoutError")
+
+
+def test_the_wait_for_headers_counts_against_the_deadline(raw_server):
+    def serve(connection, stop):
+        head, body = deployed_response()
+        stop.wait(0.6)
+        connection.sendall(head)
+        stop.wait(0.6)
+        connection.sendall(body)
+
+    assert call_within(raw_server(serve), 1.0) == OutcomeUnknown("transport: TimeoutError")
+
+
+def test_the_time_to_connect_counts_against_the_deadline(raw_server, monkeypatch):
+    connect = http.client.HTTPConnection.connect
+
+    def slow(connection):
+        time.sleep(0.6)
+        connect(connection)
+
+    def serve(connection, stop):
+        stop.wait(0.6)
+        connection.sendall(b"".join(deployed_response()))
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", slow)
+    assert call_within(raw_server(serve), 1.0) == OutcomeUnknown("transport: TimeoutError")
+
+
+def test_nothing_is_sent_once_connecting_has_used_the_deadline(stub, monkeypatch):
+    connect = http.client.HTTPConnection.connect
+
+    def slow(connection):
+        time.sleep(0.6)
+        connect(connection)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", slow)
+    assert call_within(stub.url, 0.5) == OutcomeUnknown("transport: TimeoutError")
+    assert stub.requests == []
+
+
+def test_a_reused_connection_gets_a_new_deadline_for_each_exchange(stub):
+    instance = BailiffClient(stub.url, holder(), ROUTES, timeout=2, clock=lambda: NOW)
+    instance.list_tools()
+    time.sleep(2.1)
+    assert instance.call("deploy", "deploy_service", ARGS) == Result(DEPLOYED)
+    instance.close()
 
 
 @live
