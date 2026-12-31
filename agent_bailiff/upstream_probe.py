@@ -8,8 +8,10 @@ import http.client
 import json
 import socket
 import ssl
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future, wait
 from typing import Any
 
 from agent_bailiff.client.contract import (
@@ -19,6 +21,7 @@ from agent_bailiff.client.contract import (
     RESULT_TYPE_COMPLETE,
     request_meta,
 )
+from agent_bailiff.client.deadline_response import deadline_response, time_left
 from agent_bailiff.client.event_lines import LineEndings
 from agent_bailiff.plain_http import PLAIN_HTTP_HOSTS, allows_plain_http, parse_transport_url
 from agent_bailiff.route_generation import MAX_TOOLS_BYTES, draft_param_headers
@@ -114,6 +117,7 @@ class Target:
             METHOD_HEADER: LISTING_METHOD,
         }
         connection = self._connect(deadline)
+        connection.response_class = deadline_response(deadline)
         try:
             sock = connection.sock
             set_remaining(sock, deadline)
@@ -139,7 +143,7 @@ class Target:
                 raise UpstreamProbeFailed("unreachable", (f"no connection to {escaped(self._host)} by the deadline",))
             connection = self._connection(remaining)
             try:
-                connection.connect()
+                connection.sock = self._open(connection.host, connection.port, deadline)
                 return connection
             except ssl.SSLCertVerificationError as error:
                 connection.close()
@@ -149,10 +153,49 @@ class Target:
             time.sleep(max(0.0, min(delay, deadline - time.monotonic())))
             delay = min(delay * 2, RETRY_CAP)
 
+    def _open(self, host: str, port: int, deadline: float) -> socket.socket:
+        sock = dial(resolve(host, port, deadline), deadline)
+        if self._context is None:
+            return sock
+        return self._context.wrap_socket(sock, server_hostname=host)
+
     def _connection(self, timeout: float) -> http.client.HTTPConnection:
         if self._context is not None:
             return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._context)
         return http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+
+
+def resolve(host: str, port: int, deadline: float) -> list[tuple[Any, ...]]:
+    lookup: Future[list[tuple[Any, ...]]] = Future()
+
+    def look_up() -> None:
+        try:
+            lookup.set_result(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except BaseException as error:
+            lookup.set_exception(error)
+
+    threading.Thread(target=look_up, daemon=True).start()
+    if not wait([lookup], max(0.0, deadline - time.monotonic())).done:
+        raise UpstreamProbeFailed("deadline", (f"the name lookup for {escaped(host)} did not return",))
+    return lookup.result()
+
+
+def dial(addresses: list[tuple[Any, ...]], deadline: float) -> socket.socket:
+    failure = OSError("the name lookup returned no address")
+    for family, kind, protocol, _, address in addresses:
+        sock = None
+        try:
+            sock = socket.socket(family, kind, protocol)
+            sock.settimeout(time_left(deadline))
+            sock.connect(address)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(time_left(deadline))
+            return sock
+        except OSError as error:
+            failure = error
+            if sock is not None:
+                sock.close()
+    raise failure
 
 
 def list_page_when_ready(

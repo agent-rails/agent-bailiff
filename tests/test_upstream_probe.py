@@ -1,10 +1,12 @@
 import json
 import socket
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from test_quickstart_bootstrap import issue_certificate, pem, private_pem
 
 from agent_bailiff import upstream_probe
 from agent_bailiff.cli import main
@@ -19,6 +21,7 @@ from agent_bailiff.upstream_probe import (
 
 DEADLINE_SECONDS = 1.0
 EPSILON = 0.5
+HUNG_SECONDS = 8.0
 ROUTE_DOCUMENT = {
     "routes": [
         {
@@ -73,8 +76,10 @@ def json_reply(result=None, status=200, headers=None, error=None):
 
 
 class Listing(ThreadingHTTPServer):
-    def __init__(self, reply, port=0):
+    def __init__(self, reply, port=0, wrap=None):
         super().__init__(("127.0.0.1", port), ListingHandler)
+        if wrap is not None:
+            self.socket = wrap.wrap_socket(self.socket, server_side=True)
         self.reply = reply
         self.requests = []
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -405,19 +410,114 @@ def test_an_unreachable_upstream_fails_at_the_deadline():
     assert DEADLINE_SECONDS - 0.1 <= time.monotonic() - started <= DEADLINE_SECONDS + EPSILON
 
 
-def test_a_slow_name_lookup_is_not_interrupted_but_ends_the_probe_once_it_returns(listing, monkeypatch):
+def test_trickling_response_headers_stop_at_the_deadline(raw_server):
+    def serve(connection, stop):
+        connection.sendall(b"HTTP/1.1 200 OK\r\n")
+        for number in range(60):
+            if stop.wait(0.2):
+                return
+            connection.sendall(b"x-drip-%d: 1\r\n" % number)
+
+    url = raw_server(serve)
+    started = time.monotonic()
+    assert failure(url).reason == "deadline"
+    assert time.monotonic() - started < HUNG_SECONDS
+
+
+@pytest.fixture
+def hung_lookup(monkeypatch):
+    release = threading.Event()
+
+    def never(*arguments, **options):
+        release.wait(2 * HUNG_SECONDS)
+        raise socket.gaierror("released")
+
+    monkeypatch.setattr(socket, "getaddrinfo", never)
+    yield
+    release.set()
+
+
+def test_a_name_lookup_that_never_returns_ends_the_probe_at_the_deadline(listing, hung_lookup):
     server = listing(json_reply())
-    getaddrinfo = socket.getaddrinfo
-
-    def slow(*arguments, **options):
-        time.sleep(DEADLINE_SECONDS + EPSILON)
-        return getaddrinfo(*arguments, **options)
-
-    monkeypatch.setattr(socket, "getaddrinfo", slow)
     started = time.monotonic()
     assert failure(server.url).reason == "deadline"
-    assert DEADLINE_SECONDS + EPSILON <= time.monotonic() - started <= DEADLINE_SECONDS + 2 * EPSILON
+    assert time.monotonic() - started < HUNG_SECONDS
     assert server.requests == []
+
+
+def test_a_name_lookup_that_fails_is_retried_until_the_deadline(monkeypatch):
+    lookups = []
+
+    def refuse(*arguments, **options):
+        lookups.append(arguments)
+        raise socket.gaierror("no such host")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    assert failure("https://upstream.test/mcp").reason == "unreachable"
+    assert len(lookups) > 1
+
+
+def resolve_to(monkeypatch, *ports):
+    def resolve(host, port, *arguments, **options):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", number))
+            for number in ports or (port,)
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+
+def test_the_next_resolved_address_is_tried_when_one_refuses(listing, monkeypatch):
+    server = listing(json_reply())
+    resolve_to(monkeypatch, free_port(), server.server_address[1])
+    probe_upstream(server.url, None, ROUTES, "github", deadline())
+    assert len(server.requests) == 1
+
+
+class TlsListing:
+    def __init__(self, directory, dns_name):
+        ca = issue_certificate("probe test ca")
+        leaf, key = issue_certificate("upstream", issuer=ca, dns_name=dns_name)
+        (directory / "ca.pem").write_bytes(pem(ca[0]))
+        (directory / "leaf.pem").write_bytes(pem(leaf))
+        (directory / "leaf.key").write_bytes(private_pem(key))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(directory / "leaf.pem", directory / "leaf.key")
+        self.server_names = []
+        context.sni_callback = lambda connection, name, _: self.server_names.append(name)
+        self.server = Listing(json_reply(), wrap=context)
+        self.cafile = str(directory / "ca.pem")
+        self.url = f"https://upstream.test:{self.server.server_address[1]}/mcp"
+
+
+@pytest.fixture
+def tls_listing(tmp_path, monkeypatch):
+    servers = []
+
+    def start(dns_name):
+        servers.append(TlsListing(tmp_path, dns_name))
+        resolve_to(monkeypatch)
+        return servers[-1]
+
+    yield start
+    for server in servers:
+        server.server.stop()
+
+
+def test_an_https_probe_keeps_the_url_host_for_sni_certificate_and_host_header(tls_listing):
+    upstream = tls_listing("upstream.test")
+    probe_upstream(upstream.url, upstream.cafile, ROUTES, "github", deadline())
+    [(headers, _)] = upstream.server.requests
+    assert headers["host"] == f"upstream.test:{upstream.server.server_address[1]}"
+    assert upstream.server_names == ["upstream.test"]
+
+
+def test_an_https_probe_refuses_a_certificate_for_another_name(tls_listing):
+    upstream = tls_listing("other.test")
+    with pytest.raises(UpstreamProbeFailed) as caught:
+        probe_upstream(upstream.url, upstream.cafile, ROUTES, "github", deadline())
+    assert caught.value.reason == "tls"
+    assert upstream.server.requests == []
 
 
 def test_an_upstream_that_starts_listening_late_passes():
