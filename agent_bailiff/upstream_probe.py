@@ -11,7 +11,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future, wait
+from concurrent.futures import Future
 from typing import Any
 
 from agent_bailiff.client.contract import (
@@ -174,8 +174,10 @@ def resolve(host: str, port: int, deadline: float) -> list[tuple[Any, ...]]:
         except BaseException as error:
             lookup.set_exception(error)
 
-    threading.Thread(target=look_up, daemon=True).start()
-    if not wait([lookup], max(0.0, deadline - time.monotonic())).done:
+    worker = threading.Thread(target=look_up, daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if not lookup.done():
         raise UpstreamProbeFailed("deadline", (f"the name lookup for {escaped(host)} did not return",))
     return lookup.result()
 
