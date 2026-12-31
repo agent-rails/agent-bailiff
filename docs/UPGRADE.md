@@ -19,6 +19,7 @@
 - [Per-tenant response admission](#per-tenant-response-admission)
 - [Response transformation](#response-transformation)
 - [Scan filter](#scan-filter)
+- [Client timeout](#client-timeout)
 
 ## Result size caps
 
@@ -513,3 +514,17 @@ Each scan worker now serves up to 32 results of one tenant, and is handed none 3
 ### Rollback
 
 An earlier release refuses the key with `unknown scan_workers_unconfined`. Remove it from the custodian config before running an earlier release.
+
+## Client timeout
+
+`BailiffClient`'s `timeout` (default 30 seconds) is now one deadline for each request, from before it is sent until its response headers and JSON body or event stream are read. The earlier release started the deadline after the headers and applied it only to event streams.
+
+- The host name lookup, the connect, the TLS handshake, sending the request, the wait for the headers and the body all count. A `tools/list` retry gets a new deadline.
+- Set `timeout` above the longest whole request you expect: lookup and connect time, plus the upstream's slowest tool call, plus the time to transfer its response. A value chosen as a per-read socket timeout is likely too short.
+- A request that passes the deadline is `OutcomeUnknown` for `tools/call`, with `transport: TimeoutError`, also when nothing was sent. An event stream reported `transport: _ResponseError` here before; update a query or alert that matches it.
+- Do not retry a write that ended as `OutcomeUnknown` blindly: the credential may have been released and the target may have acted. Reconcile against the target first. A new call is a new operation and spends budget again (see [CLIENT.md](CLIENT.md)).
+- The lookup is not bounded, and each address tried and the TLS handshake get their own `timeout`, so a call can still take longer than `timeout` before it fails.
+
+### Rollback
+
+Nothing on disk changes. An earlier release applies no deadline to the headers or a JSON body.
