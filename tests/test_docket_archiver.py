@@ -229,6 +229,7 @@ def test_a_matching_existing_copy_is_reused(layout, caplog):
     directory = copies(layout, manifest)
     directory.mkdir(mode=0o750)
     (directory / "seg-000000000001").write_bytes(segment_path(docket.path, 1).read_bytes())
+    os.chmod(directory / "seg-000000000001", 0o640)
     assert run(layout) == 1
     assert "reusing the archived copy of segment 1" in caplog.text
     assert receipt(layout, 1) is not None
@@ -240,6 +241,7 @@ def test_a_differing_existing_copy_is_refused(layout):
     directory = copies(layout, manifest)
     directory.mkdir(mode=0o750)
     (directory / "seg-000000000001").write_bytes(b"other\n")
+    os.chmod(directory / "seg-000000000001", 0o640)
     with pytest.raises(ArchiveMismatch, match="other content"):
         run(layout)
     assert (directory / "seg-000000000001").read_bytes() == b"other\n"
@@ -900,6 +902,19 @@ def test_refresh_removes_the_receipt_of_a_segment_with_an_unusable_sidecar(layou
     assert f"segment 1 has an unusable sidecar ({reason}" in caplog.text
 
 
+@pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"], ids=["copy", "sidecar"])
+def test_a_replay_over_an_unreadable_archive_file_writes_no_receipt(layout, name):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    os.chmod(copies(layout, manifest) / name, 0o600)
+    (layout[0] / "state" / "archiver.json").unlink()
+    with ReceiptDir.open(layout[0] / "receipts", archiver_uid=UID, reader_gid=GID) as receipts:
+        receipts.remove(1)
+    with pytest.raises(ArchiveMismatch, match=f"{name} must be owned by uid {UID} with mode 0640"):
+        run(layout)
+    assert receipt(layout, 1) is None
+
+
 def test_a_refresh_between_the_archive_writes_keeps_valid_receipts(layout):
     manifest = two_segments(layout[1])
     assert run(layout) == 2
@@ -947,7 +962,6 @@ def test_refresh_removes_the_receipt_of_a_changed_copy(layout, caplog):
     manifest = two_segments(layout[1])
     assert run(layout) == 2
     copy = copies(layout, manifest) / "seg-000000000002"
-    os.chmod(copy, 0o600)
     copy.write_bytes(copy.read_bytes()[:-1] + b" ")
     run(layout)
     assert receipt(layout, 2) is None

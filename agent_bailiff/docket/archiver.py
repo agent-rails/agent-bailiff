@@ -420,6 +420,7 @@ class DocketArchiver:
         self._install_sidecar(checkpoint.docket_id, entry, copies)
         self._fsync(copies)
         self._check_copy(entry, copies)
+        _check_sidecar(sidecar_name(entry.segment), encode_sidecar(checkpoint.docket_id, entry), copies)
         if self._receipts is None:
             raise RuntimeError("the archiver is not open")
         self._check_pinned(checkpoint.docket_id)
@@ -599,6 +600,7 @@ def _hash_copy(name: str, copies: int) -> tuple[int, str]:
     digest = hashlib.sha256()
     size = 0
     try:
+        _check_shared(fd, name)
         while chunk := os.read(fd, READ_CHUNK):
             digest.update(chunk)
             size += len(chunk)
@@ -607,12 +609,16 @@ def _hash_copy(name: str, copies: int) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
+def _check_shared(fd: int, name: str) -> None:
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != READER_MODE:
+        raise ArchiveMismatch(f"{name} must be owned by uid {os.geteuid()} with mode {READER_MODE:04o}")
+
+
 def _check_sidecar(name: str, content: bytes, copies: int) -> None:
     fd = open_uncached(name, copies)
     try:
-        info = os.fstat(fd)
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != READER_MODE:
-            raise ArchiveMismatch(f"{name} must be owned by uid {os.geteuid()} with mode {READER_MODE:04o}")
+        _check_shared(fd, name)
         if os.read(fd, len(content) + 1) != content:
             raise ArchiveMismatch(f"{name} differs from the manifest entry")
     finally:
