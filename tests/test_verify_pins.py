@@ -1830,6 +1830,13 @@ def test_the_command_line_exits_non_zero_on_a_mismatch(repository, monkeypatch, 
     )
 
 
+def test_each_problem_is_printed_on_one_line_with_control_characters_escaped(tmp_path, monkeypatch, capsys):
+    problems = ["a\nb/action.yml: caf\u00e9", "c\r\t\x1b[31m\x85\u2028\u202ed", "plain: x"]
+    monkeypatch.setattr(verify_pins, "verify", lambda root, base, resolvers: problems)
+    assert verify_pins.main(["--root", str(tmp_path)]) == 1
+    assert capsys.readouterr().err == ("a\\nb/action.yml: caf\u00e9\nc\\r\\t\\x1b[31m\\x85\\u2028\\u202ed\nplain: x\n")
+
+
 def test_only_gh_gets_the_github_token(repository, tmp_path, monkeypatch):
     commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
     log = tmp_path / "tokens.log"

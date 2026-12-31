@@ -1229,6 +1229,10 @@ def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> l
         return [f"cannot finish the checks: {type(error).__name__}: {error}"]
 
 
+def printable(text: str) -> str:
+    return "".join(char if char.isprintable() else char.encode("unicode_escape").decode() for char in text)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check each pinned digest and action SHA against its named tag.")
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -1237,7 +1241,7 @@ def main(argv: list[str] | None = None) -> int:
     GITHUB_CREDENTIALS.update({name: os.environ.pop(name) for name in GITHUB_TOKENS if name in os.environ})
     problems = verify(args.root, args.base, RESOLVERS)
     for problem in problems:
-        print(problem, file=sys.stderr)
+        print(printable(problem), file=sys.stderr)
     return 1 if problems else 0
 
 
