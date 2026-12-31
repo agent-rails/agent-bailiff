@@ -242,7 +242,7 @@ def test_a_differing_existing_copy_is_refused(layout):
     directory.mkdir(mode=0o750)
     (directory / "seg-000000000001").write_bytes(b"other\n")
     os.chmod(directory / "seg-000000000001", 0o640)
-    with pytest.raises(ArchiveMismatch, match="other content"):
+    with pytest.raises(ArchiveMismatch, match="exists with other content"):
         run(layout)
     assert (directory / "seg-000000000001").read_bytes() == b"other\n"
     assert receipt(layout, 1) is None
