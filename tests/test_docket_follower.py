@@ -16,7 +16,7 @@ from agent_bailiff.docket.follower import (
     save_checkpoint,
 )
 from agent_bailiff.docket.manifest import Base, Manifest, SegmentEntry, manifest_path, segment_path, write_manifest
-from agent_bailiff.docket.segments import SegmentMismatch, SegmentRemoved
+from agent_bailiff.docket.segments import SegmentMismatch, SegmentRemoved, open_segment
 from agent_bailiff.docket.sink import build_kid_index
 
 INDEX = build_kid_index(WRITERS)
@@ -77,6 +77,27 @@ def test_load_refuses_a_fifo_checkpoint_without_waiting_for_a_writer(checkpoint)
     assert [str(error) for error in raised] == [
         f"{checkpoint} must be a regular file owned by uid {os.geteuid()} with mode 0600"
     ]
+
+
+def test_save_replaces_a_fifo_at_the_temporary_path_without_waiting_for_a_reader(docket, checkpoint):
+    fill(docket, 1, 3)
+    temporary = checkpoint.with_name(f"{checkpoint.name}.tmp")
+    os.mkfifo(temporary, 0o600)
+    assert refused_without_blocking(temporary, lambda: collect(docket, checkpoint), OSError) == []
+    assert load_checkpoint(checkpoint).entries == 2
+    assert sorted(os.listdir(checkpoint.parent)) == ["checkpoint.json", "checkpoint.json.lock"]
+
+
+@pytest.mark.parametrize("segment", [1, 2], ids=["sealed", "active"])
+@pytest.mark.parametrize("make", [os.mkfifo, os.mkdir], ids=["fifo", "directory"])
+def test_open_segment_refuses_a_special_file_without_waiting_for_a_writer(docket, segment, make):
+    fill(docket, 1, 3)
+    cut(docket)
+    path = segment_path(docket.path, 1) if segment == 1 else docket.path
+    path.unlink()
+    make(path)
+    raised = refused_without_blocking(path, lambda: open_segment(docket.path, segment), SegmentMismatch)
+    assert [str(error) for error in raised] == [f"{path} is not a regular file"]
 
 
 def test_batch_size_must_be_positive(docket, checkpoint):

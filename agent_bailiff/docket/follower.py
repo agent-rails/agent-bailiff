@@ -19,6 +19,7 @@ from agent_bailiff.docket.private_dir import open_private_dir
 from agent_bailiff.docket.segments import BoundedReader, OpenedSegment, SegmentRemoved, open_segment
 from agent_bailiff.docket.sink import DocketCorrupt, KidIndex, Verification, VerifiedLine
 from agent_bailiff.docket.socket_dir import open_lock_file, try_lock
+from agent_bailiff.docket.state_file import replace_state_file
 from agent_bailiff.signing import MAX_TOKEN_CHARS, token_hash
 from agent_bailiff.strict_json import parse_strict_json
 
@@ -177,20 +178,7 @@ def load_checkpoint(path: Path) -> Checkpoint | LegacyCheckpoint | None:
 
 def save_checkpoint(path: Path, checkpoint: Checkpoint | LegacyCheckpoint) -> None:
     content = json.dumps(checkpoint.to_document(), sort_keys=True).encode("utf-8")
-    staged = f".{path.name}.tmp"
-    directory_fd = open_private_dir(path.parent)
-    try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC
-        fd = os.open(staged, flags, CHECKPOINT_MODE, dir_fd=directory_fd)
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), CHECKPOINT_MODE)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.rename(staged, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
+    replace_state_file(path, content, reader_gid=None)
 
 
 @dataclass
