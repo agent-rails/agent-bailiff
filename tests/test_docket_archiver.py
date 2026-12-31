@@ -902,12 +902,23 @@ def test_refresh_removes_the_receipt_of_a_segment_with_an_unusable_sidecar(layou
     assert f"segment 1 has an unusable sidecar ({reason}" in caplog.text
 
 
+SECOND_GID = next((gid for gid in os.getgroups() if gid != GID), None)
+
+
+def regroup(path):
+    if SECOND_GID is None:
+        pytest.skip("needs a second group")
+    os.chown(path, -1, SECOND_GID)
+    return lambda: os.chown(path, -1, GID)
+
+
 def rewrite(path):
     content = path.read_bytes()
     path.unlink()
 
     def restore():
         path.write_bytes(content)
+        os.chown(path, -1, GID)
         os.chmod(path, 0o640)
 
     return restore
@@ -919,7 +930,7 @@ def narrow(path):
 
 
 @pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"], ids=["copy", "sidecar"])
-@pytest.mark.parametrize("damage", [narrow, rewrite], ids=["mode", "deleted"])
+@pytest.mark.parametrize("damage", [narrow, regroup, rewrite], ids=["mode", "group", "deleted"])
 def test_refresh_reissues_the_receipt_once_the_archive_is_repaired(layout, caplog, name, damage):
     manifest = two_segments(layout[1])
     assert run(layout) == 2
@@ -936,6 +947,25 @@ def test_refresh_reissues_the_receipt_once_the_archive_is_repaired(layout, caplo
     made = receipt(layout, 1)
     entry = manifest.sealed_entry(1)
     assert made == Receipt(manifest.docket_id, 1, entry.sha256, entry.size, entry.end_heads, NOW + 100)
+
+
+def test_the_archiver_writes_every_archive_file_with_the_reader_group(layout):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    assert {path.stat().st_gid for path in copies(layout, manifest).iterdir()} == {GID}
+
+
+@pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"], ids=["copy", "sidecar"])
+def test_a_replay_over_an_archive_file_of_another_group_writes_no_receipt(layout, name):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    regroup(copies(layout, manifest) / name)
+    (layout[0] / "state" / "archiver.json").unlink()
+    with ReceiptDir.open(layout[0] / "receipts", archiver_uid=UID, reader_gid=GID) as receipts:
+        receipts.remove(1)
+    with pytest.raises(ArchiveMismatch, match=f"{name} must be owned by uid {UID} and group {GID} with mode 0640"):
+        run(layout)
+    assert receipt(layout, 1) is None
 
 
 def test_refresh_reissues_no_receipt_for_a_manifest_entry_changed_after_archiving(layout):
@@ -960,7 +990,7 @@ def test_a_replay_over_an_unreadable_archive_file_writes_no_receipt(layout, name
     (layout[0] / "state" / "archiver.json").unlink()
     with ReceiptDir.open(layout[0] / "receipts", archiver_uid=UID, reader_gid=GID) as receipts:
         receipts.remove(1)
-    with pytest.raises(ArchiveMismatch, match=f"{name} must be owned by uid {UID} with mode 0640"):
+    with pytest.raises(ArchiveMismatch, match=f"{name} must be owned by uid {UID} and group {GID} with mode 0640"):
         run(layout)
     assert receipt(layout, 1) is None
 

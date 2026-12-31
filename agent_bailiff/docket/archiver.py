@@ -420,7 +420,8 @@ class DocketArchiver:
         self._install_sidecar(checkpoint.docket_id, entry, copies)
         self._fsync(copies)
         self._check_copy(entry, copies)
-        _check_sidecar(sidecar_name(entry.segment), encode_sidecar(checkpoint.docket_id, entry), copies)
+        content = encode_sidecar(checkpoint.docket_id, entry)
+        _check_sidecar(sidecar_name(entry.segment), content, copies, self._reader_gid)
         if self._receipts is None:
             raise RuntimeError("the archiver is not open")
         self._check_pinned(checkpoint.docket_id)
@@ -478,13 +479,14 @@ class DocketArchiver:
 
     def _archive_problem(self, docket_id: str, entry: SegmentEntry, copies: int) -> str | None:
         try:
-            copied = _hash_copy(copy_name(entry.segment), copies)
+            copied = _hash_copy(copy_name(entry.segment), copies, self._reader_gid)
         except (OSError, ArchiveMismatch) as exc:
             return f"cannot be read ({type(exc).__name__}: {exc})"
         if copied != (entry.size, entry.sha256):
             return "or its receipt differs from its manifest entry"
         try:
-            _check_sidecar(sidecar_name(entry.segment), encode_sidecar(docket_id, entry), copies)
+            content = encode_sidecar(docket_id, entry)
+            _check_sidecar(sidecar_name(entry.segment), content, copies, self._reader_gid)
         except (OSError, ArchiveMismatch) as exc:
             return f"has an unusable sidecar ({type(exc).__name__}: {exc})"
         return None
@@ -551,7 +553,7 @@ class DocketArchiver:
         try:
             os.link(temporary, name, src_dir_fd=copies, dst_dir_fd=copies, follow_symlinks=False)
         except FileExistsError:
-            size, digest = _hash_copy(name, copies)
+            size, digest = _hash_copy(name, copies, self._reader_gid)
             if (size, digest) != (entry.size, entry.sha256):
                 raise ArchiveMismatch(
                     f"an archived copy of segment {entry.segment} exists with other content"
@@ -578,7 +580,7 @@ class DocketArchiver:
             _unlink_if_present(temporary, copies)
 
     def _check_copy(self, entry: SegmentEntry, copies: int) -> None:
-        size, digest = _hash_copy(copy_name(entry.segment), copies)
+        size, digest = _hash_copy(copy_name(entry.segment), copies, self._reader_gid)
         if (size, digest) != (entry.size, entry.sha256):
             raise ArchiveMismatch(f"the archived copy of segment {entry.segment} reads back with other content")
 
@@ -605,12 +607,12 @@ def _advanced(checkpoint: ArchiverCheckpoint, entry: SegmentEntry) -> ArchiverCh
     return ArchiverCheckpoint(checkpoint.docket_id, entry.segment + 1, entry.first_entry + entry.entries - 1, heads)
 
 
-def _hash_copy(name: str, copies: int) -> tuple[int, str]:
+def _hash_copy(name: str, copies: int, reader_gid: int) -> tuple[int, str]:
     fd = open_uncached(name, copies)
     digest = hashlib.sha256()
     size = 0
     try:
-        _check_shared(fd, name)
+        _check_shared(fd, name, reader_gid)
         while chunk := os.read(fd, READ_CHUNK):
             digest.update(chunk)
             size += len(chunk)
@@ -619,16 +621,18 @@ def _hash_copy(name: str, copies: int) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
-def _check_shared(fd: int, name: str) -> None:
+def _check_shared(fd: int, name: str, reader_gid: int) -> None:
     info = os.fstat(fd)
-    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != READER_MODE:
-        raise ArchiveMismatch(f"{name} must be owned by uid {os.geteuid()} with mode {READER_MODE:04o}")
+    if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (os.geteuid(), reader_gid, READER_MODE):
+        raise ArchiveMismatch(
+            f"{name} must be owned by uid {os.geteuid()} and group {reader_gid} with mode {READER_MODE:04o}"
+        )
 
 
-def _check_sidecar(name: str, content: bytes, copies: int) -> None:
+def _check_sidecar(name: str, content: bytes, copies: int, reader_gid: int) -> None:
     fd = open_uncached(name, copies)
     try:
-        _check_shared(fd, name)
+        _check_shared(fd, name, reader_gid)
         if os.read(fd, len(content) + 1) != content:
             raise ArchiveMismatch(f"{name} differs from the manifest entry")
     finally:
