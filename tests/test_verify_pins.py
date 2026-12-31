@@ -2072,6 +2072,47 @@ def test_a_file_that_is_not_compose_must_not_have_a_services_key(text, repositor
     assert f".trivyignore.yaml:1: {NOT_COMPOSE_SERVICES}: {text.splitlines()[0]}" in errors, errors
 
 
+GITHUB_COMPOSE = {
+    "tests_dockerfile": (
+        "services:\n  a:\n    build:\n      context: ../tests\n",
+        f".github/compose.yml:1: {NOT_COMPOSE_SERVICES}: services:",
+    ),
+    "image": (
+        "services:\n  a:\n    image: evil.example/x:latest\n",
+        f".github/compose.yml:1: {NOT_COMPOSE_SERVICES}: services:",
+    ),
+    "include": (
+        "include:\n  - ../tests/compose.yaml\n",
+        ".github/compose.yml:2: include or extends must not name a file under tests/, where pins are not checked:"
+        " - ../tests/compose.yaml",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", GITHUB_COMPOSE)
+def test_a_compose_file_under_github_is_refused(name, repository, monkeypatch):
+    text, error = GITHUB_COMPOSE[name]
+    commit(
+        repository,
+        {
+            ".github/compose.yml": text,
+            "tests/compose.yaml": "services:\n  a:\n    build: .\n",
+            "tests/Dockerfile": f"FROM python:3.13.18-slim@sha256:{ARBITRARY}\n",
+        },
+    )
+    calls = recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert error in errors, errors
+    assert ".github/compose.yml" not in calls
+
+
+def test_an_include_of_a_file_under_github_is_still_refused(repository, monkeypatch):
+    commit(repository, {"compose.yaml": "include:\n  - .github/x.yml\n", ".github/x.yml": "version: 2\n"})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert f"compose.yaml:2: {OUTSIDE_LINK}: - .github/x.yml" in errors, errors
+
+
 UNREADABLE_LINK = "cannot check an include or extends written this way"
 OUTSIDE_LINK = "include or extends must name a tracked YAML file in the repository by relative path"
 ESCAPED_KEY = "cannot check an escaped key"

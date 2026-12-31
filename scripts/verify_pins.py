@@ -75,6 +75,7 @@ PINNED = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
 LITERAL_IMAGE_LINE = re.compile(rf" +image: (?P<quote>[\"']?)(?P<image>{NAME}:{TAG})(?P=quote)(?: +#.*)?")
 NOT_COMPOSE = (".trivyignore.yaml",)
+GITHUB_FILES = ".github/"
 SERVICES_KEY = re.compile(r"""\bservices["']?\s*:""")
 NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
 INTERPOLATED = "cannot check a build input that compose interpolates"
@@ -855,11 +856,12 @@ def site_errors(root: Path, deadline: float) -> list[str]:
             errors += dockerfile_errors(path, text)
     texts = {}
     unreadable: list[str] = []
-    for path in tracked(root, ":(icase)*.yml", ":(icase)*.yaml", ":(exclude).github", deadline=deadline):
+    for path in tracked(root, ":(icase)*.yml", ":(icase)*.yaml", ":(exclude).github/workflows", deadline=deadline):
         if (text := readable(root, path, unreadable)) is not None:
             texts[path] = text
+    linkable = {path for path in texts if not path.startswith(GITHUB_FILES)}
     for path, text in texts.items():
-        unreadable += yaml_errors(path, text) + link_errors(root, path, text, texts)
+        unreadable += yaml_errors(path, text) + link_errors(root, path, text, linkable)
     errors += unreadable
     files = set(tracked(root, deadline=deadline))
     for path, text in texts.items():
@@ -867,7 +869,7 @@ def site_errors(root: Path, deadline: float) -> list[str]:
         resolver: Callable[[], Mapping[str, Mapping[str, object]]] = partial(
             compose_services, root, path, deadline=deadline
         )
-        if path in NOT_COMPOSE:
+        if path in NOT_COMPOSE or path.startswith(GITHUB_FILES):
             errors += not_compose_errors(path, text)
             resolver = not_compose
         if unreadable:
