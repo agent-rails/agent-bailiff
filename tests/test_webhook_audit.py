@@ -7,12 +7,15 @@ import threading
 import time
 import types
 import weakref
+from pathlib import Path
 
 import pytest
 from test_effector import AUDIT_TOKEN, CATALOG, NESTED_TOKEN, NOW, SlowApiServer, service_account_token
 
 from agent_bailiff.custodian.files import create_owned
+from agent_bailiff.effector.catalog import OperationCatalog
 from agent_bailiff.effector.kubernetes import DeadlinePassed, KubernetesUnavailable, Throttled, retry_after_seconds
+from agent_bailiff.effector.server import _tool
 from agent_bailiff.webhook import audit as audit_module
 from agent_bailiff.webhook import cli as webhook_cli
 from agent_bailiff.webhook.audit import (
@@ -970,6 +973,35 @@ def test_access_reviews_past_the_deadline_fail_the_audit():
     assert len(api.reviews) < 20
 
 
+def collect_reviews_after_the_deadline(monkeypatch):
+    now = [0.0]
+
+    class LateCollection(audit_module.ThreadPoolExecutor):
+        def map(self, *args, **kwargs):
+            finished = list(super().map(*args, **kwargs))
+            now[0] += 1000.0
+            return iter(finished)
+
+    monkeypatch.setattr(audit_module, "ThreadPoolExecutor", LateCollection)
+    monkeypatch.setattr(audit_module, "time", types.SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    monkeypatch.setattr(audit_module, "REVIEW_BATCH", 10**6)
+
+
+def test_reviews_collected_after_the_deadline_fail_the_audit_and_keep_their_findings(monkeypatch):
+    collect_reviews_after_the_deadline(monkeypatch)
+    manifests = manifests_in("webhook-ns")
+    audit = WebhookAudit(
+        GroupGrant(manifests), AUDIT_TOKEN, manifests, "bailiff-system", "effector", [], ["staging"], clock=lambda: NOW
+    )
+    with pytest.raises(audit_module.AuditDeadlineExceeded, match="webhook audit passed its 300 s deadline") as raised:
+        audit.check()
+    assert [finding.split(";")[0] for finding in raised.value.findings if "ops-admins" in finding] == [
+        "access: system:serviceaccount:bailiff-system:effector may impersonate groups/ops-admins in cluster scope",
+        "access: system:serviceaccount:bailiff-system:effector may impersonate:user-info groups/ops-admins in "
+        "cluster scope",
+    ]
+
+
 class FailingReviews(FakeApi):
     def request(self, method, path, headers, body, timeout=None, deadline=None):
         if method == "GET":
@@ -1798,6 +1830,19 @@ class DeadlineRecordingApi(FakeApi):
         return super().request(method, path, headers, body)
 
 
+def test_no_shipped_effector_tool_takes_an_audit_connection_argument():
+    catalogs = sorted((Path(audit_module.__file__).parent.parent / "effector" / "catalogs").glob("*.json"))
+    schemas = [_tool(item)["inputSchema"] for path in catalogs for item in OperationCatalog.load(path).operations]
+    assert all(schema["additionalProperties"] is False for schema in schemas)
+    assert set().union(*(schema["properties"] for schema in schemas)) == {
+        "limit",
+        "name",
+        "namespace",
+        "replicas",
+        "tailLines",
+    }
+
+
 def test_every_request_carries_the_audit_deadline_to_the_transport():
     manifests = manifests_in("webhook-ns")
     api = DeadlineRecordingApi(manifests)
@@ -2600,6 +2645,14 @@ def test_audit_cli_prints_the_findings_an_incomplete_audit_collected_and_exits_2
         f"webhook audit incomplete, cannot read the node list: webhook audit API returned 500 for {NODES_PATH}; "
         "rerun audit"
     ]
+
+
+def test_audit_cli_exits_2_when_reviews_are_collected_after_the_deadline(tmp_path, monkeypatch, capsys):
+    collect_reviews_after_the_deadline(monkeypatch)
+    code, out, err, _ = run_audit_cli(tmp_path, monkeypatch, capsys, lambda *request: None, drift_the_service)
+    assert code == 2
+    assert out.splitlines() == [SERVICE_DRIFT, PARTIAL]
+    assert err.startswith("webhook audit passed its 300 s deadline")
 
 
 class LaterReviewsFail(GroupGrant):
