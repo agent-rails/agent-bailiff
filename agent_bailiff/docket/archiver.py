@@ -452,32 +452,42 @@ class DocketArchiver:
         if entry is None or self._receipts is None:
             return
         receipt = self._receipts.read(entry.segment)
-        if receipt is None:
-            return
-        problem = "or its receipt differs from its manifest entry"
-        try:
-            copied = _hash_copy(copy_name(entry.segment), copies)
-        except (OSError, ArchiveMismatch) as exc:
-            copied = None
-            problem = f"cannot be read ({type(exc).__name__}: {exc})"
+        problem = self._archive_problem(docket_id, entry, copies)
         expected = (docket_id, entry.size, entry.sha256, dict(entry.end_heads))
-        intact = copied == (entry.size, entry.sha256) and _receipt_fields(receipt) == expected
-        if intact:
-            try:
-                _check_sidecar(sidecar_name(entry.segment), encode_sidecar(docket_id, entry), copies)
-            except (OSError, ArchiveMismatch) as exc:
-                intact = False
-                problem = f"has an unusable sidecar ({type(exc).__name__}: {exc})"
-        if not intact:
-            self._receipts.remove(entry.segment, fsync=self._fsync)
+        if problem is None and receipt is not None and _receipt_fields(receipt) != expected:
+            problem = "or its receipt differs from its manifest entry"
+        if problem is not None:
+            if receipt is None:
+                outcome = "it has no receipt"
+            else:
+                self._receipts.remove(entry.segment, fsync=self._fsync)
+                outcome = "its receipt was removed"
             logger.error(
-                "the archived copy of docket segment %d %s; its receipt was removed, so the segment is kept",
+                "the archived copy of docket segment %d %s; %s, so the segment is kept",
                 entry.segment,
                 problem,
+                outcome,
             )
             return
         self._check_pinned(docket_id)
-        self._receipts.write(replace(receipt, verified_at=int(self._clock())), fsync=self._fsync)
+        now = int(self._clock())
+        if receipt is None:
+            logger.info("reissuing the receipt of docket segment %d, whose archive files pass again", entry.segment)
+            receipt = Receipt(docket_id, entry.segment, entry.sha256, entry.size, entry.end_heads, now)
+        self._receipts.write(replace(receipt, verified_at=now), fsync=self._fsync)
+
+    def _archive_problem(self, docket_id: str, entry: SegmentEntry, copies: int) -> str | None:
+        try:
+            copied = _hash_copy(copy_name(entry.segment), copies)
+        except (OSError, ArchiveMismatch) as exc:
+            return f"cannot be read ({type(exc).__name__}: {exc})"
+        if copied != (entry.size, entry.sha256):
+            return "or its receipt differs from its manifest entry"
+        try:
+            _check_sidecar(sidecar_name(entry.segment), encode_sidecar(docket_id, entry), copies)
+        except (OSError, ArchiveMismatch) as exc:
+            return f"has an unusable sidecar ({type(exc).__name__}: {exc})"
+        return None
 
     def _prune(self, manifest: Manifest) -> None:
         if manifest.base is None or self._receipts is None:

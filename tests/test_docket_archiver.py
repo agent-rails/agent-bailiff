@@ -902,6 +902,56 @@ def test_refresh_removes_the_receipt_of_a_segment_with_an_unusable_sidecar(layou
     assert f"segment 1 has an unusable sidecar ({reason}" in caplog.text
 
 
+def rewrite(path):
+    content = path.read_bytes()
+    path.unlink()
+
+    def restore():
+        path.write_bytes(content)
+        os.chmod(path, 0o640)
+
+    return restore
+
+
+def narrow(path):
+    os.chmod(path, 0o600)
+    return lambda: os.chmod(path, 0o640)
+
+
+@pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"], ids=["copy", "sidecar"])
+@pytest.mark.parametrize("damage", [narrow, rewrite], ids=["mode", "deleted"])
+def test_refresh_reissues_the_receipt_once_the_archive_is_repaired(layout, caplog, name, damage):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    repair = damage(copies(layout, manifest) / name)
+    run(layout)
+    assert receipt(layout, 1) is None
+    caplog.clear()
+    run(layout)
+    assert receipt(layout, 1) is None
+    assert "segment 1 " in caplog.text
+    assert "it has no receipt, so the segment is kept" in caplog.text
+    repair()
+    run(layout, clock=lambda: NOW + 100)
+    made = receipt(layout, 1)
+    entry = manifest.sealed_entry(1)
+    assert made == Receipt(manifest.docket_id, 1, entry.sha256, entry.size, entry.end_heads, NOW + 100)
+
+
+def test_refresh_reissues_no_receipt_for_a_manifest_entry_changed_after_archiving(layout):
+    _, docket = layout
+    manifest = two_segments(docket)
+    assert run(layout) == 2
+    first = manifest.sealed_entry(1)
+    heads = {**first.end_heads, "decide": Head(first.end_heads["decide"].seq, "A" * 43)}
+    changed = tuple(replace(entry, end_heads=heads) if entry == first else entry for entry in manifest.segments)
+    write_manifest(manifest_path(docket.path), replace(manifest, segments=changed), reader_gid=GID)
+    for _ in range(3):
+        run(layout)
+        assert receipt(layout, 1) is None
+        assert receipt(layout, 2) is not None
+
+
 @pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"], ids=["copy", "sidecar"])
 def test_a_replay_over_an_unreadable_archive_file_writes_no_receipt(layout, name):
     manifest = two_segments(layout[1])
