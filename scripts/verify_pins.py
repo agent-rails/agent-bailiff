@@ -67,6 +67,7 @@ GITHUB_CREDENTIALS: dict[str, str] = {}
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 UNREADABLE_SPACE = re.compile(r"[^\S \t\r\n]|\r(?!\n)|\ufeff")
 UNREADABLE_DOCKERFILE = "has a byte order mark, a lone carriage return or a space character other than space and tab"
+PROBLEM_PREFIX = "pin check: "
 FIRST_LINE = "cannot check a Dockerfile whose first line starts with #!, // or {"
 SPLIT_WORD = "cannot check a word split across lines"
 DOUBLE_BACKSLASH = "cannot check a line that ends in two backslashes"
@@ -1230,7 +1231,8 @@ def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> l
 
 
 def printable(text: str) -> str:
-    return "".join(char if char.isprintable() else char.encode("unicode_escape").decode() for char in text)
+    escaped = "".join(char if char.isprintable() else char.encode("unicode_escape").decode() for char in text)
+    return escaped.replace("##[", "## [")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1241,7 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
     GITHUB_CREDENTIALS.update({name: os.environ.pop(name) for name in GITHUB_TOKENS if name in os.environ})
     problems = verify(args.root, args.base, RESOLVERS)
     for problem in problems:
-        print(printable(problem), file=sys.stderr)
+        print(f"{PROBLEM_PREFIX}{printable(problem)}", file=sys.stderr)
     return 1 if problems else 0
 
 

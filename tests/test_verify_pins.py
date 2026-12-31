@@ -1827,7 +1827,7 @@ def test_the_command_line_exits_non_zero_on_a_mismatch(repository, monkeypatch, 
     monkeypatch.setattr(verify_pins, "RESOLVERS", {"image": resolve, "action": resolve})
     assert verify_pins.main(["--root", str(repository), "--base", "HEAD^1"]) == 1
     assert capsys.readouterr().err == (
-        f"docker.io/library/busybox:1.37.0@sha256:{ARBITRARY}: 1.37.0 resolves to sha256:{NODE}\n"
+        f"pin check: docker.io/library/busybox:1.37.0@sha256:{ARBITRARY}: 1.37.0 resolves to sha256:{NODE}\n"
     )
 
 
@@ -1835,7 +1835,27 @@ def test_each_problem_is_printed_on_one_line_with_control_characters_escaped(tmp
     problems = ["a\nb/action.yml: caf\u00e9", "c\r\t\x1b[31m\x85\u2028\u202ed", "plain: x"]
     monkeypatch.setattr(verify_pins, "verify", lambda root, base, resolvers: problems)
     assert verify_pins.main(["--root", str(tmp_path)]) == 1
-    assert capsys.readouterr().err == ("a\\nb/action.yml: caf\u00e9\nc\\r\\t\\x1b[31m\\x85\\u2028\\u202ed\nplain: x\n")
+    assert capsys.readouterr().err == (
+        "pin check: a\\nb/action.yml: caf\u00e9\npin check: c\\r\\t\\x1b[31m\\x85\\u2028\\u202ed\npin check: plain: x\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("directory", "printed"),
+    [
+        ("::warning::a", "::warning::a"),
+        (" ::warning::a", " ::warning::a"),
+        ("a##[warning]b", "a## [warning]b"),
+        ("a###[warning]##[error]b", "a### [warning]## [error]b"),
+    ],
+)
+def test_a_path_in_a_problem_cannot_be_read_as_a_workflow_command(directory, printed, repository, monkeypatch, capsys):
+    commit(repository, {f"{directory}/action.yml": "runs: {}\n"})
+    recorded_resolutions(monkeypatch)
+    assert verify_pins.main(["--root", str(repository)]) == 1
+    lines = capsys.readouterr().err.splitlines()
+    assert f"pin check: {printed}/action.yml: {verify_pins.LOCAL_ACTION}" in lines
+    assert all(line.startswith("pin check: ") and "##[" not in line for line in lines)
 
 
 def test_only_gh_gets_the_github_token(repository, tmp_path, monkeypatch):
