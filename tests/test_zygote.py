@@ -67,6 +67,7 @@ STATS = {
     "strays_reaped",
     "sweep_max_ms",
     "sweeps",
+    "sweeps_failed",
     "zygote_starts",
 }
 
@@ -392,6 +393,221 @@ def test_sweep_skips_known_pids(launchers, no_child_left):
     assert ended(process) == 0
 
 
+@pytest.mark.parametrize(
+    ("refused", "message"),
+    [
+        ("open", r"^scan sweep could not list the custodian's children: Too many open files$"),
+        ("pidfd_open", r"^scan sweep could not open stray child \d+: Too many open files$"),
+    ],
+)
+def test_sweep_emfile_raises_scan_worker_failed_and_the_next_sweep_reaps(
+    launchers, no_child_left, monkeypatch, refused, message
+):
+    launcher = launchers()
+    stray = os.posix_spawn("/bin/sleep", ["sleep", "30"], {})
+
+    def emfile(*args, **kwargs):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    with monkeypatch.context() as patched:
+        if refused == "open":
+            patched.setattr(zygote, "open", emfile, raising=False)
+        else:
+            patched.setattr(zygote.os, "pidfd_open", emfile)
+        with launcher._fork_lock:
+            with pytest.raises(ScanWorkerFailed, match=message):
+                launcher._sweep()
+    assert launcher.stats()["strays_reaped"] == 0
+    assert launcher.stats()["sweeps_failed"] == 1
+    assert launcher.stats()["sweep_max_ms"] > 0
+    assert parent_and_state(stray)[0] == os.getpid()
+    with launcher._fork_lock:
+        launcher._sweep()
+    with pytest.raises(ChildProcessError):
+        os.waitid(os.P_PID, stray, os.WEXITED | os.WNOHANG)
+    assert launcher.stats()["strays_reaped"] == 1
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+
+
+def emfile_in_builder(launcher, monkeypatch):
+    listed = zygote.custodian_children
+
+    def children():
+        if threading.current_thread() is launcher._building:
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return listed()
+
+    monkeypatch.setattr(zygote, "custodian_children", children)
+
+
+def test_swap_sweep_emfile_still_notifies_rotates_and_closes_the_old_zygote(launchers, no_child_left, monkeypatch):
+    launcher = launchers()
+    rotations = []
+    launcher._on_rotated = rotations.append
+    old = current(launcher)
+    descriptors = len(os.listdir("/proc/self/fd"))
+    notified = []
+    notify_all = launcher._swapped.notify_all
+    monkeypatch.setattr(launcher._swapped, "notify_all", lambda: (notified.append(None), notify_all())[1])
+    emfile_in_builder(launcher, monkeypatch)
+    launcher.failed(0)
+    eventually(lambda: building(launcher) is None)
+    monkeypatch.undo()
+    assert notified
+    assert rotations == [1]
+    assert current(launcher) is not old
+    assert current(launcher).generation == 1
+    assert old.process.returncode is not None
+    assert old.pidfd == -1
+    assert old.process.pid not in launcher._zygote_pids
+    assert len(os.listdir("/proc/self/fd")) == descriptors
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+    assert ended(launched(launcher)) == 0
+
+
+def test_swap_sweep_kill_failure_still_rotates_and_closes_the_old_zygote(launchers, no_child_left, monkeypatch):
+    launcher = launchers()
+    rotations = []
+    launcher._on_rotated = rotations.append
+    old = current(launcher)
+    stray = os.posix_spawn("/bin/sleep", ["sleep", "60"], {})
+    signalled = zygote.signal.pidfd_send_signal
+
+    def refuse(pidfd, number):
+        if threading.current_thread() is launcher._building:
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        return signalled(pidfd, number)
+
+    monkeypatch.setattr(zygote.signal, "pidfd_send_signal", refuse)
+    try:
+        launcher.failed(0)
+        eventually(lambda: building(launcher) is None)
+    finally:
+        monkeypatch.undo()
+        os.kill(stray, signal.SIGKILL)
+        os.waitpid(stray, 0)
+    assert rotations == [1]
+    assert current(launcher) is not old
+    assert old.process.returncode is not None
+    assert old.pidfd == -1
+    assert old.process.pid not in launcher._zygote_pids
+    assert launcher.stats()["sweeps_failed"] == 1
+
+
+def test_swap_sweep_unexpected_error_still_rotates_and_closes_the_old_zygote(launchers, no_child_left, monkeypatch):
+    launcher = launchers()
+    rotations = []
+    launcher._on_rotated = rotations.append
+    old = current(launcher)
+    raised = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: raised.append(args.exc_value))
+    listed = zygote.custodian_children
+
+    def children():
+        if threading.current_thread() is launcher._building:
+            raise ValueError("unexpected")
+        return listed()
+
+    monkeypatch.setattr(zygote, "custodian_children", children)
+    launcher.failed(0)
+    eventually(lambda: building(launcher) is None)
+    monkeypatch.undo()
+    assert [str(error) for error in raised] == ["unexpected"]
+    assert rotations == [1]
+    assert current(launcher) is not old
+    assert old.process.returncode is not None
+    assert old.pidfd == -1
+    assert old.process.pid not in launcher._zygote_pids
+
+
+def test_bury_sweep_emfile_still_counts_the_death_and_requests_a_build(launchers, no_child_left, monkeypatch):
+    launcher = launchers()
+    os.kill(zygote_pid(launcher), signal.SIGKILL)
+    listed = zygote.custodian_children
+    refusals = []
+
+    def children():
+        if not refusals:
+            refusals.append(None)
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return listed()
+
+    monkeypatch.setattr(zygote, "custodian_children", children)
+    with pytest.raises(ScanWorkerFailed, match="^scan sweep could not list the custodian's children"):
+        launched(launcher)
+    monkeypatch.undo()
+    assert launcher._troubles == 1
+    assert launcher._stable_forks == 0
+    eventually(lambda: current(launcher) is not None)
+    assert current(launcher).generation == 1
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+
+
+@pytest.mark.parametrize(
+    ("refused", "message"),
+    [
+        ("socketpair", "^scan zygote control socket could not be made: Too many open files$"),
+        ("pidfd_open", "^scan zygote could not be tracked: Too many open files$"),
+    ],
+)
+def test_zygote_start_emfile_raises_scan_worker_failed_and_leaks_nothing(
+    launchers, no_child_left, monkeypatch, refused, message
+):
+    launcher = launchers()
+    descriptors = set(os.listdir("/proc/self/fd"))
+    pids = set(launcher._zygote_pids)
+
+    def emfile(*args, **kwargs):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    target = zygote.socket if refused == "socketpair" else zygote.os
+    monkeypatch.setattr(target, refused, emfile)
+    with pytest.raises(ScanWorkerFailed, match=message):
+        launcher._started_zygote(time.monotonic() + WAIT, 1)
+    monkeypatch.undo()
+    assert set(os.listdir("/proc/self/fd")) == descriptors
+    assert launcher._zygote_pids == pids
+    assert child_pids() - no_child_left == {zygote_pid(launcher)}
+
+
+def test_builder_survives_emfile_at_zygote_start_and_retries(launchers, monkeypatch):
+    launcher = launchers()
+    made = socket.socketpair
+    refusals = []
+
+    def socketpair(*args, **kwargs):
+        if not refusals:
+            refusals.append(None)
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return made(*args, **kwargs)
+
+    monkeypatch.setattr(zygote.socket, "socketpair", socketpair)
+    launcher.failed(0)
+    rotated_to(launcher, 1)
+    monkeypatch.undo()
+    assert refusals
+    assert launcher.stats()["zygote_starts"] == 2
+
+
+def test_a_waiter_on_the_swap_returns_the_zygote_set_without_a_notify(launchers, monkeypatch):
+    launcher = launchers()
+    kept = current(launcher)
+    monkeypatch.setattr(launcher, "_request_build", lambda after_death=False: True)
+
+    def swap_without_notify():
+        time.sleep(0.1)
+        with launcher._fork_lock:
+            launcher._current = kept
+
+    with launcher._fork_lock:
+        launcher._current = None
+    swapper = threading.Thread(target=swap_without_notify)
+    swapper.start()
+    with launcher._fork_lock:
+        assert launcher._current_zygote(time.monotonic() + 0.3) is kept
+    swapper.join()
+
+
 def test_sweep_zero_zombies_after_intermediate_sigkill(launchers, no_child_left):
     launcher = launchers("kill_intermediate=1")
     kept = zygote_pid(launcher)
@@ -490,6 +706,27 @@ def test_pipe_oserror_raises_scan_worker_failed(launchers, monkeypatch, failing)
 
     monkeypatch.setattr(zygote.os, "pipe", pipe)
     with pytest.raises(ScanWorkerFailed, match="^scan worker pipes could not be made: Too many open files$"):
+        launched(launcher)
+    monkeypatch.undo()
+    assert set(os.listdir("/proc/self/fd")) == descriptors
+    assert launcher.stats()["forks"] == 0
+
+
+@pytest.mark.parametrize("failing", [0, 1], ids=["first-stream", "second-stream"])
+def test_fdopen_oserror_closes_every_pipe_end(launchers, monkeypatch, failing):
+    launcher = launchers()
+    descriptors = set(os.listdir("/proc/self/fd"))
+    opened = os.fdopen
+    calls = []
+
+    def fdopen(*args, **kwargs):
+        calls.append(None)
+        if len(calls) - 1 == failing:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        return opened(*args, **kwargs)
+
+    monkeypatch.setattr(zygote.os, "fdopen", fdopen)
+    with pytest.raises(ScanWorkerFailed, match="^scan worker pipes could not be made: Bad file descriptor$"):
         launched(launcher)
     monkeypatch.undo()
     assert set(os.listdir("/proc/self/fd")) == descriptors
