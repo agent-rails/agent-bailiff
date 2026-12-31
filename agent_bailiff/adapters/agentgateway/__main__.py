@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import stat
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -76,8 +78,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _load_json(path: Path, label: str) -> Any:
-    with open(path, "rb") as source:
-        raw = source.read(MAX_CONFIG_BYTES + 1)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"the {label} is not a regular file")
+        with open(fd, "rb", closefd=False) as source:
+            raw = source.read(MAX_CONFIG_BYTES + 1)
+    finally:
+        os.close(fd)
     if len(raw) > MAX_CONFIG_BYTES:
         raise ValueError(f"the {label} is larger than {MAX_CONFIG_BYTES} bytes")
     try:

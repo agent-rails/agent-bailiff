@@ -1665,7 +1665,11 @@ ROUTE = {"service": "deploy", "name": "deploy_service", "tool": "deploy.service"
 
 
 def run_check(
-    owned_files, config_document, routes=(ROUTE,), arguments=("--no-stack-hosts", "--upstream", "deploy=127.0.0.1:8080")
+    owned_files,
+    config_document,
+    routes=(ROUTE,),
+    arguments=("--no-stack-hosts", "--upstream", "deploy=127.0.0.1:8080"),
+    prepare=None,
 ):
     routes = owned_files("routes.json", {"routes": list(routes)})
     bindings = owned_files(
@@ -1685,6 +1689,8 @@ def run_check(
         },
     )
     gateway = owned_files("gateway.json", config_document, mode=0o644)
+    if prepare is not None:
+        prepare(gateway, routes, bindings)
     command = [
         sys.executable,
         "-m",
@@ -1754,6 +1760,39 @@ def test_a_flood_of_unknown_keys_lists_only_the_first_few():
     problems = problems_after(lambda config: config["mcp"].update(keys))
     listed = ", ".join(repr(f"k{index:05d}") for index in range(10))
     assert problems == (f"mcp has keys check-config does not validate: {listed} and 49990 more",)
+
+
+def fifo(path):
+    path.unlink()
+    os.mkfifo(path)
+
+
+def directory(path):
+    path.unlink()
+    path.mkdir()
+
+
+@pytest.mark.parametrize("replace", [fifo, directory], ids=["fifo", "directory"])
+@pytest.mark.parametrize(
+    ("position", "label"), [(0, "gateway config"), (1, "route table"), (2, "binding table")], ids=str
+)
+def test_check_config_refuses_an_input_that_is_not_a_regular_file(owned_files, position, label, replace):
+    result = run_check(owned_files, gateway_config(), prepare=lambda *paths: replace(paths[position]))
+    assert (result.returncode, result.stdout) == (1, "")
+    assert result.stderr == f"check-config refused: the {label} is not a regular file\n"
+
+
+def test_check_config_follows_the_symlinks_of_a_mounted_configmap(owned_files):
+    def mount(gateway, routes, _):
+        data = gateway.parent / "..2027_data"
+        data.mkdir()
+        (gateway.parent / "..data").symlink_to(data.name)
+        for path in (gateway, routes):
+            path.rename(data / path.name)
+            path.symlink_to(f"..data/{path.name}")
+
+    result = run_check(owned_files, gateway_config(), prepare=mount)
+    assert (result.returncode, result.stdout.strip()) == (0, "ok"), result.stderr
 
 
 def test_check_config_prints_a_bounded_number_of_problems(owned_files):
