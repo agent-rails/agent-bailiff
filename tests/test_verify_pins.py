@@ -1326,12 +1326,13 @@ def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_dea
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
     monkeypatch.setattr(verify_pins.subprocess, "Popen", Popen)
-    soon = time.monotonic() + 10
+    monkeypatch.setattr(verify_pins, "TIMEOUT_SECONDS", 1_000_000)
+    soon = time.monotonic() + 100_000
     verify_pins.tracked(tmp_path, "*.py", deadline=soon)
     assert list(verify_pins.grep(tmp_path, None, "^", ".", deadline=soon)) == []
     verify_pins.compose_services(tmp_path, "c.yaml", soon)
     assert len(seen) == 3
-    assert all(9 < timeout <= 10 for timeout in seen)
+    assert all(90_000 < timeout <= 100_000 for timeout in seen)
     passed = time.monotonic() - 1
     for call in (
         lambda: verify_pins.tracked(tmp_path, "*.py", deadline=passed),
