@@ -340,8 +340,14 @@ def test_zygote_killed_mid_pool(pools):
         thread.join()
     assert len(outcomes) == 120
     assert all(outcome == b"a\0b" or isinstance(outcome, ScanWorkerFailed) for outcome in outcomes)
+    for index in range(8):
+        try:
+            workers.strings(SMALL, f"other-{index}")
+        except ScanWorkerFailed:
+            pass
     eventually(lambda: workers._launcher.stats()["zygote_starts"] == 2)
-    assert workers.strings(SMALL, TENANT) == b"a\0b"
+    assert zygote_pid(workers._launcher) != first
+    assert workers.strings(SMALL, "other-final") == b"a\0b"
     slots = settled(workers)
     assert len(slots) == 4
     assert all(slot.reusable() for slot in slots if slot is not None)
@@ -360,6 +366,17 @@ def test_slots_equal_count_after_zygote_death(pools):
     assert len(slots) == 2
     assert all(isinstance(slot, ScanWorker) for slot in slots)
     assert zygote_pid(workers._launcher) != old
+
+
+def test_failed_fork_after_zygote_death_starts_a_replacement_without_another_launch(launchers):
+    launcher = launchers()
+    first = zygote_pid(launcher)
+    os.kill(first, signal.SIGKILL)
+    with pytest.raises(ScanWorkerFailed, match=NEW_ZYGOTE):
+        launched(launcher)
+    eventually(lambda: launcher.stats()["zygote_starts"] == 2)
+    rotated_to(launcher, 1)
+    assert zygote_pid(launcher) != first
 
 
 def test_sweep_skips_known_pids(launchers, no_child_left):
