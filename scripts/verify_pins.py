@@ -66,6 +66,7 @@ GITHUB_CREDENTIALS: dict[str, str] = {}
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
 UNREADABLE_SPACE = re.compile(r"[^\S \t\r\n]|\r(?!\n)|\ufeff")
 UNREADABLE_DOCKERFILE = "has a byte order mark, a lone carriage return or a space character other than space and tab"
+FIRST_LINE = "cannot check a Dockerfile whose first line starts with #!, // or {"
 SPLIT_WORD = "cannot check a word split across lines"
 DOUBLE_BACKSLASH = "cannot check a line that ends in two backslashes"
 UNREADABLE_OPTION = "cannot check an option with a quote, a backslash or a variable in its name or mount key"
@@ -234,6 +235,11 @@ def directive_errors(path: str, lines: list[str]) -> list[str]:
     return errors
 
 
+def first_line_errors(path: str, lines: list[str]) -> list[str]:
+    first = next((stripped for line in lines if (stripped := line.strip())), "")
+    return [f"{path}: {FIRST_LINE}: {first}"] if first.startswith(("#!", "//", "{")) else []
+
+
 def continuation_errors(path: str, lines: list[str]) -> list[str]:
     errors = []
     previous = ""
@@ -277,7 +283,7 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
     stages: set[str] = set()
     count = 0
     lines = text.splitlines()
-    errors = directive_errors(path, lines) + continuation_errors(path, lines)
+    errors = first_line_errors(path, lines) + directive_errors(path, lines) + continuation_errors(path, lines)
     if UNREADABLE_SPACE.search(text):
         errors.append(f"{path}: {UNREADABLE_DOCKERFILE}")
     for line in instructions(lines):

@@ -268,6 +268,32 @@ def test_a_dockerfile_image_that_is_not_one_literal_pin_is_refused(text, instruc
     assert errors[0] == f"Dockerfile: {UNPINNED}: {instruction}"
 
 
+FIRST_LINE = "cannot check a Dockerfile whose first line starts with #!, // or {"
+FRONTEND = "evil.example/frontend:latest"
+
+
+@pytest.mark.parametrize(
+    ("text", "first"),
+    [
+        (f"//syntax={FRONTEND}\nFROM {PINNED}\n", f"//syntax={FRONTEND}"),
+        (f"// Syntax = {FRONTEND}\r\nFROM {PINNED}\r\n", f"// Syntax = {FRONTEND}"),
+        (f"//check=skip=all\n//syntax={FRONTEND}\nFROM {PINNED}\n", "//check=skip=all"),
+        (f"#!/bin/sh\n# syntax={FRONTEND}\nFROM {PINNED}\n", "#!/bin/sh"),
+        (f"#!/bin/sh\n//syntax={FRONTEND}\nFROM {PINNED}\n", "#!/bin/sh"),
+        (f'{{"syntax":"{FRONTEND}"}}\n', f'{{"syntax":"{FRONTEND}"}}'),
+        (f'\n \t\n  {{\n"syntax":"{FRONTEND}"\n}}\n', "{"),
+    ],
+)
+def test_a_dockerfile_whose_first_line_can_name_a_frontend_in_another_form_is_refused(text, first):
+    assert f"Dockerfile: {FIRST_LINE}: {first}" in verify_pins.dockerfile_errors("Dockerfile", text)
+    assert verify_pins.dockerfile_errors("Dockerfile", f"\ufeff{text}") != []
+
+
+def test_a_dockerfile_that_starts_with_a_comment_or_blank_line_is_allowed():
+    text = f"\n# //syntax and {{ in a comment\nFROM {PINNED}\nRUN true // {{\n"
+    assert verify_pins.dockerfile_errors("Dockerfile", text) == []
+
+
 DIGEST_OPTION = "--checksum"
 UNCHECKED_ADD = "ADD needs a literal sha256 --checksum unless every argument is a plain local path"
 
