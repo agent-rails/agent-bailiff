@@ -1105,6 +1105,7 @@ class WebhookAudit:
                 kept = found[: max(MAX_FINDINGS - len(self._access), 0)]
                 self._access.extend(kept)
                 self._omitted += len(found) - len(kept)
+                self._remaining()
         except TimeoutError:
             if failures:
                 raise _review_failure(failures[0]) from None
