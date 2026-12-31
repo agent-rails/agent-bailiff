@@ -1046,16 +1046,17 @@ def test_refresh_removes_the_receipt_of_a_changed_copy(layout, caplog):
     run(layout)
     assert receipt(layout, 2) is None
     assert receipt(layout, 1) is not None
-    assert "segment 2 or its receipt differs from its manifest entry" in caplog.text
+    assert "segment 2 differs from its manifest entry; its receipt was removed" in caplog.text
 
 
-def test_refresh_removes_a_receipt_differing_from_its_manifest_entry(layout):
+def test_refresh_removes_a_receipt_differing_from_its_manifest_entry(layout, caplog):
     two_segments(layout[1])
     assert run(layout) == 2
     with ReceiptDir.open(layout[0] / "receipts", archiver_uid=UID, reader_gid=GID) as receipts:
         receipts.write(replace(receipts.read(1), end_heads={"decide": Head(1, "A" * 43)}))
     run(layout)
     assert receipt(layout, 1) is None
+    assert "segment 1 has a receipt that differs from its manifest entry; its receipt was removed" in caplog.text
 
 
 def test_refresh_keeps_the_tombstone_and_removes_older_receipts(layout):

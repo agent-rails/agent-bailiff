@@ -456,7 +456,7 @@ class DocketArchiver:
         problem = self._archive_problem(docket_id, entry, copies)
         expected = (docket_id, entry.size, entry.sha256, dict(entry.end_heads))
         if problem is None and receipt is not None and _receipt_fields(receipt) != expected:
-            problem = "or its receipt differs from its manifest entry"
+            problem = "has a receipt that differs from its manifest entry"
         if problem is not None:
             if receipt is None:
                 outcome = "it has no receipt"
@@ -483,7 +483,7 @@ class DocketArchiver:
         except (OSError, ArchiveMismatch) as exc:
             return f"cannot be read ({type(exc).__name__}: {exc})"
         if copied != (entry.size, entry.sha256):
-            return "or its receipt differs from its manifest entry"
+            return "differs from its manifest entry"
         try:
             content = encode_sidecar(docket_id, entry)
             _check_sidecar(sidecar_name(entry.segment), content, copies, self._reader_gid)
