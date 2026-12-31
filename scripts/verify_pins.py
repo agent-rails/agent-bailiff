@@ -68,6 +68,7 @@ UNREADABLE_SPACE = re.compile(r"[^\S \t\r\n]|\r(?!\n)|\ufeff")
 UNREADABLE_DOCKERFILE = "has a byte order mark, a lone carriage return or a space character other than space and tab"
 SPLIT_WORD = "cannot check a word split across lines"
 DOUBLE_BACKSLASH = "cannot check a line that ends in two backslashes"
+UNREADABLE_OPTION = "cannot check an option with a quote, a backslash or a variable in its name or mount key"
 LOCAL_ADD = re.compile(r"[\w./*-]+")
 ADD_OPTION = re.compile(r"--[a-z-]+(?:=[\w:./*-]+)?")
 ADD_CHECKSUM = re.compile(r"sha256:[0-9a-f]{64}")
@@ -199,13 +200,24 @@ def action_pins(lines: Iterable[str]) -> tuple[set[Pin], list[str]]:
     return pins, errors
 
 
+def mount_fields(option: str) -> list[tuple[str, str]]:
+    if not option.startswith("--mount="):
+        return []
+    fields = (field.partition("=") for field in option.removeprefix("--mount=").split(","))
+    return [(key, value) for key, _, value in fields]
+
+
+def unreadable_option(option: str) -> bool:
+    names = [option.partition("=")[0], *(key for key, _ in mount_fields(option))]
+    return any(mark in option for mark in "\"'\\") or any("$" in name for name in names)
+
+
 def stage_references(instruction: str, options: list[str], arguments: list[str]) -> list[str]:
     if instruction == "FROM":
         named = len(arguments) == 3 and arguments[1].upper() == "AS"
         return arguments[:1] if len(arguments) == 1 or named else [""]
     references = [option.removeprefix("--from=") for option in options if option.startswith("--from=")]
-    mounts = [option.removeprefix("--mount=").split(",") for option in options if option.startswith("--mount=")]
-    return references + [part.removeprefix("from=") for mount in mounts for part in mount if part.startswith("from=")]
+    return references + [value for option in options for key, value in mount_fields(option) if key.lower() == "from"]
 
 
 def directive_errors(path: str, lines: list[str]) -> list[str]:
@@ -281,6 +293,9 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
             if not word.startswith("--"):
                 break
             options.append(word)
+        if any(unreadable_option(option) for option in options):
+            errors.append(f"{path}: {UNREADABLE_OPTION}: {' '.join(line.split())}")
+            continue
         arguments = words[1 + len(options) :]
         references = stage_references(instruction, options, arguments)
         indices = {str(index) for index in range(count - 1)} if instruction == "COPY" else set()

@@ -284,7 +284,6 @@ UNCHECKED_ADD = "ADD needs a literal sha256 --checksum unless every argument is 
         "ADD $URL /x",
         f"ADD {DIGEST_OPTION}=$SUM https://evil.example/x /x",
         f"ADD {DIGEST_OPTION}=sha256:abc https://evil.example/x /x",
-        f'ADD --exclude="a {DIGEST_OPTION}=sha256:{NODE} b" https://evil.example/x /x',
     ],
 )
 def test_a_dockerfile_add_of_a_remote_source_without_a_checksum_is_refused(instruction):
@@ -302,6 +301,61 @@ def test_a_dockerfile_add_of_a_remote_source_without_a_checksum_is_refused(instr
 )
 def test_a_dockerfile_add_with_a_checksum_or_of_local_files_is_allowed(instruction):
     assert verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED}\n{instruction}\n") == []
+
+
+UNREADABLE_OPTION = "cannot check an option with a quote, a backslash or a variable in its name or mount key"
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        'RUN --mount=type=bind,"from=evil.example/x:1",target=/x true',
+        "RUN --mount=type=bind,'from=evil.example/x:1',target=/x true",
+        "RUN --mount=type=bind,fr\\om=evil.example/x:1,target=/x true",
+        'RUN --mount=type=bind,"FR\\OM=evil.example/x:1",target=/x true',
+        'RUN --m"ount"=type=bind,from=evil.example/x:1,target=/x true',
+        "ONBUILD RUN --mo\\unt=type=bind,from=evil.example/x:1,target=/x true",
+        "RUN --mount=$M,target=/x true",
+        "RUN --mount=type=bind,$K=evil.example/x:1,target=/x true",
+        'COPY --fr"om"=evil.example/x:1 / /',
+        "COPY --fr'om'=evil.example/x:1 / /",
+        "COPY --fr\\om=evil.example/x:1 / /",
+        "COPY --$K=evil.example/x:1 / /",
+        'COPY --chown="1 1" --from=evil.example/x:1 / /',
+        "COPY --chown=1\\ 1 --from=evil.example/x:1 / /",
+        f'FROM --platform="linux/amd64" {PINNED}',
+        f'ADD {DIGEST_OPTION}="sha256:{NODE}" https://example.com/x /x',
+        f"ADD --check\\sum=sha256:{NODE} https://example.com/x /x",
+        f'ADD --exclude="a {DIGEST_OPTION}=sha256:{NODE} b" https://evil.example/x /x',
+    ],
+)
+def test_a_dockerfile_option_that_is_not_plain_text_is_refused(instruction):
+    errors = verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED}\n{instruction}\n")
+    assert errors == [f"Dockerfile: {UNREADABLE_OPTION}: {instruction}"]
+
+
+@pytest.mark.parametrize("key", ["FROM", "From", "fROm"])
+def test_a_mount_source_is_checked_in_any_letter_case(key):
+    evil = f"RUN --mount=type=bind,{key}=evil.example/x:1,target=/x true"
+    errors = verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED} AS build\n{evil}\n")
+    assert errors == [f"Dockerfile: {UNPINNED}: {evil}"]
+    for source in ("build", PINNED):
+        allowed = f"RUN --mount=type=bind,{key}={source},target=$HOME/x true"
+        assert verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED} AS build\n{allowed}\n") == []
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "RUN --mount=type=bind,from=$IMAGE,target=/x true",
+        "RUN --mount=type=bind,from=${IMAGE},target=/x true",
+        "COPY --from=$IMAGE / /",
+        "COPY --from=${IMAGE} / /",
+    ],
+)
+def test_an_option_whose_image_comes_from_a_variable_is_refused(instruction):
+    text = f"ARG IMAGE={PINNED}\nFROM {PINNED}\nARG IMAGE\n{instruction}\n"
+    assert verify_pins.dockerfile_errors("Dockerfile", text) == [f"Dockerfile: {UNPINNED}: {instruction}"]
 
 
 EVIL_STAGE = "FROM evil.example/x:latest\n"
