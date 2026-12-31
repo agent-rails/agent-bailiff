@@ -133,7 +133,7 @@ Run it as `archiver_uid`, a member of the reader group, in its own process with 
 The log line names the segment and what failed. Files are under `DIR/<docket_id>/`.
 
 - Wrong owner, group or mode: `chown ARCHIVER_UID:READER_GROUP FILE` and `chmod 0640 FILE`. The next refresh writes the receipt again.
-- Sidecar or copy missing or different, segment still in the manifest: find out why first (see below for which side changed), then follow these steps in this order.
+- Sidecar or copy missing or different, segment still in the manifest: find out why first (see below for which side changed), then follow these steps in this order. Until step 3 is done the sink can still remove the segment if its receipt is still valid, which happens when you found the damage before the archiver did; step 4 catches that. If the copy itself was already bad, those records are then only in the backups.
   1. Stop the archiver, so it writes no receipt.
   2. Delete `RECEIPT_DIR/seg-NNNNNNNNNNNN.receipt` if it exists.
   3. Restart the sink: send SIGTERM and wait for it to exit before you start it. A removal pass that read the receipt before step 2 can still remove the segment; the sink finishes that pass before it exits, and a later pass finds no receipt.
