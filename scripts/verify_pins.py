@@ -6,6 +6,7 @@ import os
 import queue
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -673,6 +674,11 @@ def python_errors(path: str, text: str) -> list[str]:
     return errors
 
 
+def kill_group(process: subprocess.Popen[bytes]) -> None:
+    with suppress(PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
 @contextmanager
 def git_output(root: Path, *arguments: str, deadline: float, accepted: Collection[int] = (0,)) -> Iterator[IO[bytes]]:
     command = ["git", *arguments]
@@ -680,28 +686,36 @@ def git_output(root: Path, *arguments: str, deadline: float, accepted: Collectio
     expired = threading.Event()
     with (
         tempfile.TemporaryFile() as stderr,
-        subprocess.Popen(command, cwd=root, env=child_environment(), stdout=subprocess.PIPE, stderr=stderr) as process,
+        subprocess.Popen(
+            command,
+            cwd=root,
+            env=child_environment(),
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            start_new_session=True,
+        ) as process,
     ):
         if process.stdout is None:
             raise subprocess.SubprocessError(f"git {arguments[0]} started without a pipe")
 
         def expire() -> None:
             expired.set()
-            process.kill()
+            kill_group(process)
 
         timer = threading.Timer(timeout, expire)
         timer.start()
         try:
             yield process.stdout
-            returncode = process.wait()
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
         except subprocess.SubprocessError as error:
             if expired.is_set():
                 raise subprocess.TimeoutExpired(command, timeout) from error
             raise
         finally:
             timer.cancel()
-            if process.poll() is None:
-                process.kill()
+            timer.join()
+            kill_group(process)
+        returncode = process.wait()
         if expired.is_set():
             raise subprocess.TimeoutExpired(command, timeout)
         if returncode not in accepted:

@@ -2892,6 +2892,62 @@ def test_a_git_path_listing_that_hangs_is_killed_as_a_timeout(repository, tmp_pa
         verify_pins.tracked(repository, deadline=later())
 
 
+def test_a_child_that_holds_the_pipe_after_git_exits_is_killed_at_the_deadline(repository, tmp_path, monkeypatch):
+    held = tmp_path / "held"
+    finished = tmp_path / "finished"
+    fake_git(
+        tmp_path, monkeypatch, f"printf 'a\\0'; (sleep 60; touch '{finished}') & touch '{held}'; exit 0", "ls-files"
+    )
+
+    class Timer(threading.Timer):
+        def run(self):
+            while not held.exists() and not self.finished.wait(0.01):
+                pass
+            self.function()
+
+    monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
+    with pytest.raises(subprocess.TimeoutExpired):
+        verify_pins.tracked(repository, deadline=later())
+    assert not finished.exists()
+
+
+def test_only_the_group_of_a_git_that_is_not_yet_reaped_is_killed(repository, monkeypatch):
+    started = []
+    timers = []
+    killed = []
+    real = os.killpg
+
+    class Popen(subprocess.Popen):
+        def __init__(self, args, **kwargs):
+            super().__init__(args, **kwargs)
+            started.append(self)
+
+    class Timer(threading.Timer):
+        def __init__(self, interval, function):
+            super().__init__(interval, function)
+            timers.append(self)
+
+    def killpg(group, number):
+        killed.append((group, started[-1].returncode))
+        real(group, number)
+
+    monkeypatch.setattr(verify_pins.subprocess, "Popen", Popen)
+    monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
+    monkeypatch.setattr(verify_pins.os, "killpg", killpg)
+    assert "Dockerfile" in verify_pins.tracked(repository, deadline=later())
+    with (
+        pytest.raises(subprocess.TimeoutExpired),
+        verify_pins.git_output(repository, "ls-files", deadline=later()) as stdout,
+    ):
+        assert stdout.read()
+        os.waitid(os.P_PID, started[-1].pid, os.WEXITED | os.WNOWAIT)
+        timers[-1].function()
+    first, second = started
+    assert killed == [(first.pid, None), (second.pid, None), (second.pid, None)]
+    assert first.returncode == second.returncode == 0
+    assert not any(timer.is_alive() for timer in timers)
+
+
 def test_the_tree_listing_is_not_held_in_memory(repository, tmp_path, monkeypatch):
     listing = f"yes '{TREE_ENTRY}{'d' * 200}' | head -n 50000 | tr '\\n' '\\0'; exit 0"
     fake_git(tmp_path, monkeypatch, listing, "ls-tree")
