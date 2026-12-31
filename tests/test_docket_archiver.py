@@ -866,6 +866,83 @@ def test_refresh_removes_the_receipt_of_a_copy_replaced_by_a_symlink(layout, cap
     assert "segment 1 cannot be read (OSError: " in caplog.text
 
 
+def corrupt(path):
+    path.write_bytes(path.read_bytes() + b" ")
+
+
+def make_unreadable_to_readers(path):
+    os.chmod(path, 0o600)
+
+
+def replace_with_another_entry(path):
+    path.write_bytes(path.with_name("seg-000000000002.json").read_bytes())
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        (os.unlink, "FileNotFoundError: "),
+        (corrupt, "ArchiveMismatch: seg-000000000001.json differs from the manifest entry"),
+        (replace_with_another_entry, "ArchiveMismatch: seg-000000000001.json differs from the manifest entry"),
+        (make_unreadable_to_readers, f"ArchiveMismatch: seg-000000000001.json must be owned by uid {UID}"),
+        (replace_with_fifo, "ArchiveMismatch: seg-000000000001.json in the archive is not a regular file"),
+        (replace_with_directory, "ArchiveMismatch: seg-000000000001.json in the archive is not a regular file"),
+    ],
+)
+def test_refresh_removes_the_receipt_of_a_segment_with_an_unusable_sidecar(layout, caplog, damage, reason):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    sidecar = copies(layout, manifest) / "seg-000000000001.json"
+    damage(sidecar)
+    assert refusal_without_blocking(sidecar, lambda: run(layout)) == []
+    assert receipt(layout, 1) is None
+    assert receipt(layout, 2) is not None
+    assert f"segment 1 has an unusable sidecar ({reason}" in caplog.text
+
+
+def test_a_refresh_between_the_archive_writes_keeps_valid_receipts(layout):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    (layout[0] / "state" / "archiver.json").unlink()
+    refreshed = []
+
+    def refresh_then_sync(fd):
+        if not list((layout[0] / "receipts").glob("*.tmp")):
+            for entry in manifest.segments:
+                refresher._refresh(manifest.docket_id, entry, refresher._copies(manifest.docket_id))
+                refreshed.append(receipt(layout, entry.segment) is not None)
+        os.fsync(fd)
+
+    refresher, instance = archiver(layout), archiver(layout, fsync=refresh_then_sync)
+    refresher._open()
+    refresher._copies(manifest.docket_id)
+    instance._open()
+    try:
+        assert instance._archive_next() and instance._archive_next()
+    finally:
+        instance._close()
+        refresher._close()
+    assert refreshed and all(refreshed)
+
+
+@pytest.mark.parametrize("failing_sync", range(1, 8))
+def test_a_refresh_after_an_interrupted_archive_keeps_the_receipt(layout, failing_sync):
+    cut(filled(layout[1]))
+    synced = []
+
+    def fsync(fd):
+        synced.append(fd)
+        if len(synced) == failing_sync:
+            raise OSError(errno.EIO, "injected")
+        os.fsync(fd)
+
+    with pytest.raises(OSError, match="injected|directory fsync failed"):
+        run(layout, fsync=fsync)
+    run(layout)
+    assert run(layout) == 0
+    assert receipt(layout, 1) is not None
+
+
 def test_refresh_removes_the_receipt_of_a_changed_copy(layout, caplog):
     manifest = two_segments(layout[1])
     assert run(layout) == 2

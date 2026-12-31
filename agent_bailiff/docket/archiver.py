@@ -459,7 +459,14 @@ class DocketArchiver:
             copied = None
             problem = f"cannot be read ({type(exc).__name__}: {exc})"
         expected = (docket_id, entry.size, entry.sha256, dict(entry.end_heads))
-        if copied != (entry.size, entry.sha256) or _receipt_fields(receipt) != expected:
+        intact = copied == (entry.size, entry.sha256) and _receipt_fields(receipt) == expected
+        if intact:
+            try:
+                _check_sidecar(sidecar_name(entry.segment), encode_sidecar(docket_id, entry), copies)
+            except (OSError, ArchiveMismatch) as exc:
+                intact = False
+                problem = f"has an unusable sidecar ({type(exc).__name__}: {exc})"
+        if not intact:
             self._receipts.remove(entry.segment, fsync=self._fsync)
             logger.error(
                 "the archived copy of docket segment %d %s; its receipt was removed, so the segment is kept",
@@ -597,6 +604,18 @@ def _hash_copy(name: str, copies: int) -> tuple[int, str]:
     finally:
         os.close(fd)
     return size, digest.hexdigest()
+
+
+def _check_sidecar(name: str, content: bytes, copies: int) -> None:
+    fd = open_uncached(name, copies)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != READER_MODE:
+            raise ArchiveMismatch(f"{name} must be owned by uid {os.geteuid()} with mode {READER_MODE:04o}")
+        if os.read(fd, len(content) + 1) != content:
+            raise ArchiveMismatch(f"{name} differs from the manifest entry")
+    finally:
+        os.close(fd)
 
 
 def _read_small(name: str, copies: int) -> bytes:
