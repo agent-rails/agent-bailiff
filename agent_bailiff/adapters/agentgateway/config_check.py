@@ -592,7 +592,7 @@ def _in_phase(processor: object, phases: frozenset[str]) -> bool:
     return (
         isinstance(processor, dict)
         and isinstance(processor.get("methods"), dict)
-        and all(phase in phases for phase in processor["methods"].values())
+        and all(isinstance(phase, str) and phase in phases for phase in processor["methods"].values())
     )
 
 

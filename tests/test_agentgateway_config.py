@@ -1784,6 +1784,15 @@ def test_a_cut_line_of_missing_headers_still_states_how_many_are_missing():
     assert line.endswith("...")
 
 
+@pytest.mark.parametrize("value", [[], {}, ["request"]], ids=["empty list", "object", "list"])
+@pytest.mark.parametrize("index", range(len(gateway_config()["mcp"]["policies"]["mcpGuardrails"]["processors"])))
+def test_an_unhashable_processor_phase_is_a_refusal(index, value):
+    def change(config):
+        config["mcp"]["policies"]["mcpGuardrails"]["processors"][index]["methods"] = {"tools/call": value}
+
+    assert problems_after(change)
+
+
 def test_a_flood_of_unknown_keys_renders_only_the_listed_names(monkeypatch):
     rendered = []
     original = config_check._shown
