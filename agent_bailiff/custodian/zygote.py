@@ -255,6 +255,7 @@ class ZygoteLauncher:
         self._forks = 0
         self._refused_past_limit = 0
         self._sweeps = 0
+        self._sweeps_failed = 0
         self._strays = 0
         self._sweep_max = 0.0
         self._zygote_starts = 0
@@ -326,6 +327,7 @@ class ZygoteLauncher:
                 "fork_lock_wait_p99_ms": p99_ms(self._waits),
                 "fork_lock_wait_samples": len(self._waits),
                 "sweeps": self._sweeps,
+                "sweeps_failed": self._sweeps_failed,
                 "strays_reaped": self._strays,
                 "sweep_max_ms": round(self._sweep_max * 1000, 3),
             }
@@ -385,7 +387,7 @@ class ZygoteLauncher:
             if self._closed:
                 raise ScanWorkerFailed("scan workers are closed")
             self._request_build(after_death=True)
-            if not self._swapped.wait(max(0.0, deadline - time.monotonic())):
+            if not self._swapped.wait(max(0.0, deadline - time.monotonic())) and self._current is None:
                 raise ScanOverloaded("no scan zygote was running before the deadline")
         return self._current
 
@@ -428,10 +430,12 @@ class ZygoteLauncher:
             self._current = None
         zygote.kill()
         self._zygote_pids.discard(zygote.process.pid)
-        self._sweep()
-        self._troubles += 1
-        self._stable_forks = 0
-        self._request_build(after_death=True)
+        try:
+            self._sweep()
+        finally:
+            self._troubles += 1
+            self._stable_forks = 0
+            self._request_build(after_death=True)
 
     def _request_build(self, after_death: bool = False) -> bool:
         if self._closed:
@@ -464,23 +468,32 @@ class ZygoteLauncher:
                     logger.warning("%s", error)
                     troubles += 1
                     continue
-                with self._fork_lock:
-                    closed = self._closed
-                    if not closed:
-                        self._generation = generation
-                        old, self._current = self._current, zygote
-                        self._sweep()
-                        self._swapped.notify_all()
-                if closed:
-                    zygote.close()
-                    self._forget(zygote.process.pid)
-                    return
+                closed = False
+                old = None
                 try:
-                    self._on_rotated(generation)
+                    with self._fork_lock:
+                        closed = self._closed
+                        if not closed:
+                            self._generation = generation
+                            old, self._current = self._current, zygote
+                            self._swapped.notify_all()
+                            try:
+                                self._sweep()
+                            except ScanWorkerFailed as error:
+                                logger.warning("%s", error)
                 finally:
-                    if old is not None:
-                        old.close()
-                        self._forget(old.process.pid)
+                    if closed:
+                        zygote.close()
+                        self._forget(zygote.process.pid)
+                    else:
+                        try:
+                            self._on_rotated(generation)
+                        finally:
+                            if old is not None:
+                                try:
+                                    old.close()
+                                finally:
+                                    self._forget(old.process.pid)
                 return
         finally:
             with self._fork_lock:
@@ -488,7 +501,10 @@ class ZygoteLauncher:
                 self._rotate_for_failure()
 
     def _started_zygote(self, deadline: float, generation: int) -> Zygote:
-        control, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            control, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        except OSError as error:
+            raise ScanWorkerFailed(f"scan zygote control socket could not be made: {error.strerror}") from error
         try:
             with self._fork_lock:
                 if self._closed:
@@ -515,11 +531,13 @@ class ZygoteLauncher:
             theirs.close()
         try:
             zygote = Zygote(process, control, generation)
-        except BaseException:
+        except BaseException as error:
             process.kill()
             process.wait()
             control.close()
             self._forget(process.pid)
+            if isinstance(error, OSError):
+                raise ScanWorkerFailed(f"scan zygote could not be tracked: {error.strerror}") from error
             raise
         try:
             zygote.await_ready(deadline)
@@ -540,17 +558,28 @@ class ZygoteLauncher:
 
     def _sweep(self) -> None:
         began = time.monotonic()
-        for _ in range(SWEEP_PASSES):
-            reaped = self._strays
-            with self._children.lock:
-                known = self._children.pids | self._zygote_pids
-            for pid in custodian_children():
-                if pid not in known:
-                    self._kill_stray(pid)
-            if self._strays == reaped:
-                break
+        try:
+            for _ in range(SWEEP_PASSES):
+                reaped = self._strays
+                with self._children.lock:
+                    known = self._children.pids | self._zygote_pids
+                try:
+                    children = custodian_children()
+                except OSError as error:
+                    raise ScanWorkerFailed(
+                        f"scan sweep could not list the custodian's children: {error.strerror}"
+                    ) from error
+                for pid in children:
+                    if pid not in known:
+                        self._kill_stray(pid)
+                if self._strays == reaped:
+                    break
+        except BaseException:
+            self._sweeps_failed += 1
+            raise
+        finally:
+            self._sweep_max = max(self._sweep_max, time.monotonic() - began)
         self._sweeps += 1
-        self._sweep_max = max(self._sweep_max, time.monotonic() - began)
 
     def _kill_stray(self, pid: int) -> None:
         try:
@@ -558,6 +587,8 @@ class ZygoteLauncher:
         except ProcessLookupError:
             logger.warning("stray child %d of the custodian vanished before it could be reaped", pid)
             return
+        except OSError as error:
+            raise ScanWorkerFailed(f"scan sweep could not open stray child {pid}: {error.strerror}") from error
         try:
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
             exited = select.poll()
@@ -569,6 +600,8 @@ class ZygoteLauncher:
                 return
             os.waitid(os.P_PIDFD, pidfd, os.WEXITED)
             self._strays += 1
+        except OSError as error:
+            raise ScanWorkerFailed(f"scan sweep could not reap stray child {pid}: {error.strerror}") from error
         finally:
             os.close(pidfd)
 
@@ -587,10 +620,19 @@ def _worker_pipes() -> tuple[tuple[int, int], tuple[IO[bytes], IO[bytes]]]:
         os.close(request_read)
         os.close(request_write)
         raise ScanWorkerFailed(f"scan worker pipes could not be made: {error.strerror}") from error
-    return (request_read, reply_write), (
-        os.fdopen(request_write, "wb", buffering=0),
-        os.fdopen(reply_read, "rb", buffering=0),
-    )
+    request_stream: IO[bytes] | None = None
+    try:
+        request_stream = os.fdopen(request_write, "wb", buffering=0)
+        reply_stream = os.fdopen(reply_read, "rb", buffering=0)
+    except OSError as error:
+        if request_stream is None:
+            os.close(request_write)
+        else:
+            request_stream.close()
+        for descriptor in (request_read, reply_read, reply_write):
+            os.close(descriptor)
+        raise ScanWorkerFailed(f"scan worker pipes could not be made: {error.strerror}") from error
+    return (request_read, reply_write), (request_stream, reply_stream)
 
 
 def _unrotated(generation: int) -> None:
