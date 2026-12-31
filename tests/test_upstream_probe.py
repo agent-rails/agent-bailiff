@@ -1,9 +1,13 @@
 import json
+import os
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 from test_quickstart_bootstrap import issue_certificate, pem, private_pem
@@ -22,6 +26,14 @@ from agent_bailiff.upstream_probe import (
 DEADLINE_SECONDS = 1.0
 EPSILON = 0.5
 HUNG_SECONDS = 8.0
+UNANSWERED_SECONDS = 5.0
+ROOT = Path(__file__).resolve().parent.parent
+PROBE_WITH_A_LOOKUP_THAT_HANGS = """
+import socket, sys, time
+from agent_bailiff.cli import main
+socket.getaddrinfo = lambda *arguments, **options: time.sleep(600)
+sys.exit(main(sys.argv[1:]))
+"""
 ROUTE_DOCUMENT = {
     "routes": [
         {
@@ -443,6 +455,58 @@ def test_a_name_lookup_that_never_returns_ends_the_probe_at_the_deadline(listing
     assert failure(server.url).reason == "deadline"
     assert time.monotonic() - started < HUNG_SECONDS
     assert server.requests == []
+
+
+def test_the_probe_process_exits_while_its_name_lookup_still_hangs(tmp_path):
+    routes = tmp_path / "routes.json"
+    routes.write_text(json.dumps(ROUTE_DOCUMENT))
+    arguments = ["routes", "probe", "--url", "https://upstream.test/mcp", "--routes", str(routes)]
+    completed = subprocess.run(
+        [sys.executable, "-c", PROBE_WITH_A_LOOKUP_THAT_HANGS, *arguments, "--service", "github", "--timeout", "1"],
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 1
+    assert "routes probe failed: deadline" in completed.stderr
+
+
+def test_a_lookup_thread_that_cannot_start_fails_the_probe(monkeypatch):
+    def refuse(thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    failed = failure("https://upstream.test/mcp")
+    assert failed.reason == "connection_failed"
+    assert failed.problems == ("the name lookup for 'upstream.test' could not start",)
+
+
+@pytest.fixture
+def unanswering_port():
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    fillers = []
+    for _ in range(16):
+        filler = socket.socket()
+        filler.settimeout(0.5)
+        fillers.append(filler)
+        try:
+            filler.connect(listener.getsockname())
+        except TimeoutError:
+            break
+    else:
+        pytest.fail("the backlog never filled")
+    yield listener.getsockname()[1]
+    for held in (*fillers, listener):
+        held.close()
+
+
+def test_an_address_that_never_answers_is_bounded_by_the_deadline(unanswering_port):
+    started = time.monotonic()
+    assert failure(f"http://127.0.0.1:{unanswering_port}/mcp").reason == "unreachable"
+    assert time.monotonic() - started < UNANSWERED_SECONDS
 
 
 def test_a_name_lookup_that_fails_is_retried_until_the_deadline(monkeypatch):

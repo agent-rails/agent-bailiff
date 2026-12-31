@@ -175,7 +175,12 @@ def resolve(host: str, port: int, deadline: float) -> list[tuple[Any, ...]]:
             lookup.set_exception(error)
 
     worker = threading.Thread(target=look_up, daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except RuntimeError:
+        raise UpstreamProbeFailed(
+            "connection_failed", (f"the name lookup for {escaped(host)} could not start",)
+        ) from None
     worker.join(max(0.0, deadline - time.monotonic()))
     if not lookup.done():
         raise UpstreamProbeFailed("deadline", (f"the name lookup for {escaped(host)} did not return",))
