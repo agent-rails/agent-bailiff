@@ -64,6 +64,10 @@ GITHUB_HOST = "github.com"
 GITHUB_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
 GITHUB_CREDENTIALS: dict[str, str] = {}
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
+UNREADABLE_SPACE = re.compile(r"[^\S \t\r\n]|\r(?!\n)|\ufeff")
+UNREADABLE_DOCKERFILE = "has a byte order mark, a lone carriage return or a space character other than space and tab"
+SPLIT_WORD = "cannot check a word split across lines"
+DOUBLE_BACKSLASH = "cannot check a line that ends in two backslashes"
 TAG_DEPTH = 5
 DIGEST_SHAPES = {"image": re.compile(r"[0-9a-f]{64}"), "action": re.compile(r"[0-9a-f]{40}")}
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
@@ -212,6 +216,21 @@ def directive_errors(path: str, lines: list[str]) -> list[str]:
     return errors
 
 
+def continuation_errors(path: str, lines: list[str]) -> list[str]:
+    errors = []
+    previous = ""
+    for line in lines:
+        if COMMENT.fullmatch(line) or (previous and not line.strip()):
+            continue
+        body = line.rstrip()
+        if previous[-2:-1].strip() and line[0].strip():
+            errors.append(f"{path}: {SPLIT_WORD}: {body}")
+        if body.endswith("\\\\"):
+            errors.append(f"{path}: {DOUBLE_BACKSLASH}: {body}")
+        previous = body if body.endswith("\\") else ""
+    return errors
+
+
 def instructions(lines: list[str]) -> list[str]:
     joined = []
     pending = ""
@@ -231,7 +250,9 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
     stages: set[str] = set()
     count = 0
     lines = text.splitlines()
-    errors = directive_errors(path, lines)
+    errors = directive_errors(path, lines) + continuation_errors(path, lines)
+    if UNREADABLE_SPACE.search(text):
+        errors.append(f"{path}: {UNREADABLE_DOCKERFILE}")
     for line in instructions(lines):
         words = line.split()
         while words and words[0].upper() == "ONBUILD":

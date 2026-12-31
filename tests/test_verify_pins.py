@@ -268,6 +268,42 @@ def test_a_dockerfile_image_that_is_not_one_literal_pin_is_refused(text, instruc
     assert errors[0] == f"Dockerfile: {UNPINNED}: {instruction}"
 
 
+EVIL_STAGE = "FROM evil.example/x:latest\n"
+UNREADABLE_SPACE = "has a byte order mark, a lone carriage return or a space character other than space and tab"
+SPLIT_WORD = "cannot check a word split across lines"
+DOUBLE_BACKSLASH = "cannot check a line that ends in two backslashes"
+HIDDEN_STAGES = {
+    "split_from": ("FR\\\nOM evil.example/x:latest\n", f"{SPLIT_WORD}: OM evil.example/x:latest"),
+    "split_from_after_a_comment": (
+        "FR\\ \n# c\n\nOM evil.example/x:latest\n",
+        f"{SPLIT_WORD}: OM evil.example/x:latest",
+    ),
+    "split_from_by_a_lone_backslash": ("FR\\\n\\\nOM evil.example/x:latest\n", f"{SPLIT_WORD}: \\"),
+    "double_backslash": (f"RUN true \\\\\n{EVIL_STAGE}", f"{DOUBLE_BACKSLASH}: RUN true \\\\"),
+    "vertical_tab": (f"RUN true \\\v\n{EVIL_STAGE}", UNREADABLE_SPACE),
+    "file_separator_line": (f"RUN true \\\n\x1c\n{EVIL_STAGE}", UNREADABLE_SPACE),
+    "lone_carriage_return": (f"RUN true \\\r\r\n{EVIL_STAGE}", UNREADABLE_SPACE),
+    "byte_order_mark": (f"\ufeff{EVIL_STAGE}", UNREADABLE_SPACE),
+}
+
+
+@pytest.mark.parametrize("name", HIDDEN_STAGES)
+def test_a_dockerfile_line_that_docker_build_reads_differently_is_refused(name):
+    text, error = HIDDEN_STAGES[name]
+    before = "" if name == "byte_order_mark" else f"FROM {PINNED}\n"
+    assert f"Dockerfile: {error}" in verify_pins.dockerfile_errors("Dockerfile", before + text)
+
+
+def test_an_image_whose_name_follows_an_unspaced_continuation_is_still_refused():
+    errors = verify_pins.dockerfile_errors("Dockerfile", "FROM\\\nevil.example/x:latest\n")
+    assert f"Dockerfile: {UNPINNED}: FROM evil.example/x:latest" in errors
+
+
+def test_a_dockerfile_with_indented_continuations_comments_and_crlf_is_read():
+    text = f"FROM {PINNED}\r\nRUN a && \\\r\n  # c\\\r\n\r\n\tb\\\r\n  c \\\r\nd\r\n"
+    assert verify_pins.dockerfile_errors("Dockerfile", text) == []
+
+
 @pytest.mark.parametrize(
     "instruction", ["RUN <<EOT", 'RUN cat <<-"EOT"', "RUN cat <<'EOT'", "COPY <<EOT /x", "RUN 3<<EOT cat"]
 )
