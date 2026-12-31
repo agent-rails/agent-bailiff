@@ -268,6 +268,42 @@ def test_a_dockerfile_image_that_is_not_one_literal_pin_is_refused(text, instruc
     assert errors[0] == f"Dockerfile: {UNPINNED}: {instruction}"
 
 
+DIGEST_OPTION = "--checksum"
+UNCHECKED_ADD = "ADD needs a literal sha256 --checksum unless every argument is a plain local path"
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "ADD https://evil.example/x /x",
+        "add https://evil.example/x /x",
+        "ONBUILD ADD https://evil.example/x /x",
+        'ADD ["https://evil.example/x","/x"]',
+        'ADD https:"/"/evil.example/x /x',
+        "ADD git@evil.example:a/b.git /x",
+        "ADD $URL /x",
+        f"ADD {DIGEST_OPTION}=$SUM https://evil.example/x /x",
+        f"ADD {DIGEST_OPTION}=sha256:abc https://evil.example/x /x",
+        f'ADD --exclude="a {DIGEST_OPTION}=sha256:{NODE} b" https://evil.example/x /x',
+    ],
+)
+def test_a_dockerfile_add_of_a_remote_source_without_a_checksum_is_refused(instruction):
+    errors = verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED}\n{instruction}\n")
+    assert errors == [f"Dockerfile: {UNCHECKED_ADD}: {instruction}"]
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        f"ADD {DIGEST_OPTION}=sha256:{NODE} --chmod=0755 https://example.com/x /x",
+        f"ADD {DIGEST_OPTION}=sha256:{NODE} \\\n    https://example.com/x \\\n    /x",
+        "ADD --chown=1:1 rootfs.tar.gz ./src/*.txt /opt/",
+    ],
+)
+def test_a_dockerfile_add_with_a_checksum_or_of_local_files_is_allowed(instruction):
+    assert verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED}\n{instruction}\n") == []
+
+
 EVIL_STAGE = "FROM evil.example/x:latest\n"
 UNREADABLE_SPACE = "has a byte order mark, a lone carriage return or a space character other than space and tab"
 SPLIT_WORD = "cannot check a word split across lines"

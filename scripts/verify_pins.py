@@ -68,6 +68,10 @@ UNREADABLE_SPACE = re.compile(r"[^\S \t\r\n]|\r(?!\n)|\ufeff")
 UNREADABLE_DOCKERFILE = "has a byte order mark, a lone carriage return or a space character other than space and tab"
 SPLIT_WORD = "cannot check a word split across lines"
 DOUBLE_BACKSLASH = "cannot check a line that ends in two backslashes"
+LOCAL_ADD = re.compile(r"[\w./*-]+")
+ADD_OPTION = re.compile(r"--[a-z-]+(?:=[\w:./*-]+)?")
+ADD_CHECKSUM = re.compile(r"sha256:[0-9a-f]{64}")
+UNCHECKED_ADD = "ADD needs a literal sha256 --checksum unless every argument is a plain local path"
 TAG_DEPTH = 5
 DIGEST_SHAPES = {"image": re.compile(r"[0-9a-f]{64}"), "action": re.compile(r"[0-9a-f]{40}")}
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
@@ -246,6 +250,15 @@ def instructions(lines: list[str]) -> list[str]:
     return [*joined, pending] if pending else joined
 
 
+def checked_add(options: list[str], arguments: list[str]) -> bool:
+    if not all(ADD_OPTION.fullmatch(option) for option in options):
+        return False
+    values = dict(option.split("=", 1) for option in options if "=" in option)
+    if ADD_CHECKSUM.fullmatch(values.get("--checksum", "")):
+        return True
+    return all(LOCAL_ADD.fullmatch(argument) for argument in arguments)
+
+
 def dockerfile_errors(path: str, text: str) -> list[str]:
     stages: set[str] = set()
     count = 0
@@ -274,6 +287,8 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
         earlier = stages | indices
         if any(reference.lower() not in earlier and not PINNED.fullmatch(reference) for reference in references):
             errors.append(f"{path}: {UNPINNED}: {' '.join(line.split())}")
+        if instruction == "ADD" and not checked_add(options, arguments):
+            errors.append(f"{path}: {UNCHECKED_ADD}: {' '.join(line.split())}")
         if instruction == "FROM":
             count += 1
         if instruction == "FROM" and len(arguments) == 3:
