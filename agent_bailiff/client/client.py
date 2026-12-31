@@ -28,6 +28,7 @@ from agent_bailiff.client.contract import (
     prepare_call,
     request_meta,
 )
+from agent_bailiff.client.deadline_response import deadline_response, time_left
 from agent_bailiff.client.event_lines import LineEndings
 from agent_bailiff.plain_http import PLAIN_HTTP_HOSTS, allows_plain_http, parse_transport_url
 from agent_bailiff.routes import ToolRoutes
@@ -325,15 +326,19 @@ class BailiffClient:
             PROTOCOL_HEADER: PROTOCOL_VERSION,
             **extra,
         }
+        deadline = time.monotonic() + self._timeout
         connection = self._connect()
+        connection.response_class = deadline_response(deadline)
+        if connection.sock is None:
+            connection.connect()
+        connection.sock.settimeout(time_left(deadline))
         connection.request("POST", self._path, body, headers)
         response = connection.getresponse()
-        deadline = time.monotonic() + self._timeout
         response_headers = {key.lower(): value for key, value in response.getheaders()}
         streaming = response_headers.get("content-type", "").startswith("text/event-stream")
         try:
             if streaming and request_id is not None:
-                message: dict[str, Any] | None = read_event_stream(response, request_id, deadline, self._set_timeout)
+                message: dict[str, Any] | None = read_event_stream(response, request_id)
             else:
                 message = read_json(response)
                 if message is not None and request_id is not None and message.get("id") != request_id:
@@ -358,10 +363,6 @@ class BailiffClient:
         if self._connection is not None:
             self._connection.close()
             self._connection = None
-
-    def _set_timeout(self, seconds: float) -> None:
-        if self._connection is not None and self._connection.sock is not None:
-            self._connection.sock.settimeout(seconds)
 
     def _take_id(self) -> int:
         request_id = self._next_id
@@ -438,18 +439,12 @@ def read_json(response: http.client.HTTPResponse) -> dict[str, Any] | None:
     return message if isinstance(message, dict) else None
 
 
-def read_event_stream(
-    response: http.client.HTTPResponse, request_id: int, deadline: float, set_timeout: Callable[[float], None]
-) -> dict[str, Any]:
+def read_event_stream(response: http.client.HTTPResponse, request_id: int) -> dict[str, Any]:
     received = 0
     pending = b""
     line_endings = LineEndings()
     data: list[str] = []
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise _ResponseError("response deadline passed")
-        set_timeout(remaining)
         chunk = response.read1(STREAM_CHUNK_BYTES)
         received += len(chunk)
         if received > MAX_RESPONSE_BYTES:
