@@ -31,6 +31,7 @@ def read_state_file(
         raise StateFileInvalid(f"{path} cannot be opened: {exc.strerror}") from None
     try:
         _check_file(fd, path, uid, reader_gid)
+        os.set_blocking(fd, True)
         content = os.read(fd, max_bytes + 1)
     except OSError as exc:
         raise StateFileInvalid(f"{path} cannot be read: {exc.strerror}") from None

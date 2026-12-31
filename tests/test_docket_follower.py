@@ -7,6 +7,7 @@ from test_docket import make_entry, refused_without_blocking
 from test_docket_report import WRITERS, Docket, cut, finish_cut
 
 from agent_bailiff.docket import segments as segments_module
+from agent_bailiff.docket.archiver import open_uncached
 from agent_bailiff.docket.entry import Head
 from agent_bailiff.docket.follower import (
     CheckpointMismatch,
@@ -17,7 +18,8 @@ from agent_bailiff.docket.follower import (
 )
 from agent_bailiff.docket.manifest import Base, Manifest, SegmentEntry, manifest_path, segment_path, write_manifest
 from agent_bailiff.docket.segments import SegmentMismatch, SegmentRemoved, open_segment
-from agent_bailiff.docket.sink import build_kid_index
+from agent_bailiff.docket.sink import _sealed_by, build_kid_index
+from agent_bailiff.docket.state_file import read_state_file
 
 INDEX = build_kid_index(WRITERS)
 
@@ -98,6 +100,56 @@ def test_open_segment_refuses_a_special_file_without_waiting_for_a_writer(docket
     make(path)
     raised = refused_without_blocking(path, lambda: open_segment(docket.path, segment), SegmentMismatch)
     assert [str(error) for error in raised] == [f"{path} is not a regular file"]
+
+
+def read_segment(docket, checkpoint):
+    open_segment(docket.path, 1).stream.close()
+
+
+def read_archive_file(docket, checkpoint):
+    directory_fd = os.open(docket.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.close(open_uncached(docket.path.name, directory_fd))
+    finally:
+        os.close(directory_fd)
+
+
+def read_checkpoint(docket, checkpoint):
+    save_checkpoint(checkpoint, LegacyCheckpoint(1, 1, "a", 1, 1, 0, "a", {"decide": Head(1, "a")}))
+    load_checkpoint(checkpoint)
+
+
+def read_state(docket, checkpoint):
+    read_state_file(docket.path, uid=os.geteuid(), reader_gid=None, max_bytes=1 << 20)
+
+
+def read_sealed_docket(docket, checkpoint):
+    directory_fd = os.open(docket.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _sealed_by(docket.path, directory_fd, docket.path.stat().st_size, "", None)
+    finally:
+        os.close(directory_fd)
+
+
+@pytest.mark.parametrize("read", [read_segment, read_archive_file, read_checkpoint, read_state, read_sealed_docket])
+def test_a_checked_regular_file_is_left_blocking(docket, checkpoint, monkeypatch, read):
+    fill(docket, 1, 3)
+    real = os.open
+    kept = []
+
+    def keep(path, flags, *args, **kwargs):
+        fd = real(path, flags, *args, **kwargs)
+        if flags & os.O_NONBLOCK:
+            kept.append(os.dup(fd))
+        return fd
+
+    monkeypatch.setattr(os, "open", keep)
+    read(docket, checkpoint)
+    try:
+        assert [os.get_blocking(fd) for fd in kept] == [True]
+    finally:
+        for fd in kept:
+            os.close(fd)
 
 
 def test_batch_size_must_be_positive(docket, checkpoint):

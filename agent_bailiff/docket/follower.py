@@ -168,6 +168,7 @@ def load_checkpoint(path: Path) -> Checkpoint | LegacyCheckpoint | None:
                 or stat.S_IMODE(info.st_mode) != CHECKPOINT_MODE
             ):
                 raise PermissionError(f"{path} must be a regular file owned by uid {os.geteuid()} with mode 0600")
+            os.set_blocking(checkpoint.fileno(), True)
             raw = checkpoint.read(MAX_CHECKPOINT_BYTES + 1)
     finally:
         os.close(directory_fd)

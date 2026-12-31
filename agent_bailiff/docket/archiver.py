@@ -137,6 +137,7 @@ def open_uncached(name: str, dir_fd: int) -> int:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ArchiveMismatch(f"{name} in the archive is not a regular file")
+        os.set_blocking(fd, True)
         if sys.platform == "darwin":
             fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
         else:

@@ -380,6 +380,7 @@ def _sealed_by(docket_path: Path, directory_fd: int, size: int, sha256: str, rea
         return False
     try:
         _check_docket_file(fd, docket_path, reader_gid)
+        os.set_blocking(fd, True)
         if os.fstat(fd).st_size != size:
             return False
         return _prefix_digest(fd, size).hexdigest() == sha256
