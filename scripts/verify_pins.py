@@ -13,6 +13,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -42,6 +43,8 @@ SYMLINK_MODE = "120000"
 MAX_BLOB_BYTES = 1_048_576
 MAX_PATH_BYTES = 4096
 GREP_RECORD_BYTES = MAX_PATH_BYTES + 1 + MAX_BLOB_BYTES + 1
+PATH_RECORD_BYTES = MAX_PATH_BYTES + 128
+READ_BYTES = 65_536
 IMAGE_PATHS = (".", ":(exclude)tests")
 WIDE_CODECS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
 WIDE_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)
@@ -610,17 +613,57 @@ def python_errors(path: str, text: str) -> list[str]:
     return errors
 
 
+@contextmanager
+def git_output(root: Path, *arguments: str, deadline: float, accepted: Collection[int] = (0,)) -> Iterator[IO[bytes]]:
+    command = ["git", *arguments]
+    timeout = call_timeout(deadline)
+    expired = threading.Event()
+    with (
+        tempfile.TemporaryFile() as stderr,
+        subprocess.Popen(command, cwd=root, env=child_environment(), stdout=subprocess.PIPE, stderr=stderr) as process,
+    ):
+        if process.stdout is None:
+            raise subprocess.SubprocessError(f"git {arguments[0]} started without a pipe")
+
+        def expire() -> None:
+            expired.set()
+            process.kill()
+
+        timer = threading.Timer(timeout, expire)
+        timer.start()
+        try:
+            yield process.stdout
+            returncode = process.wait()
+        except subprocess.SubprocessError as error:
+            if expired.is_set():
+                raise subprocess.TimeoutExpired(command, timeout) from error
+            raise
+        finally:
+            timer.cancel()
+            if process.poll() is None:
+                process.kill()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(command, timeout)
+        if returncode not in accepted:
+            raise subprocess.SubprocessError(f"git {arguments[0]} failed: {file_excerpt(stderr)}")
+
+
+def path_records(root: Path, *arguments: str, deadline: float) -> Iterator[bytes]:
+    with git_output(root, *arguments, deadline=deadline) as stdout:
+        pending = b""
+        while chunk := stdout.read(READ_BYTES):
+            *records, pending = (pending + chunk).split(b"\0")
+            if any(len(record) > PATH_RECORD_BYTES for record in (*records, pending)):
+                raise subprocess.SubprocessError(
+                    f"git {arguments[0]} printed a record over the {PATH_RECORD_BYTES} byte limit"
+                )
+            yield from records
+        if pending:
+            raise subprocess.SubprocessError(f"git {arguments[0]} stopped inside a record")
+
+
 def tracked(root: Path, *paths: str, deadline: float) -> list[str]:
-    result = subprocess.run(
-        ["git", "ls-files", "-z", "--", *paths],
-        cwd=root,
-        env=child_environment(),
-        capture_output=True,
-        text=True,
-        timeout=call_timeout(deadline),
-        check=True,
-    )
-    return [path for path in result.stdout.split("\0") if path]
+    return [record.decode() for record in path_records(root, "ls-files", "-z", "--", *paths, deadline=deadline)]
 
 
 def readable(root: Path, path: str, errors: list[str]) -> str | None:
@@ -766,32 +809,15 @@ def image_scope(root: Path, deadline: float) -> set[bytes]:
         timeout=call_timeout(deadline),
         check=True,
     ).stdout.strip()
-    listing = subprocess.run(
-        ["git", "diff-tree", "-r", "-z", "--name-only", empty, "HEAD", "--", *IMAGE_PATHS],
-        cwd=root,
-        env=child_environment(),
-        capture_output=True,
-        timeout=call_timeout(deadline),
-        check=True,
-    ).stdout
-    return {path for path in listing.split(b"\0") if path}
+    command = ("diff-tree", "-r", "-z", "--name-only", empty, "HEAD", "--", *IMAGE_PATHS)
+    return set(path_records(root, *command, deadline=deadline))
 
 
 def tree_errors(root: Path, deadline: float) -> list[str]:
-    listing = subprocess.run(
-        ["git", "ls-tree", "-r", "-l", "-z", "HEAD"],
-        cwd=root,
-        env=child_environment(),
-        capture_output=True,
-        timeout=call_timeout(deadline),
-        check=True,
-    ).stdout
     scope = image_scope(root, deadline)
     errors = []
     blobs: dict[str, list[str]] = {}
-    for entry in listing.split(b"\0"):
-        if not entry:
-            continue
+    for entry in path_records(root, "ls-tree", "-r", "-l", "-z", "HEAD", deadline=deadline):
         meta, _, raw = entry.partition(b"\t")
         mode, _, sha, size = meta.decode().split()
         path = raw.decode("utf-8", errors="replace")
@@ -859,42 +885,18 @@ def site_errors(root: Path, deadline: float) -> list[str]:
 
 def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> Iterator[tuple[str, str]]:
     tree = [revision] if revision else []
-    command = ["git", "grep", "-a", "-z", "-E", pattern, *tree, "--", *paths]
-    timeout = call_timeout(deadline)
     prefix = f"{revision}:" if revision else ""
-    expired = threading.Event()
-    with (
-        tempfile.TemporaryFile() as stderr,
-        subprocess.Popen(command, cwd=root, env=child_environment(), stdout=subprocess.PIPE, stderr=stderr) as process,
-    ):
-        if process.stdout is None:
-            raise subprocess.SubprocessError("git grep started without a pipe")
-
-        def expire() -> None:
-            expired.set()
-            process.kill()
-
-        timer = threading.Timer(timeout, expire)
-        timer.start()
-        try:
-            while (record := process.stdout.readline(GREP_RECORD_BYTES)) and not expired.is_set():
-                path, separator, content = record.removesuffix(b"\n").partition(b"\0")
-                if len(content) > MAX_BLOB_BYTES or (len(record) == GREP_RECORD_BYTES and not record.endswith(b"\n")):
-                    raise subprocess.SubprocessError(f"git grep printed a line over the {MAX_BLOB_BYTES} byte limit")
-                name = path.decode("utf-8", errors="replace").removeprefix(prefix)
-                if not separator:
-                    raise subprocess.SubprocessError(f"git grep printed a line without its file name: {excerpt(name)}")
-                text = content.decode("utf-8", errors="replace")
-                yield from ((name, line) for line in text.splitlines())
-            returncode = process.wait()
-        finally:
-            timer.cancel()
-            if process.poll() is None:
-                process.kill()
-        if expired.is_set():
-            raise subprocess.TimeoutExpired(command, timeout)
-        if returncode not in (0, 1):
-            raise subprocess.SubprocessError(f"git grep failed: {file_excerpt(stderr)}")
+    command = ("grep", "-a", "-z", "-E", pattern, *tree, "--", *paths)
+    with git_output(root, *command, deadline=deadline, accepted=(0, 1)) as stdout:
+        while record := stdout.readline(GREP_RECORD_BYTES):
+            path, separator, content = record.removesuffix(b"\n").partition(b"\0")
+            if len(content) > MAX_BLOB_BYTES or (len(record) == GREP_RECORD_BYTES and not record.endswith(b"\n")):
+                raise subprocess.SubprocessError(f"git grep printed a line over the {MAX_BLOB_BYTES} byte limit")
+            name = path.decode("utf-8", errors="replace").removeprefix(prefix)
+            if not separator:
+                raise subprocess.SubprocessError(f"git grep printed a line without its file name: {excerpt(name)}")
+            text = content.decode("utf-8", errors="replace")
+            yield from ((name, line) for line in text.splitlines())
 
 
 def occurrences(

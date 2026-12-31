@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -1187,7 +1188,7 @@ def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_dea
         with pytest.raises(TimeoutError, match="deadline passed before this command started"):
             call()
     assert len(seen) == 3
-    assert len(started) == 1
+    assert len(started) == 2
 
 
 def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypatch):
@@ -1200,7 +1201,13 @@ def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypat
         seen.append(kwargs["timeout"])
         return real(command, **kwargs)
 
+    class Timer(threading.Timer):
+        def __init__(self, interval, function):
+            seen.append(interval)
+            super().__init__(interval, function)
+
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
     monkeypatch.setattr(verify_pins, "LOOKUP_DEADLINE_SECONDS", 30)
     resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
 
@@ -1211,7 +1218,7 @@ def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypat
     started = time.monotonic()
     verify_pins.verify(repository, None, {"image": resolve_recording, "action": resolve_recording})
     finished = time.monotonic()
-    assert len(seen) >= 4
+    assert len(seen) >= 12
     assert len(deadlines) > 1
     assert len(set(deadlines)) == 1
     assert started + 30 <= deadlines[0] <= finished + 30
@@ -2628,13 +2635,61 @@ def test_an_upper_case_compose_suffix_is_resolved_and_checked(repository, monkey
     assert calls == ["compose.YAML"]
 
 
-def fake_git(tmp_path, monkeypatch, cat_file):
+def fake_git(tmp_path, monkeypatch, answer, command="cat-file"):
     directory = tmp_path / "bin"
     directory.mkdir()
     script = directory / "git"
-    script.write_text(f'#!/bin/sh\nif [ "$1" = cat-file ]; then {cat_file}; fi\nexec "{shutil.which("git")}" "$@"\n')
+    script.write_text(f'#!/bin/sh\nif [ "$1" = {command} ]; then {answer}; fi\nexec "{shutil.which("git")}" "$@"\n')
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
+
+
+LISTINGS = {
+    "ls-files": lambda repo: verify_pins.tracked(repo, deadline=later()),
+    "diff-tree": lambda repo: verify_pins.image_scope(repo, later()),
+    "ls-tree": lambda repo: verify_pins.tree_errors(repo, later()),
+}
+TREE_ENTRY = f"100644 blob {'0' * 40} 1\ttests/"
+
+
+@pytest.mark.parametrize("command", LISTINGS)
+def test_a_git_path_listing_over_the_record_cap_fails_the_check(command, repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}%05000d\\0' 0; exit 0", command)
+    with pytest.raises(subprocess.SubprocessError, match=f"git {command} printed a record over the 4224 byte limit"):
+        LISTINGS[command](repository)
+
+
+@pytest.mark.parametrize("command", LISTINGS)
+def test_a_git_path_listing_that_stops_inside_a_record_fails_the_check(command, repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}a\\0{TREE_ENTRY}b'; exit 0", command)
+    with pytest.raises(subprocess.SubprocessError, match=f"git {command} stopped inside a record"):
+        LISTINGS[command](repository)
+
+
+@pytest.mark.parametrize("command", LISTINGS)
+def test_a_git_path_listing_that_ends_with_a_failure_fails_the_check(command, repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}a\\0'; echo broken >&2; exit 3", command)
+    with pytest.raises(subprocess.SubprocessError, match=f"git {command} failed: broken"):
+        LISTINGS[command](repository)
+
+
+def test_a_git_path_listing_that_hangs_is_killed_as_a_timeout(repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}a'; exec sleep 60", "ls-files")
+    monkeypatch.setattr(verify_pins, "call_timeout", lambda deadline: 0.5)
+    with pytest.raises(subprocess.TimeoutExpired):
+        verify_pins.tracked(repository, deadline=later())
+
+
+def test_the_tree_listing_is_not_held_in_memory(repository, tmp_path, monkeypatch):
+    listing = f"yes '{TREE_ENTRY}{'d' * 200}' | head -n 50000 | tr '\\n' '\\0'; exit 0"
+    fake_git(tmp_path, monkeypatch, listing, "ls-tree")
+    tracemalloc.start()
+    try:
+        assert verify_pins.tree_errors(repository, later()) == []
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1_048_576
 
 
 def cat_file_processes(monkeypatch, wait):
