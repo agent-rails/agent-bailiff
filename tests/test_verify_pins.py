@@ -1327,12 +1327,14 @@ def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_dea
     monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
     monkeypatch.setattr(verify_pins.subprocess, "Popen", Popen)
     monkeypatch.setattr(verify_pins, "TIMEOUT_SECONDS", 1_000_000)
-    soon = time.monotonic() + 100_000
-    verify_pins.tracked(tmp_path, "*.py", deadline=soon)
-    assert list(verify_pins.grep(tmp_path, None, "^", ".", deadline=soon)) == []
-    verify_pins.compose_services(tmp_path, "c.yaml", soon)
-    assert len(seen) == 3
-    assert all(90_000 < timeout <= 100_000 for timeout in seen)
+    for left in (100_000, 300_000):
+        seen.clear()
+        soon = time.monotonic() + left
+        verify_pins.tracked(tmp_path, "*.py", deadline=soon)
+        assert list(verify_pins.grep(tmp_path, None, "^", ".", deadline=soon)) == []
+        verify_pins.compose_services(tmp_path, "c.yaml", soon)
+        assert len(seen) == 3
+        assert all(left - 10_000 < timeout <= left for timeout in seen)
     passed = time.monotonic() - 1
     for call in (
         lambda: verify_pins.tracked(tmp_path, "*.py", deadline=passed),
@@ -1342,7 +1344,7 @@ def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_dea
         with pytest.raises(TimeoutError, match="deadline passed before this command started"):
             call()
     assert len(seen) == 3
-    assert len(started) == 2
+    assert len(started) == 4
 
 
 def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypatch):
@@ -1853,9 +1855,10 @@ def test_a_path_in_a_problem_cannot_be_read_as_a_workflow_command(directory, pri
     commit(repository, {f"{directory}/action.yml": "runs: {}\n"})
     recorded_resolutions(monkeypatch)
     assert verify_pins.main(["--root", str(repository)]) == 1
-    lines = capsys.readouterr().err.splitlines()
+    output = capsys.readouterr()
+    lines = output.out.splitlines() + output.err.splitlines()
     assert f"pin check: {printed}/action.yml: {verify_pins.LOCAL_ACTION}" in lines
-    assert all(line.startswith("pin check: ") and "##[" not in line for line in lines)
+    assert not any(line.lstrip().startswith("::") or "##[" in line for line in lines)
 
 
 def test_only_gh_gets_the_github_token(repository, tmp_path, monkeypatch):
@@ -2970,9 +2973,6 @@ def test_a_git_that_closes_its_output_before_it_exits_is_not_killed(command, rep
     assert GIT_READERS[command](repository)
 
 
-def test_only_the_group_of_a_git_that_is_not_yet_reaped_is_killed(repository, monkeypatch):
-    started = []
-    timers = []
 @pytest.mark.parametrize("command", GIT_READERS)
 def test_a_child_that_git_leaves_behind_is_killed_when_git_succeeds(command, repository, tmp_path, monkeypatch):
     child = tmp_path / "child"
@@ -2987,6 +2987,9 @@ def test_a_child_that_git_leaves_behind_is_killed_when_git_succeeds(command, rep
     assert not finished.exists()
 
 
+def test_only_the_group_of_a_git_that_is_not_yet_reaped_is_killed(repository, monkeypatch):
+    started = []
+    timers = []
     killed = []
     real = os.killpg
 
