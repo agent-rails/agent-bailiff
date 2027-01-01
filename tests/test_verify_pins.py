@@ -2973,6 +2973,20 @@ def test_a_git_that_closes_its_output_before_it_exits_is_not_killed(command, rep
 def test_only_the_group_of_a_git_that_is_not_yet_reaped_is_killed(repository, monkeypatch):
     started = []
     timers = []
+@pytest.mark.parametrize("command", GIT_READERS)
+def test_a_child_that_git_leaves_behind_is_killed_when_git_succeeds(command, repository, tmp_path, monkeypatch):
+    child = tmp_path / "child"
+    finished = tmp_path / "finished"
+    left = f"(sleep 60; touch '{finished}') >/dev/null 2>&1 & echo $! > '{child}'; exit 0"
+    fake_git(tmp_path, monkeypatch, f'"{shutil.which("git")}" "$@"; {left}', command)
+    assert GIT_READERS[command](repository)
+    with pytest.raises(ProcessLookupError):
+        while not finished.exists():
+            os.kill(int(child.read_text()), 0)
+            time.sleep(0.01)
+    assert not finished.exists()
+
+
     killed = []
     real = os.killpg
 
