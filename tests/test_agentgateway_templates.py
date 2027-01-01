@@ -94,7 +94,7 @@ def test_check_config_requires_the_gateway_to_remove_the_release_header():
         modifier = config["mcp"]["policies"]["requestHeaderModifier"]
         modifier["remove"] = [name for name in modifier["remove"] if name != "bailiff-release"]
 
-    assert any("missing bailiff-release" in problem for problem in problems_after(change))
+    assert any(problem.endswith("of the required header names: bailiff-release") for problem in problems_after(change))
     assert "bailiff-release" in gateway_config()["mcp"]["policies"]["requestHeaderModifier"]["remove"]
 
 
