@@ -3,6 +3,7 @@ import itertools
 import json
 import os
 import random
+import select
 import shutil
 import subprocess
 import sys
@@ -3007,12 +3008,11 @@ def test_a_git_that_closes_its_output_before_it_exits_is_not_killed(command, rep
 def test_a_child_that_git_leaves_behind_is_killed_when_git_succeeds(command, repository, tmp_path, monkeypatch):
     alive = tmp_path / "alive"
     os.mkfifo(alive)
-    left = f"exec 3>'{alive}'; (sleep 60; echo finished >&3) >/dev/null 2>&1 & exit 0"
+    left = f"exec 3>'{alive}'; sleep 60 >/dev/null 2>&1 & exit 0"
     fake_git(tmp_path, monkeypatch, f'"{shutil.which("git")}" "$@"; {left}', command)
     with open(os.open(alive, os.O_RDONLY | os.O_NONBLOCK), "rb") as reader:
         assert GIT_READERS[command](repository)
-        os.set_blocking(reader.fileno(), True)
-        assert reader.read() == b""
+        assert select.select([reader], [], [], 30)[0]
 
 
 def test_only_the_group_of_a_git_that_is_not_yet_reaped_is_killed(repository, monkeypatch):
