@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import os
+import stat
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from agent_bailiff.adapters.agentgateway.config_check import GatewayExpectations, validate_gateway_config
+from agent_bailiff.adapters.agentgateway.config_check import (
+    GatewayExpectations,
+    cut_problem,
+    validate_gateway_config,
+)
 from agent_bailiff.adapters.agentgateway.upstreams import parse_upstream_flags
 from agent_bailiff.custodian.bindings import BindingTable
 from agent_bailiff.custodian.files import OwnedFileError
@@ -14,7 +20,6 @@ from agent_bailiff.routes import ToolRoutes
 from agent_bailiff.strict_json import parse_strict_json
 
 MAX_CONFIG_BYTES = 1 << 20
-MAX_PRINTED_PROBLEMS = 50
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -62,13 +67,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             upstreams=parse_upstream_flags(args.upstream),
         )
     except (OSError, ValueError, OwnedFileError) as exc:
-        print(f"check-config refused: {exc}", file=sys.stderr)
+        print(f"check-config refused: {cut_problem(str(exc))}", file=sys.stderr)
         return 1
     problems = validate_gateway_config(document, expected)
-    for problem in problems[:MAX_PRINTED_PROBLEMS]:
+    for problem in problems:
         print(f"check-config refused: {problem}", file=sys.stderr)
-    if len(problems) > MAX_PRINTED_PROBLEMS:
-        print(f"check-config refused: and {len(problems) - MAX_PRINTED_PROBLEMS} more problems", file=sys.stderr)
     if problems:
         return 1
     print("ok")
@@ -76,8 +79,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _load_json(path: Path, label: str) -> Any:
-    with open(path, "rb") as source:
-        raw = source.read(MAX_CONFIG_BYTES + 1)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"the {label} is not a regular file")
+        with open(fd, "rb", closefd=False) as source:
+            raw = source.read(MAX_CONFIG_BYTES + 1)
+    finally:
+        os.close(fd)
     if len(raw) > MAX_CONFIG_BYTES:
         raise ValueError(f"the {label} is larger than {MAX_CONFIG_BYTES} bytes")
     try:

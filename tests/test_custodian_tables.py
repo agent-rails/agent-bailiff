@@ -155,6 +155,13 @@ def test_binding_does_not_match_a_resource_the_scope_grammar_refuses(resource):
     assert BindingTable([CredentialBinding(**DEPLOY)]).resolve("tenant-a", "deploy.service", resource) is None
 
 
+def test_a_deeply_nested_binding_table_is_refused(state):
+    path = write_table(state / "bindings.json", {"bindings": []})
+    path.write_text("[" * 100_000 + "]" * 100_000)
+    with pytest.raises(BindingTableError, match="the binding table is nested too deeply to parse"):
+        BindingTable.load(path)
+
+
 def test_duplicate_keys_are_refused(state):
     path = state / "bindings.json"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

@@ -20,6 +20,7 @@
 - [Response transformation](#response-transformation)
 - [Scan filter](#scan-filter)
 - [Client timeout](#client-timeout)
+- [check-config input files](#check-config-input-files)
 
 ## Result size caps
 
@@ -528,3 +529,14 @@ An earlier release refuses the key with `unknown scan_workers_unconfined`. Remov
 ### Rollback
 
 Nothing on disk changes. An earlier release applies no deadline to the headers or a JSON body.
+
+## check-config input files
+
+`check-config` now refuses a `--gateway-config` or `--routes` that is not a regular file. The earlier release read a pipe, such as a shell process substitution or `/dev/stdin` fed by another command.
+
+- Write the generated config or route table to a file and pass its path.
+- A symlink to a regular file, as in a mounted Kubernetes ConfigMap, needs no change.
+
+### Rollback
+
+Nothing on disk changes. An earlier release reads a pipe again.
