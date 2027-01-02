@@ -12,11 +12,12 @@ from test_docket import WRITERS, token_of
 
 from agent_bailiff.docket import DocketCorrupt, DocketSink, repair
 from agent_bailiff.docket import sink as sink_module
+from agent_bailiff.docket.archiver import DocketArchiver
 from agent_bailiff.docket.manifest import read_docket_manifest, segment_path
 from agent_bailiff.docket.receipt import Receipt, ReceiptDir
 from agent_bailiff.docket.report import RecordFilter, verify_records
 from agent_bailiff.docket.retention import MAX_RECEIPT_AGE, MIN_RECEIPT_AGE, Retention
-from agent_bailiff.docket.sink import MAX_REMOVALS
+from agent_bailiff.docket.sink import MAX_REMOVALS, build_kid_index
 from agent_bailiff.docket.state_file import DirectorySyncFailed
 
 NOW = 1795262400
@@ -149,6 +150,38 @@ def test_segments_over_the_cap_with_fresh_receipts_are_removed(paths, receipt_di
     assert [entry.segment for entry in manifest.segments] == [3]
     assert sealed_on_disk(paths) == [3]
     assert verify(paths).ok
+
+
+@pytest.mark.parametrize("damage", [os.unlink, lambda path: path.write_bytes(b"{")], ids=["deleted", "corrupted"])
+def test_a_segment_whose_sidecar_goes_bad_after_its_receipt_is_kept(paths, receipt_dir, workdir, damage):
+    size = three_segments(paths, receipt_dir)
+    archive, state = workdir / "archive", workdir / "state"
+    archive.mkdir()
+    os.chmod(archive, 0o750)
+    state.mkdir(mode=0o700)
+
+    def archive_and_refresh():
+        DocketArchiver(
+            paths[0],
+            build_kid_index(WRITERS),
+            archive,
+            receipt_dir,
+            state / "archiver.json",
+            device_of=lambda path: -1,
+            clock=lambda: NOW,
+        ).run(threading.Event(), follow=False)
+
+    archive_and_refresh()
+    docket_id = read_docket_manifest(paths[0]).docket_id
+    damage(archive / docket_id / "seg-000000000001.json")
+    archive_and_refresh()
+
+    async def scenario(sink):
+        await remove_due(sink)
+
+    run(sink_of(paths, receipt_dir, size), scenario)
+    assert read_docket_manifest(paths[0]).base is None
+    assert sealed_on_disk(paths) == [1, 2, 3]
 
 
 def test_removal_runs_at_start(paths, receipt_dir):

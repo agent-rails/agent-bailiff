@@ -229,6 +229,7 @@ def test_a_matching_existing_copy_is_reused(layout, caplog):
     directory = copies(layout, manifest)
     directory.mkdir(mode=0o750)
     (directory / "seg-000000000001").write_bytes(segment_path(docket.path, 1).read_bytes())
+    os.chmod(directory / "seg-000000000001", 0o640)
     assert run(layout) == 1
     assert "reusing the archived copy of segment 1" in caplog.text
     assert receipt(layout, 1) is not None
@@ -240,7 +241,8 @@ def test_a_differing_existing_copy_is_refused(layout):
     directory = copies(layout, manifest)
     directory.mkdir(mode=0o750)
     (directory / "seg-000000000001").write_bytes(b"other\n")
-    with pytest.raises(ArchiveMismatch, match="other content"):
+    os.chmod(directory / "seg-000000000001", 0o640)
+    with pytest.raises(ArchiveMismatch, match="exists with other content"):
         run(layout)
     assert (directory / "seg-000000000001").read_bytes() == b"other\n"
     assert receipt(layout, 1) is None
@@ -866,25 +868,202 @@ def test_refresh_removes_the_receipt_of_a_copy_replaced_by_a_symlink(layout, cap
     assert "segment 1 cannot be read (OSError: " in caplog.text
 
 
+def corrupt(path):
+    path.write_bytes(path.read_bytes() + b" ")
+
+
+def make_unreadable_to_readers(path):
+    os.chmod(path, 0o600)
+
+
+def replace_with_another_entry(path):
+    path.write_bytes(path.with_name("seg-000000000002.json").read_bytes())
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        (os.unlink, "FileNotFoundError: "),
+        (corrupt, "ArchiveMismatch: seg-000000000001.json differs from the manifest entry"),
+        (replace_with_another_entry, "ArchiveMismatch: seg-000000000001.json differs from the manifest entry"),
+        (make_unreadable_to_readers, f"ArchiveMismatch: seg-000000000001.json must be owned by uid {UID}"),
+        (replace_with_fifo, "ArchiveMismatch: seg-000000000001.json in the archive is not a regular file"),
+        (replace_with_directory, "ArchiveMismatch: seg-000000000001.json in the archive is not a regular file"),
+    ],
+)
+def test_refresh_removes_the_receipt_of_a_segment_with_an_unusable_sidecar(layout, caplog, damage, reason):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    sidecar = copies(layout, manifest) / "seg-000000000001.json"
+    damage(sidecar)
+    assert refusal_without_blocking(sidecar, lambda: run(layout)) == []
+    assert receipt(layout, 1) is None
+    assert receipt(layout, 2) is not None
+    assert f"segment 1 has an unusable sidecar ({reason}" in caplog.text
+
+
+SECOND_GID = next((gid for gid in os.getgroups() if gid != GID), None)
+
+
+def regroup(path):
+    if SECOND_GID is None:
+        pytest.skip("needs a second group")
+    os.chown(path, -1, SECOND_GID)
+    return lambda: os.chown(path, -1, GID)
+
+
+def rewrite(path):
+    content = path.read_bytes()
+    path.unlink()
+
+    def restore():
+        path.write_bytes(content)
+        os.chown(path, -1, GID)
+        os.chmod(path, 0o640)
+
+    return restore
+
+
+def narrow(path):
+    os.chmod(path, 0o600)
+    return lambda: os.chmod(path, 0o640)
+
+
+@pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"], ids=["copy", "sidecar"])
+@pytest.mark.parametrize("damage", [narrow, regroup, rewrite], ids=["mode", "group", "deleted"])
+def test_refresh_reissues_the_receipt_once_the_archive_is_repaired(layout, caplog, name, damage):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    repair = damage(copies(layout, manifest) / name)
+    run(layout)
+    assert receipt(layout, 1) is None
+    caplog.clear()
+    run(layout)
+    assert receipt(layout, 1) is None
+    assert "segment 1 " in caplog.text
+    assert "it has no receipt, so the segment is kept" in caplog.text
+    repair()
+    run(layout, clock=lambda: NOW + 100)
+    made = receipt(layout, 1)
+    entry = manifest.sealed_entry(1)
+    assert made == Receipt(manifest.docket_id, 1, entry.sha256, entry.size, entry.end_heads, NOW + 100)
+
+
+def test_the_archiver_writes_every_archive_file_with_the_reader_group(layout):
+    if SECOND_GID is None:
+        pytest.skip("needs a second group")
+    root, docket = layout
+    manifest = two_segments(docket)
+    for path in (manifest_path(docket.path), segment_path(docket.path, 1), segment_path(docket.path, 2), docket.path):
+        if path.exists():
+            os.chown(path, -1, SECOND_GID)
+    os.chown(root / "receipts", -1, SECOND_GID)
+    assert run(layout) == 2
+    assert {path.stat().st_gid for path in copies(layout, manifest).iterdir()} == {SECOND_GID}
+
+
+@pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"], ids=["copy", "sidecar"])
+def test_a_replay_over_an_archive_file_of_another_group_writes_no_receipt(layout, name):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    regroup(copies(layout, manifest) / name)
+    (layout[0] / "state" / "archiver.json").unlink()
+    with ReceiptDir.open(layout[0] / "receipts", archiver_uid=UID, reader_gid=GID) as receipts:
+        receipts.remove(1)
+    with pytest.raises(ArchiveMismatch, match=f"{name} must be owned by uid {UID} and group {GID} with mode 0640"):
+        run(layout)
+    assert receipt(layout, 1) is None
+
+
+def test_refresh_reissues_no_receipt_for_a_manifest_entry_changed_after_archiving(layout):
+    _, docket = layout
+    manifest = two_segments(docket)
+    assert run(layout) == 2
+    first = manifest.sealed_entry(1)
+    heads = {**first.end_heads, "decide": Head(first.end_heads["decide"].seq, "A" * 43)}
+    changed = tuple(replace(entry, end_heads=heads) if entry == first else entry for entry in manifest.segments)
+    write_manifest(manifest_path(docket.path), replace(manifest, segments=changed), reader_gid=GID)
+    for _ in range(3):
+        run(layout)
+        assert receipt(layout, 1) is None
+        assert receipt(layout, 2) is not None
+
+
+@pytest.mark.parametrize("name", ["seg-000000000001", "seg-000000000001.json"], ids=["copy", "sidecar"])
+def test_a_replay_over_an_unreadable_archive_file_writes_no_receipt(layout, name):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    os.chmod(copies(layout, manifest) / name, 0o600)
+    (layout[0] / "state" / "archiver.json").unlink()
+    with ReceiptDir.open(layout[0] / "receipts", archiver_uid=UID, reader_gid=GID) as receipts:
+        receipts.remove(1)
+    with pytest.raises(ArchiveMismatch, match=f"{name} must be owned by uid {UID} and group {GID} with mode 0640"):
+        run(layout)
+    assert receipt(layout, 1) is None
+
+
+def test_a_refresh_between_the_archive_writes_keeps_valid_receipts(layout):
+    manifest = two_segments(layout[1])
+    assert run(layout) == 2
+    (layout[0] / "state" / "archiver.json").unlink()
+    refreshed = []
+
+    def refresh_then_sync(fd):
+        if not list((layout[0] / "receipts").glob("*.tmp")):
+            for entry in manifest.segments:
+                refresher._refresh(manifest.docket_id, entry, refresher._copies(manifest.docket_id))
+                refreshed.append(receipt(layout, entry.segment) is not None)
+        os.fsync(fd)
+
+    refresher, instance = archiver(layout), archiver(layout, fsync=refresh_then_sync)
+    refresher._open()
+    refresher._copies(manifest.docket_id)
+    instance._open()
+    try:
+        assert instance._archive_next() and instance._archive_next()
+    finally:
+        instance._close()
+        refresher._close()
+    assert refreshed and all(refreshed)
+
+
+@pytest.mark.parametrize("failing_sync", range(1, 8))
+def test_a_refresh_after_an_interrupted_archive_keeps_the_receipt(layout, failing_sync):
+    cut(filled(layout[1]))
+    synced = []
+
+    def fsync(fd):
+        synced.append(fd)
+        if len(synced) == failing_sync:
+            raise OSError(errno.EIO, "injected")
+        os.fsync(fd)
+
+    with pytest.raises(OSError, match="injected|directory fsync failed"):
+        run(layout, fsync=fsync)
+    run(layout)
+    assert run(layout) == 0
+    assert receipt(layout, 1) is not None
+
+
 def test_refresh_removes_the_receipt_of_a_changed_copy(layout, caplog):
     manifest = two_segments(layout[1])
     assert run(layout) == 2
     copy = copies(layout, manifest) / "seg-000000000002"
-    os.chmod(copy, 0o600)
     copy.write_bytes(copy.read_bytes()[:-1] + b" ")
     run(layout)
     assert receipt(layout, 2) is None
     assert receipt(layout, 1) is not None
-    assert "segment 2 or its receipt differs from its manifest entry" in caplog.text
+    assert "segment 2 differs from its manifest entry; its receipt was removed" in caplog.text
 
 
-def test_refresh_removes_a_receipt_differing_from_its_manifest_entry(layout):
+def test_refresh_removes_a_receipt_differing_from_its_manifest_entry(layout, caplog):
     two_segments(layout[1])
     assert run(layout) == 2
     with ReceiptDir.open(layout[0] / "receipts", archiver_uid=UID, reader_gid=GID) as receipts:
         receipts.write(replace(receipts.read(1), end_heads={"decide": Head(1, "A" * 43)}))
     run(layout)
     assert receipt(layout, 1) is None
+    assert "segment 1 has a receipt that differs from its manifest entry; its receipt was removed" in caplog.text
 
 
 def test_refresh_keeps_the_tombstone_and_removes_older_receipts(layout):

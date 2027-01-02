@@ -137,6 +137,7 @@ def open_uncached(name: str, dir_fd: int) -> int:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ArchiveMismatch(f"{name} in the archive is not a regular file")
+        os.set_blocking(fd, True)
         if sys.platform == "darwin":
             fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
         else:
@@ -419,6 +420,8 @@ class DocketArchiver:
         self._install_sidecar(checkpoint.docket_id, entry, copies)
         self._fsync(copies)
         self._check_copy(entry, copies)
+        content = encode_sidecar(checkpoint.docket_id, entry)
+        _check_sidecar(sidecar_name(entry.segment), content, copies, self._reader_gid)
         if self._receipts is None:
             raise RuntimeError("the archiver is not open")
         self._check_pinned(checkpoint.docket_id)
@@ -450,25 +453,43 @@ class DocketArchiver:
         if entry is None or self._receipts is None:
             return
         receipt = self._receipts.read(entry.segment)
-        if receipt is None:
-            return
-        problem = "or its receipt differs from its manifest entry"
-        try:
-            copied = _hash_copy(copy_name(entry.segment), copies)
-        except (OSError, ArchiveMismatch) as exc:
-            copied = None
-            problem = f"cannot be read ({type(exc).__name__}: {exc})"
+        problem = self._archive_problem(docket_id, entry, copies)
         expected = (docket_id, entry.size, entry.sha256, dict(entry.end_heads))
-        if copied != (entry.size, entry.sha256) or _receipt_fields(receipt) != expected:
-            self._receipts.remove(entry.segment, fsync=self._fsync)
+        if problem is None and receipt is not None and _receipt_fields(receipt) != expected:
+            problem = "has a receipt that differs from its manifest entry"
+        if problem is not None:
+            if receipt is None:
+                outcome = "it has no receipt"
+            else:
+                self._receipts.remove(entry.segment, fsync=self._fsync)
+                outcome = "its receipt was removed"
             logger.error(
-                "the archived copy of docket segment %d %s; its receipt was removed, so the segment is kept",
+                "the archived copy of docket segment %d %s; %s, so the segment is kept",
                 entry.segment,
                 problem,
+                outcome,
             )
             return
         self._check_pinned(docket_id)
-        self._receipts.write(replace(receipt, verified_at=int(self._clock())), fsync=self._fsync)
+        now = int(self._clock())
+        if receipt is None:
+            logger.info("reissuing the receipt of docket segment %d, whose archive files pass again", entry.segment)
+            receipt = Receipt(docket_id, entry.segment, entry.sha256, entry.size, entry.end_heads, now)
+        self._receipts.write(replace(receipt, verified_at=now), fsync=self._fsync)
+
+    def _archive_problem(self, docket_id: str, entry: SegmentEntry, copies: int) -> str | None:
+        try:
+            copied = _hash_copy(copy_name(entry.segment), copies, self._reader_gid)
+        except (OSError, ArchiveMismatch) as exc:
+            return f"cannot be read ({type(exc).__name__}: {exc})"
+        if copied != (entry.size, entry.sha256):
+            return "differs from its manifest entry"
+        try:
+            content = encode_sidecar(docket_id, entry)
+            _check_sidecar(sidecar_name(entry.segment), content, copies, self._reader_gid)
+        except (OSError, ArchiveMismatch) as exc:
+            return f"has an unusable sidecar ({type(exc).__name__}: {exc})"
+        return None
 
     def _prune(self, manifest: Manifest) -> None:
         if manifest.base is None or self._receipts is None:
@@ -532,7 +553,7 @@ class DocketArchiver:
         try:
             os.link(temporary, name, src_dir_fd=copies, dst_dir_fd=copies, follow_symlinks=False)
         except FileExistsError:
-            size, digest = _hash_copy(name, copies)
+            size, digest = _hash_copy(name, copies, self._reader_gid)
             if (size, digest) != (entry.size, entry.sha256):
                 raise ArchiveMismatch(
                     f"an archived copy of segment {entry.segment} exists with other content"
@@ -559,7 +580,7 @@ class DocketArchiver:
             _unlink_if_present(temporary, copies)
 
     def _check_copy(self, entry: SegmentEntry, copies: int) -> None:
-        size, digest = _hash_copy(copy_name(entry.segment), copies)
+        size, digest = _hash_copy(copy_name(entry.segment), copies, self._reader_gid)
         if (size, digest) != (entry.size, entry.sha256):
             raise ArchiveMismatch(f"the archived copy of segment {entry.segment} reads back with other content")
 
@@ -586,17 +607,36 @@ def _advanced(checkpoint: ArchiverCheckpoint, entry: SegmentEntry) -> ArchiverCh
     return ArchiverCheckpoint(checkpoint.docket_id, entry.segment + 1, entry.first_entry + entry.entries - 1, heads)
 
 
-def _hash_copy(name: str, copies: int) -> tuple[int, str]:
+def _hash_copy(name: str, copies: int, reader_gid: int) -> tuple[int, str]:
     fd = open_uncached(name, copies)
     digest = hashlib.sha256()
     size = 0
     try:
+        _check_shared(fd, name, reader_gid)
         while chunk := os.read(fd, READ_CHUNK):
             digest.update(chunk)
             size += len(chunk)
     finally:
         os.close(fd)
     return size, digest.hexdigest()
+
+
+def _check_shared(fd: int, name: str, reader_gid: int) -> None:
+    info = os.fstat(fd)
+    if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (os.geteuid(), reader_gid, READER_MODE):
+        raise ArchiveMismatch(
+            f"{name} must be owned by uid {os.geteuid()} and group {reader_gid} with mode {READER_MODE:04o}"
+        )
+
+
+def _check_sidecar(name: str, content: bytes, copies: int, reader_gid: int) -> None:
+    fd = open_uncached(name, copies)
+    try:
+        _check_shared(fd, name, reader_gid)
+        if os.read(fd, len(content) + 1) != content:
+            raise ArchiveMismatch(f"{name} differs from the manifest entry")
+    finally:
+        os.close(fd)
 
 
 def _read_small(name: str, copies: int) -> bytes:

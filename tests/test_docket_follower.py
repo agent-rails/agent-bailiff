@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import threading
@@ -7,6 +8,7 @@ from test_docket import make_entry, refused_without_blocking
 from test_docket_report import WRITERS, Docket, cut, finish_cut
 
 from agent_bailiff.docket import segments as segments_module
+from agent_bailiff.docket.archiver import open_uncached
 from agent_bailiff.docket.entry import Head
 from agent_bailiff.docket.follower import (
     CheckpointMismatch,
@@ -16,8 +18,9 @@ from agent_bailiff.docket.follower import (
     save_checkpoint,
 )
 from agent_bailiff.docket.manifest import Base, Manifest, SegmentEntry, manifest_path, segment_path, write_manifest
-from agent_bailiff.docket.segments import SegmentMismatch, SegmentRemoved
-from agent_bailiff.docket.sink import build_kid_index
+from agent_bailiff.docket.segments import SegmentMismatch, SegmentRemoved, open_segment
+from agent_bailiff.docket.sink import _sealed_by, build_kid_index
+from agent_bailiff.docket.state_file import read_state_file
 
 INDEX = build_kid_index(WRITERS)
 
@@ -77,6 +80,93 @@ def test_load_refuses_a_fifo_checkpoint_without_waiting_for_a_writer(checkpoint)
     assert [str(error) for error in raised] == [
         f"{checkpoint} must be a regular file owned by uid {os.geteuid()} with mode 0600"
     ]
+
+
+def test_save_replaces_a_fifo_at_the_temporary_path_without_waiting_for_a_reader(docket, checkpoint):
+    fill(docket, 1, 3)
+    temporary = checkpoint.with_name(f"{checkpoint.name}.tmp")
+    os.mkfifo(temporary, 0o600)
+    assert refused_without_blocking(temporary, lambda: collect(docket, checkpoint), OSError) == []
+    assert load_checkpoint(checkpoint).entries == 2
+    assert sorted(os.listdir(checkpoint.parent)) == ["checkpoint.json", "checkpoint.json.lock"]
+
+
+@pytest.mark.parametrize("segment", [1, 2], ids=["sealed", "active"])
+@pytest.mark.parametrize("make", [os.mkfifo, os.mkdir], ids=["fifo", "directory"])
+def test_open_segment_refuses_a_special_file_without_waiting_for_a_writer(docket, segment, make):
+    fill(docket, 1, 3)
+    cut(docket)
+    path = segment_path(docket.path, 1) if segment == 1 else docket.path
+    path.unlink()
+    make(path)
+    raised = refused_without_blocking(path, lambda: open_segment(docket.path, segment), SegmentMismatch)
+    assert [str(error) for error in raised] == [f"{path} is not a regular file"]
+
+
+def test_open_segment_closes_the_descriptor_when_a_check_fails(docket, monkeypatch):
+    fill(docket, 1, 3)
+    seen = []
+
+    def fail(fd, blocking):
+        seen.append(fd)
+        raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(os, "set_blocking", fail)
+    with pytest.raises(OSError, match="injected"):
+        open_segment(docket.path, 1)
+    with pytest.raises(OSError) as closed:
+        os.fstat(seen[0])
+    assert closed.value.errno == errno.EBADF
+
+
+def read_segment(docket, checkpoint):
+    open_segment(docket.path, 1).stream.close()
+
+
+def read_archive_file(docket, checkpoint):
+    directory_fd = os.open(docket.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.close(open_uncached(docket.path.name, directory_fd))
+    finally:
+        os.close(directory_fd)
+
+
+def read_checkpoint(docket, checkpoint):
+    save_checkpoint(checkpoint, LegacyCheckpoint(1, 1, "a", 1, 1, 0, "a", {"decide": Head(1, "a")}))
+    load_checkpoint(checkpoint)
+
+
+def read_state(docket, checkpoint):
+    read_state_file(docket.path, uid=os.geteuid(), reader_gid=None, max_bytes=1 << 20)
+
+
+def read_sealed_docket(docket, checkpoint):
+    directory_fd = os.open(docket.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _sealed_by(docket.path, directory_fd, docket.path.stat().st_size, "", None)
+    finally:
+        os.close(directory_fd)
+
+
+@pytest.mark.parametrize("read", [read_segment, read_archive_file, read_checkpoint, read_state, read_sealed_docket])
+def test_a_checked_regular_file_is_left_blocking(docket, checkpoint, monkeypatch, read):
+    fill(docket, 1, 3)
+    real = os.open
+    kept = []
+
+    def keep(path, flags, *args, **kwargs):
+        fd = real(path, flags, *args, **kwargs)
+        if flags & os.O_NONBLOCK:
+            kept.append(os.dup(fd))
+        return fd
+
+    monkeypatch.setattr(os, "open", keep)
+    read(docket, checkpoint)
+    try:
+        assert [os.get_blocking(fd) for fd in kept] == [True]
+    finally:
+        for fd in kept:
+            os.close(fd)
 
 
 def test_batch_size_must_be_positive(docket, checkpoint):

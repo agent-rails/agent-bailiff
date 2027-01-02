@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -71,7 +72,7 @@ def open_segment(docket_path: Path, segment: int) -> OpenedSegment | None:
         sealed = manifest.sealed_entry(segment)
         path = docket_path if sealed is None else segment_path(docket_path, segment)
         try:
-            stream = open(path, "rb")
+            stream = _open_regular(path)
         except FileNotFoundError:
             if read_docket_manifest(docket_path).generation != manifest.generation:
                 continue
@@ -89,6 +90,18 @@ def open_segment(docket_path: Path, segment: int) -> OpenedSegment | None:
             raise SegmentMismatch(f"{path} is {size} bytes, not the {sealed.size} its manifest entry says")
         return OpenedSegment(stream, path, size, sealed)
     return None
+
+
+def _open_regular(path: Path) -> BinaryIO:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SegmentMismatch(f"{path} is not a regular file")
+        os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
 
 
 def _renaming(docket_path: Path, active_segment: int, sealed: SegmentEntry) -> bool:
