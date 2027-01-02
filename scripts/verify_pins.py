@@ -6,13 +6,16 @@ import os
 import queue
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import warnings
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -42,6 +45,8 @@ SYMLINK_MODE = "120000"
 MAX_BLOB_BYTES = 1_048_576
 MAX_PATH_BYTES = 4096
 GREP_RECORD_BYTES = MAX_PATH_BYTES + 1 + MAX_BLOB_BYTES + 1
+PATH_RECORD_BYTES = MAX_PATH_BYTES + 128
+READ_BYTES = 65_536
 IMAGE_PATHS = (".", ":(exclude)tests")
 WIDE_CODECS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
 WIDE_BOMS = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)
@@ -61,6 +66,17 @@ GITHUB_HOST = "github.com"
 GITHUB_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
 GITHUB_CREDENTIALS: dict[str, str] = {}
 HEREDOC = re.compile(r"\d*<<-?[^<]+")
+UNREADABLE_SPACE = re.compile(r"[^\S \t\r\n]|\r(?!\n)|\ufeff")
+UNREADABLE_DOCKERFILE = "has a byte order mark, a lone carriage return or a space character other than space and tab"
+PROBLEM_PREFIX = "pin check: "
+FIRST_LINE = "cannot check a Dockerfile whose first line starts with #!, // or {"
+SPLIT_WORD = "cannot check a word split across lines"
+DOUBLE_BACKSLASH = "cannot check a line that ends in two backslashes"
+UNREADABLE_OPTION = "cannot check an option with a quote, a backslash or a variable in its name or mount key"
+LOCAL_ADD = re.compile(r"[\w./*-]+")
+ADD_OPTION = re.compile(r"--[a-z-]+(?:=[\w:./*-]+)?")
+ADD_CHECKSUM = re.compile(r"sha256:[0-9a-f]{64}")
+UNCHECKED_ADD = "ADD needs a literal sha256 --checksum unless every argument is a plain local path"
 TAG_DEPTH = 5
 DIGEST_SHAPES = {"image": re.compile(r"[0-9a-f]{64}"), "action": re.compile(r"[0-9a-f]{40}")}
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
@@ -72,6 +88,9 @@ PINNED = re.compile(rf"{NAME}:{TAG}@sha256:[0-9a-f]{{64}}")
 PINNED_IMAGE_LINE = re.compile(rf"\s*(?:- )?image: {PINNED.pattern}")
 LITERAL_IMAGE_LINE = re.compile(rf" +image: (?P<quote>[\"']?)(?P<image>{NAME}:{TAG})(?P=quote)(?: +#.*)?")
 NOT_COMPOSE = (".trivyignore.yaml",)
+GITHUB_FILES = ".github/"
+ACTION_FILES = ("action.yml", "action.yaml")
+LOCAL_ACTION = "composite actions are not checked, so the repository must not hold an action file"
 SERVICES_KEY = re.compile(r"""\bservices["']?\s*:""")
 NOT_COMPOSE_SERVICES = "a file that is not a compose file must not have a services key"
 INTERPOLATED = "cannot check a build input that compose interpolates"
@@ -187,13 +206,24 @@ def action_pins(lines: Iterable[str]) -> tuple[set[Pin], list[str]]:
     return pins, errors
 
 
+def mount_fields(option: str) -> list[tuple[str, str]]:
+    if not option.startswith("--mount="):
+        return []
+    fields = (field.partition("=") for field in option.removeprefix("--mount=").split(","))
+    return [(key, value) for key, _, value in fields]
+
+
+def unreadable_option(option: str) -> bool:
+    names = [option.partition("=")[0], *(key for key, _ in mount_fields(option))]
+    return any(mark in option for mark in "\"'\\") or any("$" in name for name in names)
+
+
 def stage_references(instruction: str, options: list[str], arguments: list[str]) -> list[str]:
     if instruction == "FROM":
         named = len(arguments) == 3 and arguments[1].upper() == "AS"
         return arguments[:1] if len(arguments) == 1 or named else [""]
     references = [option.removeprefix("--from=") for option in options if option.startswith("--from=")]
-    mounts = [option.removeprefix("--mount=").split(",") for option in options if option.startswith("--mount=")]
-    return references + [part.removeprefix("from=") for mount in mounts for part in mount if part.startswith("from=")]
+    return references + [value for option in options for key, value in mount_fields(option) if key.lower() == "from"]
 
 
 def directive_errors(path: str, lines: list[str]) -> list[str]:
@@ -205,6 +235,26 @@ def directive_errors(path: str, lines: list[str]) -> list[str]:
         key, value = match.groups()
         if key.lower() != "syntax" or not PINNED.fullmatch(value):
             errors.append(f"{path}: {UNPINNED}: {' '.join(line.split())}")
+    return errors
+
+
+def first_line_errors(path: str, lines: list[str]) -> list[str]:
+    first = next((stripped for line in lines if (stripped := line.strip())), "")
+    return [f"{path}: {FIRST_LINE}: {first}"] if first.startswith(("#!", "//", "{")) else []
+
+
+def continuation_errors(path: str, lines: list[str]) -> list[str]:
+    errors = []
+    previous = ""
+    for line in lines:
+        if COMMENT.fullmatch(line) or (previous and not line.strip()):
+            continue
+        body = line.rstrip()
+        if previous[-2:-1].strip() and line[0].strip():
+            errors.append(f"{path}: {SPLIT_WORD}: {body}")
+        if body.endswith("\\\\"):
+            errors.append(f"{path}: {DOUBLE_BACKSLASH}: {body}")
+        previous = body if body.endswith("\\") else ""
     return errors
 
 
@@ -223,11 +273,22 @@ def instructions(lines: list[str]) -> list[str]:
     return [*joined, pending] if pending else joined
 
 
+def checked_add(options: list[str], arguments: list[str]) -> bool:
+    if not all(ADD_OPTION.fullmatch(option) for option in options):
+        return False
+    values = dict(option.split("=", 1) for option in options if "=" in option)
+    if ADD_CHECKSUM.fullmatch(values.get("--checksum", "")):
+        return True
+    return all(LOCAL_ADD.fullmatch(argument) for argument in arguments)
+
+
 def dockerfile_errors(path: str, text: str) -> list[str]:
     stages: set[str] = set()
     count = 0
     lines = text.splitlines()
-    errors = directive_errors(path, lines)
+    errors = first_line_errors(path, lines) + directive_errors(path, lines) + continuation_errors(path, lines)
+    if UNREADABLE_SPACE.search(text):
+        errors.append(f"{path}: {UNREADABLE_DOCKERFILE}")
     for line in instructions(lines):
         words = line.split()
         while words and words[0].upper() == "ONBUILD":
@@ -243,12 +304,17 @@ def dockerfile_errors(path: str, text: str) -> list[str]:
             if not word.startswith("--"):
                 break
             options.append(word)
+        if any(unreadable_option(option) for option in options):
+            errors.append(f"{path}: {UNREADABLE_OPTION}: {' '.join(line.split())}")
+            continue
         arguments = words[1 + len(options) :]
         references = stage_references(instruction, options, arguments)
         indices = {str(index) for index in range(count - 1)} if instruction == "COPY" else set()
         earlier = stages | indices
         if any(reference.lower() not in earlier and not PINNED.fullmatch(reference) for reference in references):
             errors.append(f"{path}: {UNPINNED}: {' '.join(line.split())}")
+        if instruction == "ADD" and not checked_add(options, arguments):
+            errors.append(f"{path}: {UNCHECKED_ADD}: {' '.join(line.split())}")
         if instruction == "FROM":
             count += 1
         if instruction == "FROM" and len(arguments) == 3:
@@ -586,7 +652,9 @@ def one_literal(node: ast.expr | None, text: str, prefix: str) -> bool:
 
 def python_errors(path: str, text: str) -> list[str]:
     try:
-        tree = ast.parse(text, path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(text, path)
     except SyntaxError as error:
         place = f"{path}:{error.lineno}" if error.lineno else path
         return [f"{place}: cannot parse the file: {error.msg}"]
@@ -610,17 +678,70 @@ def python_errors(path: str, text: str) -> list[str]:
     return errors
 
 
+def kill_group(process: subprocess.Popen[bytes]) -> None:
+    with suppress(PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+@contextmanager
+def git_output(root: Path, *arguments: str, deadline: float, accepted: Collection[int] = (0,)) -> Iterator[IO[bytes]]:
+    command = ["git", *arguments]
+    timeout = call_timeout(deadline)
+    expired = threading.Event()
+    with (
+        tempfile.TemporaryFile() as stderr,
+        subprocess.Popen(
+            command,
+            cwd=root,
+            env=child_environment(),
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            start_new_session=True,
+        ) as process,
+    ):
+        if process.stdout is None:
+            raise subprocess.SubprocessError(f"git {arguments[0]} started without a pipe")
+
+        def expire() -> None:
+            expired.set()
+            kill_group(process)
+
+        timer = threading.Timer(timeout, expire)
+        timer.start()
+        try:
+            yield process.stdout
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        except subprocess.SubprocessError as error:
+            if expired.is_set():
+                raise subprocess.TimeoutExpired(command, timeout) from error
+            raise
+        finally:
+            timer.cancel()
+            timer.join()
+            kill_group(process)
+        returncode = process.wait()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(command, timeout)
+        if returncode not in accepted:
+            raise subprocess.SubprocessError(f"git {arguments[0]} failed: {file_excerpt(stderr)}")
+
+
+def path_records(root: Path, *arguments: str, deadline: float) -> Iterator[bytes]:
+    with git_output(root, *arguments, deadline=deadline) as stdout:
+        pending = b""
+        while chunk := stdout.read(READ_BYTES):
+            *records, pending = (pending + chunk).split(b"\0")
+            if any(len(record) > PATH_RECORD_BYTES for record in (*records, pending)):
+                raise subprocess.SubprocessError(
+                    f"git {arguments[0]} printed a record over the {PATH_RECORD_BYTES} byte limit"
+                )
+            yield from records
+        if pending:
+            raise subprocess.SubprocessError(f"git {arguments[0]} stopped inside a record")
+
+
 def tracked(root: Path, *paths: str, deadline: float) -> list[str]:
-    result = subprocess.run(
-        ["git", "ls-files", "-z", "--", *paths],
-        cwd=root,
-        env=child_environment(),
-        capture_output=True,
-        text=True,
-        timeout=call_timeout(deadline),
-        check=True,
-    )
-    return [path for path in result.stdout.split("\0") if path]
+    return [record.decode() for record in path_records(root, "ls-files", "-z", "--", *paths, deadline=deadline)]
 
 
 def readable(root: Path, path: str, errors: list[str]) -> str | None:
@@ -695,13 +816,14 @@ def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         ) as process:
             if process.stdin is None or process.stdout is None:
                 raise subprocess.SubprocessError("git cat-file --batch started without pipes")
 
             def expire() -> None:
                 expired.set()
-                process.kill()
+                kill_group(process)
 
             timer = threading.Timer(timeout, expire)
             timer.start()
@@ -711,10 +833,13 @@ def blob_contents(root: Path, shas: Iterable[str], deadline: float) -> Iterator[
                     process.stdin.flush()
                     yield sha, blob_head(process.stdout, sha)
                 process.stdin.close()
-                if process.wait() != 0:
-                    raise subprocess.SubprocessError(f"git cat-file --batch exited {process.returncode}")
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
             finally:
                 timer.cancel()
+                timer.join()
+                kill_group(process)
+            if process.wait() != 0:
+                raise subprocess.SubprocessError(f"git cat-file --batch exited {process.returncode}")
     except (BrokenPipeError, subprocess.SubprocessError) as error:
         if expired.is_set():
             raise subprocess.TimeoutExpired(command, timeout) from error
@@ -766,32 +891,15 @@ def image_scope(root: Path, deadline: float) -> set[bytes]:
         timeout=call_timeout(deadline),
         check=True,
     ).stdout.strip()
-    listing = subprocess.run(
-        ["git", "diff-tree", "-r", "-z", "--name-only", empty, "HEAD", "--", *IMAGE_PATHS],
-        cwd=root,
-        env=child_environment(),
-        capture_output=True,
-        timeout=call_timeout(deadline),
-        check=True,
-    ).stdout
-    return {path for path in listing.split(b"\0") if path}
+    command = ("diff-tree", "-r", "-z", "--name-only", empty, "HEAD", "--", *IMAGE_PATHS)
+    return set(path_records(root, *command, deadline=deadline))
 
 
 def tree_errors(root: Path, deadline: float) -> list[str]:
-    listing = subprocess.run(
-        ["git", "ls-tree", "-r", "-l", "-z", "HEAD"],
-        cwd=root,
-        env=child_environment(),
-        capture_output=True,
-        timeout=call_timeout(deadline),
-        check=True,
-    ).stdout
     scope = image_scope(root, deadline)
     errors = []
     blobs: dict[str, list[str]] = {}
-    for entry in listing.split(b"\0"):
-        if not entry:
-            continue
+    for entry in path_records(root, "ls-tree", "-r", "-l", "-z", "HEAD", deadline=deadline):
         meta, _, raw = entry.partition(b"\t")
         mode, _, sha, size = meta.decode().split()
         path = raw.decode("utf-8", errors="replace")
@@ -804,6 +912,9 @@ def tree_errors(root: Path, deadline: float) -> list[str]:
             continue
         if name in OVERRIDE_NAMES:
             errors.append(f"{path}: {OVERRIDE}")
+            continue
+        if name in ACTION_FILES:
+            errors.append(f"{path}: {LOCAL_ACTION}")
             continue
         if name == ".env":
             errors.append(f"{path}: {DOTENV}")
@@ -829,11 +940,12 @@ def site_errors(root: Path, deadline: float) -> list[str]:
             errors += dockerfile_errors(path, text)
     texts = {}
     unreadable: list[str] = []
-    for path in tracked(root, ":(icase)*.yml", ":(icase)*.yaml", ":(exclude).github", deadline=deadline):
+    for path in tracked(root, ":(icase)*.yml", ":(icase)*.yaml", ":(exclude).github/workflows", deadline=deadline):
         if (text := readable(root, path, unreadable)) is not None:
             texts[path] = text
+    linkable = {path for path in texts if not path.startswith(GITHUB_FILES)}
     for path, text in texts.items():
-        unreadable += yaml_errors(path, text) + link_errors(root, path, text, texts)
+        unreadable += yaml_errors(path, text) + link_errors(root, path, text, linkable)
     errors += unreadable
     files = set(tracked(root, deadline=deadline))
     for path, text in texts.items():
@@ -841,7 +953,7 @@ def site_errors(root: Path, deadline: float) -> list[str]:
         resolver: Callable[[], Mapping[str, Mapping[str, object]]] = partial(
             compose_services, root, path, deadline=deadline
         )
-        if path in NOT_COMPOSE:
+        if path in NOT_COMPOSE or path.startswith(GITHUB_FILES):
             errors += not_compose_errors(path, text)
             resolver = not_compose
         if unreadable:
@@ -859,42 +971,18 @@ def site_errors(root: Path, deadline: float) -> list[str]:
 
 def grep(root: Path, revision: str | None, pattern: str, *paths: str, deadline: float) -> Iterator[tuple[str, str]]:
     tree = [revision] if revision else []
-    command = ["git", "grep", "-a", "-z", "-E", pattern, *tree, "--", *paths]
-    timeout = call_timeout(deadline)
     prefix = f"{revision}:" if revision else ""
-    expired = threading.Event()
-    with (
-        tempfile.TemporaryFile() as stderr,
-        subprocess.Popen(command, cwd=root, env=child_environment(), stdout=subprocess.PIPE, stderr=stderr) as process,
-    ):
-        if process.stdout is None:
-            raise subprocess.SubprocessError("git grep started without a pipe")
-
-        def expire() -> None:
-            expired.set()
-            process.kill()
-
-        timer = threading.Timer(timeout, expire)
-        timer.start()
-        try:
-            while (record := process.stdout.readline(GREP_RECORD_BYTES)) and not expired.is_set():
-                path, separator, content = record.removesuffix(b"\n").partition(b"\0")
-                if len(content) > MAX_BLOB_BYTES or (len(record) == GREP_RECORD_BYTES and not record.endswith(b"\n")):
-                    raise subprocess.SubprocessError(f"git grep printed a line over the {MAX_BLOB_BYTES} byte limit")
-                name = path.decode("utf-8", errors="replace").removeprefix(prefix)
-                if not separator:
-                    raise subprocess.SubprocessError(f"git grep printed a line without its file name: {excerpt(name)}")
-                text = content.decode("utf-8", errors="replace")
-                yield from ((name, line) for line in text.splitlines())
-            returncode = process.wait()
-        finally:
-            timer.cancel()
-            if process.poll() is None:
-                process.kill()
-        if expired.is_set():
-            raise subprocess.TimeoutExpired(command, timeout)
-        if returncode not in (0, 1):
-            raise subprocess.SubprocessError(f"git grep failed: {file_excerpt(stderr)}")
+    command = ("grep", "-a", "-z", "-E", pattern, *tree, "--", *paths)
+    with git_output(root, *command, deadline=deadline, accepted=(0, 1)) as stdout:
+        while record := stdout.readline(GREP_RECORD_BYTES):
+            path, separator, content = record.removesuffix(b"\n").partition(b"\0")
+            if len(content) > MAX_BLOB_BYTES or (len(record) == GREP_RECORD_BYTES and not record.endswith(b"\n")):
+                raise subprocess.SubprocessError(f"git grep printed a line over the {MAX_BLOB_BYTES} byte limit")
+            name = path.decode("utf-8", errors="replace").removeprefix(prefix)
+            if not separator:
+                raise subprocess.SubprocessError(f"git grep printed a line without its file name: {excerpt(name)}")
+            text = content.decode("utf-8", errors="replace")
+            yield from ((name, line) for line in text.splitlines())
 
 
 def occurrences(
@@ -1149,6 +1237,11 @@ def verify(root: Path, base: str | None, resolvers: Mapping[str, Resolver]) -> l
         return [f"cannot finish the checks: {type(error).__name__}: {error}"]
 
 
+def printable(text: str) -> str:
+    escaped = "".join(char if char.isprintable() else char.encode("unicode_escape").decode() for char in text)
+    return escaped.replace("##[", "## [")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check each pinned digest and action SHA against its named tag.")
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -1157,7 +1250,7 @@ def main(argv: list[str] | None = None) -> int:
     GITHUB_CREDENTIALS.update({name: os.environ.pop(name) for name in GITHUB_TOKENS if name in os.environ})
     problems = verify(args.root, args.base, RESOLVERS)
     for problem in problems:
-        print(problem, file=sys.stderr)
+        print(f"{PROBLEM_PREFIX}{printable(problem)}", file=sys.stderr)
     return 1 if problems else 0
 
 

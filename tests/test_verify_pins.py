@@ -3,11 +3,13 @@ import itertools
 import json
 import os
 import random
+import select
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -265,6 +267,159 @@ def test_a_dockerfile_may_use_pinned_images_and_earlier_stages():
 def test_a_dockerfile_image_that_is_not_one_literal_pin_is_refused(text, instruction):
     errors = verify_pins.dockerfile_errors("Dockerfile", text)
     assert errors[0] == f"Dockerfile: {UNPINNED}: {instruction}"
+
+
+FIRST_LINE = "cannot check a Dockerfile whose first line starts with #!, // or {"
+FRONTEND = "evil.example/frontend:latest"
+
+
+@pytest.mark.parametrize(
+    ("text", "first"),
+    [
+        (f"//syntax={FRONTEND}\nFROM {PINNED}\n", f"//syntax={FRONTEND}"),
+        (f"// Syntax = {FRONTEND}\r\nFROM {PINNED}\r\n", f"// Syntax = {FRONTEND}"),
+        (f"//check=skip=all\n//syntax={FRONTEND}\nFROM {PINNED}\n", "//check=skip=all"),
+        (f"#!/bin/sh\n# syntax={FRONTEND}\nFROM {PINNED}\n", "#!/bin/sh"),
+        (f"#!/bin/sh\n//syntax={FRONTEND}\nFROM {PINNED}\n", "#!/bin/sh"),
+        (f'{{"syntax":"{FRONTEND}"}}\n', f'{{"syntax":"{FRONTEND}"}}'),
+        (f'\n \t\n  {{\n"syntax":"{FRONTEND}"\n}}\n', "{"),
+    ],
+)
+def test_a_dockerfile_whose_first_line_can_name_a_frontend_in_another_form_is_refused(text, first):
+    assert f"Dockerfile: {FIRST_LINE}: {first}" in verify_pins.dockerfile_errors("Dockerfile", text)
+    assert verify_pins.dockerfile_errors("Dockerfile", f"\ufeff{text}") != []
+
+
+def test_a_dockerfile_that_starts_with_a_comment_or_blank_line_is_allowed():
+    text = f"\n# //syntax and {{ in a comment\nFROM {PINNED}\nRUN true // {{\n"
+    assert verify_pins.dockerfile_errors("Dockerfile", text) == []
+
+
+DIGEST_OPTION = "--checksum"
+UNCHECKED_ADD = "ADD needs a literal sha256 --checksum unless every argument is a plain local path"
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "ADD https://evil.example/x /x",
+        "add https://evil.example/x /x",
+        "ONBUILD ADD https://evil.example/x /x",
+        'ADD ["https://evil.example/x","/x"]',
+        'ADD https:"/"/evil.example/x /x',
+        "ADD git@evil.example:a/b.git /x",
+        "ADD $URL /x",
+        f"ADD {DIGEST_OPTION}=$SUM https://evil.example/x /x",
+        f"ADD {DIGEST_OPTION}=sha256:abc https://evil.example/x /x",
+        f"ADD -- {DIGEST_OPTION}=sha256:{NODE} https://evil.example/x /b/",
+    ],
+)
+def test_a_dockerfile_add_of_a_remote_source_without_a_checksum_is_refused(instruction):
+    errors = verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED}\n{instruction}\n")
+    assert errors == [f"Dockerfile: {UNCHECKED_ADD}: {instruction}"]
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        f"ADD {DIGEST_OPTION}=sha256:{NODE} --chmod=0755 https://example.com/x /x",
+        f"ADD {DIGEST_OPTION}=sha256:{NODE} \\\n    https://example.com/x \\\n    /x",
+        "ADD --chown=1:1 rootfs.tar.gz ./src/*.txt /opt/",
+    ],
+)
+def test_a_dockerfile_add_with_a_checksum_or_of_local_files_is_allowed(instruction):
+    assert verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED}\n{instruction}\n") == []
+
+
+UNREADABLE_OPTION = "cannot check an option with a quote, a backslash or a variable in its name or mount key"
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        'RUN --mount=type=bind,"from=evil.example/x:1",target=/x true',
+        "RUN --mount=type=bind,'from=evil.example/x:1',target=/x true",
+        "RUN --mount=type=bind,fr\\om=evil.example/x:1,target=/x true",
+        'RUN --mount=type=bind,"FR\\OM=evil.example/x:1",target=/x true',
+        'RUN --m"ount"=type=bind,from=evil.example/x:1,target=/x true',
+        "ONBUILD RUN --mo\\unt=type=bind,from=evil.example/x:1,target=/x true",
+        "RUN --mount=$M,target=/x true",
+        "RUN --mount=type=bind,$K=evil.example/x:1,target=/x true",
+        'COPY --fr"om"=evil.example/x:1 / /',
+        "COPY --fr'om'=evil.example/x:1 / /",
+        "COPY --fr\\om=evil.example/x:1 / /",
+        "COPY --$K=evil.example/x:1 / /",
+        'COPY --chown="1 1" --from=evil.example/x:1 / /',
+        "COPY --chown=1\\ 1 --from=evil.example/x:1 / /",
+        f'FROM --platform="linux/amd64" {PINNED}',
+        f'ADD {DIGEST_OPTION}="sha256:{NODE}" https://example.com/x /x',
+        f"ADD --check\\sum=sha256:{NODE} https://example.com/x /x",
+        f'ADD --exclude="a {DIGEST_OPTION}=sha256:{NODE} b" https://evil.example/x /x',
+    ],
+)
+def test_a_dockerfile_option_that_is_not_plain_text_is_refused(instruction):
+    errors = verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED}\n{instruction}\n")
+    assert errors == [f"Dockerfile: {UNREADABLE_OPTION}: {instruction}"]
+
+
+@pytest.mark.parametrize("key", ["FROM", "From", "fROm"])
+def test_a_mount_source_is_checked_in_any_letter_case(key):
+    evil = f"RUN --mount=type=bind,{key}=evil.example/x:1,target=/x true"
+    errors = verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED} AS build\n{evil}\n")
+    assert errors == [f"Dockerfile: {UNPINNED}: {evil}"]
+    for source in ("build", PINNED):
+        allowed = f"RUN --mount=type=bind,{key}={source},target=$HOME/x true"
+        assert verify_pins.dockerfile_errors("Dockerfile", f"FROM {PINNED} AS build\n{allowed}\n") == []
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "RUN --mount=type=bind,from=$IMAGE,target=/x true",
+        "RUN --mount=type=bind,from=${IMAGE},target=/x true",
+        "COPY --from=$IMAGE / /",
+        "COPY --from=${IMAGE} / /",
+    ],
+)
+def test_an_option_whose_image_comes_from_a_variable_is_refused(instruction):
+    text = f"ARG IMAGE={PINNED}\nFROM {PINNED}\nARG IMAGE\n{instruction}\n"
+    assert verify_pins.dockerfile_errors("Dockerfile", text) == [f"Dockerfile: {UNPINNED}: {instruction}"]
+
+
+EVIL_STAGE = "FROM evil.example/x:latest\n"
+UNREADABLE_SPACE = "has a byte order mark, a lone carriage return or a space character other than space and tab"
+SPLIT_WORD = "cannot check a word split across lines"
+DOUBLE_BACKSLASH = "cannot check a line that ends in two backslashes"
+HIDDEN_STAGES = {
+    "split_from": ("FR\\\nOM evil.example/x:latest\n", f"{SPLIT_WORD}: OM evil.example/x:latest"),
+    "split_from_after_a_comment": (
+        "FR\\ \n# c\n\nOM evil.example/x:latest\n",
+        f"{SPLIT_WORD}: OM evil.example/x:latest",
+    ),
+    "split_from_by_a_lone_backslash": ("FR\\\n\\\nOM evil.example/x:latest\n", f"{SPLIT_WORD}: \\"),
+    "double_backslash": (f"RUN true \\\\\n{EVIL_STAGE}", f"{DOUBLE_BACKSLASH}: RUN true \\\\"),
+    "vertical_tab": (f"RUN true \\\v\n{EVIL_STAGE}", UNREADABLE_SPACE),
+    "file_separator_line": (f"RUN true \\\n\x1c\n{EVIL_STAGE}", UNREADABLE_SPACE),
+    "lone_carriage_return": (f"RUN true \\\r\r\n{EVIL_STAGE}", UNREADABLE_SPACE),
+    "byte_order_mark": (f"\ufeff{EVIL_STAGE}", UNREADABLE_SPACE),
+}
+
+
+@pytest.mark.parametrize("name", HIDDEN_STAGES)
+def test_a_dockerfile_line_that_docker_build_reads_differently_is_refused(name):
+    text, error = HIDDEN_STAGES[name]
+    before = "" if name == "byte_order_mark" else f"FROM {PINNED}\n"
+    assert f"Dockerfile: {error}" in verify_pins.dockerfile_errors("Dockerfile", before + text)
+
+
+def test_an_image_whose_name_follows_an_unspaced_continuation_is_still_refused():
+    errors = verify_pins.dockerfile_errors("Dockerfile", "FROM\\\nevil.example/x:latest\n")
+    assert f"Dockerfile: {UNPINNED}: FROM evil.example/x:latest" in errors
+
+
+def test_a_dockerfile_with_indented_continuations_comments_and_crlf_is_read():
+    text = f"FROM {PINNED}\r\nRUN a && \\\r\n  # c\\\r\n\r\n\tb\\\r\n  c \\\r\nd\r\n"
+    assert verify_pins.dockerfile_errors("Dockerfile", text) == []
 
 
 @pytest.mark.parametrize(
@@ -1172,22 +1327,27 @@ def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_dea
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
     monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
     monkeypatch.setattr(verify_pins.subprocess, "Popen", Popen)
-    soon = time.monotonic() + 10
-    verify_pins.tracked(tmp_path, "*.py", deadline=soon)
-    assert list(verify_pins.grep(tmp_path, None, "^", ".", deadline=soon)) == []
-    verify_pins.compose_services(tmp_path, "c.yaml", soon)
-    assert len(seen) == 3
-    assert all(9 < timeout <= 10 for timeout in seen)
+    monkeypatch.setattr(verify_pins, "TIMEOUT_SECONDS", 1_000_000)
+    for left in (100_000, 300_000):
+        seen.clear()
+        soon = time.monotonic() + left
+        verify_pins.tracked(tmp_path, "*.py", deadline=soon)
+        assert list(verify_pins.grep(tmp_path, None, "^", ".", deadline=soon)) == []
+        verify_pins.compose_services(tmp_path, "c.yaml", soon)
+        assert list(verify_pins.blob_contents(tmp_path, [], soon)) == []
+        assert len(seen) == 4
+        assert all(left - 10_000 < timeout <= left for timeout in seen)
     passed = time.monotonic() - 1
     for call in (
         lambda: verify_pins.tracked(tmp_path, "*.py", deadline=passed),
         lambda: list(verify_pins.grep(tmp_path, None, "^", ".", deadline=passed)),
         lambda: verify_pins.compose_services(tmp_path, "c.yaml", passed),
+        lambda: list(verify_pins.blob_contents(tmp_path, [], passed)),
     ):
         with pytest.raises(TimeoutError, match="deadline passed before this command started"):
             call()
-    assert len(seen) == 3
-    assert len(started) == 1
+    assert len(seen) == 4
+    assert len(started) == 6
 
 
 def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypatch):
@@ -1200,7 +1360,13 @@ def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypat
         seen.append(kwargs["timeout"])
         return real(command, **kwargs)
 
+    class Timer(threading.Timer):
+        def __init__(self, interval, function):
+            seen.append(interval)
+            super().__init__(interval, function)
+
     monkeypatch.setattr(verify_pins.subprocess, "run", run)
+    monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
     monkeypatch.setattr(verify_pins, "LOOKUP_DEADLINE_SECONDS", 30)
     resolve, _ = upstream({("docker.io/library/busybox", "1.37.0"): NODE})
 
@@ -1211,7 +1377,7 @@ def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypat
     started = time.monotonic()
     verify_pins.verify(repository, None, {"image": resolve_recording, "action": resolve_recording})
     finished = time.monotonic()
-    assert len(seen) >= 4
+    assert len(seen) >= 12
     assert len(deadlines) > 1
     assert len(set(deadlines)) == 1
     assert started + 30 <= deadlines[0] <= finished + 30
@@ -1666,8 +1832,53 @@ def test_the_command_line_exits_non_zero_on_a_mismatch(repository, monkeypatch, 
     monkeypatch.setattr(verify_pins, "RESOLVERS", {"image": resolve, "action": resolve})
     assert verify_pins.main(["--root", str(repository), "--base", "HEAD^1"]) == 1
     assert capsys.readouterr().err == (
-        f"docker.io/library/busybox:1.37.0@sha256:{ARBITRARY}: 1.37.0 resolves to sha256:{NODE}\n"
+        f"pin check: docker.io/library/busybox:1.37.0@sha256:{ARBITRARY}: 1.37.0 resolves to sha256:{NODE}\n"
     )
+
+
+def test_each_problem_is_printed_on_one_line_with_control_characters_escaped(tmp_path, monkeypatch, capsys):
+    problems = ["a\nb/action.yml: caf\u00e9", "c\r\t\x1b[31m\x85\u2028\u202ed", "plain: x"]
+    monkeypatch.setattr(verify_pins, "verify", lambda root, base, resolvers: problems)
+    assert verify_pins.main(["--root", str(tmp_path)]) == 1
+    assert capsys.readouterr().err == (
+        "pin check: a\\nb/action.yml: caf\u00e9\npin check: c\\r\\t\\x1b[31m\\x85\\u2028\\u202ed\npin check: plain: x\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("directory", "printed"),
+    [
+        ("::warning::a", "::warning::a"),
+        (" ::warning::a", " ::warning::a"),
+        ("a##[warning]b", "a## [warning]b"),
+        ("a###[warning]##[error]b", "a### [warning]## [error]b"),
+    ],
+)
+def test_a_path_in_a_problem_cannot_be_read_as_a_workflow_command(directory, printed, repository, monkeypatch, capsys):
+    commit(repository, {f"{directory}/action.yml": "runs: {}\n"})
+    recorded_resolutions(monkeypatch)
+    assert verify_pins.main(["--root", str(repository)]) == 1
+    output = capsys.readouterr()
+    lines = output.out.splitlines() + output.err.splitlines()
+    assert f"pin check: {printed}/action.yml: {verify_pins.LOCAL_ACTION}" in lines
+    assert not any(line.lstrip().startswith("::") or "##[" in line for line in lines)
+
+
+def test_a_python_warning_from_a_checked_file_is_not_printed(repository):
+    path = "::warning::x/a.py"
+    commit(repository, {path: 'x = "\\d ##[warning]"\ny = {"image": "busybox"}\n'})
+    result = subprocess.run(
+        [sys.executable, verify_pins.__file__, "--root", ".", "--base", "HEAD"],
+        cwd=repository,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    lines = result.stdout.splitlines() + result.stderr.splitlines()
+    assert result.returncode == 1
+    assert f"pin check: {path}:2: {verify_pins.UNPINNED}: 'busybox'" in lines
+    assert not any(line.lstrip().startswith("::") or "##[" in line for line in lines), lines
 
 
 def test_only_gh_gets_the_github_token(repository, tmp_path, monkeypatch):
@@ -2063,6 +2274,66 @@ def test_a_file_that_is_not_compose_must_not_have_a_services_key(text, repositor
     errors = verify_pins.site_errors(repository, later())
     assert calls == []
     assert f".trivyignore.yaml:1: {NOT_COMPOSE_SERVICES}: {text.splitlines()[0]}" in errors, errors
+
+
+GITHUB_COMPOSE = {
+    "tests_dockerfile": (
+        "services:\n  a:\n    build:\n      context: ../tests\n",
+        f".github/compose.yml:1: {NOT_COMPOSE_SERVICES}: services:",
+    ),
+    "image": (
+        "services:\n  a:\n    image: evil.example/x:latest\n",
+        f".github/compose.yml:1: {NOT_COMPOSE_SERVICES}: services:",
+    ),
+    "include": (
+        "include:\n  - ../tests/compose.yaml\n",
+        ".github/compose.yml:2: include or extends must not name a file under tests/, where pins are not checked:"
+        " - ../tests/compose.yaml",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", GITHUB_COMPOSE)
+def test_a_compose_file_under_github_is_refused(name, repository, monkeypatch):
+    text, error = GITHUB_COMPOSE[name]
+    commit(
+        repository,
+        {
+            ".github/compose.yml": text,
+            "tests/compose.yaml": "services:\n  a:\n    build: .\n",
+            "tests/Dockerfile": f"FROM python:3.13.18-slim@sha256:{ARBITRARY}\n",
+        },
+    )
+    calls = recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert error in errors, errors
+    assert ".github/compose.yml" not in calls
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "action.yml",
+        "action.yaml",
+        ".github/actions/a/action.yml",
+        ".github/workflows/action.yaml",
+        "tests/a/Action.YML",
+        "a/b/ACTION.yaml",
+    ],
+)
+def test_an_action_file_is_refused_at_any_depth_and_in_any_letter_case(path, repository, monkeypatch):
+    steps = f"  steps:\n    - uses: actions/checkout@{CHECKOUT} # v7.0.1\n"
+    commit(repository, {path: f"runs:\n  using: composite\n{steps}"})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert f"{path}: composite actions are not checked, so the repository must not hold an action file" in errors
+
+
+def test_an_include_of_a_file_under_github_is_still_refused(repository, monkeypatch):
+    commit(repository, {"compose.yaml": "include:\n  - .github/x.yml\n", ".github/x.yml": "version: 2\n"})
+    recorded_resolutions(monkeypatch)
+    errors = verify_pins.site_errors(repository, later())
+    assert f"compose.yaml:2: {OUTSIDE_LINK}: - .github/x.yml" in errors, errors
 
 
 UNREADABLE_LINK = "cannot check an include or extends written this way"
@@ -2628,13 +2899,169 @@ def test_an_upper_case_compose_suffix_is_resolved_and_checked(repository, monkey
     assert calls == ["compose.YAML"]
 
 
-def fake_git(tmp_path, monkeypatch, cat_file):
+def fake_git(tmp_path, monkeypatch, answer, command="cat-file"):
     directory = tmp_path / "bin"
     directory.mkdir()
     script = directory / "git"
-    script.write_text(f'#!/bin/sh\nif [ "$1" = cat-file ]; then {cat_file}; fi\nexec "{shutil.which("git")}" "$@"\n')
+    script.write_text(f'#!/bin/sh\nif [ "$1" = {command} ]; then {answer}; fi\nexec "{shutil.which("git")}" "$@"\n')
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
+
+
+LISTINGS = {
+    "ls-files": lambda repo: verify_pins.tracked(repo, deadline=later()),
+    "diff-tree": lambda repo: verify_pins.image_scope(repo, later()),
+    "ls-tree": lambda repo: verify_pins.tree_errors(repo, later()),
+}
+TREE_ENTRY = f"100644 blob {'0' * 40} 1\ttests/"
+
+
+@pytest.mark.parametrize("command", LISTINGS)
+def test_a_git_path_listing_over_the_record_cap_fails_the_check(command, repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}%05000d\\0' 0; exit 0", command)
+    with pytest.raises(subprocess.SubprocessError, match=f"git {command} printed a record over the 4224 byte limit"):
+        LISTINGS[command](repository)
+
+
+@pytest.mark.parametrize("command", LISTINGS)
+def test_a_git_path_listing_whose_record_never_ends_fails_at_the_record_cap(command, repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}'; exec tr '\\0' a </dev/zero", command)
+    monkeypatch.setattr(verify_pins, "call_timeout", lambda deadline: 20)
+    with pytest.raises(subprocess.SubprocessError, match=f"git {command} printed a record over the 4224 byte limit"):
+        LISTINGS[command](repository)
+
+
+@pytest.mark.parametrize("command", LISTINGS)
+def test_a_git_path_listing_that_stops_inside_a_record_fails_the_check(command, repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}a\\0{TREE_ENTRY}b'; exit 0", command)
+    with pytest.raises(subprocess.SubprocessError, match=f"git {command} stopped inside a record"):
+        LISTINGS[command](repository)
+
+
+@pytest.mark.parametrize("command", LISTINGS)
+def test_a_git_path_listing_that_ends_with_a_failure_fails_the_check(command, repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}a\\0'; echo broken >&2; exit 3", command)
+    with pytest.raises(subprocess.SubprocessError, match=f"git {command} failed: broken"):
+        LISTINGS[command](repository)
+
+
+def test_a_git_path_listing_that_hangs_is_killed_as_a_timeout(repository, tmp_path, monkeypatch):
+    fake_git(tmp_path, monkeypatch, f"printf '{TREE_ENTRY}a'; exec sleep 60", "ls-files")
+    monkeypatch.setattr(verify_pins, "call_timeout", lambda deadline: 0.5)
+    with pytest.raises(subprocess.TimeoutExpired):
+        verify_pins.tracked(repository, deadline=later())
+
+
+def soon():
+    return time.monotonic() + 300
+
+
+GIT_READERS = {
+    "ls-files": lambda repo: verify_pins.tracked(repo, deadline=soon()),
+    "cat-file": lambda repo: list(verify_pins.blob_contents(repo, [blob_sha(repo, "Dockerfile")], soon())),
+}
+
+
+def wait_for_exit_without_reaping(process):
+    limit = time.monotonic() + 60
+    while os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+        assert time.monotonic() < limit, f"{process.args} did not exit"
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize(("command", "first"), [("ls-files", "printf 'a\\0'"), ("cat-file", "read sha")])
+def test_a_child_that_holds_the_pipe_after_git_exits_is_killed_at_the_deadline(
+    command, first, repository, tmp_path, monkeypatch
+):
+    held = tmp_path / "held"
+    finished = tmp_path / "finished"
+    fake_git(tmp_path, monkeypatch, f"{first}; (sleep 60; touch '{finished}') & touch '{held}'; exit 0", command)
+
+    class Timer(threading.Timer):
+        def run(self):
+            while not held.exists() and not self.finished.wait(0.01):
+                pass
+            self.function()
+
+    monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
+    with pytest.raises(subprocess.TimeoutExpired):
+        GIT_READERS[command](repository)
+    assert not finished.exists()
+
+
+@pytest.mark.parametrize("command", GIT_READERS)
+def test_a_git_that_closes_its_output_before_it_exits_is_not_killed(command, repository, tmp_path, monkeypatch):
+    waiting = tmp_path / "waiting"
+    answer = f'"{shutil.which("git")}" "$@"; exec >&-; while [ ! -e \'{waiting}\' ]; do sleep 0.05; done; exit 0'
+    fake_git(tmp_path, monkeypatch, answer, command)
+    real = os.waitid
+
+    def waitid(*arguments):
+        waiting.touch()
+        return real(*arguments)
+
+    monkeypatch.setattr(verify_pins.os, "waitid", waitid)
+    assert GIT_READERS[command](repository)
+
+
+@pytest.mark.parametrize("command", GIT_READERS)
+def test_a_child_that_git_leaves_behind_is_killed_when_git_succeeds(command, repository, tmp_path, monkeypatch):
+    alive = tmp_path / "alive"
+    os.mkfifo(alive)
+    left = f"exec 3>'{alive}'; sleep 60 >/dev/null 2>&1 & exit 0"
+    fake_git(tmp_path, monkeypatch, f'"{shutil.which("git")}" "$@"; {left}', command)
+    with open(os.open(alive, os.O_RDONLY | os.O_NONBLOCK), "rb") as reader:
+        assert GIT_READERS[command](repository)
+        assert select.select([reader], [], [], 30)[0]
+
+
+def test_only_the_group_of_a_git_that_is_not_yet_reaped_is_killed(repository, monkeypatch):
+    started = []
+    timers = []
+    killed = []
+    real = os.killpg
+
+    class Popen(subprocess.Popen):
+        def __init__(self, args, **kwargs):
+            super().__init__(args, **kwargs)
+            started.append(self)
+
+    class Timer(threading.Timer):
+        def __init__(self, interval, function):
+            super().__init__(interval, function)
+            timers.append(self)
+
+    def killpg(group, number):
+        killed.append((group, started[-1].returncode))
+        real(group, number)
+
+    monkeypatch.setattr(verify_pins.subprocess, "Popen", Popen)
+    monkeypatch.setattr(verify_pins.threading, "Timer", Timer)
+    monkeypatch.setattr(verify_pins.os, "killpg", killpg)
+    assert "Dockerfile" in verify_pins.tracked(repository, deadline=later())
+    with (
+        pytest.raises(subprocess.TimeoutExpired),
+        verify_pins.git_output(repository, "ls-files", deadline=later()) as stdout,
+    ):
+        assert stdout.read()
+        wait_for_exit_without_reaping(started[-1])
+        timers[-1].function()
+    first, second = started
+    assert killed == [(first.pid, None), (second.pid, None), (second.pid, None)]
+    assert first.returncode == second.returncode == 0
+    assert not any(timer.is_alive() for timer in timers)
+
+
+def test_the_tree_listing_is_not_held_in_memory(repository, tmp_path, monkeypatch):
+    listing = f"yes '{TREE_ENTRY}{'d' * 200}' | head -n 50000 | tr '\\n' '\\0'; exit 0"
+    fake_git(tmp_path, monkeypatch, listing, "ls-tree")
+    tracemalloc.start()
+    try:
+        assert verify_pins.tree_errors(repository, later()) == []
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1_048_576
 
 
 def cat_file_processes(monkeypatch, wait):
@@ -2646,7 +3073,7 @@ def cat_file_processes(monkeypatch, wait):
             if list(args[:2]) == ["git", "cat-file"]:
                 started.append(self)
                 if wait:
-                    self.wait(timeout=30)
+                    wait_for_exit_without_reaping(self)
 
     monkeypatch.setattr(subprocess, "Popen", Recorded)
     return started
@@ -2680,7 +3107,7 @@ def test_a_timer_kill_while_a_request_is_written_is_a_timeout(repository, monkey
 
     def requested():
         yield sha
-        started[0].wait(timeout=30)
+        wait_for_exit_without_reaping(started[0])
         yield sha
 
     with pytest.raises(subprocess.TimeoutExpired):
