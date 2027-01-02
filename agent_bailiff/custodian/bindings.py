@@ -104,6 +104,8 @@ class BindingTable:
             document = parse_strict_json(content)
         except (UnicodeDecodeError, ValueError) as exc:
             raise BindingTableError(f"the {BINDINGS_LABEL} is not valid JSON: {exc}") from None
+        except RecursionError:
+            raise BindingTableError(f"the {BINDINGS_LABEL} is nested too deeply to parse") from None
         if (
             not isinstance(document, dict)
             or set(document) != {"bindings"}
