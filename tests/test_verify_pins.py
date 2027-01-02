@@ -1863,6 +1863,23 @@ def test_a_path_in_a_problem_cannot_be_read_as_a_workflow_command(directory, pri
     assert not any(line.lstrip().startswith("::") or "##[" in line for line in lines)
 
 
+def test_a_python_warning_from_a_checked_file_is_not_printed(repository):
+    path = "::warning::x/a.py"
+    commit(repository, {path: 'x = "\\d ##[warning]"\ny = {"image": "busybox"}\n'})
+    result = subprocess.run(
+        [sys.executable, verify_pins.__file__, "--root", ".", "--base", "HEAD"],
+        cwd=repository,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    lines = result.stdout.splitlines() + result.stderr.splitlines()
+    assert result.returncode == 1
+    assert f"pin check: {path}:2: {verify_pins.UNPINNED}: 'busybox'" in lines
+    assert not any(line.lstrip().startswith("::") or "##[" in line for line in lines), lines
+
+
 def test_only_gh_gets_the_github_token(repository, tmp_path, monkeypatch):
     commit(repository, {"kubernetes.py": f'BUSYBOX = "docker.io/library/busybox:1.37.0@sha256:{NODE}"\n'})
     log = tmp_path / "tokens.log"

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -651,7 +652,9 @@ def one_literal(node: ast.expr | None, text: str, prefix: str) -> bool:
 
 def python_errors(path: str, text: str) -> list[str]:
     try:
-        tree = ast.parse(text, path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(text, path)
     except SyntaxError as error:
         place = f"{path}:{error.lineno}" if error.lineno else path
         return [f"{place}: cannot parse the file: {error.msg}"]
