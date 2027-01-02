@@ -214,9 +214,9 @@ Identities were recorded as first observed, so a wrong one stays wrong until rev
 
 A new signed upstream, and a new unsigned download or npm package, needs a policy-first pull request: add the entry alone, merge it, then add the pin. A new unsigned image can be added with its pin, because the pull request probes it.
 
-The owner bypasses the required check (break-glass) when:
+The `main` ruleset has no bypass actors (read 2027-01-02). A repository admin gets past the required check (break-glass) by removing `upstream-tags` from the ruleset, merging, and adding it back. Every other required check must still pass; a revert to an older download can also fail `image-scan`. While `upstream-tags` is off, any pull request can merge without it, so add it back at once and review anything else merged in that window. This is for when:
 
-- upstream renames its signing workflow or identity, until a policy-first pull request records the new one;
+- upstream renames its signing workflow or identity: the pull request that records the new one fails the check too, so it needs break-glass;
 - a signed image or download becomes unsigned, or a signed pin is dropped from the policy;
 - a revert restores a digest whose `.sig` upstream has since deleted.
 
@@ -414,7 +414,7 @@ Tokens of other schemes stay opaque: the redactor knows no structure in them, so
 
 The floors live in one table, `deploy/debian/floors.txt`: one row per package with its floor, the advisories it fixes and a recheck date. Every python image stage first runs `deploy/debian/upgrade.sh` on that table, which runs `apt-get install --only-upgrade` for every package in it and fails the build unless each is at least its floor: `libzstd1` at `1.5.7+dfsg-1+deb13u1` (CVE-2026-124851, DSA-6657-1), `libssl3t64`, `openssl` and `openssl-provider-legacy` at `3.5.10-1~deb13u1` (CVE-2026-107494, CVE-2026-124709), `libc6` and `libc-bin` at `2.41-12+deb13u6` (CVE-2026-136270, DSA-6693-1), and `login.defs` and `passwd` at `1:4.17.5-0+deb13u1` (CVE-2026-150246, DSA-6714-1). It then runs `apt-get dist-clean` as the base does.
 
-A test requires the step directly after each python `FROM` and refuses a floor written into an image file. The image scan copies `/var/lib/dpkg/status` out of each built image without running it, reads each package in the table from that file with the runner's `dpkg-query`, and fails below a floor, on a package that is missing or not fully installed, or when the file is a link. The image still writes that file itself, as it does for trivy; the control on what an image file may do is code-owner review of `**/Dockerfile*`, and of `/deploy/debian/` for the table.
+A test requires the step directly after each python `FROM` and refuses a floor written into an image file. The image scan copies `/var/lib/dpkg/status` out of each built image without running it, reads each package in the table from that file with the runner's `dpkg-query`, and fails below a floor, on a package that is missing or not fully installed, or when the file is a link. The image still writes that file itself, as it does for trivy; the control on what an image file may do is review of the diff. CODEOWNERS names an owner for `**/Dockerfile*`, and for `/deploy/debian/`, which holds the table, but that owner's review is not required.
 
 A test fails once a row's recheck date has passed or is more than 31 days away, the same window as `.trivyignore.yaml`. At the recheck, retire the row if the rule below holds, and otherwise move the date.
 
