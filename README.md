@@ -4,6 +4,13 @@ Lets an AI agent use a credential for one approved tool call without ever holdin
 
 Status: pre-release. Interfaces and wire formats may change. Not ready for production use.
 
+## Start here
+
+- **Problem:** An agent needs to use a service credential for a task without gaining reusable access to that credential.
+- **What we tried:** Separate the policy decision, credential custody, and signed audit record. For Kubernetes operations, an effector performs the approved call itself.
+- **What happened:** In a three-run [live demo](examples/live-run/README.md), a planted withdrawal instruction was refused, and later calls were stopped after revocation or suspension. These are scoped demo results, not a production claim.
+- **Evidence and next step:** Start with the [live run and its results](examples/live-run/README.md), then follow the [adoption guide](docs/ADOPT.md) to try one MCP server.
+
 ## Why
 
 An agent that holds API keys can use them for anything, including after a prompt injection. Keeping keys in a gateway helps, but if the component that decides a call also holds the keys, one compromise of it exposes every credential.
