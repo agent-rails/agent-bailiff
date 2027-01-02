@@ -214,7 +214,7 @@ Identities were recorded as first observed, so a wrong one stays wrong until rev
 
 A new signed upstream, and a new unsigned download or npm package, needs a policy-first pull request: add the entry alone, merge it, then add the pin. A new unsigned image can be added with its pin, because the pull request probes it.
 
-The owner bypasses the required check (break-glass) when:
+The `main` ruleset has no bypass actors (read 2027-01-02). A repository admin gets past the required check (break-glass) by removing `upstream-tags` from the ruleset, merging, and adding it back. This is for when:
 
 - upstream renames its signing workflow or identity, until a policy-first pull request records the new one;
 - a signed image or download becomes unsigned, or a signed pin is dropped from the policy;
