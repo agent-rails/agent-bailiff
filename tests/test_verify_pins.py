@@ -1333,18 +1333,20 @@ def test_git_and_compose_commands_get_the_time_left_and_none_start_after_the_dea
         verify_pins.tracked(tmp_path, "*.py", deadline=soon)
         assert list(verify_pins.grep(tmp_path, None, "^", ".", deadline=soon)) == []
         verify_pins.compose_services(tmp_path, "c.yaml", soon)
-        assert len(seen) == 3
+        assert list(verify_pins.blob_contents(tmp_path, [], soon)) == []
+        assert len(seen) == 4
         assert all(left - 10_000 < timeout <= left for timeout in seen)
     passed = time.monotonic() - 1
     for call in (
         lambda: verify_pins.tracked(tmp_path, "*.py", deadline=passed),
         lambda: list(verify_pins.grep(tmp_path, None, "^", ".", deadline=passed)),
         lambda: verify_pins.compose_services(tmp_path, "c.yaml", passed),
+        lambda: list(verify_pins.blob_contents(tmp_path, [], passed)),
     ):
         with pytest.raises(TimeoutError, match="deadline passed before this command started"):
             call()
-    assert len(seen) == 3
-    assert len(started) == 4
+    assert len(seen) == 4
+    assert len(started) == 6
 
 
 def test_one_budget_covers_the_site_checks_and_the_lookups(repository, monkeypatch):
